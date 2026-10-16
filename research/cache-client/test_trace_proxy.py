@@ -59,8 +59,12 @@ class TraceProxyTests(unittest.TestCase):
     def test_records_transferred_bytes_without_credentials(self) -> None:
         connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=5)
         try:
-            connection.request("PUT", "/prefix/a/b/c/abcdef", b"complete bundle",
-                               {"Authorization": "Bearer synthetic-test-value"})
+            connection.request(
+                "PUT",
+                "/prefix/a/b/c/abcdef",
+                b"complete bundle",
+                {"Authorization": "Bearer synthetic-test-value"},
+            )
             response = connection.getresponse()
             self.assertEqual(response.status, 201)
             response.read()

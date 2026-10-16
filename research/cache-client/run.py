@@ -35,10 +35,16 @@ class Experiment:
         self.sccache = os.environ["SCCACHE_BINARY"]
         self.rclone = os.environ["RCLONE_BINARY"]
         self.environment = {
-            key: value for key, value in os.environ.items()
+            key: value
+            for key, value in os.environ.items()
             if not key.startswith(("SCCACHE_", "RCLONE_"))
-            and key not in {"RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS",
-                            "CARGO_ENCODED_RUSTFLAGS"}
+            and key
+            not in {
+                "RUSTC_WRAPPER",
+                "RUSTC_WORKSPACE_WRAPPER",
+                "RUSTFLAGS",
+                "CARGO_ENCODED_RUSTFLAGS",
+            }
         }
         self.environment.update(
             SCCACHE_SERVER_UDS=str(work / "sccache.sock"),
@@ -60,29 +66,53 @@ class Experiment:
         self.proxy_thread.start()
         self.results = []
 
-    def command(self, arguments: list[str], name: str, *, environment: dict | None = None,
-                expect_success: bool = True, timeout: int = 600) -> dict:
+    def command(
+        self,
+        arguments: list[str],
+        name: str,
+        *,
+        environment: dict | None = None,
+        expect_success: bool = True,
+        timeout: int = 600,
+    ) -> dict:
         started = time.monotonic()
         completed = subprocess.run(
-            arguments, env=environment or self.environment,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
+            arguments,
+            env=environment or self.environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
         )
         elapsed = time.monotonic() - started
         (self.evidence / f"{name}.log").write_bytes(completed.stdout)
         result = {"argv": arguments, "exit_code": completed.returncode, "seconds": elapsed}
         if expect_success and completed.returncode:
-            raise RuntimeError(f"{name} failed: {completed.stdout[-4000:].decode(errors='replace')}")
+            raise RuntimeError(
+                f"{name} failed: {completed.stdout[-4000:].decode(errors='replace')}"
+            )
         return result
 
     def start_backend(self, root_name: str) -> None:
         root = self.work / root_name
         root.mkdir(exist_ok=True)
         self.backend_log = (self.evidence / f"rclone-{root_name}.log").open("ab")
-        arguments = [self.rclone, "serve", "webdav", str(root),
-                     "--addr", f"127.0.0.1:{self.backend_port}", "--config", "/dev/null",
-                     "--vfs-cache-mode", "off", "--log-level", "INFO"]
-        self.backend = subprocess.Popen(arguments, env=self.environment,
-                                        stdout=self.backend_log, stderr=subprocess.STDOUT)
+        arguments = [
+            self.rclone,
+            "serve",
+            "webdav",
+            str(root),
+            "--addr",
+            f"127.0.0.1:{self.backend_port}",
+            "--config",
+            "/dev/null",
+            "--vfs-cache-mode",
+            "off",
+            "--log-level",
+            "INFO",
+        ]
+        self.backend = subprocess.Popen(
+            arguments, env=self.environment, stdout=self.backend_log, stderr=subprocess.STDOUT
+        )
         for _ in range(100):
             if self.backend.poll() is not None:
                 raise RuntimeError("rclone exited before listening")
@@ -127,8 +157,13 @@ class Experiment:
     def stats(self, name: str, environment: dict) -> dict:
         # Cache writes finish asynchronously after compiler output reaches the client.
         for _ in range(100):
-            completed = subprocess.run([self.sccache, "--show-stats", "--stats-format", "json"],
-                                       env=environment, capture_output=True, check=True, timeout=20)
+            completed = subprocess.run(
+                [self.sccache, "--show-stats", "--stats-format", "json"],
+                env=environment,
+                capture_output=True,
+                check=True,
+                timeout=20,
+            )
             value = json.loads(completed.stdout)
             stats = value["stats"]
             misses = sum(stats["cache_misses"]["counts"].values())
@@ -148,14 +183,18 @@ class Experiment:
         executable = self.work / "target/debug/rg"
         sample = self.work / "sample.txt"
         sample.write_text("alpha\nbeta\nalpha beta\n")
-        result = subprocess.run([str(executable), "--no-config", "--fixed-strings", "--count",
-                                 "alpha", str(sample)], capture_output=True, check=True)
+        result = subprocess.run(
+            [str(executable), "--no-config", "--fixed-strings", "--count", "alpha", str(sample)],
+            capture_output=True,
+            check=True,
+        )
         if result.stdout != b"2\n":
             raise RuntimeError(f"{name}: wrong executable output: {result.stdout!r}")
         return hashlib.sha256(executable.read_bytes()).hexdigest()
 
-    def build(self, name: str, mode: str | None, *, clean: bool = True,
-              incremental: bool = False) -> None:
+    def build(
+        self, name: str, mode: str | None, *, clean: bool = True, incremental: bool = False
+    ) -> None:
         target = self.work / "target"
         if clean and target.exists():
             shutil.rmtree(target)
@@ -165,8 +204,11 @@ class Experiment:
             environment["RUSTC_WRAPPER"] = self.sccache
         environment["CARGO_INCREMENTAL"] = "1" if incremental else "0"
         self.proxy.phase = name
-        result = self.command(["cargo", "build", "--locked", "--offline", "-j", "4", "--bin", "rg"],
-                              name, environment=environment)
+        result = self.command(
+            ["cargo", "build", "--locked", "--offline", "-j", "4", "--bin", "rg"],
+            name,
+            environment=environment,
+        )
         result["binary_sha256"] = self.verify_binary(name)
         if mode:
             result["stats"] = self.stats(name, environment)
@@ -174,9 +216,19 @@ class Experiment:
         self.save_result(name, result)
 
     def probe_command(self) -> list[str]:
-        return [self.sccache, "rustc", "--crate-name", "cache_probe", "--crate-type", "lib",
-                "--emit", "link,dep-info", str(self.work / "probe.rs"),
-                "--out-dir", str(self.work / "probe-output")]
+        return [
+            self.sccache,
+            "rustc",
+            "--crate-name",
+            "cache_probe",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "link,dep-info",
+            str(self.work / "probe.rs"),
+            "--out-dir",
+            str(self.work / "probe-output"),
+        ]
 
     def clear_probe_output(self) -> None:
         output = self.work / "probe-output"
@@ -184,18 +236,27 @@ class Experiment:
             shutil.rmtree(output)
         output.mkdir()
 
-    def probe(self, name: str, *, interrupt: bool = False, stop_backend: bool = False,
-              expect_success: bool = True) -> dict:
+    def probe(
+        self,
+        name: str,
+        *,
+        interrupt: bool = False,
+        stop_backend: bool = False,
+        expect_success: bool = True,
+    ) -> dict:
         self.clear_probe_output()
         environment = self.start_cache("webdav", name)
         self.proxy.interrupt_next_put = interrupt
         if stop_backend:
             self.stop_backend()
-        result = self.command(self.probe_command(), name, environment=environment,
-                              expect_success=expect_success)
+        result = self.command(
+            self.probe_command(), name, environment=environment, expect_success=expect_success
+        )
         result["stats"] = self.stats(name, environment)
         output = self.work / "probe-output/libcache_probe.rlib"
-        result["artifact_sha256"] = hashlib.sha256(output.read_bytes()).hexdigest() if output.exists() else None
+        result["artifact_sha256"] = (
+            hashlib.sha256(output.read_bytes()).hexdigest() if output.exists() else None
+        )
         self.stop_cache(name)
         self.save_result(name, result)
         return result
@@ -211,14 +272,21 @@ class Experiment:
         partial_path = self.work / "webdav-reset" / fault["path"].lstrip("/")
         # Record the incumbent's post-disconnect state independently of client counters.
         time.sleep(0.5)
-        write_json(self.evidence / "interrupted-object.json", {
-            "path": fault["path"], "declared_bytes": fault["request_bytes"],
-            "forwarded_bytes": fault["forwarded_bytes"], "exists": partial_path.exists(),
-            "stored_bytes": partial_path.stat().st_size if partial_path.exists() else None,
-        })
+        write_json(
+            self.evidence / "interrupted-object.json",
+            {
+                "path": fault["path"],
+                "declared_bytes": fault["request_bytes"],
+                "forwarded_bytes": fault["forwarded_bytes"],
+                "exists": partial_path.exists(),
+                "stored_bytes": partial_path.stat().st_size if partial_path.exists() else None,
+            },
+        )
         repaired = self.probe("after-interrupted-upload")
         warm = self.probe("probe-warm")
-        if not (interrupted["artifact_sha256"] == repaired["artifact_sha256"] == warm["artifact_sha256"]):
+        if not (
+            interrupted["artifact_sha256"] == repaired["artifact_sha256"] == warm["artifact_sha256"]
+        ):
             raise RuntimeError("probe artifacts differ after interrupted upload")
         if sum(repaired["stats"]["stats"]["cache_hits"]["counts"].values()) != 0:
             raise RuntimeError("partial upload unexpectedly reported as a cache hit")
@@ -236,8 +304,13 @@ class Experiment:
 
         self.proxy.phase = "backend-unavailable-startup"
         environment = self.cache_environment("webdav")
-        startup = self.command([self.sccache, "--start-server"], "backend-unavailable-startup",
-                               environment=environment, expect_success=False, timeout=120)
+        startup = self.command(
+            [self.sccache, "--start-server"],
+            "backend-unavailable-startup",
+            environment=environment,
+            expect_success=False,
+            timeout=120,
+        )
         self.save_result("backend-unavailable-startup", startup)
         if startup["exit_code"] == 0:
             self.cache_active = True
@@ -246,10 +319,17 @@ class Experiment:
         self.clear_probe_output()
         environment["SCCACHE_IGNORE_SERVER_IO_ERROR"] = "1"
         self.proxy.phase = "backend-unavailable-opt-in-fallback"
-        fallback = self.command(self.probe_command(), "backend-unavailable-opt-in-fallback",
-                                environment=environment, expect_success=False, timeout=120)
+        fallback = self.command(
+            self.probe_command(),
+            "backend-unavailable-opt-in-fallback",
+            environment=environment,
+            expect_success=False,
+            timeout=120,
+        )
         output = self.work / "probe-output/libcache_probe.rlib"
-        fallback["artifact_sha256"] = hashlib.sha256(output.read_bytes()).hexdigest() if output.exists() else None
+        fallback["artifact_sha256"] = (
+            hashlib.sha256(output.read_bytes()).hexdigest() if output.exists() else None
+        )
         self.save_result("backend-unavailable-opt-in-fallback", fallback)
 
     def run(self) -> None:
@@ -277,7 +357,9 @@ class Experiment:
         finally:
             source.write_bytes(original)
         self.fault_cases()
-        write_json(self.evidence / "completed.json", {"completed": True, "result_count": len(self.results)})
+        write_json(
+            self.evidence / "completed.json", {"completed": True, "result_count": len(self.results)}
+        )
 
     def close(self) -> None:
         try:

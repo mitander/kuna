@@ -1,0 +1,312 @@
+//! Narrow released-client HTTP/WebDAV profile. Parsing does not grant cache admission.
+//!
+//! Targets are exact ASCII paths, not decoded filesystem names. Framing is a strict subset of
+//! httparse's accepted syntax. Every response closes the connection, with no pipelining semantics.
+
+use crate::core::{Key, lower_hex};
+
+/// Largest complete HTTP head accepted by the parser and retained by a connection's header buffer.
+pub(super) const HEADER_BYTES_MAX: usize = 8192;
+const HEADER_COUNT_MAX: usize = 128;
+
+const PREFIX: &str = "/rust-ci/v1/";
+
+/// Validated target classification, not admission or filesystem authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Route {
+    Object(Key),
+    Collection,
+    Inspection(usize),
+}
+
+/// Rejected target, syntax or framing profile. HTTP status mapping belongs to the server.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Error {
+    InvalidPath,
+    InvalidHeaders,
+    UnsupportedFraming,
+    UnsupportedExpectation,
+    UnsupportedDepth,
+}
+
+/// Matches exact probe, fanout, collection and inspection paths without decoding aliases.
+/// Object fanout must match the key's first three digits. Inspection selectors must fit u32.
+pub(super) fn route(path: &str) -> Result<Route, Error> {
+    if path == "/_inspect" {
+        return Ok(Route::Inspection(0));
+    }
+    if let Some(slot) = path.strip_prefix("/_inspect?slot=") {
+        if slot.is_empty() || !slot.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(Error::InvalidPath);
+        }
+        return slot
+            .parse::<u32>()
+            .map(|slot| Route::Inspection(slot as usize))
+            .map_err(|_| Error::InvalidPath);
+    }
+
+    if path == "/rust-ci/v1/.sccache_check" {
+        return Ok(Route::Object(Key::Probe));
+    }
+    if matches!(path, "/" | "/rust-ci/" | "/rust-ci/v1/") {
+        return Ok(Route::Collection);
+    }
+
+    let suffix = path
+        .strip_prefix(PREFIX)
+        .ok_or(Error::InvalidPath)?
+        .as_bytes();
+    if matches!(suffix.len(), 2 | 4 | 6) {
+        for (index, &byte) in suffix.iter().enumerate() {
+            if (index % 2 == 1 && byte != b'/') || (index % 2 == 0 && !lower_hex(byte)) {
+                return Err(Error::InvalidPath);
+            }
+        }
+        return Ok(Route::Collection);
+    }
+
+    if suffix.len() != 70 || suffix[1] != b'/' || suffix[3] != b'/' || suffix[5] != b'/' {
+        return Err(Error::InvalidPath);
+    }
+
+    let key_bytes = &suffix[6..];
+    if key_bytes[0] != suffix[0] || key_bytes[1] != suffix[2] || key_bytes[2] != suffix[4] {
+        return Err(Error::InvalidPath);
+    }
+
+    let key = Key::object(key_bytes).ok_or(Error::InvalidPath)?;
+    Ok(Route::Object(key))
+}
+
+/// Case-sensitive method classification. Recognition alone does not authorize a route.
+/// Unknown spellings remain `Unsupported`. MKCOL is recognized but the server rejects creation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Method {
+    Get,
+    Put,
+    Mkcol,
+    Propfind,
+    Unsupported,
+}
+
+/// Validated request framing borrowing the caller's complete head buffer.
+/// `target` is still unrouted. Absent Content-Length remains distinct from an explicit zero.
+#[derive(Debug)]
+pub(super) struct Head<'a> {
+    pub(super) method: Method,
+    pub(super) target: &'a str,
+    pub(super) content_length: Option<u64>,
+}
+
+/// Parses only a complete head, at most 8192 bytes and 128 fields. Rejects duplicate lengths,
+/// transfer encoding, nonidentity content encoding, expectations, and nonzero discovery depth.
+/// PROPFIND requires exactly one `Depth: 0`. Unsupported methods remain classified, not rejected here.
+pub(super) fn parse(bytes: &[u8]) -> Result<Head<'_>, Error> {
+    if bytes.len() > HEADER_BYTES_MAX || !bytes.ends_with(b"\r\n\r\n") || bytes.starts_with(b"\r\n")
+    {
+        return Err(Error::InvalidHeaders);
+    }
+
+    // httparse also permits bare LF. Keep the stricter wire profile at this boundary.
+    for (index, &byte) in bytes.iter().enumerate() {
+        if (byte == b'\n' && (index == 0 || bytes[index - 1] != b'\r'))
+            || (byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'))
+        {
+            return Err(Error::InvalidHeaders);
+        }
+    }
+
+    let mut headers = [httparse::EMPTY_HEADER; HEADER_COUNT_MAX];
+    let mut parsed = httparse::Request::new(&mut headers);
+    if parsed.parse(bytes).map_err(|_| Error::InvalidHeaders)?
+        != httparse::Status::Complete(bytes.len())
+    {
+        return Err(Error::InvalidHeaders);
+    }
+
+    let method = match parsed.method {
+        Some("GET") => Method::Get,
+        Some("PUT") => Method::Put,
+        Some("MKCOL") => Method::Mkcol,
+        Some("PROPFIND") => Method::Propfind,
+        _ => Method::Unsupported,
+    };
+
+    let mut content_length = None;
+    let mut depth_count = 0;
+    for header in parsed.headers.iter() {
+        if !header
+            .name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(Error::InvalidHeaders);
+        }
+
+        let value = trim(header.value);
+        if header.name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() || value.is_empty() || !value.iter().all(u8::is_ascii_digit)
+            {
+                return Err(Error::InvalidHeaders);
+            }
+
+            let mut length = 0_u64;
+            for &digit in value {
+                length = length
+                    .checked_mul(10)
+                    .and_then(|length| length.checked_add(u64::from(digit - b'0')))
+                    .ok_or(Error::InvalidHeaders)?;
+            }
+            content_length = Some(length);
+        }
+
+        if header.name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(Error::UnsupportedFraming);
+        }
+        if header.name.eq_ignore_ascii_case("content-encoding")
+            && !value.eq_ignore_ascii_case(b"identity")
+        {
+            return Err(Error::UnsupportedFraming);
+        }
+        if header.name.eq_ignore_ascii_case("expect") {
+            return Err(Error::UnsupportedExpectation);
+        }
+
+        if header.name.eq_ignore_ascii_case("depth") {
+            depth_count += 1;
+            if value != b"0" {
+                return Err(Error::UnsupportedDepth);
+            }
+        }
+    }
+
+    if method == Method::Propfind && depth_count != 1 {
+        return Err(Error::UnsupportedDepth);
+    }
+
+    Ok(Head {
+        method,
+        target: parsed.path.ok_or(Error::InvalidHeaders)?,
+        content_length,
+    })
+}
+
+fn trim(mut bytes: &[u8]) -> &[u8] {
+    while bytes
+        .first()
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+    {
+        bytes = &bytes[1..];
+    }
+    while bytes
+        .last()
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+    {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_probe_fanout_and_path_boundaries() {
+        assert_eq!(
+            route("/rust-ci/v1/.sccache_check"),
+            Ok(Route::Object(Key::Probe))
+        );
+
+        for path in [
+            "/",
+            "/rust-ci/",
+            "/rust-ci/v1/",
+            "/rust-ci/v1/a/",
+            "/rust-ci/v1/a/b/",
+            "/rust-ci/v1/a/b/c/",
+        ] {
+            assert_eq!(route(path), Ok(Route::Collection));
+        }
+
+        for byte in b"0123456789abcdef" {
+            let key = std::str::from_utf8(&[*byte; 64]).unwrap().to_owned();
+            let path = format!(
+                "{PREFIX}{}/{}/{}/{key}",
+                *byte as char, *byte as char, *byte as char
+            );
+            assert_eq!(
+                route(&path),
+                Ok(Route::Object(Key::object(&[*byte; 64]).unwrap()))
+            );
+
+            let wrong = format!("{PREFIX}x/{}/{}/{key}", *byte as char, *byte as char);
+            assert_eq!(route(&wrong), Err(Error::InvalidPath));
+        }
+
+        for path in [
+            "/rust-ci/v1/../../etc/passwd",
+            "/rust-ci/v1/%2e%2e/",
+            "/rust-ci/v1/A/",
+            "/rust-ci/v1/a/b/c/d/",
+            "/_inspect?slot=+1",
+            "/_inspect?slot=4294967296",
+            "/_inspect?slot=",
+        ] {
+            assert_eq!(route(path), Err(Error::InvalidPath));
+        }
+
+        assert_eq!(
+            route("/_inspect?slot=4294967295"),
+            Ok(Route::Inspection(u32::MAX as usize))
+        );
+    }
+
+    #[test]
+    fn unit_strict_framing_and_header_boundaries() {
+        for headers in [
+            "Content-Length: 1\r\nContent-Length: 1",
+            "Content-Length: +1",
+            "Content-Length: -1",
+            "Content-Length:",
+            "Content-Length: 18446744073709551616",
+            "Transfer-Encoding: chunked",
+            "Content-Length: 1\r\nTransfer-Encoding: identity",
+            "Content-Encoding: gzip",
+            "Expect: 100-continue",
+            "Bad_Name: x",
+            "X: a\r\n b",
+        ] {
+            assert!(
+                parse(format!("PUT / HTTP/1.1\r\n{headers}\r\n\r\n").as_bytes()).is_err(),
+                "{headers}"
+            );
+        }
+
+        for headers in ["", "Depth: infinity\r\n", "Depth: 0\r\nDepth: 0\r\n"] {
+            assert!(parse(format!("PROPFIND / HTTP/1.1\r\n{headers}\r\n").as_bytes()).is_err());
+        }
+
+        assert_eq!(
+            parse(b"PROPFIND / HTTP/1.1\r\nDepth: 0\r\nContent-Length: 0\r\n\r\n")
+                .unwrap()
+                .content_length,
+            Some(0)
+        );
+        assert!(parse(b"PUT / HTTP/1.1\nContent-Length: 1\n\n").is_err());
+
+        let base = "GET / HTTP/1.1\r\nX: ";
+        let maximum = format!(
+            "{base}{}\r\n\r\n",
+            "a".repeat(HEADER_BYTES_MAX - base.len() - 4)
+        );
+        assert!(parse(maximum.as_bytes()).is_ok());
+        assert!(parse(format!("{maximum}x").as_bytes()).is_err());
+
+        let too_many = format!(
+            "GET / HTTP/1.1\r\n{}\r\n",
+            "X: a\r\n".repeat(HEADER_COUNT_MAX + 1)
+        );
+        assert!(parse(too_many.as_bytes()).is_err());
+    }
+}

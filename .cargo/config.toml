@@ -1,0 +1,3 @@
+[alias]
+# Bootstrap dependencies with `cargo fetch --locked`. Checks must stay offline before xtask starts.
+xtask = "run --offline --locked --package xtask --"

@@ -1,0 +1,154 @@
+{
+  "allocation_windows": [
+    {
+      "capture": "bench-capture-False.json",
+      "delta_calls": 0,
+      "delta_requested_bytes": 0,
+      "initial_calls": 52,
+      "initial_requested_bytes": 1217297
+    },
+    {
+      "capture": "bench-capture-True.json",
+      "delta_calls": 0,
+      "delta_requested_bytes": 0,
+      "initial_calls": 52,
+      "initial_requested_bytes": 1217294
+    },
+    {
+      "capture": "inspection-False-capture.json",
+      "delta_calls": 0,
+      "delta_requested_bytes": 0,
+      "initial_calls": 52,
+      "initial_requested_bytes": 1217296
+    },
+    {
+      "capture": "inspection-True-capture.json",
+      "delta_calls": 0,
+      "delta_requested_bytes": 0,
+      "initial_calls": 52,
+      "initial_requested_bytes": 1217295
+    }
+  ],
+  "artifacts": {
+    "linux_x86_64": {
+      "bytes": 6566560,
+      "os": "Debian 13, Linux 6.12.48+deb13-amd64",
+      "sha256": "39940024c2b534b54b9bcd21a8f077cbabd4d61e5ef34d7f76b27690b155a077"
+    },
+    "macos_arm64": {
+      "bytes": 685256,
+      "native_target_directory": "custom",
+      "os": "macOS 27.0.1, Darwin 27.0.0",
+      "sha256": "b42a200382627be183b930652ec57feeb7d1ea67ce6f41b85a0192b89a608666"
+    }
+  },
+  "candidate_rss_high_water_bytes": {
+    "max": 3624960,
+    "min": 3477504
+  },
+  "client": {
+    "clean_builds": [
+      {
+        "binary_sha256": "fdfd64c4ccc5e523722f6fef535a307b38c2913b6aceb83c6f30e8feeb6ce3ec",
+        "hits": null,
+        "name": "uncached-clean",
+        "seconds": 15.024217282887548
+      },
+      {
+        "binary_sha256": "fdfd64c4ccc5e523722f6fef535a307b38c2913b6aceb83c6f30e8feeb6ce3ec",
+        "hits": 0,
+        "name": "candidate-populate",
+        "seconds": 14.520134581252933
+      },
+      {
+        "binary_sha256": "fdfd64c4ccc5e523722f6fef535a307b38c2913b6aceb83c6f30e8feeb6ce3ec",
+        "hits": 33,
+        "name": "candidate-warm",
+        "seconds": 4.745082010049373
+      },
+      {
+        "binary_sha256": "fdfd64c4ccc5e523722f6fef535a307b38c2913b6aceb83c6f30e8feeb6ce3ec",
+        "hits": 33,
+        "name": "candidate-crash-restart",
+        "seconds": 4.785712395329028
+      },
+      {
+        "binary_sha256": "fdfd64c4ccc5e523722f6fef535a307b38c2913b6aceb83c6f30e8feeb6ce3ec",
+        "hits": 0,
+        "name": "candidate-empty-restart",
+        "seconds": 14.377672004047781
+      }
+    ],
+    "fixture": "ripgrep 15.2.0 at e89fff89ac9af12e8d4ce9d5fd07beb408ca730f",
+    "fixture_compiler": "1.98.0",
+    "independent_search_output_checked": true,
+    "interrupted_upload_declared_bytes": 4580,
+    "interrupted_upload_forwarded_bytes": 2290,
+    "interrupted_upload_invisible": true,
+    "invalid_source_diagnostic": "E0425",
+    "invalid_source_exit_code": 1,
+    "invalid_source_output": null,
+    "repaired_probe_hits": 1,
+    "retained_restart_gets_observed": 33,
+    "sccache": "0.18.0",
+    "unavailable_startup_exit_code": 2,
+    "warm_gets_observed": 33
+  },
+  "compiler": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+  "date": "2026-10-16",
+  "gates": {
+    "linux_check_wrapper": {
+      "cold_condition": "fresh application target after explicit setup compiled xtask; host dependency caches populated; includes repeated replay and shell syntax",
+      "cold_seconds": 23.746,
+      "warm_seconds": 0.995
+    },
+    "macos_ci": {
+      "cold_condition": "fresh CARGO_TARGET_DIR including xtask, dependency and formatter caches already populated",
+      "cold_seconds": 16.49,
+      "warm_seconds": 1.14
+    }
+  },
+  "inspection_pair": {
+    "inspection_p99_ms": 3.649568185210228,
+    "total_workload_overhead_percent": 21.901820928757452,
+    "with_seconds": 0.18130321195349097,
+    "without_seconds": 0.14872887916862965
+  },
+  "limits": [
+    "synchronous loopback only",
+    "filesystem caches not flushed",
+    "short samples and CPU tick granularity",
+    "CPU clock/background host activity not controlled",
+    "global allocator observations exclude libc, stacks, kernel and page cache",
+    "rclone has no equivalent quota",
+    "no Zig-versus-Rust performance conclusion",
+    "no worker, access, installation or power-loss qualification"
+  ],
+  "profile": {
+    "debug": 1,
+    "lto": false,
+    "name": "release",
+    "overflow_checks": true
+  },
+  "schema_version": 1,
+  "source_sha256": "48ad2de66c3b97415a8f575a72a11b095e6eb4d5740971f607c6425703b2c8a4",
+  "validation": {
+    "all_operation_classes": 13,
+    "all_required_semantic_conditions": 6,
+    "application_tests": 10,
+    "hosted_ci_executed": false,
+    "installation_qualified": false,
+    "macos_deep_prefix": 100000,
+    "native_tests": 7,
+    "platforms": [
+      "linux_x86_64",
+      "macos_arm64"
+    ],
+    "proxy_tests": 2,
+    "seed_7_platform_semantics_equal": true,
+    "simulation_events_per_seed": 1000,
+    "simulation_repeats": 2,
+    "simulation_seeds": 32,
+    "tooling_tests": 3
+  }
+}

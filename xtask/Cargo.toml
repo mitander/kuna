@@ -1,0 +1,13 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde_json = "=1.0.154"
+# Parse explicit Rust visibility instead of guessing shared interfaces from source text.
+syn = { version = "=3.0.6", default-features = false, features = ["full", "parsing", "visit"] }
+
+[lints]
+workspace = true

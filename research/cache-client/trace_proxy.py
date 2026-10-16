@@ -57,21 +57,32 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
             "request_sha256": hashlib.sha256(body).hexdigest(),
             "headers": {
                 name.lower(): self.headers[name]
-                for name in ("Content-Length", "Content-Type", "Depth", "Range",
-                             "If-Match", "If-None-Match", "User-Agent")
+                for name in (
+                    "Content-Length",
+                    "Content-Type",
+                    "Depth",
+                    "Range",
+                    "If-Match",
+                    "If-None-Match",
+                    "User-Agent",
+                )
                 if name in self.headers
             },
             "auth_scheme": self.headers.get("Authorization", "").split(" ")[0],
         }
         upstream = http.client.HTTPConnection("127.0.0.1", proxy.backend_port, timeout=20)
         headers = {
-            key: value for key, value in self.headers.items()
+            key: value
+            for key, value in self.headers.items()
             if key.lower() not in {"host", "connection", "transfer-encoding"}
         }
         headers["Connection"] = "close"
         with proxy.lock:
-            interrupt = (proxy.interrupt_next_put and self.command == "PUT"
-                         and not self.path.endswith(".sccache_check"))
+            interrupt = (
+                proxy.interrupt_next_put
+                and self.command == "PUT"
+                and not self.path.endswith(".sccache_check")
+            )
             if interrupt:
                 proxy.interrupt_next_put = False
 
@@ -81,12 +92,16 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
                 for key, value in headers.items():
                     upstream.putheader(key, value)
                 upstream.endheaders()
-                partial = body[:max(1, len(body) // 2)]
+                partial = body[: max(1, len(body) // 2)]
                 upstream.send(partial)
                 upstream.sock.shutdown(socket.SHUT_RDWR)
                 upstream.close()
-                event.update(status=None, fault="interrupted_upstream_put",
-                             forwarded_bytes=len(partial), response_bytes=0)
+                event.update(
+                    status=None,
+                    fault="interrupted_upstream_put",
+                    forwarded_bytes=len(partial),
+                    response_bytes=0,
+                )
                 self.close_connection = True
                 self.connection.shutdown(socket.SHUT_RDWR)
                 return

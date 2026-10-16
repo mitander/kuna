@@ -1,4 +1,4 @@
-"""Bounded real-socket checks of the research binary, using temporary storage only."""
+"""Bounded real-socket checks of an exact candidate binary, using owned temporary storage."""
 
 import argparse
 import hashlib
@@ -13,8 +13,9 @@ import unittest
 import xml.etree.ElementTree as xml
 from pathlib import Path
 
-
-BINARY = Path(os.environ.get("STUVA_BINARY", ".build/bin/stuva-prototype")).resolve()
+BINARY = Path(
+    os.environ.get("STUVA_BINARY", Path(__file__).resolve().parents[2] / "target/release/stuva")
+).resolve()
 
 
 def object_path(key: str) -> str:
@@ -39,7 +40,8 @@ class Daemon:
         self.log = tempfile.TemporaryFile()
         self.process = subprocess.Popen(
             [str(BINARY), str(self.root), str(self.port), str(self.capacity)],
-            stdout=self.log, stderr=subprocess.STDOUT,
+            stdout=self.log,
+            stderr=subprocess.STDOUT,
         )
         for _ in range(100):
             if self.process.poll() is not None:
@@ -64,8 +66,9 @@ class Daemon:
             self.log.close()
             self.log = None
 
-    def request(self, method: str, path: str, body: bytes | None = None,
-                headers: dict | None = None) -> tuple[int, bytes]:
+    def request(
+        self, method: str, path: str, body: bytes | None = None, headers: dict | None = None
+    ) -> tuple[int, bytes]:
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
         try:
             connection.request(method, path, body=body, headers=headers or {})
@@ -121,7 +124,9 @@ class NativeServerTests(unittest.TestCase):
                 response.begin()
                 self.assertEqual(response.status, 200)
                 capture = json.loads(self.daemon.request("GET", "/_inspect")[1])
-                readers = [active for active in capture["connections"] if active and active["reader"]]
+                readers = [
+                    active for active in capture["connections"] if active and active["reader"]
+                ]
                 self.assertEqual(len(readers), 1)
                 self.assertEqual(readers[0]["phase"], "send")
                 self.assertLess(readers[0]["transferred_bytes"], payload_bytes)
@@ -136,14 +141,80 @@ class NativeServerTests(unittest.TestCase):
             finally:
                 response.close()
 
+    def test_retained_envelope_and_fail_closed_startup(self) -> None:
+        # These bytes specify the preserved Zig envelope independently of the candidate encoder.
+        self.daemon.stop()
+        payload = b"a retained complete value"
+        envelope = (
+            b"STUVA001" + len(payload).to_bytes(8, "little") + hashlib.sha256(payload).digest()
+        )
+        (self.root / self.key).write_bytes(envelope + payload)
+        private = self.root / ".upload-123-456"
+        private.write_bytes(b"interrupted private bytes")
+        self.daemon.start()
+        self.assertEqual(self.daemon.request("GET", self.path), (200, payload))
+        self.assertFalse(private.exists())
+
+        locked = subprocess.run(
+            [str(BINARY), str(self.root), str(unused_port())],
+            capture_output=True,
+            timeout=3,
+            check=False,
+        )
+        self.assertNotEqual(locked.returncode, 0)
+        self.assertEqual(self.daemon.request("GET", self.path), (200, payload))
+        self.daemon.stop()
+        (self.root / ".upload-42-7").write_bytes(b"another interrupted private upload")
+        unknown = self.root / ".upload-notes"
+        unknown.write_bytes(b"unrecognized user data")
+        for owned in (True, False):
+            if not owned:
+                (self.root / ".stuva-prototype").unlink()
+            rejected = subprocess.run(
+                [str(BINARY), str(self.root), str(unused_port())],
+                capture_output=True,
+                timeout=3,
+                check=False,
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertEqual(unknown.read_bytes(), b"unrecognized user data")
+
+    def test_bounded_buffers_and_redacted_steady_inspection(self) -> None:
+        initial = json.loads(self.daemon.request("GET", "/_inspect")[1])
+        payload = b"opaque payload marker" * 8192
+        for _ in range(8):
+            self.assertEqual(self.daemon.request("PUT", self.path, payload)[0], 201)
+            self.assertEqual(self.daemon.request("GET", self.path), (200, payload))
+        status, body = self.daemon.request(
+            "GET", "/_inspect", headers={"Authorization": "Basic private-credential-marker"}
+        )
+        self.assertEqual(status, 200)
+        final = json.loads(body)
+        for field in ("application_allocations", "application_allocated_bytes"):
+            self.assertEqual(final[field], initial[field], field)
+        for secret in (
+            b"private-credential-marker",
+            b"opaque payload marker",
+            self.key.encode(),
+            str(self.root).encode(),
+        ):
+            self.assertNotIn(secret, body)
+        self.assertEqual(final["file_io_concurrency_max"], 1)
+        self.assertEqual(final["file_io_queue_depth"], 0)
+
     def test_interrupted_replacement_preserves_old_and_releases_reservation(self) -> None:
         self.assertEqual(self.daemon.request("PUT", self.path, b"old")[0], 201)
         with socket.create_connection(("127.0.0.1", self.daemon.port), timeout=5) as client:
-            client.sendall(f"PUT {self.path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\npartial".encode())
+            client.sendall(
+                f"PUT {self.path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\npartial".encode()
+            )
         for _ in range(300):
             capture = self.daemon.snapshot()
-            if (capture["reserved_bytes"] == 0 and capture["stored_bytes"] == 51
-                    and not list(self.root.glob(".upload-*"))):
+            if (
+                capture["reserved_bytes"] == 0
+                and capture["stored_bytes"] == 51
+                and not list(self.root.glob(".upload-*"))
+            ):
                 break
             time.sleep(0.01)
         self.assertEqual(capture["reserved_bytes"], 0)
@@ -155,10 +226,14 @@ class NativeServerTests(unittest.TestCase):
         probe = "/rust-ci/v1/.sccache_check"
         self.assertEqual(self.daemon.request("PUT", probe, b"Hello, World!")[0], 201)
         self.assertEqual(self.daemon.request("GET", probe), (200, b"Hello, World!"))
-        status, body = self.daemon.request("PROPFIND", "/rust-ci/v1/", b"<allprop/>", {"Depth": "0"})
+        status, body = self.daemon.request(
+            "PROPFIND", "/rust-ci/v1/", b"<allprop/>", {"Depth": "0"}
+        )
         self.assertEqual(status, 207)
         properties = xml.fromstring(body)
-        self.assertEqual(properties.findtext(".//{DAV:}getlastmodified"), "Thu, 01 Jan 1970 00:00:00 GMT")
+        self.assertEqual(
+            properties.findtext(".//{DAV:}getlastmodified"), "Thu, 01 Jan 1970 00:00:00 GMT"
+        )
         self.assertIsNotNone(properties.find(".//{DAV:}resourcetype/{DAV:}collection"))
         self.assertEqual(self.daemon.request("MKCOL", "/rust-ci/v1/")[0], 405)
         self.assertEqual(self.daemon.snapshot(), self.daemon.snapshot())
