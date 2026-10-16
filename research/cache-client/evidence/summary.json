@@ -1,0 +1,929 @@
+{
+  "http_phases": {
+    "after-interrupted-upload": {
+      "methods": {
+        "GET 200": 1,
+        "PROPFIND 207": 1,
+        "PUT 201": 1
+      },
+      "request_body_bytes": 4641,
+      "requests": 3,
+      "response_body_bytes": 2863
+    },
+    "after-interrupted-upload-startup": {
+      "methods": {
+        "GET 200": 1,
+        "PROPFIND 207": 1,
+        "PUT 201": 1
+      },
+      "request_body_bytes": 104,
+      "requests": 3,
+      "response_body_bytes": 596
+    },
+    "backend-unavailable-opt-in-fallback": {
+      "methods": {
+        "GET 502": 1
+      },
+      "request_body_bytes": 0,
+      "requests": 1,
+      "response_body_bytes": 0
+    },
+    "backend-unavailable-runtime": {
+      "methods": {
+        "GET 502": 1,
+        "PROPFIND 502": 1
+      },
+      "request_body_bytes": 91,
+      "requests": 2,
+      "response_body_bytes": 0
+    },
+    "backend-unavailable-runtime-startup": {
+      "methods": {
+        "GET 200": 1,
+        "PROPFIND 207": 1,
+        "PUT 201": 1
+      },
+      "request_body_bytes": 104,
+      "requests": 3,
+      "response_body_bytes": 596
+    },
+    "backend-unavailable-startup": {
+      "methods": {
+        "GET 502": 1
+      },
+      "request_body_bytes": 0,
+      "requests": 1,
+      "response_body_bytes": 0
+    },
+    "interrupted-upload": {
+      "methods": {
+        "GET 404": 1,
+        "MKCOL 201": 1,
+        "PROPFIND 207": 1,
+        "PROPFIND 404": 1,
+        "PUT None": 1
+      },
+      "request_body_bytes": 4732,
+      "requests": 5,
+      "response_body_bytes": 604
+    },
+    "interrupted-upload-startup": {
+      "methods": {
+        "GET 200": 1,
+        "PROPFIND 207": 1,
+        "PUT 201": 1
+      },
+      "request_body_bytes": 104,
+      "requests": 3,
+      "response_body_bytes": 596
+    },
+    "invalid-source-startup": {
+      "methods": {
+        "GET 200": 1,
+        "PROPFIND 207": 1,
+        "PUT 201": 1
+      },
+      "request_body_bytes": 104,
+      "requests": 3,
+      "response_body_bytes": 596
+    },
+    "probe-warm": {
+      "methods": {
+        "GET 200": 1
+      },
+      "request_body_bytes": 0,
+      "requests": 1,
+      "response_body_bytes": 4550
+    },
+    "probe-warm-startup": {
+      "methods": {
+        "GET 200": 1,
+        "PROPFIND 207": 1,
+        "PUT 201": 1
+      },
+      "request_body_bytes": 104,
+      "requests": 3,
+      "response_body_bytes": 596
+    },
+    "webdav-populate": {
+      "methods": {
+        "GET 404": 34,
+        "MKCOL 201": 79,
+        "PROPFIND 207": 33,
+        "PROPFIND 404": 79,
+        "PUT 201": 33
+      },
+      "request_body_bytes": 35718501,
+      "requests": 258,
+      "response_body_bytes": 20831
+    },
+    "webdav-populate-startup": {
+      "methods": {
+        "GET 404": 1,
+        "MKCOL 201": 2,
+        "PROPFIND 404": 2,
+        "PUT 201": 1
+      },
+      "request_body_bytes": 195,
+      "requests": 6,
+      "response_body_bytes": 48
+    },
+    "webdav-restart-empty": {
+      "methods": {
+        "GET 404": 34,
+        "MKCOL 201": 79,
+        "PROPFIND 207": 33,
+        "PROPFIND 404": 79,
+        "PUT 201": 33
+      },
+      "request_body_bytes": 35718501,
+      "requests": 258,
+      "response_body_bytes": 20831
+    },
+    "webdav-restart-empty-startup": {
+      "methods": {
+        "GET 404": 1,
+        "MKCOL 201": 2,
+        "PROPFIND 404": 2,
+        "PUT 201": 1
+      },
+      "request_body_bytes": 195,
+      "requests": 6,
+      "response_body_bytes": 48
+    },
+    "webdav-restart-warm": {
+      "methods": {
+        "GET 200": 33,
+        "GET 404": 1
+      },
+      "request_body_bytes": 0,
+      "requests": 34,
+      "response_body_bytes": 35708318
+    },
+    "webdav-restart-warm-startup": {
+      "methods": {
+        "GET 200": 1,
+        "PROPFIND 207": 1,
+        "PUT 201": 1
+      },
+      "request_body_bytes": 104,
+      "requests": 3,
+      "response_body_bytes": 596
+    },
+    "webdav-warm-1": {
+      "methods": {
+        "GET 200": 33,
+        "GET 404": 1
+      },
+      "request_body_bytes": 0,
+      "requests": 34,
+      "response_body_bytes": 35708318
+    },
+    "webdav-warm-1-startup": {
+      "methods": {
+        "GET 200": 1,
+        "PROPFIND 207": 1,
+        "PUT 201": 1
+      },
+      "request_body_bytes": 104,
+      "requests": 3,
+      "response_body_bytes": 596
+    }
+  },
+  "http_sha256": "0b2ab317b32ca71c49b6f9c4c1e34d49260dfc9a92f7b626b92dce4ea3990bb4",
+  "object_upload_bytes": {
+    "max": 6748842,
+    "min": 4550
+  },
+  "partial_object": {
+    "declared_bytes": 4550,
+    "exists": true,
+    "forwarded_bytes": 2275,
+    "path": "/rust-ci/v1/d/4/2/d42b59aad2f257bf380216fcdbfdf912bf7313da40dfb185df1bc7d575385923",
+    "stored_bytes": 2275
+  },
+  "results": [
+    {
+      "binary_sha256": "4eea85ea186c049d85dbc3f1a135e7b01f39005261622aeb05d5d4a5a3f499f4",
+      "exit_code": 0,
+      "name": "no-cache-clean-1",
+      "seconds": 14.113128347788006
+    },
+    {
+      "binary_sha256": "4eea85ea186c049d85dbc3f1a135e7b01f39005261622aeb05d5d4a5a3f499f4",
+      "exit_code": 0,
+      "name": "no-cache-clean-2",
+      "seconds": 13.5105721806176
+    },
+    {
+      "binary_sha256": "4eea85ea186c049d85dbc3f1a135e7b01f39005261622aeb05d5d4a5a3f499f4",
+      "cache_size": 35708309,
+      "exit_code": 0,
+      "name": "disk-populate",
+      "seconds": 14.295847623143345,
+      "stats": {
+        "cache_errors": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_hits": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_misses": {
+          "adv_counts": {
+            "rust": 33
+          },
+          "counts": {
+            "Rust": 33
+          }
+        },
+        "cache_read_errors": 0,
+        "cache_read_hit_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "cache_timeouts": 0,
+        "cache_write_duration": {
+          "nanos": 37046596,
+          "secs": 0
+        },
+        "cache_write_errors": 0,
+        "cache_writes": 33,
+        "compilations": 33,
+        "compile_fails": 1,
+        "compile_requests": 49,
+        "compiler_write_duration": {
+          "nanos": 571434548,
+          "secs": 23
+        },
+        "dist_compiles": {},
+        "dist_errors": 0,
+        "forced_recaches": 0,
+        "multi_level": null,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "-": 1,
+          "crate-type": 11,
+          "missing input": 2
+        },
+        "requests_executed": 34,
+        "requests_not_cacheable": 14,
+        "requests_not_compile": 1,
+        "requests_unsupported_compiler": 0
+      }
+    },
+    {
+      "binary_sha256": "4eea85ea186c049d85dbc3f1a135e7b01f39005261622aeb05d5d4a5a3f499f4",
+      "cache_size": 35708309,
+      "exit_code": 0,
+      "name": "disk-warm-1",
+      "seconds": 4.592783703934401,
+      "stats": {
+        "cache_errors": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_hits": {
+          "adv_counts": {
+            "rust": 33
+          },
+          "counts": {
+            "Rust": 33
+          }
+        },
+        "cache_misses": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_read_errors": 0,
+        "cache_read_hit_duration": {
+          "nanos": 51040864,
+          "secs": 0
+        },
+        "cache_timeouts": 0,
+        "cache_write_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "cache_write_errors": 0,
+        "cache_writes": 0,
+        "compilations": 0,
+        "compile_fails": 1,
+        "compile_requests": 49,
+        "compiler_write_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "dist_compiles": {},
+        "dist_errors": 0,
+        "forced_recaches": 0,
+        "multi_level": null,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "-": 1,
+          "crate-type": 11,
+          "missing input": 2
+        },
+        "requests_executed": 34,
+        "requests_not_cacheable": 14,
+        "requests_not_compile": 1,
+        "requests_unsupported_compiler": 0
+      }
+    },
+    {
+      "binary_sha256": "4eea85ea186c049d85dbc3f1a135e7b01f39005261622aeb05d5d4a5a3f499f4",
+      "cache_size": 35708309,
+      "exit_code": 0,
+      "name": "disk-warm-2",
+      "seconds": 4.471367605030537,
+      "stats": {
+        "cache_errors": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_hits": {
+          "adv_counts": {
+            "rust": 33
+          },
+          "counts": {
+            "Rust": 33
+          }
+        },
+        "cache_misses": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_read_errors": 0,
+        "cache_read_hit_duration": {
+          "nanos": 6266576,
+          "secs": 0
+        },
+        "cache_timeouts": 0,
+        "cache_write_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "cache_write_errors": 0,
+        "cache_writes": 0,
+        "compilations": 0,
+        "compile_fails": 1,
+        "compile_requests": 49,
+        "compiler_write_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "dist_compiles": {},
+        "dist_errors": 0,
+        "forced_recaches": 0,
+        "multi_level": null,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "-": 1,
+          "crate-type": 11,
+          "missing input": 2
+        },
+        "requests_executed": 34,
+        "requests_not_cacheable": 14,
+        "requests_not_compile": 1,
+        "requests_unsupported_compiler": 0
+      }
+    },
+    {
+      "binary_sha256": "4eea85ea186c049d85dbc3f1a135e7b01f39005261622aeb05d5d4a5a3f499f4",
+      "cache_size": null,
+      "exit_code": 0,
+      "name": "webdav-populate",
+      "seconds": 14.539381108712405,
+      "stats": {
+        "cache_errors": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_hits": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_misses": {
+          "adv_counts": {
+            "rust": 33
+          },
+          "counts": {
+            "Rust": 33
+          }
+        },
+        "cache_read_errors": 0,
+        "cache_read_hit_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "cache_timeouts": 0,
+        "cache_write_duration": {
+          "nanos": 659297536,
+          "secs": 0
+        },
+        "cache_write_errors": 0,
+        "cache_writes": 33,
+        "compilations": 33,
+        "compile_fails": 1,
+        "compile_requests": 49,
+        "compiler_write_duration": {
+          "nanos": 61814868,
+          "secs": 25
+        },
+        "dist_compiles": {},
+        "dist_errors": 0,
+        "forced_recaches": 0,
+        "multi_level": null,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "-": 1,
+          "crate-type": 11,
+          "missing input": 2
+        },
+        "requests_executed": 34,
+        "requests_not_cacheable": 14,
+        "requests_not_compile": 1,
+        "requests_unsupported_compiler": 0
+      }
+    },
+    {
+      "binary_sha256": "4eea85ea186c049d85dbc3f1a135e7b01f39005261622aeb05d5d4a5a3f499f4",
+      "cache_size": null,
+      "exit_code": 0,
+      "name": "webdav-warm-1",
+      "seconds": 4.81861122418195,
+      "stats": {
+        "cache_errors": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_hits": {
+          "adv_counts": {
+            "rust": 33
+          },
+          "counts": {
+            "Rust": 33
+          }
+        },
+        "cache_misses": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_read_errors": 0,
+        "cache_read_hit_duration": {
+          "nanos": 355559716,
+          "secs": 0
+        },
+        "cache_timeouts": 0,
+        "cache_write_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "cache_write_errors": 0,
+        "cache_writes": 0,
+        "compilations": 0,
+        "compile_fails": 1,
+        "compile_requests": 49,
+        "compiler_write_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "dist_compiles": {},
+        "dist_errors": 0,
+        "forced_recaches": 0,
+        "multi_level": null,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "-": 1,
+          "crate-type": 11,
+          "missing input": 2
+        },
+        "requests_executed": 34,
+        "requests_not_cacheable": 14,
+        "requests_not_compile": 1,
+        "requests_unsupported_compiler": 0
+      }
+    },
+    {
+      "binary_sha256": "4eea85ea186c049d85dbc3f1a135e7b01f39005261622aeb05d5d4a5a3f499f4",
+      "cache_size": null,
+      "exit_code": 0,
+      "name": "webdav-restart-warm",
+      "seconds": 5.027341966051608,
+      "stats": {
+        "cache_errors": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_hits": {
+          "adv_counts": {
+            "rust": 33
+          },
+          "counts": {
+            "Rust": 33
+          }
+        },
+        "cache_misses": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_read_errors": 0,
+        "cache_read_hit_duration": {
+          "nanos": 435531552,
+          "secs": 0
+        },
+        "cache_timeouts": 0,
+        "cache_write_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "cache_write_errors": 0,
+        "cache_writes": 0,
+        "compilations": 0,
+        "compile_fails": 1,
+        "compile_requests": 49,
+        "compiler_write_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "dist_compiles": {},
+        "dist_errors": 0,
+        "forced_recaches": 0,
+        "multi_level": null,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "-": 1,
+          "crate-type": 11,
+          "missing input": 2
+        },
+        "requests_executed": 34,
+        "requests_not_cacheable": 14,
+        "requests_not_compile": 1,
+        "requests_unsupported_compiler": 0
+      }
+    },
+    {
+      "binary_sha256": "4eea85ea186c049d85dbc3f1a135e7b01f39005261622aeb05d5d4a5a3f499f4",
+      "cache_size": null,
+      "exit_code": 0,
+      "name": "webdav-restart-empty",
+      "seconds": 14.43758179526776,
+      "stats": {
+        "cache_errors": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_hits": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_misses": {
+          "adv_counts": {
+            "rust": 33
+          },
+          "counts": {
+            "Rust": 33
+          }
+        },
+        "cache_read_errors": 0,
+        "cache_read_hit_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "cache_timeouts": 0,
+        "cache_write_duration": {
+          "nanos": 736031885,
+          "secs": 0
+        },
+        "cache_write_errors": 0,
+        "cache_writes": 33,
+        "compilations": 33,
+        "compile_fails": 1,
+        "compile_requests": 49,
+        "compiler_write_duration": {
+          "nanos": 697140650,
+          "secs": 29
+        },
+        "dist_compiles": {},
+        "dist_errors": 0,
+        "forced_recaches": 0,
+        "multi_level": null,
+        "non_cacheable_compilations": 0,
+        "not_cached": {
+          "-": 1,
+          "crate-type": 11,
+          "missing input": 2
+        },
+        "requests_executed": 34,
+        "requests_not_cacheable": 14,
+        "requests_not_compile": 1,
+        "requests_unsupported_compiler": 0
+      }
+    },
+    {
+      "binary_sha256": "0175b6101b6361b2dd87fe10a6f6b9dc7066f8b64343c0ae88ccbe392ae0393b",
+      "exit_code": 0,
+      "name": "incremental-populate",
+      "seconds": 16.223748869262636
+    },
+    {
+      "binary_sha256": "0175b6101b6361b2dd87fe10a6f6b9dc7066f8b64343c0ae88ccbe392ae0393b",
+      "exit_code": 0,
+      "name": "incremental-no-op",
+      "seconds": 0.04035393614321947
+    },
+    {
+      "binary_sha256": "0175b6101b6361b2dd87fe10a6f6b9dc7066f8b64343c0ae88ccbe392ae0393b",
+      "exit_code": 0,
+      "name": "incremental-workspace-edit",
+      "seconds": 0.5710496790707111
+    },
+    {
+      "artifact_sha256": "0e3e4b9975f0a44a07236ffd285941d70db9cb0e40049f8600346890a63fea19",
+      "cache_size": null,
+      "exit_code": 0,
+      "name": "interrupted-upload",
+      "seconds": 12.826528515201062,
+      "stats": {
+        "cache_errors": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_hits": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_misses": {
+          "adv_counts": {
+            "rust": 1
+          },
+          "counts": {
+            "Rust": 1
+          }
+        },
+        "cache_read_errors": 0,
+        "cache_read_hit_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "cache_timeouts": 0,
+        "cache_write_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "cache_write_errors": 1,
+        "cache_writes": 0,
+        "compilations": 1,
+        "compile_fails": 0,
+        "compile_requests": 1,
+        "compiler_write_duration": {
+          "nanos": 22438902,
+          "secs": 0
+        },
+        "dist_compiles": {},
+        "dist_errors": 0,
+        "forced_recaches": 0,
+        "multi_level": null,
+        "non_cacheable_compilations": 0,
+        "not_cached": {},
+        "requests_executed": 1,
+        "requests_not_cacheable": 0,
+        "requests_not_compile": 0,
+        "requests_unsupported_compiler": 0
+      }
+    },
+    {
+      "artifact_sha256": "0e3e4b9975f0a44a07236ffd285941d70db9cb0e40049f8600346890a63fea19",
+      "cache_size": null,
+      "exit_code": 0,
+      "name": "after-interrupted-upload",
+      "seconds": 0.17906131921336055,
+      "stats": {
+        "cache_errors": {
+          "adv_counts": {
+            "rust": 1
+          },
+          "counts": {
+            "Rust": 1
+          }
+        },
+        "cache_hits": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_misses": {
+          "adv_counts": {
+            "rust": 1
+          },
+          "counts": {
+            "Rust": 1
+          }
+        },
+        "cache_read_errors": 0,
+        "cache_read_hit_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "cache_timeouts": 0,
+        "cache_write_duration": {
+          "nanos": 2280490,
+          "secs": 0
+        },
+        "cache_write_errors": 0,
+        "cache_writes": 1,
+        "compilations": 1,
+        "compile_fails": 0,
+        "compile_requests": 1,
+        "compiler_write_duration": {
+          "nanos": 18897577,
+          "secs": 0
+        },
+        "dist_compiles": {},
+        "dist_errors": 0,
+        "forced_recaches": 0,
+        "multi_level": null,
+        "non_cacheable_compilations": 0,
+        "not_cached": {},
+        "requests_executed": 1,
+        "requests_not_cacheable": 0,
+        "requests_not_compile": 0,
+        "requests_unsupported_compiler": 0
+      }
+    },
+    {
+      "artifact_sha256": "0e3e4b9975f0a44a07236ffd285941d70db9cb0e40049f8600346890a63fea19",
+      "cache_size": null,
+      "exit_code": 0,
+      "name": "probe-warm",
+      "seconds": 0.15599866025149822,
+      "stats": {
+        "cache_errors": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_hits": {
+          "adv_counts": {
+            "rust": 1
+          },
+          "counts": {
+            "Rust": 1
+          }
+        },
+        "cache_misses": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_read_errors": 0,
+        "cache_read_hit_duration": {
+          "nanos": 1231014,
+          "secs": 0
+        },
+        "cache_timeouts": 0,
+        "cache_write_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "cache_write_errors": 0,
+        "cache_writes": 0,
+        "compilations": 0,
+        "compile_fails": 0,
+        "compile_requests": 1,
+        "compiler_write_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "dist_compiles": {},
+        "dist_errors": 0,
+        "forced_recaches": 0,
+        "multi_level": null,
+        "non_cacheable_compilations": 0,
+        "not_cached": {},
+        "requests_executed": 1,
+        "requests_not_cacheable": 0,
+        "requests_not_compile": 0,
+        "requests_unsupported_compiler": 0
+      }
+    },
+    {
+      "artifact_sha256": null,
+      "cache_size": null,
+      "exit_code": 1,
+      "name": "invalid-source",
+      "seconds": 0.16052684094756842,
+      "stats": {
+        "cache_errors": {
+          "adv_counts": {
+            "rust": 1
+          },
+          "counts": {
+            "Rust": 1
+          }
+        },
+        "cache_hits": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_misses": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_read_errors": 0,
+        "cache_read_hit_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "cache_timeouts": 0,
+        "cache_write_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "cache_write_errors": 0,
+        "cache_writes": 0,
+        "compilations": 0,
+        "compile_fails": 0,
+        "compile_requests": 1,
+        "compiler_write_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "dist_compiles": {},
+        "dist_errors": 0,
+        "forced_recaches": 0,
+        "multi_level": null,
+        "non_cacheable_compilations": 0,
+        "not_cached": {},
+        "requests_executed": 1,
+        "requests_not_cacheable": 0,
+        "requests_not_compile": 0,
+        "requests_unsupported_compiler": 0
+      }
+    },
+    {
+      "artifact_sha256": "0e3e4b9975f0a44a07236ffd285941d70db9cb0e40049f8600346890a63fea19",
+      "cache_size": null,
+      "exit_code": 0,
+      "name": "backend-unavailable-runtime",
+      "seconds": 0.17891011200845242,
+      "stats": {
+        "cache_errors": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_hits": {
+          "adv_counts": {},
+          "counts": {}
+        },
+        "cache_misses": {
+          "adv_counts": {
+            "rust": 1
+          },
+          "counts": {
+            "Rust": 1
+          }
+        },
+        "cache_read_errors": 0,
+        "cache_read_hit_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "cache_timeouts": 0,
+        "cache_write_duration": {
+          "nanos": 0,
+          "secs": 0
+        },
+        "cache_write_errors": 1,
+        "cache_writes": 0,
+        "compilations": 1,
+        "compile_fails": 0,
+        "compile_requests": 1,
+        "compiler_write_duration": {
+          "nanos": 21159852,
+          "secs": 0
+        },
+        "dist_compiles": {},
+        "dist_errors": 0,
+        "forced_recaches": 0,
+        "multi_level": null,
+        "non_cacheable_compilations": 0,
+        "not_cached": {},
+        "requests_executed": 1,
+        "requests_not_cacheable": 0,
+        "requests_not_compile": 0,
+        "requests_unsupported_compiler": 0
+      }
+    },
+    {
+      "exit_code": 2,
+      "name": "backend-unavailable-startup",
+      "seconds": 0.011464642826467752
+    },
+    {
+      "artifact_sha256": null,
+      "exit_code": 2,
+      "name": "backend-unavailable-opt-in-fallback",
+      "seconds": 0.011961695738136768
+    }
+  ],
+  "verified": true
+}

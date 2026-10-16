@@ -1,0 +1,171 @@
+{
+  "candidate_sha256": "cfb5daf53aeb3311f3c6bca5388cc0ae46adb5337a0b82a12064d1237279fb98",
+  "captures": {
+    "bench-capture-True": {
+      "application_allocated_bytes": 1216560,
+      "application_allocations": 4,
+      "core": {
+        "admission_rejection_count": 129,
+        "last_admission_failure": "Capacity",
+        "reserved_bytes": 0,
+        "stored_bytes": 16723920
+      }
+    },
+    "inspection-False": {
+      "application_allocated_bytes": 1216560,
+      "application_allocations": 4,
+      "core": {
+        "admission_rejection_count": 129,
+        "last_admission_failure": "Capacity",
+        "reserved_bytes": 0,
+        "stored_bytes": 16723920
+      }
+    },
+    "inspection-True": {
+      "application_allocated_bytes": 1216560,
+      "application_allocations": 4,
+      "core": {
+        "admission_rejection_count": 129,
+        "last_admission_failure": "Capacity",
+        "reserved_bytes": 0,
+        "stored_bytes": 16723920
+      }
+    },
+    "interrupted": {
+      "application_allocated_bytes": 1216560,
+      "application_allocations": 4,
+      "core": {
+        "admission_rejection_count": 0,
+        "last_admission_failure": null,
+        "reserved_bytes": 0,
+        "stored_bytes": 35709959
+      }
+    },
+    "warm": {
+      "application_allocated_bytes": 1216560,
+      "application_allocations": 4,
+      "core": {
+        "admission_rejection_count": 0,
+        "last_admission_failure": null,
+        "reserved_bytes": 0,
+        "stored_bytes": 35709959
+      }
+    }
+  },
+  "check_seconds": {
+    "cold": 33.008,
+    "warm": 0.453
+  },
+  "client_completed": true,
+  "date": "2026-10-16",
+  "experiment_completed": true,
+  "fixture_lock_sha256": "7a7d39cda8a03930e578f1dbb724e055771901842eca239e03b01e19da946a64",
+  "fixture_revision": "e89fff89ac9af12e8d4ce9d5fd07beb408ca730f",
+  "phases": [
+    {
+      "binary_sha256": "f3a86c57c1ec925b4bb0e147f235b7088d417cdae7b9269c84d77e89943c96a9",
+      "exit_code": 0,
+      "name": "uncached-clean",
+      "seconds": 15.155947259161621
+    },
+    {
+      "binary_sha256": "f3a86c57c1ec925b4bb0e147f235b7088d417cdae7b9269c84d77e89943c96a9",
+      "exit_code": 0,
+      "hits": 0,
+      "misses": 33,
+      "name": "candidate-populate",
+      "seconds": 14.629813350737095,
+      "write_errors": 0
+    },
+    {
+      "binary_sha256": "f3a86c57c1ec925b4bb0e147f235b7088d417cdae7b9269c84d77e89943c96a9",
+      "exit_code": 0,
+      "hits": 33,
+      "misses": 0,
+      "name": "candidate-warm",
+      "seconds": 4.946112575009465,
+      "write_errors": 0
+    },
+    {
+      "binary_sha256": "f3a86c57c1ec925b4bb0e147f235b7088d417cdae7b9269c84d77e89943c96a9",
+      "exit_code": 0,
+      "hits": 33,
+      "misses": 0,
+      "name": "candidate-crash-restart",
+      "seconds": 4.920920374803245,
+      "write_errors": 0
+    },
+    {
+      "binary_sha256": "f3a86c57c1ec925b4bb0e147f235b7088d417cdae7b9269c84d77e89943c96a9",
+      "exit_code": 0,
+      "hits": 0,
+      "misses": 33,
+      "name": "candidate-empty-restart",
+      "seconds": 14.750242403708398,
+      "write_errors": 0
+    },
+    {
+      "artifact_sha256": "e101643f2a827747ae296ca3f06493017d2f11149b7f9a7c76aba77d286af33c",
+      "exit_code": 0,
+      "hits": 0,
+      "misses": 1,
+      "name": "candidate-interrupted",
+      "seconds": 0.405742438044399,
+      "write_errors": 1
+    },
+    {
+      "artifact_sha256": "e101643f2a827747ae296ca3f06493017d2f11149b7f9a7c76aba77d286af33c",
+      "exit_code": 0,
+      "hits": 0,
+      "misses": 1,
+      "name": "candidate-repaired",
+      "seconds": 0.18384801177307963,
+      "write_errors": 0
+    },
+    {
+      "artifact_sha256": "e101643f2a827747ae296ca3f06493017d2f11149b7f9a7c76aba77d286af33c",
+      "exit_code": 0,
+      "hits": 1,
+      "misses": 0,
+      "name": "candidate-probe-warm",
+      "seconds": 0.1602241382934153,
+      "write_errors": 0
+    },
+    {
+      "artifact_sha256": null,
+      "exit_code": 1,
+      "hits": 0,
+      "misses": 0,
+      "name": "candidate-invalid-source",
+      "seconds": 0.15818217117339373,
+      "write_errors": 0
+    },
+    {
+      "artifact_sha256": "e101643f2a827747ae296ca3f06493017d2f11149b7f9a7c76aba77d286af33c",
+      "exit_code": 0,
+      "hits": 0,
+      "misses": 1,
+      "name": "candidate-unavailable-runtime",
+      "seconds": 0.1813981276936829,
+      "write_errors": 1
+    },
+    {
+      "exit_code": 2,
+      "name": "candidate-unavailable-startup",
+      "seconds": 0.01159942802041769
+    }
+  ],
+  "platform": {
+    "architecture": "x86_64",
+    "kernel": "6.12.48+deb13-amd64",
+    "logical_cpus": 8,
+    "os": "Debian 13.5"
+  },
+  "versions": {
+    "python": "3.13.5",
+    "rclone": "1.75.2",
+    "rust": "1.98.0",
+    "sccache": "0.18.0",
+    "zig": "0.16.0"
+  }
+}
