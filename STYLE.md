@@ -1,7 +1,12 @@
 # Kuna style
 
-This document owns Kuna's Rust conventions and contributor expectations. The
-[design](docs/DESIGN.md) owns technical behavior. [Testing](docs/TESTING.md) owns its proof.
+These are the rules for writing and reviewing Kuna's Rust code and contributor tooling. They cover
+names, control flow, structure and ownership, not just formatting. The [design](docs/DESIGN.md)
+explains the architecture and its tradeoffs. [Testing](docs/TESTING.md) explains how to challenge
+the guarantees.
+
+`cargo xtask ci` enforces the mechanical checks described below. Review must still check that the
+code follows the ownership rules and is understandable. A passing formatter is not that review.
 
 ## Principles
 
@@ -97,10 +102,10 @@ I/O, allocation, clock reads or random generation. Inject external facts. The re
 simulator call the same core. The independent model stores semantic values, not copies of production
 pools or eviction state.
 
-Use distinct types for entry, upload, reader, request and operation identities as their owning
-boundaries are implemented. A generation identifies an incarnation, not ownership or permission to
-skip revalidation. Keep pool records private and expose only bounded descriptions needed by callers.
-Disk operations receive immutable value facts, not whole metadata entries.
+Use distinct types for entry, upload, reader and request identities. A generation identifies an
+incarnation, not ownership or permission to skip revalidation. Keep pool records private and expose
+only bounded descriptions needed by callers. Disk operations receive immutable value facts, not
+whole metadata entries.
 
 Use owned `File` and `Box<[u8]>` resources at suspension boundaries. Do not borrow a reusable
 request record into detached work. Pass generation-checked identities. Late messages cannot
@@ -109,11 +114,9 @@ not prove successful unlink, namespace ordering or release of a logical charge.
 
 Keep transitions synchronous and explicit. Name the fact a lifecycle action applies. For example,
 `cancel_upload` and `publication_failed` have different preconditions. A boolean must not obscure
-which physical outcome permits settlement. Any operation that can suspend must name the state and
-resources that survive suspension. Prefer enums with phase-specific payloads over unrelated optional
-fields. A rejected submission returns its job. Ordinary completions return resources and report
-partial progress on success or failure. Count preparing work and unapplied completions, not only
-queue occupancy. The [coordinator contract](docs/DESIGN.md#selected-coordinator-boundary) owns
+which physical outcome permits settlement. Represent request phases with the resources they own,
+rather than unrelated optional fields. The
+[upload and publication contract](docs/DESIGN.md#upload-and-publication) owns cancellation and
 settlement. Plain records and one application package are the default. Async runtimes, additional
 crates, traits, shared mutable state, batching and specialized indexes need a concrete ownership or
 measured access-pattern benefit. A replacement must preserve failure, publication, reader-lifetime
@@ -168,10 +171,6 @@ Comments explain invariants, ownership transfer, ordering, units or a consequent
 try a better name, type or control flow. Do not narrate the next statement or preserve an edit
 diary. Record a consequential decision at its owner once. A proposed capability is not implemented
 behavior. Simulation is not native filesystem evidence.
-
-Write documentation with concrete actors and direct verbs. Use diagrams or worked examples when they
-clarify ownership, dependency direction or a transition. Keep them beside the explanation they
-support, and distinguish current behavior from selected future design.
 
 Useful worked examples, not mandatory function shapes:
 

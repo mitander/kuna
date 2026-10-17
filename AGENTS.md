@@ -1,6 +1,10 @@
 # Contributing
 
-Read `README.md`, `STYLE.md`, and the changed boundary in `docs/DESIGN.md` and `docs/TESTING.md`.
+Start with [STYLE](STYLE.md) for naming, control flow, structure and ownership rules. Before
+editing, read the changed boundary in [DESIGN](docs/DESIGN.md) and [TESTING](docs/TESTING.md), not
+the whole documentation tree. [README](README.md) is the entry point for trying the cache and
+changing its user-facing instructions.
+
 Kuna is under development, not an installed or remotely exposed service. Use the exact compiler in
 `rust-toolchain.toml` and the application `Cargo.lock`. Python fixtures use the standard library.
 
@@ -32,7 +36,8 @@ cache/client harness.
 
 After formatting, inspect changed function bodies against STYLE's grouping example. Formatting and
 correctness checks do not replace the readability review. `cargo xtask docs-check` checks shared
-Rust declarations and rustdoc links. STYLE owns the prose contract, including parent-facing items.
+Rust declarations and rustdoc links. STYLE owns the Rust documentation contract, including
+parent-facing items.
 
 Changes to recovery, publication, access control or hostile-input handling need independent
 read-only review. Run the owning lane and inspect the finished diff. Missing required evidence means

@@ -1,7 +1,15 @@
-# Guarantees and test boundaries
+# Testing Kuna
 
-Choose the smallest test boundary that can expose the defect. Each test family needs a clear
-guarantee and an independent observation that would fail if it broke. Generated histories explore
+A cache can return the right bytes and still lose track of the file a reader has open. Tests need to
+check both what the caller received and what still owns the resources. That is why Kuna uses
+independent value and ownership checks, not just the cache's own counters.
+
+For a normal change, start with the [check commands](#ordinary-completion-and-targeted-lanes). To
+investigate an interleaving, try the [cancellation replay](#replay-debug-control-and-snapshots). The
+[guarantee map](#guarantee-map) explains which test boundary can establish each claim.
+
+Choose the smallest boundary that can expose the defect. Each test family needs a clear guarantee
+and an independent observation that would fail if it broke. Generated histories explore
 combinations. Fixed fault schedules reach transitions that random exploration can miss. Test count
 and code coverage alone do not establish correctness.
 
@@ -50,9 +58,9 @@ core pools, counters or eviction algorithms into the model, or regenerate snapsh
 pass. Use the Rust compiler, Clippy and the bounded serialization owner for mechanical checks.
 
 Use targeted negative controls for important observers. For example, a same-length wrong body must
-fail a value check, and an unapplied completion must not appear as an available credit. A control
-must challenge the actual observer with a known wrong outcome, not ask the candidate to generate its
-own expected value. Do not add a general mutation-testing framework or a numerical test quota.
+fail a value check. A control must challenge the actual observer with a known wrong outcome, not ask
+the candidate to generate its own expected value. Do not add a general mutation-testing framework or
+a numerical test quota.
 
 ## Simulation contract
 
@@ -92,46 +100,44 @@ and the scheduler selects enabled operations. Permanent failures or indefinitely
 legitimately prevent admission. These are bounded safety and observed-progress schedules, not
 exhaustive state-space or universal-liveness proofs.
 
-Filesystem behavior is modeled here. The OS adapter must preserve completion fences and the
-rename/metadata boundary. Future coordinator integration must drive the production coordinator and
-core, not create asynchronous cache semantics beside them. Keep the modeled environment separate
-from the independent expected-value/resource oracle.
-
-### Coordinator integration acceptance
-
-The coordinator and threaded executor are not yet implemented. Their proof extends this runner and
-the existing native/client fixtures. These requirements are not claims about the current tests:
-
-| Invariant                                            | Independent observation and failure schedule                                                                                            | Execution boundary                                        |
-| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| Credits and buffers retain one owner                 | Derive preparing/queued/executing/unapplied ownership separately from production counters. Test rejection, exhaustion and healthy reuse | Production coordinator under controlled execution         |
-| Cancellation cannot reclaim outstanding work         | Cancel, reuse the request slot, then deliver partial/error/late/duplicate outcomes. Check resource conservation and successor state     | Coordinator simulation, then native worker delivery       |
-| Namespace effects precede fence release              | Hold a completion after its physical effect. Attempt read-open, replacement or eviction before and after application                    | Controlled disk adapter plus native integration           |
-| Complete values and pinned reads survive replacement | Independent values/digests, old reader descriptor and retained charge. Inject failed publication and crash windows                      | Simulation, real files and exact executable               |
-| Failed storage setup/cleanup is not success          | Fail enumeration, first-envelope write after creation, and private unlink. Observe owned files and retained charges                     | Actual local adapter sequencing, not a whole-backend mock |
-| Inspection is bounded, compatible and nonmutating    | Literal schema observations, buffer/page boundaries, redaction markers and authoritative before/after equality                          | Schema units plus real HTTP/operator boundary             |
-
-Require semantic interleaving coverage and healthy windows, not only rejected operations. Preserve
-source/configuration replay identity and reviewed semantic snapshots. Native worker tests must
-exercise wakeups, failure and shutdown assumptions. Neither deterministic scheduling nor a
-finding-free review proves behavior of an unexecuted native path.
+Filesystem behavior is modeled here. The OS adapter must preserve the rename/metadata boundary and
+reader/cleanup ownership. Keep the modeled environment separate from the independent
+expected-value/resource oracle.
 
 ## Ordinary completion and targeted lanes
 
 Use the exact Rust compiler in `rust-toolchain.toml` for compilation and Clippy. Canonical
 formatting uses dprint's exec plugin with the dated nightly pin in `dprint.json` and
 `rustfmt-nightly.toml` for import grouping. The application lockfile is independent of the
-released-client fixture's compiler/lockfile. From the repository root:
+released-client fixture's compiler/lockfile.
+
+On a fresh checkout, provision the tools explicitly. Run from the repository root:
 
 ```sh
 cargo fetch --locked
 cargo xtask setup
+```
+
+The normal completion gate is:
+
+```sh
+cargo xtask ci
+```
+
+For cross-cutting runtime changes, also run the real socket/filesystem lane:
+
+```sh
+cargo xtask native
+```
+
+While editing, choose the focused command that owns the change. `ci` already includes these checks,
+so there is no need to run all four immediately before it:
+
+```sh
 cargo xtask fmt-check
 cargo xtask docs-check
 cargo xtask unit
 cargo xtask sim
-cargo xtask ci
-cargo xtask native
 ```
 
 The initial `cargo fetch --locked` bootstraps the tooling package. The xtask alias itself uses
@@ -152,11 +158,10 @@ resolution. It opens no sockets and runs no downloads, service installation, cli
 benchmark. The CI workflow uses these same commands. This page records executed checks, not hosted
 CI results inferred from the workflow file.
 
-`docs-check` runs the source declaration check and rustdoc portion separately. Its inline xtask
-fixtures cover nested visibility, private helpers, traits, cfg branches, doc attributes and
-misleading comment/string contents. These fixtures test contributor tooling, not cache behavior.
-[Style](../STYLE.md#documentation-and-checks) owns the required prose and the limits of automatic
-enforcement.
+`docs-check` checks explicit shared Rust declarations, then builds warning-denying rustdoc with
+private items. It checks whether a contract is present and whether rustdoc links work, not whether
+the prose is true. [Style](../STYLE.md#documentation-and-checks) owns the required prose and the
+limits of automatic enforcement.
 
 `native` builds the optimized binary, executes real socket/filesystem tests, runs the ignored native
 adapter schedules, and executes the two existing proxy tests for partial transfer and credential
@@ -178,6 +183,9 @@ Review is not proof that an unrun native fault path works.
 
 ## Replay, debug control and snapshots
 
+What happens if an upload is cancelled, its slot is reused, and the old completion arrives late? You
+can stop that history at each step and inspect the result:
+
 ```sh
 cargo xtask explore -- 7 1000 reservation_released > capture.json
 cargo xtask explore -- 7 1000 slot_reused > reused.json
@@ -185,9 +193,18 @@ cargo xtask explore -- 7 1000 stale_rejected > stale.json
 cargo xtask explore -- 7 1000 complete > complete.json
 ```
 
-These predicates stop one fixed cancellation history. Released reservation still leaves 58 garbage
-bytes charged. Reuse advances the upload generation. The stale event cannot advance that new upload.
-Completion leaves zero reservation, 68 stored bytes and one rejected stale notification.
+These predicates stop one fixed cancellation history:
+
+| Stop at                | What to observe                                                        |
+| ---------------------- | ---------------------------------------------------------------------- |
+| `reservation_released` | The reservation is released, but 58 garbage bytes remain charged.      |
+| `slot_reused`          | The reused upload slot has a new generation.                           |
+| `stale_rejected`       | The old completion cannot advance that new upload.                     |
+| `complete`             | Zero reservation, 68 stored bytes and one rejected stale notification. |
+
+The important part is what did not disappear: cancellation released a request reservation, not the
+private bytes awaiting cleanup. Slot reuse did not turn the old completion into permission to change
+the new upload.
 
 The random scheduler separately stops at the requested prefix. Prefix N+1 advances one scheduler
 event beyond N. Results bind source SHA-256, compiler, target, configuration, initial-state
@@ -212,8 +229,10 @@ oracle.
 
 ## Linux client and benchmark qualification
 
-Use a fresh owned Kuna checkout on Linux x86-64. Required tools include rustup, a C linker, Python
-3.10+, Git, curl, tar, unzip and SHA-256 tools. From the Kuna root:
+This is the lane for checking Kuna with the released client, not just sending hand-written HTTP
+requests. It also measures transfer costs. Use a fresh owned checkout on Linux x86-64. Required
+tools include rustup, a C linker, Python 3.10+, Git, curl, tar, unzip and SHA-256 tools. From the
+Kuna root:
 
 ```sh
 KUNA_ARTIFACT_DIR="$PWD/.build/linux-results" bash tests/linux.sh
@@ -262,7 +281,7 @@ kernel buffers and page cache. `benchmark-completed.json` is written only after 
 
 ## Exact-artifact checks
 
-To qualify an existing binary without rebuilding:
+Already have a binary to check? Test that binary. Rebuilding would test a different artifact:
 
 ```sh
 python3 tests/test_server.py --binary /absolute/path/to/kuna
@@ -277,8 +296,9 @@ exists.
 ## Unqualified boundaries
 
 - Remote TLS, method authorization, Unix-socket permissions and protected operator inspection.
-- Actual worker scheduling, namespace-result application before fence release, wakeups,
-  panic/disconnect/startup failure handling, stalled I/O and explicit shutdown policy.
+- The selected coordinator and worker design, including asynchronous result application, worker
+  failure handling and shutdown. The current adapter makes synchronous file calls and cannot
+  guarantee progress during a permanently blocked syscall.
 - Kernel-induced enumeration, private-cleanup unlink and initial-envelope write failures in the
   uninstrumented executable. The native adapter schedules cover injected outcomes and real ownership
   sequencing in the Rust test binary. Failed eviction unlink and post-verification transmission EOF
