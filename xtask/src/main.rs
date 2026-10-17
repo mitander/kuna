@@ -135,17 +135,14 @@ fn execute() -> Result<(), String> {
 fn format(check: bool) -> Result<(), String> {
     let tools = tools::Tools::local();
     tools.check()?;
-    tools::format_rust(check)?;
 
     if check {
         run(Command::new(&tools.ruff).args(["check", "tests"]))?;
-        run(Command::new(&tools.ruff).args(["format", "--check", "tests"]))?;
         run(Command::new("bash").args(["-n", "tests/linux.sh"]))?;
         run(Command::new("bash").args(["-n", "tests/setup-client.sh"]))?;
         tools.dprint("check")
     } else {
         run(Command::new(&tools.ruff).args(["check", "--fix", "tests"]))?;
-        run(Command::new(&tools.ruff).args(["format", "tests"]))?;
         tools.dprint("fmt")
     }
 }

@@ -29,8 +29,9 @@ The initial `cargo fetch` bootstraps xtask's dependencies. The xtask launcher th
 including before check commands start. `setup` provisions the pinned nightly formatter through
 rustup, downloads checksum-pinned contributor tools into `.dev-tools/`, and fetches locked Cargo
 dependencies. It does not alter shell configuration or install a service. Checks do not run setup
-implicitly. Use `cargo xtask fmt` to format maintained Rust, Python and documentation. Stock Cargo
-commands retain their normal meanings.
+implicitly. Use `cargo xtask fmt` to format maintained Rust, Python and documentation through
+dprint. Its exec plugin invokes the pinned rustfmt and Ruff binaries. Ruff lint checks remain a
+separate xtask step. Stock Cargo commands retain their normal meanings.
 
 The last command runs in the foreground with a 1 GiB logical object-byte budget. Use a new, owned
 directory. Kuna refuses a nonempty directory without its ownership marker. Stop it with Ctrl-C. Keep

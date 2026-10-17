@@ -66,12 +66,14 @@ transition into tiny helpers or separate its final return just to add space. Aft
 changed functions in their complete file. Check whether each paragraph helps the flow. A formatter
 cannot make that judgment.
 
-Use `cargo xtask fmt`. The canonical formatter is `nightly-2026-07-03`, pinned in
-`xtask/src/tools.rs`, with `rustfmt-nightly.toml`: 100 columns, `Default` small-item heuristics,
-`Crate` import granularity and `StdExternalCrate` groups. Compilation and Clippy stay on the stable
-pin in `rust-toolchain.toml`. The stable `rustfmt.toml` keeps ordinary `cargo fmt` usable, but the
-xtask command owns canonical import formatting. It overrides ambient `RUSTFMT` values. Setup
-explicitly provisions the dated toolchain and checksum-pinned Ruff/dprint. Checks never install
+Use `cargo xtask fmt`. Dprint owns file selection and invokes the native Rust and Python formatters
+through its exec plugin. The canonical Rust formatter is `nightly-2026-07-03`, selected in
+`dprint.json` and provisioned by `xtask/src/tools.rs`, with `rustfmt-nightly.toml`: 100 columns,
+`Default` small-item heuristics, `Crate` import granularity and `StdExternalCrate` groups.
+Compilation and Clippy stay on the stable pin in `rust-toolchain.toml`. The stable `rustfmt.toml`
+keeps ordinary `cargo fmt` usable, but the xtask command owns canonical import formatting. Dprint
+invokes rustfmt directly, so ambient `RUSTFMT` values do not affect it. Setup explicitly provisions
+the dated toolchain, checksum-pinned Ruff/dprint and local exec-plugin archive. Checks never install
 tools.
 
 ## Module size and cohesion

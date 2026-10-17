@@ -119,9 +119,9 @@ finding-free review proves behavior of an unexecuted native path.
 ## Ordinary completion and targeted lanes
 
 Use the exact Rust compiler in `rust-toolchain.toml` for compilation and Clippy. Canonical
-formatting uses the separate dated nightly pin in `xtask/src/tools.rs` and `rustfmt-nightly.toml`
-for import grouping. The application lockfile is independent of the released-client fixture's
-compiler/lockfile. From the repository root:
+formatting uses dprint's exec plugin with the dated nightly pin in `dprint.json` and
+`rustfmt-nightly.toml` for import grouping. The application lockfile is independent of the
+released-client fixture's compiler/lockfile. From the repository root:
 
 ```sh
 cargo fetch --locked
@@ -139,9 +139,11 @@ locked offline resolution, so even its launcher cannot download dependencies dur
 is explicit network provisioning. It installs the dated formatter toolchain through rustup, plus
 checksum-pinned Ruff/dprint and local plugins in `.dev-tools/`, checks their identities, and fetches
 Cargo dependencies. It does not change the user's default toolchain, shell configuration or hooks.
-Rustup selects the exact repository compiler. Formatter checks select the pinned binary explicitly,
-override ambient `RUSTFMT`, and use only local plugins. Missing tools fail with a setup instruction,
-not a download.
+Rustup selects the exact repository compiler. Dprint selects the pinned rustfmt and Ruff binaries
+explicitly. Rustfmt runs directly, so ambient `RUSTFMT` does not affect it. Setup downloads the
+checksum-pinned exec-plugin archive. Its local descriptor in `xtask/dprint-exec.json` contains no
+remote references, so an empty dprint cache cannot trigger a download during checks. Missing tools
+fail with a setup instruction, not a download.
 
 `ci` includes formatting, strict workspace/all-target Clippy (which compiles compiler checks),
 explicit shared-interface documentation coverage, warning-denying rustdoc with private-item

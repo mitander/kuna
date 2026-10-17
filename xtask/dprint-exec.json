@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 2,
+  "kind": "process",
+  "name": "dprint-plugin-exec",
+  "version": "0.8.0",
+  "darwin-aarch64": {
+    "reference": "../.dev-tools/plugins/exec-0.8.0-aarch64-apple-darwin.zip",
+    "checksum": "f05acbb0f0fa4cdab2b9df752c6df4db98fff28b56e8c9abe4757554c9607b94"
+  },
+  "darwin-x86_64": {
+    "reference": "../.dev-tools/plugins/exec-0.8.0-x86_64-apple-darwin.zip",
+    "checksum": "b690ac15fdeaa870f6927553e426daaa4b09223be39d95b2b67d6f6f098e2201"
+  },
+  "linux-aarch64": {
+    "reference": "../.dev-tools/plugins/exec-0.8.0-aarch64-unknown-linux-gnu.zip",
+    "checksum": "5466142ea72e1ba4485468a4d79542444bf1b4b1c7084c45de7464ef4b2a56bc"
+  },
+  "linux-x86_64": {
+    "reference": "../.dev-tools/plugins/exec-0.8.0-x86_64-unknown-linux-gnu.zip",
+    "checksum": "63d1b8ce91de1a8c28f0452bd99e31afed2d9e97f82263cc48f50e76b4cf24ef"
+  }
+}

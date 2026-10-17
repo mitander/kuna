@@ -23,6 +23,13 @@ const RUFF_DIGESTS: [&str; 4] = [
     "87cce7e591603efa979be9044ac00835638a5d9052947070b6e2e7c0cdb21940",
     "77513748c833b435b82453ba20e07db808ef6c5121945ede80a6cf21bee468a4",
 ];
+const EXEC_VERSION: &str = "0.8.0";
+const EXEC_DIGESTS: [&str; 4] = [
+    "63d1b8ce91de1a8c28f0452bd99e31afed2d9e97f82263cc48f50e76b4cf24ef",
+    "5466142ea72e1ba4485468a4d79542444bf1b4b1c7084c45de7464ef4b2a56bc",
+    "b690ac15fdeaa870f6927553e426daaa4b09223be39d95b2b67d6f6f098e2201",
+    "f05acbb0f0fa4cdab2b9df752c6df4db98fff28b56e8c9abe4757554c9607b94",
+];
 const PLUGINS: [(&str, &str); 3] = [
     (
         "markdown-0.22.0.wasm",
@@ -78,7 +85,17 @@ impl Tools {
         for (name, digest) in PLUGINS {
             verify(&self.root.join("plugins").join(name), digest)?;
         }
+        let (target, index) = host_target()?;
+        verify(&self.exec_archive(target), EXEC_DIGESTS[index])?;
+        stdout(local_rustup().args(["which", "--toolchain", FORMAT_TOOLCHAIN, "rustfmt"]))
+            .map_err(|error| format!("{error}\nRun cargo xtask setup."))?;
         Ok(())
+    }
+
+    fn exec_archive(&self, target: &str) -> PathBuf {
+        self.root
+            .join("plugins")
+            .join(format!("exec-{EXEC_VERSION}-{target}.zip"))
     }
 
     /// Runs a fixed xtask-selected dprint operation with this checkout's config, plugins and cache.
@@ -90,17 +107,6 @@ impl Tools {
     }
 }
 
-/// Select the dated formatter without provisioning it. Rustup's automatic installation is
-/// disabled for both lookup and execution. Cargo's ambient RUSTFMT override is replaced as well.
-/// `check` rejects formatting drift when true and rewrites source when false.
-pub(super) fn format_rust(check: bool) -> Result<(), String> {
-    let formatter =
-        stdout(local_rustup().args(["which", "--toolchain", FORMAT_TOOLCHAIN, "rustfmt"]))
-            .map_err(|error| format!("{error}\nRun cargo xtask setup."))?;
-
-    run(&mut rustfmt_command(Path::new(&formatter), check))
-}
-
 fn local_rustup() -> Command {
     let mut command = Command::new("rustup");
     // Rustup 1.29 defaults to installing missing toolchains, even during `which`.
@@ -108,38 +114,21 @@ fn local_rustup() -> Command {
     command
 }
 
-fn rustfmt_command(formatter: &Path, check: bool) -> Command {
-    let mut command = local_rustup();
-    command
-        .args([
-            "run",
-            FORMAT_TOOLCHAIN,
-            "cargo",
-            "fmt",
-            "--all",
-            "--",
-            "--config-path",
-            "rustfmt-nightly.toml",
-        ])
-        .env("RUSTFMT", formatter);
-    if check {
-        command.arg("--check");
+fn host_target() -> Result<(&'static str, usize), String> {
+    match (env::consts::ARCH, env::consts::OS) {
+        ("x86_64", "linux") => Ok(("x86_64-unknown-linux-gnu", 0)),
+        ("aarch64", "linux") => Ok(("aarch64-unknown-linux-gnu", 1)),
+        ("x86_64", "macos") => Ok(("x86_64-apple-darwin", 2)),
+        ("aarch64", "macos") => Ok(("aarch64-apple-darwin", 3)),
+        (arch, os) => Err(format!("no pinned tools for {arch}-{os}")),
     }
-
-    command
 }
 
 /// Provisions Rust components and checksum-pinned local formatters using network access.
 /// May leave completed provisioning on failure. Does not fetch Cargo dependencies, alter shell
 /// configuration or change the default toolchain. Only the explicit setup lane calls this function.
 pub(super) fn setup() -> Result<(), String> {
-    let (target, index) = match (env::consts::ARCH, env::consts::OS) {
-        ("x86_64", "linux") => ("x86_64-unknown-linux-gnu", 0),
-        ("aarch64", "linux") => ("aarch64-unknown-linux-gnu", 1),
-        ("x86_64", "macos") => ("x86_64-apple-darwin", 2),
-        ("aarch64", "macos") => ("aarch64-apple-darwin", 3),
-        (arch, os) => return Err(format!("no pinned tools for {arch}-{os}")),
-    };
+    let (target, index) = host_target()?;
     let tools = Tools::local();
 
     fs::create_dir_all(tools.root.join("bin")).map_err(|error| error.to_string())?;
@@ -197,6 +186,13 @@ pub(super) fn setup() -> Result<(), String> {
             digest,
         )?;
     }
+    download(
+        &format!(
+            "https://plugins.dprint.dev/dprint/dprint-plugin-exec/{EXEC_VERSION}/asset/dprint-plugin-exec-{target}.zip"
+        ),
+        &tools.exec_archive(target),
+        EXEC_DIGESTS[index],
+    )?;
     tools.check()?;
 
     tools.dprint("output-file-paths")
@@ -246,32 +242,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unit_formatter_selects_pinned_toolchain_and_overrides_ambient_formatter() {
-        for check in [false, true] {
-            let command = rustfmt_command(Path::new("/pinned/rustfmt"), check);
-            assert_eq!(command.get_program(), "rustup");
-            let mut expected = vec![
-                "run",
-                "nightly-2026-07-03",
-                "cargo",
-                "fmt",
-                "--all",
-                "--",
-                "--config-path",
-                "rustfmt-nightly.toml",
-            ];
-            if check {
-                expected.push("--check");
-            }
-            assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
-            assert_eq!(
-                command.get_envs().collect::<Vec<_>>(),
-                vec![
-                    ("RUSTFMT".as_ref(), Some("/pinned/rustfmt".as_ref())),
-                    ("RUSTUP_AUTO_INSTALL".as_ref(), Some("0".as_ref())),
-                ],
-            );
-        }
+    fn unit_formatter_config_selects_pinned_toolchain_without_installing() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../dprint.json")).unwrap();
+        let command = config["exec"]["commands"][0]["command"].as_str().unwrap();
+        assert_eq!(
+            command,
+            format!(
+                "env RUSTUP_AUTO_INSTALL=0 rustup run {FORMAT_TOOLCHAIN} rustfmt --emit=stdout --edition=2024 --config-path rustfmt-nightly.toml"
+            )
+        );
+        assert_eq!(
+            local_rustup().get_envs().collect::<Vec<_>>(),
+            vec![("RUSTUP_AUTO_INSTALL".as_ref(), Some("0".as_ref()))]
+        );
 
         // Stable cargo fmt keeps the same layout settings. Only the canonical formatter adds
         // nightly import grouping. A second width or density policy would make commands disagree.
@@ -293,10 +277,34 @@ mod tests {
     }
 
     #[test]
+    fn unit_exec_plugin_uses_pinned_local_archives_for_each_host() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../dprint-exec.json")).unwrap();
+        let tools = Tools::at(Path::new(".dev-tools"));
+        for (index, (host, target)) in [
+            ("linux-x86_64", "x86_64-unknown-linux-gnu"),
+            ("linux-aarch64", "aarch64-unknown-linux-gnu"),
+            ("darwin-x86_64", "x86_64-apple-darwin"),
+            ("darwin-aarch64", "aarch64-apple-darwin"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(manifest[host]["checksum"], EXEC_DIGESTS[index]);
+            assert_eq!(
+                manifest[host]["reference"],
+                format!("../{}", tools.exec_archive(target).display())
+            );
+        }
+        assert_eq!(manifest["version"], EXEC_VERSION);
+    }
+
+    #[test]
     fn unit_pins_cover_each_host() {
         for digest in DPRINT_DIGESTS
             .into_iter()
             .chain(RUFF_DIGESTS)
+            .chain(EXEC_DIGESTS)
             .chain(PLUGINS.map(|(_, digest)| digest))
         {
             assert_eq!(digest.len(), 64);
