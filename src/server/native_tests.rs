@@ -1,0 +1,368 @@
+//! Native fault schedules over the real server and local-storage adapter, without a second cache.
+//!
+//! These tests own temporary files and loopback sockets. They are ignored by the deterministic gate
+//! and run explicitly in `cargo xtask native`. Only syscall outcomes are injected, not core policy,
+//! recovery or request sequencing. External HTTP/client behavior stays in the Python fixture.
+
+use std::{
+    fs,
+    os::unix::fs::{FileExt as _, MetadataExt as _},
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use super::*;
+use crate::{
+    core::EntryId,
+    files::faults::{self, Faults},
+    inspection::ConnectionPhase,
+};
+
+static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+struct OwnedDirectory(PathBuf);
+
+struct Fixture {
+    server: Server,
+    directory: OwnedDirectory,
+}
+
+impl OwnedDirectory {
+    fn new() -> Self {
+        let sequence = DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("kuna-native-{}-{sequence}", std::process::id()));
+        // Refuse an existing path. Cleanup must never adopt another invocation's files.
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for OwnedDirectory {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+impl Fixture {
+    fn new(disk_bytes_max: u64) -> Self {
+        let directory = OwnedDirectory::new();
+        let storage = Files::open(&directory.0).unwrap();
+        let state = Core::new(Config {
+            disk_bytes_max,
+            entries_max: 4,
+            uploads_max: 2,
+            readers_max: 2,
+        })
+        .unwrap();
+
+        Self {
+            server: Server {
+                state,
+                storage,
+                started: Instant::now(),
+                cleanup_cursor: 0,
+                event_position: 0,
+                io_failure_count: 0,
+                last_io_failure: None,
+            },
+            directory,
+        }
+    }
+
+    fn put(&mut self, body: &[u8]) -> EntryId {
+        let (mut connection, _peer) = connected_pair();
+        self.server
+            .begin_upload(
+                connection.request.as_mut().unwrap(),
+                &mut connection.buffer,
+                key(),
+                body.len() as u64,
+                body,
+            )
+            .unwrap();
+        assert!(connection.buffer.starts_with(b"HTTP/1.1 201 "));
+        let entry = self.server.state.lookup(key()).unwrap();
+        self.server.close_connection(&mut connection).unwrap();
+        entry
+    }
+}
+
+fn key() -> Key {
+    Key::object(&[b'a'; 64]).unwrap()
+}
+
+fn connected_pair() -> (Connection, TcpStream) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (socket, _) = listener.accept().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let mut connection = Connection::new();
+    connection.request = Some(Request::new(socket, REQUEST_LIFETIME_MS));
+    (connection, peer)
+}
+
+#[test]
+#[ignore = "real filesystem and sockets: cargo xtask native"]
+fn native_enumeration_errors_never_claim_empty_or_finish_recovery() {
+    let directory = OwnedDirectory::new();
+    {
+        let _fault = faults::install(Faults {
+            enumeration_after: Some(0),
+            ..Faults::default()
+        });
+        assert!(matches!(Files::open(&directory.0), Err(files::Error::Io)));
+        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0);
+    }
+
+    let storage = Files::open(&directory.0).unwrap();
+    // Independent STUVA001 bytes for "abc", including its literal SHA-256 digest.
+    let mut retained = b"STUVA001".to_vec();
+    retained.extend_from_slice(&3_u64.to_le_bytes());
+    retained.extend_from_slice(&[
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22,
+        0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00,
+        0x15, 0xad,
+    ]);
+    retained.extend_from_slice(b"abc");
+    let path = directory.0.join("a".repeat(64));
+    fs::write(&path, &retained).unwrap();
+    let mut state = Core::new(Config::standard(1024)).unwrap();
+    {
+        let _fault = faults::install(Faults {
+            enumeration_after: Some(1),
+            ..Faults::default()
+        });
+        assert!(matches!(storage.recover(&mut state), Err(files::Error::Io)));
+        assert!(directory.0.join(".stuva-prototype").is_file());
+    }
+
+    // Recovery starts with fresh metadata after failure, but keeps the same owned store.
+    assert_eq!(fs::read(&path).unwrap(), retained);
+    let mut restarted = Core::new(Config::standard(1024)).unwrap();
+    storage.recover(&mut restarted).unwrap();
+    assert_eq!(restarted.inspect(0).stored_bytes, 51);
+    assert!(restarted.lookup(key()).is_some());
+}
+
+#[test]
+#[ignore = "real filesystem and sockets: cargo xtask native"]
+fn native_initial_envelope_failure_keeps_file_and_charge_until_cleanup() {
+    for prefix_bytes in [0, 7] {
+        let mut fixture = Fixture::new(148);
+        let (mut connection, _peer) = connected_pair();
+        let header = connection.header.as_ptr();
+        let buffer = connection.buffer.as_ptr();
+        let _fault = faults::install(Faults {
+            initial_envelope_prefix_bytes: Some(prefix_bytes),
+            ..Faults::default()
+        });
+
+        let result = fixture.server.begin_upload(
+            connection.request.as_mut().unwrap(),
+            &mut connection.buffer,
+            key(),
+            100,
+            b"",
+        );
+        assert!(matches!(result, Err(Error::Io)));
+        let private: Vec<_> = fs::read_dir(&fixture.directory.0)
+            .unwrap()
+            .map(|record| record.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(".upload-")
+            })
+            .collect();
+        assert_eq!(private.len(), 1);
+        assert_eq!(
+            fs::metadata(&private[0]).unwrap().len(),
+            prefix_bytes as u64
+        );
+        assert!(matches!(
+            connection.request.as_ref().unwrap().phase,
+            Phase::Upload(_)
+        ));
+        assert_eq!(fixture.server.state.inspect(0).reserved_bytes, 148);
+
+        fixture.server.close_connection(&mut connection).unwrap();
+        let cancelled = fixture.server.state.inspect(0);
+        assert_eq!((cancelled.reserved_bytes, cancelled.stored_bytes), (0, 148));
+        assert!(private[0].exists());
+        assert_eq!(connection.header.as_ptr(), header);
+        assert_eq!(connection.buffer.as_ptr(), buffer);
+
+        fixture.server.cleanup_step().unwrap();
+        assert!(!private[0].exists());
+        assert_eq!(fixture.server.state.inspect(0).stored_bytes, 0);
+        fixture.put(b"new");
+        assert_eq!(
+            fs::read(fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
+            *b"new"
+        );
+    }
+}
+
+#[test]
+#[ignore = "real filesystem and sockets: cargo xtask native"]
+fn native_failed_private_unlink_retains_charge_and_blocks_admission_until_retry() {
+    let mut fixture = Fixture::new(148);
+    let (mut connection, _peer) = connected_pair();
+    fixture
+        .server
+        .begin_upload(
+            connection.request.as_mut().unwrap(),
+            &mut connection.buffer,
+            key(),
+            100,
+            b"part",
+        )
+        .unwrap();
+    fixture.server.close_connection(&mut connection).unwrap();
+
+    {
+        let _fault = faults::install(Faults {
+            private_unlink: true,
+            ..Faults::default()
+        });
+        fixture.server.cleanup_step().unwrap();
+        let cancelled = fixture.server.state.inspect(0);
+        assert_eq!((cancelled.reserved_bytes, cancelled.stored_bytes), (0, 148));
+        assert_eq!(fixture.server.io_failure_count, 1);
+        assert_eq!(fixture.server.last_io_failure, Some("Io"));
+        assert_eq!(fs::read_dir(&fixture.directory.0).unwrap().count(), 2);
+
+        let (mut rejected, _peer) = connected_pair();
+        fixture
+            .server
+            .begin_upload(
+                rejected.request.as_mut().unwrap(),
+                &mut rejected.buffer,
+                key(),
+                1,
+                b"x",
+            )
+            .unwrap();
+        assert!(rejected.buffer.starts_with(b"HTTP/1.1 507 "));
+        assert_eq!(fixture.server.state.inspect(0).stored_bytes, 148);
+        fixture.server.close_connection(&mut rejected).unwrap();
+    }
+
+    fixture.server.cleanup_step().unwrap();
+    assert_eq!(fixture.server.state.inspect(0).stored_bytes, 0);
+    assert_eq!(fs::read_dir(&fixture.directory.0).unwrap().count(), 1);
+    fixture.put(b"new");
+    assert_eq!(fixture.server.state.inspect(0).stored_bytes, 51);
+}
+
+#[test]
+#[ignore = "real filesystem and sockets: cargo xtask native"]
+fn native_error_responses_retain_reader_ownership_through_replacement_and_close() {
+    #[derive(Debug)]
+    enum Damage {
+        Missing,
+        Envelope,
+        Metadata,
+        Body,
+    }
+
+    for damage in [
+        Damage::Missing,
+        Damage::Envelope,
+        Damage::Metadata,
+        Damage::Body,
+    ] {
+        let mut fixture = Fixture::new(4096);
+        let old = fixture.put(b"old");
+        let path = fixture.directory.0.join("a".repeat(64));
+        match damage {
+            Damage::Missing => fs::remove_file(&path).unwrap(),
+            Damage::Envelope => fs::write(&path, b"broken").unwrap(),
+            Damage::Metadata | Damage::Body => {
+                let mut bytes = fs::read(&path).unwrap();
+                if matches!(damage, Damage::Metadata) {
+                    bytes[16] ^= 1;
+                } else {
+                    bytes[48..].copy_from_slice(b"bad");
+                }
+                fs::write(&path, bytes).unwrap();
+            }
+        }
+
+        let original = match damage {
+            Damage::Missing => None,
+            _ => Some((fs::metadata(&path).unwrap(), fs::read(&path).unwrap())),
+        };
+        let (mut connection, _peer) = connected_pair();
+        fixture
+            .server
+            .begin_read(
+                connection.request.as_mut().unwrap(),
+                &mut connection.buffer,
+                key(),
+            )
+            .unwrap();
+        if matches!(connection.request.as_ref().unwrap().phase, Phase::Verify(_)) {
+            fixture
+                .server
+                .step(
+                    &mut connection,
+                    PollFlags::empty(),
+                    &[None; CONNECTION_COUNT],
+                )
+                .unwrap();
+        }
+        assert!(
+            connection.buffer.starts_with(b"HTTP/1.1 500 "),
+            "{damage:?}"
+        );
+        let view = connection.view(0).unwrap();
+        assert_eq!(view.phase, ConnectionPhase::Response);
+        assert!(view.reader.is_some());
+        assert_eq!(fixture.server.state.entry(old).unwrap().reader_count(), 1);
+
+        // Failed encoding must retain the previous response's pin for ordinary close settlement.
+        let authoritative = fixture.server.state.clone();
+        let result =
+            connection
+                .request
+                .as_mut()
+                .unwrap()
+                .respond(&mut [0; 1], 500, b"", "text/plain");
+        assert!(matches!(result, Err(Error::ResponseTooLarge)));
+        assert_eq!(fixture.server.state, authoritative);
+        assert_eq!(connection.view(0).unwrap().reader, view.reader);
+
+        fixture.put(b"newer");
+        let Phase::Response(response) = &connection.request.as_ref().unwrap().phase else {
+            panic!("the error response must still own the old reader");
+        };
+        match (&damage, &response.retained) {
+            (Damage::Missing, Owner::Reader(_)) => {}
+            (_, Owner::Read(read)) => {
+                let (metadata, bytes) = original.as_ref().unwrap();
+                let held = read.file.metadata().unwrap();
+                assert_eq!((held.dev(), held.ino()), (metadata.dev(), metadata.ino()));
+                assert_ne!(held.ino(), fs::metadata(&path).unwrap().ino());
+                let mut observed = [0; 64];
+                read.file
+                    .read_exact_at(&mut observed[..bytes.len()], 0)
+                    .unwrap();
+                assert_eq!(&observed[..bytes.len()], bytes);
+            }
+            _ => panic!("the response lost its descriptor or pin: {damage:?}"),
+        }
+        assert_eq!(fixture.server.state.inspect(0).stored_bytes, 104);
+        assert_eq!(
+            fixture.server.state.entry(old).unwrap().state(),
+            EntryState::Retired
+        );
+        fixture.server.close_connection(&mut connection).unwrap();
+        assert!(fixture.server.state.entry(old).is_none());
+        assert_eq!(fixture.server.state.inspect(0).stored_bytes, 53);
+        assert_eq!(fs::read(path).unwrap()[48..], *b"newer");
+    }
+}
