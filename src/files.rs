@@ -1,7 +1,7 @@
 //! Owned local-directory adapter. File RAII closes descriptors, but does not prove unlink or publish.
 //!
 //! The caller owns the namespace boundary through the filesystem result and its core transition.
-//! Files use the STUVA001 envelope. There is no fsync or power-loss persistence promise.
+//! Files use the KUNA0001 envelope. There is no fsync or power-loss persistence promise.
 //! External writers to the protected directory are unsupported.
 
 #[cfg(test)]
@@ -23,8 +23,8 @@ use crate::core::{Core, Digest, ENVELOPE_BYTES, EntryId, Failure, Key, OBJECT_BY
 /// Fixed transfer-buffer capacity shared by serving and startup body verification.
 pub(super) const TRANSFER_BYTES: usize = 64 * 1024;
 
-const MAGIC: &[u8; 8] = b"STUVA001";
-const MARKER: &CStr = c".stuva-prototype";
+const MAGIC: &[u8; 8] = b"KUNA0001";
+const MARKER: &CStr = c".kuna";
 
 const READ_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
@@ -70,7 +70,7 @@ impl From<Failure> for Error {
     }
 }
 
-/// Declared body length and checksum from a structurally valid STUVA001 file.
+/// Declared body length and checksum from a structurally valid KUNA0001 file.
 /// Reading this record does not establish that the body matches its checksum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Envelope {
@@ -323,7 +323,7 @@ impl Files {
 
             let name = record.file_name();
             let bytes = name.to_bytes();
-            if matches!(bytes, b"." | b".." | b".stuva-prototype") {
+            if matches!(bytes, b"." | b".." | b".kuna") {
                 continue;
             }
             if private_name_parts(bytes).is_some() {
@@ -424,7 +424,7 @@ mod tests {
     #[test]
     fn unit_envelope_and_generation_names_keep_storage_contract() {
         let mut expected = [7; 48];
-        expected[..8].copy_from_slice(b"STUVA001");
+        expected[..8].copy_from_slice(b"KUNA0001");
         expected[8..16].copy_from_slice(&[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]);
         assert_eq!(envelope(0x0102030405060708, [7; 32]), expected);
 

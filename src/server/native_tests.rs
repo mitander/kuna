@@ -116,8 +116,8 @@ fn native_enumeration_errors_never_claim_empty_or_finish_recovery() {
     }
 
     let storage = Files::open(&directory.0).unwrap();
-    // Independent STUVA001 bytes for "abc", including its literal SHA-256 digest.
-    let mut retained = b"STUVA001".to_vec();
+    // Independent KUNA0001 bytes for "abc", including its literal SHA-256 digest.
+    let mut retained = b"KUNA0001".to_vec();
     retained.extend_from_slice(&3_u64.to_le_bytes());
     retained.extend_from_slice(&[
         0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22,
@@ -134,7 +134,7 @@ fn native_enumeration_errors_never_claim_empty_or_finish_recovery() {
             ..Faults::default()
         });
         assert!(matches!(storage.recover(&mut state), Err(files::Error::Io)));
-        assert!(directory.0.join(".stuva-prototype").is_file());
+        assert!(directory.0.join(".kuna").is_file());
     }
 
     // Recovery starts with fresh metadata after failure, but keeps the same owned store.

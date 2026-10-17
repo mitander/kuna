@@ -235,10 +235,10 @@ not establish ownership. Path traversal, encoded aliases and symlink-following o
 Only an existing, explicitly supplied directory can be opened. The final directory component cannot
 be a symlink. A first-use marker is created only after a successful empty enumeration.
 
-The `STUVA001` envelope is 48 bytes: eight magic/version bytes, a little-endian body length and a
-32-byte SHA-256 digest. The ownership marker is named `.stuva-prototype`. These identifiers stay
-stable across product renames. This is a local storage format, not a frozen public interchange
-format. A future format change needs an explicit migration or cache-loss policy.
+The `KUNA0001` envelope is 48 bytes: eight magic/version bytes, a little-endian body length and a
+32-byte SHA-256 digest. The ownership marker is named `.kuna`. This is a local storage format, not a
+frozen public interchange format. Earlier prototype caches are unsupported. Discard them and start
+with an empty directory. There is no migration or compatibility handling.
 
 Recovery examines at most `2 * entries_max + uploads_max + 3` directory records. It removes private
 files, validates recognized complete files and rebuilds bounded metadata using core

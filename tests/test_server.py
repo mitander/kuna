@@ -142,11 +142,11 @@ class NativeServerTests(unittest.TestCase):
                 response.close()
 
     def test_retained_envelope_and_fail_closed_startup(self) -> None:
-        # Specify STUVA001 bytes independently of the server's envelope encoder.
+        # Specify KUNA0001 bytes independently of the server's envelope encoder.
         self.daemon.stop()
         payload = b"a retained complete value"
         envelope = (
-            b"STUVA001" + len(payload).to_bytes(8, "little") + hashlib.sha256(payload).digest()
+            b"KUNA0001" + len(payload).to_bytes(8, "little") + hashlib.sha256(payload).digest()
         )
         (self.root / self.key).write_bytes(envelope + payload)
         private = self.root / ".upload-123-456"
@@ -169,7 +169,7 @@ class NativeServerTests(unittest.TestCase):
         unknown.write_bytes(b"unrecognized user data")
         for owned in (True, False):
             if not owned:
-                (self.root / ".stuva-prototype").unlink()
+                (self.root / ".kuna").unlink()
             rejected = subprocess.run(
                 [str(BINARY), str(self.root), str(unused_port())],
                 capture_output=True,
