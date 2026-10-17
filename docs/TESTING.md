@@ -151,12 +151,12 @@ checksum-pinned exec-plugin archive. Its local descriptor in `xtask/dprint-exec.
 remote references, so an empty dprint cache cannot trigger a download during checks. Missing tools
 fail with a setup instruction, not a download.
 
-`ci` includes formatting, strict workspace/all-target Clippy (which compiles compiler checks),
-explicit shared-interface documentation coverage, warning-denying rustdoc with private-item
-rendering, units, bounded simulation and release compilation. It uses locked offline Cargo
-resolution. It opens no sockets and runs no downloads, service installation, client backend or
-benchmark. The CI workflow uses these same commands. This page records executed checks, not hosted
-CI results inferred from the workflow file.
+`ci` includes formatting, strict workspace/all-target Clippy, explicit shared-interface
+documentation coverage, warning-denying rustdoc with private-item rendering, units, Linux runner and
+benchmark observer regressions, bounded simulation and release compilation. It uses locked offline
+Cargo resolution. It opens no sockets and runs no downloads, service installation, client backend or
+benchmark. The CI workflow uses these same commands. A workflow file is not an executed hosted CI
+result.
 
 `docs-check` checks explicit shared Rust declarations, then builds warning-denying rustdoc with
 private items. It checks whether a contract is present and whether rustdoc links work, not whether
@@ -269,9 +269,20 @@ invalid compilation with E0425 and no output artifact, interrupted-upload invisi
 runtime fallback and rejected startup against an unavailable backend. `client-completed.json` is
 written only after all checks pass.
 
-The benchmark uses 4 KiB, 1 MiB and 8 MiB objects at concurrency 1 and 8. It records statuses,
-successful throughput, CPU seconds, RSS/high-water memory and p50/p99 latency. GET preparation is
-untimed. Filesystem caches are not flushed. Short samples are not production-tail estimates.
+The benchmark uses 4 KiB, 1 MiB and 8 MiB objects at concurrency 1 and 8. Each key has its own
+expected value. Payloads and expected SHA-256 digests are prepared before timing, as are the PUTs
+that populate GET workloads. A successful PUT requires 201. A successful GET requires 200, the exact
+length and the expected digest. Allowed pressure failures are recorded, not counted as successful
+throughput.
+
+Timings include HTTP work and client-side response hashing. Reported CPU seconds and RSS/high-water
+memory describe the server process, not the client. The benchmark also records statuses and p50/p99
+latency. Filesystem caches are not flushed. Short samples are not production-tail estimates.
+
+`tests/test_benchmark.py` challenges the actual observer with wrong same-length values, swapped
+keys, short/long bodies and invalid success statuses. These socket-free tests run in `ci`, not a
+second client harness. Status-and-length-only runs do not establish correct-value benchmark
+qualification.
 
 A separate 64 KiB workload exceeds the server's 16 MiB quota and metadata capacity. Two fresh server
 processes compare identical empty-store pressure workloads, with and without an inspection after

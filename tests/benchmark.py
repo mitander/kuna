@@ -12,6 +12,8 @@ from pathlib import Path
 from client import write_json
 from test_server import Daemon, object_path
 
+SUCCESS_STATUS = {"GET": 200, "PUT": 201}
+
 
 def process_usage(pid: int) -> dict:
     fields = Path(f"/proc/{pid}/stat").read_text().split()
@@ -25,15 +27,17 @@ def process_usage(pid: int) -> dict:
     return {"cpu_seconds": (int(fields[13]) + int(fields[14])) / ticks, **memory}
 
 
-def request(port: int, method: str, path: str, body: bytes | None) -> tuple[int, int]:
+def request(port: int, method: str, path: str, body: bytes | None) -> tuple[int, int, bytes]:
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     try:
         connection.request(method, path, body)
         response = connection.getresponse()
-        count = 0
+        received_bytes = 0
+        digest = hashlib.sha256()
         while block := response.read(65536):
-            count += len(block)
-        return response.status, count
+            received_bytes += len(block)
+            digest.update(block)
+        return response.status, received_bytes, digest.digest()
     finally:
         connection.close()
 
@@ -41,79 +45,94 @@ def request(port: int, method: str, path: str, body: bytes | None) -> tuple[int,
 def workload(
     port: int,
     pid: int,
-    size: int,
+    size_bytes: int,
     concurrency: int,
-    count: int,
+    operation_count: int,
     method: str,
     *,
     pressure: bool = False,
     inspect: bool = False,
 ) -> dict:
-    payload = b"x" * size
-    allowed_statuses = {200, 201, 204}
+    success_status = SUCCESS_STATUS[method]
+    allowed_statuses = {success_status}
     if pressure:
         allowed_statuses.update({503, 507})
-    paths = [
-        object_path(hashlib.sha256(f"{size}-{index}".encode()).hexdigest())
-        for index in range(count)
-    ]
-    if method == "GET":
-        for path in paths:
-            status, _ = request(port, "PUT", path, payload)
-            if status not in (200, 201, 204):
-                raise RuntimeError("benchmark preparation failed")
-    latencies = []
-    inspection_ms = []
-    statuses = {}
-    before = process_usage(pid)
-    started = time.monotonic()
 
-    def operation(path: str) -> tuple[float, int, int, float | None]:
-        start = time.monotonic()
-        status, received = request(port, method, path, payload if method == "PUT" else None)
-        elapsed_ms = (time.monotonic() - start) * 1000
-        inspect_ms = None
+    payloads = {}
+    for index in range(operation_count):
+        identity = f"{size_bytes}-{index}".encode()
+        path = object_path(hashlib.sha256(identity).hexdigest())
+        payloads[path] = hashlib.shake_256(identity).digest(size_bytes)
+    expected_digests = {
+        path: hashlib.sha256(payload).digest() for path, payload in payloads.items()
+    }
+    if method == "GET":
+        for path, payload in payloads.items():
+            status, _, _ = request(port, "PUT", path, payload)
+            if status != SUCCESS_STATUS["PUT"]:
+                raise RuntimeError("benchmark preparation failed")
+
+    latencies_ms = []
+    inspection_latencies_ms = []
+    status_counts = {}
+    server_usage_before = process_usage(pid)
+    window_started_at = time.monotonic()
+
+    def operation(path: str) -> tuple[float, int, float | None]:
+        request_started_at = time.monotonic()
+        status, received_bytes, digest = request(
+            port, method, path, payloads[path] if method == "PUT" else None
+        )
+        elapsed_ms = (time.monotonic() - request_started_at) * 1000
+        inspection_latency_ms = None
         if inspect:
-            inspect_start = time.monotonic()
-            inspection_status, _ = request(port, "GET", "/_inspect", None)
+            inspection_started_at = time.monotonic()
+            inspection_status, _, _ = request(port, "GET", "/_inspect", None)
             if inspection_status != 200:
                 raise RuntimeError("inspection failed under pressure")
-            inspect_ms = (time.monotonic() - inspect_start) * 1000
+            inspection_latency_ms = (time.monotonic() - inspection_started_at) * 1000
+
         if status not in allowed_statuses:
             raise RuntimeError(f"benchmark response violated its admission profile: {status}")
-        if method == "GET" and status == 200 and received != size:
-            raise RuntimeError("short benchmark download")
-        return elapsed_ms, status, received, inspect_ms
+        if method == "GET" and status == success_status:
+            if received_bytes != size_bytes:
+                raise RuntimeError("benchmark download length mismatch")
+            if digest != expected_digests[path]:
+                raise RuntimeError("benchmark download value mismatch")
+        return elapsed_ms, status, inspection_latency_ms
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-        for latency, status, _received, inspect_ms in pool.map(operation, paths):
-            latencies.append(latency)
-            statuses[str(status)] = statuses.get(str(status), 0) + 1
-            if inspect_ms is not None:
-                inspection_ms.append(inspect_ms)
-    elapsed = time.monotonic() - started
-    after = process_usage(pid)
-    latencies.sort()
-    succeeded = sum(value for status, value in statuses.items() if int(status) < 300)
+        for latency_ms, status, inspection_latency_ms in pool.map(operation, payloads):
+            latencies_ms.append(latency_ms)
+            status_counts[str(status)] = status_counts.get(str(status), 0) + 1
+            if inspection_latency_ms is not None:
+                inspection_latencies_ms.append(inspection_latency_ms)
+    elapsed_seconds = time.monotonic() - window_started_at
+    server_usage_after = process_usage(pid)
+
+    latencies_ms.sort()
+    succeeded = status_counts.get(str(success_status), 0)
+    inspection_p99_ms = None
+    if inspection_latencies_ms:
+        inspection_latencies_ms.sort()
+        index = min(len(inspection_latencies_ms) - 1, int(len(inspection_latencies_ms) * 0.99))
+        inspection_p99_ms = inspection_latencies_ms[index]
+
     return {
-        "size_bytes": size,
+        "size_bytes": size_bytes,
         "concurrency": concurrency,
-        "operations": count,
+        "operations": operation_count,
         "method": method,
         "pressure": pressure,
         "inspection": inspect,
-        "seconds": elapsed,
-        "successful_mib_per_second": succeeded * size / 1048576 / elapsed,
-        "cpu_seconds": after["cpu_seconds"] - before["cpu_seconds"],
-        "p50_ms": latencies[len(latencies) // 2],
-        "p99_ms": latencies[min(len(latencies) - 1, int(len(latencies) * 0.99))],
-        "statuses": statuses,
-        "process": after,
-        "inspection_p99_ms": sorted(inspection_ms)[
-            min(len(inspection_ms) - 1, int(len(inspection_ms) * 0.99))
-        ]
-        if inspection_ms
-        else None,
+        "seconds": elapsed_seconds,
+        "successful_mib_per_second": succeeded * size_bytes / 1048576 / elapsed_seconds,
+        "cpu_seconds": server_usage_after["cpu_seconds"] - server_usage_before["cpu_seconds"],
+        "p50_ms": latencies_ms[len(latencies_ms) // 2],
+        "p99_ms": latencies_ms[min(len(latencies_ms) - 1, int(len(latencies_ms) * 0.99))],
+        "statuses": status_counts,
+        "process": server_usage_after,
+        "inspection_p99_ms": inspection_p99_ms,
     }
 
 
@@ -147,8 +166,8 @@ def benchmark(evidence: Path) -> None:
                 [(65536, 8, 384, "PUT")]
                 if pressure
                 else [
-                    (size, concurrency, count, method)
-                    for size, count in ((4096, 64), (1048576, 32), (8388608, 16))
+                    (size_bytes, concurrency, operation_count, method)
+                    for size_bytes, operation_count in ((4096, 64), (1048576, 32), (8388608, 16))
                     for concurrency in (1, 8)
                     for method in ("PUT", "GET")
                 ]
@@ -158,13 +177,13 @@ def benchmark(evidence: Path) -> None:
                 daemon.start()
                 initial = capture(daemon.port)
                 write_json(evidence / f"bench-initial-capture-{pressure}.json", initial)
-                for size, concurrency, count, method in scenarios:
+                for size_bytes, concurrency, operation_count, method in scenarios:
                     result = workload(
                         daemon.port,
                         daemon.process.pid,
-                        size,
+                        size_bytes,
                         concurrency,
-                        count,
+                        operation_count,
                         method,
                         pressure=pressure,
                     )
