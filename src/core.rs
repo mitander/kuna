@@ -672,11 +672,11 @@ impl Core {
     /// Open the selected file before another metadata transition can replace its pathname.
     pub(super) fn begin_read(&mut self, key: Key) -> Result<Option<ReaderId>, Failure> {
         self.advance();
-        let Some(entry) = self.lookup(key) else {
+        let Some(entry_id) = self.lookup(key) else {
             return Ok(None);
         };
 
-        let Some(slot) = self
+        let Some(reader_slot) = self
             .reads
             .iter()
             .position(|reader| !reader.active && reader.generation != u64::MAX)
@@ -685,16 +685,16 @@ impl Core {
         };
         let request_id = self.next_request_id()?;
 
-        let reader = &mut self.reads[slot];
+        let reader = &mut self.reads[reader_slot];
         *reader = Read {
             generation: reader.generation + 1,
             active: true,
             request_id,
-            entry,
+            entry: entry_id,
         };
-        self.entries[entry.slot].reader_count += 1;
+        self.entries[entry_id.slot].reader_count += 1;
         Ok(Some(ReaderId {
-            slot,
+            slot: reader_slot,
             generation: reader.generation,
         }))
     }
@@ -799,11 +799,13 @@ impl Core {
             }
         }
 
-        let start = start_slot.min(self.entries.len());
-        let end = start.saturating_add(PAGE_RECORDS).min(self.entries.len());
-        for slot in start..end {
+        let page_start_slot = start_slot.min(self.entries.len());
+        let page_end_slot = page_start_slot
+            .saturating_add(PAGE_RECORDS)
+            .min(self.entries.len());
+        for slot in page_start_slot..page_end_slot {
             let entry = self.entries[slot];
-            snapshot.entries[slot - start] = Some(EntryView {
+            snapshot.entries[slot - page_start_slot] = Some(EntryView {
                 slot,
                 generation: entry.generation,
                 state: entry.state,
@@ -812,8 +814,8 @@ impl Core {
             });
         }
 
-        if end < self.entries.len() {
-            snapshot.next_slot = Some(end);
+        if page_end_slot < self.entries.len() {
+            snapshot.next_slot = Some(page_end_slot);
         }
         snapshot
     }

@@ -57,8 +57,8 @@ pub(super) fn route(path: &str) -> Result<Route, Error> {
         .ok_or(Error::InvalidPath)?
         .as_bytes();
     if matches!(suffix.len(), 2 | 4 | 6) {
-        for (index, &byte) in suffix.iter().enumerate() {
-            if (index % 2 == 1 && byte != b'/') || (index % 2 == 0 && !lower_hex(byte)) {
+        for &[digit, separator] in suffix.as_chunks::<2>().0 {
+            if !lower_hex(digit) || separator != b'/' {
                 return Err(Error::InvalidPath);
             }
         }
@@ -143,7 +143,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Head<'_>, Error> {
             return Err(Error::InvalidHeaders);
         }
 
-        let value = trim(header.value);
+        let value = trim_header_whitespace(header.value);
         if header.name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() || value.is_empty() || !value.iter().all(u8::is_ascii_digit)
             {
@@ -191,7 +191,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Head<'_>, Error> {
     })
 }
 
-fn trim(mut bytes: &[u8]) -> &[u8] {
+fn trim_header_whitespace(mut bytes: &[u8]) -> &[u8] {
     while bytes
         .first()
         .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
@@ -248,6 +248,9 @@ mod tests {
             "/rust-ci/v1/../../etc/passwd",
             "/rust-ci/v1/%2e%2e/",
             "/rust-ci/v1/A/",
+            "/rust-ci/v1/ab",
+            "/rust-ci/v1/a//b",
+            "/rust-ci/v1/a/g/",
             "/rust-ci/v1/a/b/c/d/",
             "/_inspect?slot=+1",
             "/_inspect?slot=4294967296",

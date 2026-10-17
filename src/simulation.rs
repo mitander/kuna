@@ -11,6 +11,10 @@ use crate::{
     inspection::CoreSnapshot,
 };
 
+const KEY_COUNT: usize = 8;
+const PENDING_UPLOADS_MAX: usize = 4;
+const PINNED_READS_MAX: usize = 2;
+
 /// Small production-core bounds that force metadata overlap in the source-bound replay history.
 pub(super) const MODEL_CONFIG: Config = Config {
     disk_bytes_max: 512,
@@ -265,15 +269,20 @@ enum Phase {
 }
 
 #[derive(Clone, Copy)]
-struct Pending {
+enum PendingIo {
+    Write { count_bytes: u64 },
+    Publish,
+}
+
+#[derive(Clone, Copy)]
+struct PendingUpload {
     upload: UploadId,
     entry: EntryId,
     key_index: u8,
     value: Value,
     written_bytes: u64,
     phase: Phase,
-    io_pending: bool,
-    chunk_bytes: u64,
+    pending_io: Option<PendingIo>,
 }
 
 // This order fixes both scheduler choices and coverage bits. Renaming an operation must not
@@ -318,7 +327,7 @@ impl Operation {
 }
 
 #[derive(Clone, Copy)]
-struct Pinned {
+struct PinnedValue {
     reader: ReaderId,
     entry: EntryId,
     key_index: u8,
@@ -378,9 +387,9 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
 
     let mut state = Core::new(MODEL_CONFIG)?;
     let mut random = Random(seed);
-    let mut disk: [Option<Value>; 8] = [None; 8];
-    let mut pending: [Option<Pending>; 4] = [None; 4];
-    let mut pinned: [Option<Pinned>; 2] = [None; 2];
+    let mut disk: [Option<Value>; KEY_COUNT] = [None; KEY_COUNT];
+    let mut pending: [Option<PendingUpload>; PENDING_UPLOADS_MAX] = [None; PENDING_UPLOADS_MAX];
+    let mut pinned: [Option<PinnedValue>; PINNED_READS_MAX] = [None; PINNED_READS_MAX];
     let mut signature = 0xcbf29ce484222325_u64 ^ seed;
     let mut coverage = 0;
     let mut published_count = 0;
@@ -401,12 +410,12 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
     }
 
     for event in 0..steps {
-        let mut key_index = random.below(8);
+        let mut key_index = random.below(KEY_COUNT as u64);
         if random.below(2) == 1 {
             key_index %= 2;
         }
-        let transfer_index = random.below(4);
-        let read_index = random.below(2);
+        let transfer_index = random.below(PENDING_UPLOADS_MAX as u64);
+        let read_index = random.below(PINNED_READS_MAX as u64);
         let mut operation = Operation::ALL[random.below(Operation::ALL.len() as u64)];
 
         let healthy_window = event % 512 >= 128;
@@ -427,7 +436,7 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
                 };
                 match state.begin_upload(key_for(key_index as u8), value.body_bytes) {
                     Ok(upload) => {
-                        pending[transfer_index] = Some(Pending {
+                        pending[transfer_index] = Some(PendingUpload {
                             upload,
                             entry: state
                                 .upload(upload)
@@ -437,8 +446,7 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
                             value,
                             written_bytes: 0,
                             phase: Phase::Writing,
-                            io_pending: false,
-                            chunk_bytes: 0,
+                            pending_io: None,
                         });
                         coverage |= operation.coverage_bit();
                     }
@@ -450,64 +458,64 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
             Operation::IssueWrite => {
                 if let Some(request) = &mut pending[transfer_index]
                     && request.phase == Phase::Writing
-                    && !request.io_pending
+                    && request.pending_io.is_none()
                     && request.written_bytes < request.value.body_bytes
                 {
-                    request.chunk_bytes = 17.min(request.value.body_bytes - request.written_bytes);
-                    request.io_pending = true;
+                    let count_bytes = 17.min(request.value.body_bytes - request.written_bytes);
+                    request.pending_io = Some(PendingIo::Write { count_bytes });
                     coverage |= operation.coverage_bit();
                 }
             }
             Operation::CompleteIo => {
                 if let Some(mut request) = pending[transfer_index]
-                    && request.io_pending
+                    && let Some(completed_io) = request.pending_io
                 {
-                    if request.phase == Phase::Publishing {
-                        for pin in pinned.iter().flatten() {
-                            if pin.key_index == request.key_index {
-                                semantic.replacement_with_pinned_reader += 1;
+                    match completed_io {
+                        PendingIo::Publish => {
+                            for pin in pinned.iter().flatten() {
+                                if pin.key_index == request.key_index {
+                                    semantic.replacement_with_pinned_reader += 1;
+                                }
                             }
-                        }
 
-                        // Filesystem rename and metadata application are one owner boundary.
-                        // The separate crash schedule splits their observable stages.
-                        disk[request.key_index as usize] = Some(request.value);
-                        state.published(request.upload)?;
-                        pending[transfer_index] = None;
-                        published_count += 1;
-                    } else {
-                        if request.phase == Phase::Cancelled
-                            && state
-                                .uploads()
-                                .any(|upload| upload.id().slot() == request.upload.slot())
-                            && state.upload(request.upload).is_none()
-                        {
-                            semantic.stale_completion_after_reuse += 1;
+                            // Filesystem rename and metadata application are one owner boundary.
+                            // The separate crash schedule splits their observable stages.
+                            disk[request.key_index as usize] = Some(request.value);
+                            state.published(request.upload)?;
+                            pending[transfer_index] = None;
+                            published_count += 1;
                         }
+                        PendingIo::Write { count_bytes } => {
+                            if request.phase == Phase::Cancelled
+                                && state
+                                    .uploads()
+                                    .any(|upload| upload.id().slot() == request.upload.slot())
+                                && state.upload(request.upload).is_none()
+                            {
+                                semantic.stale_completion_after_reuse += 1;
+                            }
 
-                        let accepted = state.wrote(
-                            request.upload,
-                            request.written_bytes,
-                            request.chunk_bytes,
-                        )?;
-                        require(
-                            accepted == (request.phase != Phase::Cancelled),
-                            "completion acceptance",
-                        )?;
-                        if accepted {
+                            let accepted =
+                                state.wrote(request.upload, request.written_bytes, count_bytes)?;
                             require(
-                                !state.wrote(
-                                    request.upload,
-                                    request.written_bytes,
-                                    request.chunk_bytes,
-                                )?,
-                                "duplicate write accepted",
+                                accepted == (request.phase != Phase::Cancelled),
+                                "completion acceptance",
                             )?;
-                            request.written_bytes += request.chunk_bytes;
-                        }
+                            if accepted {
+                                require(
+                                    !state.wrote(
+                                        request.upload,
+                                        request.written_bytes,
+                                        count_bytes,
+                                    )?,
+                                    "duplicate write accepted",
+                                )?;
+                                request.written_bytes += count_bytes;
+                            }
 
-                        request.io_pending = false;
-                        pending[transfer_index] = Some(request);
+                            request.pending_io = None;
+                            pending[transfer_index] = Some(request);
+                        }
                     }
                     coverage |= operation.coverage_bit();
                 }
@@ -515,7 +523,7 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
             Operation::FailIo => {
                 if let Some(request) = &mut pending[transfer_index]
                     && request.phase != Phase::Cancelled
-                    && request.io_pending
+                    && request.pending_io.is_some()
                 {
                     if request.phase == Phase::Publishing {
                         semantic.failed_publication += 1;
@@ -530,14 +538,14 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
                         state.cancel_upload(request.upload)?;
                     }
                     request.phase = Phase::Cancelled;
-                    request.io_pending = false;
+                    request.pending_io = None;
                     coverage |= operation.coverage_bit();
                 }
             }
             Operation::SealUpload => {
                 if let Some(request) = &mut pending[transfer_index]
                     && request.phase == Phase::Writing
-                    && !request.io_pending
+                    && request.pending_io.is_none()
                     && request.written_bytes == request.value.body_bytes
                 {
                     state.seal(request.upload, value_digest(request.value))?;
@@ -551,7 +559,7 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
                 {
                     state.start_publish(request.upload)?;
                     request.phase = Phase::Publishing;
-                    request.io_pending = true;
+                    request.pending_io = Some(PendingIo::Publish);
                     coverage |= operation.coverage_bit();
                 }
             }
@@ -563,7 +571,7 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
                             "cancel publishing succeeded",
                         )?;
                     } else if request.phase != Phase::Cancelled {
-                        if request.io_pending {
+                        if request.pending_io.is_some() {
                             semantic.cancel_with_pending_io += 1;
                         }
                         state.cancel_upload(request.upload)?;
@@ -579,7 +587,7 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
                     "read visibility",
                 )?;
                 if let Some(reader) = reader {
-                    pinned[read_index] = Some(Pinned {
+                    pinned[read_index] = Some(PinnedValue {
                         reader,
                         entry: state
                             .reader(reader)
@@ -623,8 +631,8 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
             }
             Operation::Restart if event % 127 == 0 => {
                 state = Core::new(MODEL_CONFIG)?;
-                pending = [None; 4];
-                pinned = [None; 2];
+                pending = [None; PENDING_UPLOADS_MAX];
+                pinned = [None; PINNED_READS_MAX];
                 for (index, stored) in disk.iter().enumerate() {
                     if let Some(value) = stored {
                         publish(
@@ -640,7 +648,7 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
             Operation::ReapGarbage => {
                 if let Some(request) = pending[transfer_index]
                     && request.phase == Phase::Cancelled
-                    && !request.io_pending
+                    && request.pending_io.is_none()
                 {
                     state.reaped(request.entry)?;
                     pending[transfer_index] = None;
@@ -676,9 +684,9 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
 // does not reproduce pool allocation, generation issuance or the production eviction choice.
 fn check_model(
     state: &Core,
-    disk: &[Option<Value>; 8],
-    pending: &[Option<Pending>; 4],
-    pinned: &[Option<Pinned>; 2],
+    disk: &[Option<Value>; KEY_COUNT],
+    pending: &[Option<PendingUpload>; PENDING_UPLOADS_MAX],
+    pinned: &[Option<PinnedValue>; PINNED_READS_MAX],
     signature: &mut u64,
 ) -> Result<(), Error> {
     let mut reserved_bytes = 0;

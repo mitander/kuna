@@ -87,25 +87,25 @@ pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
         let mut polls: [PollFd<'_>; CONNECTION_COUNT + 1] =
             std::array::from_fn(|_| PollFd::new(&listener, PollFlags::empty()));
         polls[0] = PollFd::new(&listener, PollFlags::IN);
-        let mut verifying = false;
+        let mut verification_pending = false;
         for (index, connection) in connections.iter().enumerate() {
             if let Some(request) = &connection.request {
-                let output = matches!(request.phase, Phase::Response(_) | Phase::Send(_));
+                let sending = matches!(request.phase, Phase::Response(_) | Phase::Send(_));
                 polls[index + 1] = PollFd::new(
                     &request.socket,
-                    if output {
+                    if sending {
                         PollFlags::OUT
                     } else {
                         PollFlags::IN
                     },
                 );
-                verifying |= matches!(request.phase, Phase::Verify(_));
+                verification_pending |= matches!(request.phase, Phase::Verify(_));
             }
         }
 
         let timeout = Timespec {
             tv_sec: 0,
-            tv_nsec: if verifying { 0 } else { 100_000_000 },
+            tv_nsec: if verification_pending { 0 } else { 100_000_000 },
         };
         match poll(&mut polls, Some(&timeout)) {
             Ok(_) => {}
@@ -234,25 +234,25 @@ impl Server {
 
     fn admit(&mut self, key: Key, body_bytes: u64) -> Result<UploadId, Error> {
         match self.state.begin_upload(key, body_bytes) {
-            Ok(upload) => Ok(upload),
-            Err(Failure::Capacity | Failure::MetadataFull) => {
-                // A partial scan could hide an eligible victim when the pool is sparsely occupied.
-                if let Some(victim) = self
-                    .state
-                    .eviction_candidate(self.state.config().entries_max)
-                {
-                    let value = self.state.entry(victim).ok_or(Error::State)?.value();
-                    if let Err(failure) = self.storage.evict(value.key()) {
-                        self.record_io_failure(failure.into());
-                        return Err(failure.into());
-                    }
-                    self.state.evicted(victim)?;
-                }
-
-                Ok(self.state.begin_upload(key, body_bytes)?)
-            }
-            Err(failure) => Err(failure.into()),
+            Ok(upload) => return Ok(upload),
+            Err(Failure::Capacity | Failure::MetadataFull) => {}
+            Err(failure) => return Err(failure.into()),
         }
+
+        // A partial scan could hide an eligible victim when the pool is sparsely occupied.
+        if let Some(victim) = self
+            .state
+            .eviction_candidate(self.state.config().entries_max)
+        {
+            let value = self.state.entry(victim).ok_or(Error::State)?.value();
+            if let Err(failure) = self.storage.evict(value.key()) {
+                self.record_io_failure(failure.into());
+                return Err(failure.into());
+            }
+            self.state.evicted(victim)?;
+        }
+
+        Ok(self.state.begin_upload(key, body_bytes)?)
     }
 
     fn inspect(
@@ -294,13 +294,13 @@ impl Server {
             Ok(head) => head,
             Err(_) => return request.respond(buffer, 400, b"invalid request\n", "text/plain"),
         };
-        let selected = match protocol::route(head.target) {
-            Ok(selected) => selected,
+        let route = match protocol::route(head.target) {
+            Ok(route) => route,
             Err(_) => return request.respond(buffer, 404, b"not found\n", "text/plain"),
         };
         let body_bytes = head.content_length.unwrap_or(0);
 
-        match selected {
+        match route {
             Route::Inspection(slot) => {
                 if head.method != Method::Get || body_bytes != 0 {
                     return request.respond(buffer, 405, b"", "text/plain");
@@ -345,12 +345,12 @@ impl Server {
                     let Some(body_bytes) = head.content_length else {
                         return request.respond(buffer, 411, b"", "text/plain");
                     };
-                    let initial = &header[head_bytes..];
-                    if initial.len() as u64 > body_bytes {
+                    let initial_body = &header[head_bytes..];
+                    if initial_body.len() as u64 > body_bytes {
                         return request.respond(buffer, 400, b"", "text/plain");
                     }
 
-                    self.begin_upload(request, buffer, key, body_bytes, initial)
+                    self.begin_upload(request, buffer, key, body_bytes, initial_body)
                 }
                 Method::Get => {
                     if body_bytes != 0 {
@@ -369,10 +369,10 @@ impl Server {
         buffer: &mut [u8],
         key: Key,
         body_bytes: u64,
-        initial: &[u8],
+        initial_body: &[u8],
     ) -> Result<(), Error> {
-        let upload = match self.admit(key, body_bytes) {
-            Ok(upload) => upload,
+        let upload_id = match self.admit(key, body_bytes) {
+            Ok(upload_id) => upload_id,
             Err(failure) => {
                 let status = match failure {
                     Error::Core(Failure::Oversize) => 413,
@@ -382,21 +382,21 @@ impl Server {
                 return request.respond(buffer, status, b"upload rejected\n", "text/plain");
             }
         };
-        request.phase = Phase::CreatingUpload(upload);
-        let entry = self.state.upload(upload).ok_or(Error::State)?.entry();
+        request.phase = Phase::CreatingUpload(upload_id);
+        let entry_id = self.state.upload(upload_id).ok_or(Error::State)?.entry();
 
-        let file = match self.storage.create(entry) {
+        let file = match self.storage.create(entry_id) {
             Ok(file) => file,
             Err(failure) => {
                 self.record_io_failure(failure.into());
-                self.state.cancel_upload(upload)?;
+                self.state.cancel_upload(upload_id)?;
                 request.phase = Phase::Headers { used_bytes: 0 };
                 return request.respond(buffer, 507, b"file creation failed\n", "text/plain");
             }
         };
         request.phase = Phase::Upload(Upload {
-            id: upload,
-            entry,
+            id: upload_id,
+            entry: entry_id,
             file,
             body_bytes,
             written_bytes: 0,
@@ -408,8 +408,8 @@ impl Server {
         };
         files::write_initial_envelope(&mut upload.file)?;
 
-        buffer[..initial.len()].copy_from_slice(initial);
-        self.write_chunk(request, buffer, initial.len())
+        buffer[..initial_body.len()].copy_from_slice(initial_body);
+        self.write_chunk(request, buffer, initial_body.len())
     }
 
     fn begin_read(
@@ -418,12 +418,12 @@ impl Server {
         buffer: &mut [u8],
         key: Key,
     ) -> Result<(), Error> {
-        let reader = match self.state.begin_read(key) {
-            Ok(Some(reader)) => reader,
+        let reader_id = match self.state.begin_read(key) {
+            Ok(Some(reader_id)) => reader_id,
             Ok(None) => return request.respond(buffer, 404, b"", "text/plain"),
             Err(_) => return request.respond(buffer, 503, b"", "text/plain"),
         };
-        request.phase = Phase::OpeningRead(reader);
+        request.phase = Phase::OpeningRead(reader_id);
 
         let file = match self.storage.open_read(key) {
             Ok(file) => file,
@@ -433,12 +433,12 @@ impl Server {
             }
         };
 
-        let entry = self.state.reader(reader).ok_or(Error::State)?.entry();
-        let value = self.state.entry(entry).ok_or(Error::State)?.value();
-        let stored = files::read_envelope(&file);
+        let entry_id = self.state.reader(reader_id).ok_or(Error::State)?.entry();
+        let value = self.state.entry(entry_id).ok_or(Error::State)?.value();
+        let envelope_result = files::read_envelope(&file);
         request.phase = Phase::Verify(Verification {
             read: PinnedFile {
-                reader,
+                reader: reader_id,
                 file,
                 body_bytes: value.body_bytes(),
             },
@@ -447,14 +447,14 @@ impl Server {
             hasher: Sha256::new(),
         });
 
-        let stored = match stored {
-            Ok(stored) => stored,
+        let envelope = match envelope_result {
+            Ok(envelope) => envelope,
             Err(failure) => {
                 self.record_io_failure(failure.into());
                 return request.respond(buffer, 500, b"corrupt object\n", "text/plain");
             }
         };
-        if stored.body_bytes != value.body_bytes() || stored.digest != value.digest() {
+        if envelope.body_bytes != value.body_bytes() || envelope.digest != value.digest() {
             self.record_io_failure(Error::MetadataMismatch);
             return request.respond(buffer, 500, b"corrupt metadata\n", "text/plain");
         }
@@ -470,6 +470,7 @@ impl Server {
         let Phase::Upload(upload) = &mut request.phase else {
             return Err(Error::State);
         };
+
         let bytes = &buffer[..count_bytes];
         upload.file.write_all(bytes)?;
         upload.hasher.update(bytes);
@@ -484,6 +485,14 @@ impl Server {
         if upload.written_bytes != upload.body_bytes {
             return Ok(());
         }
+
+        self.publish_upload(request, buffer)
+    }
+
+    fn publish_upload(&mut self, request: &mut Request, buffer: &mut [u8]) -> Result<(), Error> {
+        let Phase::Upload(upload) = &mut request.phase else {
+            return Err(Error::State);
+        };
 
         let digest: Digest = upload.hasher.clone().finalize().into();
         self.state.seal(upload.id, digest)?;

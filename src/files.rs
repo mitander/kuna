@@ -146,8 +146,8 @@ fn key_name(key: Key, buffer: &mut [u8; 65]) -> Result<&CStr, Error> {
 fn private_name(slot: usize, generation: u64, buffer: &mut [u8; 80]) -> Result<&CStr, Error> {
     let mut output = Cursor::new(&mut buffer[..]);
     write!(output, ".upload-{slot}-{generation}\0")?;
-    let used = output.position() as usize;
-    CStr::from_bytes_with_nul(&buffer[..used]).map_err(|_| Error::Io)
+    let used_bytes = output.position() as usize;
+    CStr::from_bytes_with_nul(&buffer[..used_bytes]).map_err(|_| Error::Io)
 }
 
 // A reserved prefix alone does not establish ownership. Only names this adapter can generate
@@ -310,14 +310,14 @@ impl Files {
     /// that core before retrying recovery. Startup must not begin serving on a partial result.
     pub(super) fn recover(&self, state: &mut Core) -> Result<(), Error> {
         let config = state.config();
-        let record_limit = config.entries_max * 2 + config.uploads_max + 3;
-        let mut count = 0;
+        let records_max = config.entries_max * 2 + config.uploads_max + 3;
+        let mut record_count = 0;
         let mut buffer = [0; TRANSFER_BYTES];
 
         for record in directory_records(&self.root)? {
             let record = record?;
-            count += 1;
-            if count > record_limit {
+            record_count += 1;
+            if record_count > records_max {
                 return Err(Error::RecoveryLimit);
             }
 
@@ -338,8 +338,8 @@ impl Files {
             };
 
             let file = self.open_read(key)?;
-            let stored = match read_envelope(&file) {
-                Ok(stored) => stored,
+            let envelope = match verify_stored_value(&file, &mut buffer) {
+                Ok(envelope) => envelope,
                 Err(Error::Corrupt) => {
                     self.evict(key)?;
                     continue;
@@ -347,24 +347,7 @@ impl Files {
                 Err(error) => return Err(error),
             };
 
-            let mut hasher = Sha256::new();
-            let mut offset_bytes = 0;
-            while offset_bytes < stored.body_bytes {
-                let wanted = TRANSFER_BYTES.min((stored.body_bytes - offset_bytes) as usize);
-                let count = read_at(&file, &mut buffer[..wanted], ENVELOPE_BYTES + offset_bytes)?;
-                if count == 0 {
-                    return Err(Error::Io);
-                }
-                hasher.update(&buffer[..count]);
-                offset_bytes += count as u64;
-            }
-            let digest: Digest = hasher.finalize().into();
-            if digest != stored.digest {
-                self.evict(key)?;
-                continue;
-            }
-
-            let upload = match state.begin_upload(key, stored.body_bytes) {
+            let upload = match state.begin_upload(key, envelope.body_bytes) {
                 Ok(upload) => upload,
                 Err(Failure::Capacity | Failure::MetadataFull) => {
                     self.evict(key)?;
@@ -372,13 +355,41 @@ impl Files {
                 }
                 Err(failure) => return Err(failure.into()),
             };
-            state.wrote(upload, 0, stored.body_bytes)?;
-            state.seal(upload, stored.digest)?;
+            state.wrote(upload, 0, envelope.body_bytes)?;
+            state.seal(upload, envelope.digest)?;
             state.start_publish(upload)?;
             state.published(upload)?;
         }
         Ok(())
     }
+}
+
+// Startup verification reads the complete bounded body. Corruption permits eviction, but an I/O
+// failure or unexpected EOF must still stop recovery rather than masquerade as a cache miss.
+fn verify_stored_value(file: &File, buffer: &mut [u8; TRANSFER_BYTES]) -> Result<Envelope, Error> {
+    let envelope = read_envelope(file)?;
+    let mut hasher = Sha256::new();
+    let mut read_bytes = 0;
+
+    while read_bytes < envelope.body_bytes {
+        let wanted_bytes = TRANSFER_BYTES.min((envelope.body_bytes - read_bytes) as usize);
+        let count_bytes = read_at(
+            file,
+            &mut buffer[..wanted_bytes],
+            ENVELOPE_BYTES + read_bytes,
+        )?;
+        if count_bytes == 0 {
+            return Err(Error::Io);
+        }
+        hasher.update(&buffer[..count_bytes]);
+        read_bytes += count_bytes as u64;
+    }
+
+    let digest: Digest = hasher.finalize().into();
+    if digest != envelope.digest {
+        return Err(Error::Corrupt);
+    }
+    Ok(envelope)
 }
 
 fn directory_records(
