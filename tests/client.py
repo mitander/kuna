@@ -311,7 +311,7 @@ class ClientSuite:
 
 
 def main() -> None:
-    evidence = Path(os.environ["INFRA_ARTIFACT_DIR"]).resolve()
+    evidence = Path(os.environ["KUNA_ARTIFACT_DIR"]).resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="kuna-client-") as directory:
         suite = ClientSuite(Path(directory), evidence)

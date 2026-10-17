@@ -207,7 +207,7 @@ def benchmark(evidence: Path) -> None:
 
 
 def main() -> None:
-    evidence = Path(os.environ["INFRA_ARTIFACT_DIR"]).resolve()
+    evidence = Path(os.environ["KUNA_ARTIFACT_DIR"]).resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     benchmark(evidence)
     write_json(evidence / "benchmark-completed.json", {"completed": True})

@@ -214,13 +214,26 @@ Use a fresh owned Kuna checkout on Linux x86-64. Required tools include rustup, 
 3.10+, Git, curl, tar, unzip and SHA-256 tools. From the Kuna root:
 
 ```sh
-INFRA_ARTIFACT_DIR="$PWD/.build/linux-results" bash tests/linux.sh
+KUNA_ARTIFACT_DIR="$PWD/.build/linux-results" bash tests/linux.sh
 ```
 
-The runner provisions pinned tools, runs `ci` and `native`, checks exact-binary replay twice, then
-runs the released-client suite and benchmark. It saves the tested executable, source/tool identities
-and results in the artifact directory. Pass `client` or `bench` as the script's argument to select
-one expensive sublane. Both still run the ordinary gates first.
+The runner requires a new or empty artifact directory. It provisions pinned tools, runs `ci` and
+`native`, checks exact-binary replay twice, then runs the released-client suite and benchmark. It
+saves the tested executable, source/tool identities and results in the artifact directory. Pass
+`fast` to omit the released-client suite and benchmark. Pass `client` or `bench` to select one
+expensive sublane. Every lane runs the ordinary gates and exact-binary replay first.
+
+For faster Linux feedback, use `bash tests/linux.sh fast` with `KUNA_ARTIFACT_DIR` set as above.
+This lane does not establish released-client or benchmark qualification.
+
+`summary.json` records the lane, source-manifest digest, tested binary digest, and each phase's
+status, elapsed seconds and log path. Callers can optionally supply `KUNA_RUN_ID` and
+`KUNA_SOURCE_ID` as provenance labels. The runner records these labels without verifying them. Phase
+progress also appears on stdout. Read the named log after a failure. Replay captures are separate
+from stderr logs. A killed runner can leave `running` evidence. Only a `passed` summary and
+successful command exit establish completion. This summary does not replace released-client or
+benchmark completion checks. Runner regressions use fake commands in `tests/test_linux.py`, included
+in `ci`. They do not qualify Linux execution or application behavior.
 
 The client suite creates a disposable ripgrep 15.2.0 checkout under `.build/client-fixture`, pinned
 at `e89fff89ac9af12e8d4ce9d5fd07beb408ca730f` with a checked lockfile. `tests/setup-client.sh`

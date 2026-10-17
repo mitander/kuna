@@ -1,0 +1,146 @@
+"""Runner evidence tests. Fake commands do not qualify Linux or the application."""
+
+import hashlib
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from linux import LinuxRun, main
+
+
+class LinuxRunTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(redirect_stdout(io.StringIO()))
+
+    def test_lanes_and_binary_identity(self):
+        for lane, expensive in [
+            ("fast", []),
+            ("client", ["client-clone", "client-identity", "client"]),
+            ("bench", ["benchmark"]),
+            ("all", ["client-clone", "client-identity", "client", "benchmark"]),
+        ]:
+            with self.subTest(lane=lane), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                artifacts = root / "artifacts"
+                artifacts.mkdir()
+                (root / ".build").mkdir()
+                binary = root / "exact-binary"
+                binary.write_bytes(b"tested executable")
+                (root / ".build/binary-path").write_text(str(binary))
+                run = LinuxRun(root, artifacts, lane)
+
+                def command(arguments, **options):
+                    options["stdout"].write(b"fixture output\n")
+                    return subprocess.CompletedProcess(arguments, 0)
+
+                with (
+                    patch.object(run, "identify_source"),
+                    patch("linux.subprocess.run", side_effect=command),
+                    patch.dict("os.environ"),
+                ):
+                    run.execute()
+                summary = json.loads((artifacts / "summary.json").read_text())
+                self.assertEqual(summary["status"], "passed")
+                self.assertEqual(
+                    [phase["name"] for phase in summary["phases"]],
+                    [
+                        "bootstrap",
+                        "setup",
+                        "ci",
+                        "native",
+                        "replay",
+                        "replay-again",
+                        "versions",
+                        *expensive,
+                    ],
+                )
+                self.assertTrue(all(phase["status"] == "passed" for phase in summary["phases"]))
+                self.assertEqual(
+                    summary["binary_sha256"], hashlib.sha256(b"tested executable").hexdigest()
+                )
+                self.assertEqual((artifacts / "kuna").read_bytes(), b"tested executable")
+
+    def test_failed_phase_retains_log_and_stops_before_native(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = LinuxRun(root, root, "fast")
+
+            def command(arguments, **options):
+                if arguments == ["cargo", "xtask", "ci"]:
+                    options["stderr"].write(b"independent failure marker\n")
+                    raise subprocess.CalledProcessError(17, arguments)
+                return subprocess.CompletedProcess(arguments, 0)
+
+            with (
+                patch.object(run, "identify_source"),
+                patch("linux.subprocess.run", side_effect=command),
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                run.execute()
+            summary = json.loads((root / "summary.json").read_text())
+            self.assertEqual(summary["status"], "failed")
+            self.assertEqual(
+                [phase["name"] for phase in summary["phases"]], ["bootstrap", "setup", "ci"]
+            )
+            self.assertEqual(summary["phases"][-1]["status"], "failed")
+            self.assertEqual((root / "ci.log").read_bytes(), b"independent failure marker\n")
+
+    def test_replay_mismatch_cannot_report_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".build").mkdir()
+            binary = root / "exact-binary"
+            binary.write_bytes(b"tested executable")
+            (root / ".build/binary-path").write_text(str(binary))
+            artifacts = root / "artifacts"
+            captures = iter([b"first observation\n", b"different observation\n"])
+
+            def command(arguments, **options):
+                if arguments == [str(binary), "explore", "7", "1000"]:
+                    options["stdout"].write(next(captures))
+                return subprocess.CompletedProcess(arguments, 0)
+
+            with (
+                patch("linux.ROOT", root),
+                patch("linux.platform.system", return_value="Linux"),
+                patch("linux.platform.machine", return_value="x86_64"),
+                patch.dict("os.environ", {"KUNA_ARTIFACT_DIR": str(artifacts)}),
+                patch("sys.argv", ["linux.py", "fast"]),
+                patch.object(LinuxRun, "identify_source"),
+                patch("linux.subprocess.run", side_effect=command),
+                redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(main(), 1)
+            summary = json.loads((artifacts / "summary.json").read_text())
+            self.assertEqual(summary["status"], "failed")
+            self.assertEqual(summary["error"], "exact-binary replay differs")
+            self.assertNotIn("versions", [phase["name"] for phase in summary["phases"]])
+            self.assertEqual((artifacts / "replay.json").read_bytes(), b"first observation\n")
+            self.assertEqual(
+                (artifacts / "replay-again.json").read_bytes(), b"different observation\n"
+            )
+
+    def test_nonempty_artifacts_are_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "summary.json"
+            marker.write_text("retained evidence")
+            with (
+                patch("linux.platform.system", return_value="Linux"),
+                patch("linux.platform.machine", return_value="x86_64"),
+                patch.dict("os.environ", {"KUNA_ARTIFACT_DIR": directory}),
+                patch("sys.argv", ["linux.py", "fast"]),
+                redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as error,
+            ):
+                main()
+            self.assertEqual(error.exception.code, 2)
+            self.assertEqual(marker.read_text(), "retained evidence")
+
+
+if __name__ == "__main__":
+    unittest.main()
