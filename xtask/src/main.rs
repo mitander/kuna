@@ -118,7 +118,7 @@ fn execute() -> Result<(), String> {
         }
         "help" => {
             eprintln!(
-                "cargo xtask <setup|fmt|fmt-check|docs-check|ci|unit|sim|native|explore [SEED EVENTS STAGE]>"
+                "cargo xtask <setup|fmt|fmt-check|docs-check|ci|unit|sim|native|explore [--seed N] [--events N] [--debug-stage STAGE]>"
             );
             Ok(())
         }

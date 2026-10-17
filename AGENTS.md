@@ -15,7 +15,7 @@ cargo fetch --locked
 cargo xtask setup
 cargo xtask ci
 cargo xtask native
-cargo xtask explore -- 7 1000
+cargo xtask explore -- --seed 7 --events 1000
 ```
 
 `fetch` bootstraps dependencies. The xtask launcher is offline. `setup` explicitly provisions the

@@ -4,10 +4,8 @@ Kuna is a self-hosted build cache for reusing compiler results between machines 
 client is sccache 0.18.0, using its WebDAV backend. The client decides what can be reused. Kuna's
 part is to store whole values, bound resource use and make failures understandable.
 
-**This is under development, not a production daemon.** The Rust server is deliberately
-loopback-only and has no authentication. Do not expose it to a network or use it with untrusted
-writers. Only the narrow sccache [request profile](docs/DESIGN.md#protocol-and-resource-budget) is
-supported, not general WebDAV.
+> [!WARNING]
+> Kuna is experimental, not production-ready. Use it only on localhost with trusted writers.
 
 ## Principles
 
@@ -20,6 +18,20 @@ Measure before optimizing. [STYLE](STYLE.md) makes these principles concrete: na
 module structure, ownership, documentation and the checks that enforce them. Tools check the
 mechanical rules. Review still has to check that the code is understandable and the invariants hold.
 [DESIGN](docs/DESIGN.md) explains the architectural choices and what would justify changing them.
+
+## Limitations
+
+- **Local use only.** The server binds to loopback and has no authentication or protected remote
+  transport. Do not expose it to a network or use it with untrusted writers.
+- **Limited protocol support.** Only the sccache
+  [request profile](docs/DESIGN.md#protocol-and-resource-budget) is supported, not general WebDAV.
+- **Blocking disk I/O.** Disk calls are synchronous, so one stalled syscall can stall every
+  connection.
+- **Development deployment.** Run from a source checkout. There is no service installer or
+  power-loss durability guarantee.
+- **Limited platform qualification.** The released-client lane runs on Linux x86-64. macOS arm64 is
+  a local development lane. [Testing](docs/TESTING.md) explains what each lane checks and what
+  remains unqualified.
 
 ## Try it
 
@@ -62,6 +74,11 @@ The all-zero key is just an example. The `0/0/0` path matches its first three di
 choose their own keys. Kuna treats values as opaque, replaceable bytes, not as files whose names
 must match their content hashes. The strings above exercise storage, not compiler-cache validity.
 
+A PUT writes a private file first. Only a complete value becomes visible. If a reader still has the
+old value open, replacement does not take that file away. The
+[replacement example](docs/DESIGN.md#replacement-with-an-active-reader) shows why both values need
+space until the old reader finishes.
+
 To see what the server is holding:
 
 ```sh
@@ -70,31 +87,6 @@ curl --fail --silent --show-error http://127.0.0.1:8080/_inspect
 
 This returns bounded JSON with reservations, storage charges and reader ownership. It leaves out
 keys, paths, credentials and payloads. It is an observation, not a checkpoint you can restore.
-
-## Documentation
-
-- [Design](docs/DESIGN.md): how values move through the cache, who owns them and why.
-- [Testing](docs/TESTING.md): which checks to run and what their results establish.
-- [Kuna style](STYLE.md): code conventions and Rust documentation requirements.
-- [Contributing](AGENTS.md): commands, essential constraints and where to read for a change.
-
-A PUT writes a private file first. Only a complete value becomes visible. If a reader still has the
-old value open, replacement does not take that file away. The
-[replacement example](docs/DESIGN.md#replacement-with-an-active-reader) shows why both values need
-space until the old reader finishes.
-
-The server and deterministic simulator use the same policy core. That lets tests rearrange partial
-writes, disconnects and late completions without building a second cache. The
-[design](docs/DESIGN.md) follows those ownership boundaries and explains their costs.
-
-There are limits worth knowing before you try a real workload. Disk calls are synchronous, so one
-stalled syscall can stall every connection. There is no installed service, protected remote
-transport or power-loss durability guarantee. The released-client lane runs on Linux x86-64. macOS
-arm64 is a local development lane. [Testing](docs/TESTING.md) explains what each lane checks and
-what remains unqualified.
-
-Kuna is not a build engine, compiler wrapper, remote execution platform or universal storage
-abstraction. It stores the bundles an existing client gives it.
 
 ## Hacking on Kuna
 
@@ -116,15 +108,25 @@ Use `cargo xtask fmt` to format Rust, Python and documentation. [Style](STYLE.md
 conventions, including formatting and Rust documentation requirements. Stock Cargo commands keep
 their normal meanings.
 
-After setup, you can also explore a deterministic simulation prefix:
+The server and deterministic simulator use the same policy core. That lets tests rearrange partial
+writes, disconnects and late completions without building a second cache.
+
+After setup, you can explore a deterministic simulation prefix:
 
 ```sh
-cargo xtask explore -- 7 1000
+cargo xtask explore -- --seed 7 --events 1000
 ```
 
 This replays modeled events, not a live process or its sockets. For a more focused example,
 [stop the cancellation history](docs/TESTING.md#replay-debug-control-and-snapshots) before and after
 a stale completion arrives.
+
+## Documentation
+
+- [Design](docs/DESIGN.md): how values move through the cache, who owns them and why.
+- [Testing](docs/TESTING.md): which checks to run and what their results establish.
+- [Kuna style](STYLE.md): code conventions and Rust documentation requirements.
+- [Contributing](AGENTS.md): commands, essential constraints and where to read for a change.
 
 ## License
 

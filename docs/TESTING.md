@@ -187,10 +187,10 @@ What happens if an upload is cancelled, its slot is reused, and the old completi
 can stop that history at each step and inspect the result:
 
 ```sh
-cargo xtask explore -- 7 1000 reservation_released > capture.json
-cargo xtask explore -- 7 1000 slot_reused > reused.json
-cargo xtask explore -- 7 1000 stale_rejected > stale.json
-cargo xtask explore -- 7 1000 complete > complete.json
+cargo xtask explore -- --seed 7 --events 1000 --debug-stage reservation_released > capture.json
+cargo xtask explore -- --seed 7 --events 1000 --debug-stage slot_reused > reused.json
+cargo xtask explore -- --seed 7 --events 1000 --debug-stage stale_rejected > stale.json
+cargo xtask explore -- --seed 7 --events 1000 --debug-stage complete > complete.json
 ```
 
 These predicates stop one fixed cancellation history:
@@ -216,11 +216,13 @@ semantic signature.
 For deeper bounded exploration:
 
 ```sh
-cargo xtask explore -- 19 100000 > replay-19.json
+cargo xtask explore -- --seed 19 --events 100000 > replay-19.json
 ```
 
-The CLI rejects more than one million events. Deeper exploration is not an ordinary mandatory gate.
-There is no unbounded shared-host fuzzing, simulator-state restore or live process rollback.
+Flags may appear in any order. Defaults are `--seed 1 --events 1000 --debug-stage complete`. The CLI
+rejects repeated or unknown flags, missing values and more than one million events. Deeper
+exploration is not an ordinary mandatory gate. There is no unbounded shared-host fuzzing,
+simulator-state restore or live process rollback.
 
 `src/snapshots/cancel_reuse.json` is the manually reviewed semantic expectation for cancellation,
 slot reuse and stale-completion rejection. There is no automatic update command. Any change needs an

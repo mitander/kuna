@@ -101,7 +101,7 @@ class LinuxRunTests(unittest.TestCase):
             captures = iter([b"first observation\n", b"different observation\n"])
 
             def command(arguments, **options):
-                if arguments == [str(binary), "explore", "7", "1000"]:
+                if arguments == [str(binary), "explore", "--seed", "7", "--events", "1000"]:
                     options["stdout"].write(next(captures))
                 return subprocess.CompletedProcess(arguments, 0)
 

@@ -109,9 +109,15 @@ class LinuxRun:
         self.save()
         os.environ["KUNA_BINARY"] = str(binary)
 
-        self.phase("replay", [str(binary), "explore", "7", "1000"], output="replay.json")
         self.phase(
-            "replay-again", [str(binary), "explore", "7", "1000"], output="replay-again.json"
+            "replay",
+            [str(binary), "explore", "--seed", "7", "--events", "1000"],
+            output="replay.json",
+        )
+        self.phase(
+            "replay-again",
+            [str(binary), "explore", "--seed", "7", "--events", "1000"],
+            output="replay-again.json",
         )
         if (self.artifacts / "replay.json").read_bytes() != (
             self.artifacts / "replay-again.json"
