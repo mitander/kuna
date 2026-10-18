@@ -6,6 +6,7 @@
 
 use std::{
     fs,
+    net::Shutdown,
     os::unix::fs::{FileExt as _, MetadataExt as _},
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
@@ -49,7 +50,7 @@ impl Fixture {
     fn new(disk_bytes_max: u64) -> Self {
         let directory = OwnedDirectory::new();
         let storage = Files::open(&directory.0).unwrap();
-        let state = Core::new(Config {
+        let core = Core::new(Config {
             disk_bytes_max,
             entries_max: 4,
             uploads_max: 2,
@@ -59,7 +60,7 @@ impl Fixture {
 
         Self {
             server: Server {
-                state,
+                core,
                 storage,
                 started: Instant::now(),
                 cleanup_cursor: 0,
@@ -83,7 +84,7 @@ impl Fixture {
             )
             .unwrap();
         assert!(connection.buffer.starts_with(b"HTTP/1.1 201 "));
-        let entry = self.server.state.lookup(key()).unwrap();
+        let entry = self.server.core.lookup(key()).unwrap();
         self.server.close_connection(&mut connection).unwrap();
         entry
     }
@@ -101,6 +102,88 @@ fn connected_pair() -> (Connection, TcpStream) {
     let mut connection = Connection::new();
     connection.request = Some(Request::new(socket, REQUEST_LIFETIME_MS));
     (connection, peer)
+}
+
+#[test]
+#[ignore = "real filesystem and sockets: cargo xtask native"]
+fn native_connection_actions_keep_waiting_and_sending_open_until_close() {
+    let mut fixture = Fixture::new(4096);
+    let (mut connection, peer) = connected_pair();
+    for events in [PollFlags::empty(), PollFlags::IN] {
+        assert_eq!(
+            fixture
+                .server
+                .step_connection(&mut connection, events, &[None; CONNECTION_COUNT])
+                .unwrap(),
+            ConnectionAction::KeepOpen,
+        );
+    }
+    peer.shutdown(Shutdown::Write).unwrap();
+    {
+        let socket = &connection.request.as_ref().unwrap().socket;
+        let mut poll_fds = [PollFd::new(socket, PollFlags::IN)];
+        let timeout = Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        assert_eq!(poll(&mut poll_fds, Some(&timeout)).unwrap(), 1);
+        assert!(poll_fds[0].revents().contains(PollFlags::IN));
+    }
+    assert_eq!(
+        fixture
+            .server
+            .step_connection(&mut connection, PollFlags::IN, &[None; CONNECTION_COUNT])
+            .unwrap(),
+        ConnectionAction::Close,
+    );
+    fixture.server.close_connection(&mut connection).unwrap();
+
+    let (mut connection, mut peer) = connected_pair();
+    connection
+        .request
+        .as_mut()
+        .unwrap()
+        .respond(&mut connection.buffer, 200, b"ok", "text/plain")
+        .unwrap();
+    assert_eq!(
+        fixture
+            .server
+            .step_connection(
+                &mut connection,
+                PollFlags::empty(),
+                &[None; CONNECTION_COUNT]
+            )
+            .unwrap(),
+        ConnectionAction::KeepOpen,
+    );
+    // A successful write still keeps the connection open. The following turn observes completion.
+    assert_eq!(
+        fixture
+            .server
+            .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT])
+            .unwrap(),
+        ConnectionAction::KeepOpen,
+    );
+    let mut has_closed = false;
+    for _ in 0..16 {
+        if fixture
+            .server
+            .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT])
+            .unwrap()
+            == ConnectionAction::Close
+        {
+            fixture.server.close_connection(&mut connection).unwrap();
+            has_closed = true;
+            break;
+        }
+    }
+    assert!(
+        has_closed,
+        "a small buffered response must finish within the turn budget"
+    );
+    let mut received = Vec::new();
+    peer.read_to_end(&mut received).unwrap();
+    assert_eq!(received, b"HTTP/1.1 200 Result\r\nContent-Length: 2\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nok");
 }
 
 #[test]
@@ -187,10 +270,10 @@ fn native_initial_envelope_failure_keeps_file_and_charge_until_cleanup() {
             connection.request.as_ref().unwrap().phase,
             Phase::Upload(_)
         ));
-        assert_eq!(fixture.server.state.inspect(0).reserved_bytes, 148);
+        assert_eq!(fixture.server.core.inspect(0).reserved_bytes, 148);
 
         fixture.server.close_connection(&mut connection).unwrap();
-        let cancelled = fixture.server.state.inspect(0);
+        let cancelled = fixture.server.core.inspect(0);
         assert_eq!((cancelled.reserved_bytes, cancelled.stored_bytes), (0, 148));
         assert!(private[0].exists());
         assert_eq!(connection.header.as_ptr(), header);
@@ -198,7 +281,7 @@ fn native_initial_envelope_failure_keeps_file_and_charge_until_cleanup() {
 
         fixture.server.cleanup_step().unwrap();
         assert!(!private[0].exists());
-        assert_eq!(fixture.server.state.inspect(0).stored_bytes, 0);
+        assert_eq!(fixture.server.core.inspect(0).stored_bytes, 0);
         fixture.put(b"new");
         assert_eq!(
             fs::read(fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
@@ -230,7 +313,7 @@ fn native_failed_private_unlink_retains_charge_and_blocks_admission_until_retry(
             ..Faults::default()
         });
         fixture.server.cleanup_step().unwrap();
-        let cancelled = fixture.server.state.inspect(0);
+        let cancelled = fixture.server.core.inspect(0);
         assert_eq!((cancelled.reserved_bytes, cancelled.stored_bytes), (0, 148));
         assert_eq!(fixture.server.io_failure_count, 1);
         assert_eq!(fixture.server.last_io_failure, Some("Io"));
@@ -248,15 +331,15 @@ fn native_failed_private_unlink_retains_charge_and_blocks_admission_until_retry(
             )
             .unwrap();
         assert!(rejected.buffer.starts_with(b"HTTP/1.1 507 "));
-        assert_eq!(fixture.server.state.inspect(0).stored_bytes, 148);
+        assert_eq!(fixture.server.core.inspect(0).stored_bytes, 148);
         fixture.server.close_connection(&mut rejected).unwrap();
     }
 
     fixture.server.cleanup_step().unwrap();
-    assert_eq!(fixture.server.state.inspect(0).stored_bytes, 0);
+    assert_eq!(fixture.server.core.inspect(0).stored_bytes, 0);
     assert_eq!(fs::read_dir(&fixture.directory.0).unwrap().count(), 1);
     fixture.put(b"new");
-    assert_eq!(fixture.server.state.inspect(0).stored_bytes, 51);
+    assert_eq!(fixture.server.core.inspect(0).stored_bytes, 51);
 }
 
 #[test]
@@ -309,7 +392,7 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
         if matches!(connection.request.as_ref().unwrap().phase, Phase::Verify(_)) {
             fixture
                 .server
-                .step(
+                .step_connection(
                     &mut connection,
                     PollFlags::empty(),
                     &[None; CONNECTION_COUNT],
@@ -323,7 +406,7 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
         let view = connection.view(0).unwrap();
         assert_eq!(view.phase, ConnectionPhase::Response);
         assert!(view.reader.is_some());
-        assert_eq!(fixture.server.state.entry(old).unwrap().reader_count(), 1);
+        assert_eq!(fixture.server.core.entry(old).unwrap().reader_count(), 1);
 
         // Failed encoding must retain the previous response's pin for ordinary close settlement.
         let result =
@@ -354,14 +437,14 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
             }
             _ => panic!("the response lost its descriptor or pin: {damage:?}"),
         }
-        assert_eq!(fixture.server.state.inspect(0).stored_bytes, 104);
+        assert_eq!(fixture.server.core.inspect(0).stored_bytes, 104);
         assert_eq!(
-            fixture.server.state.entry(old).unwrap().state(),
+            fixture.server.core.entry(old).unwrap().state(),
             EntryState::Retired
         );
         fixture.server.close_connection(&mut connection).unwrap();
-        assert!(fixture.server.state.entry(old).is_none());
-        assert_eq!(fixture.server.state.inspect(0).stored_bytes, 53);
+        assert!(fixture.server.core.entry(old).is_none());
+        assert_eq!(fixture.server.core.inspect(0).stored_bytes, 53);
         assert_eq!(fs::read(path).unwrap()[48..], *b"newer");
     }
 }

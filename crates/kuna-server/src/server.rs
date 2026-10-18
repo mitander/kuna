@@ -29,6 +29,8 @@ use crate::{
 const REQUEST_LIFETIME_MS: u64 = 10_000;
 const CLEANUP_SCAN_MAX: usize = 16;
 const COLLECTION_BODY_BYTES_MAX: u64 = 1024;
+const COLLECTION_RESPONSE_BYTES_MAX: usize = 512;
+const POLL_IDLE_TIMEOUT_NS: i64 = 100_000_000;
 
 #[derive(Clone, Copy, Debug)]
 enum Error {
@@ -42,8 +44,14 @@ enum Error {
     Core(Failure),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConnectionAction {
+    KeepOpen,
+    Close,
+}
+
 struct Server {
-    state: Core,
+    core: Core,
     storage: Files,
     started: Instant,
     cleanup_cursor: usize,
@@ -55,16 +63,16 @@ struct Server {
 /// Recovers owned storage before opening a loopback listener. One turn bounds socket work, not
 /// syscall latency. A broken metadata relationship stops execution rather than authorizing new I/O.
 pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let startup = configuration::parse(arguments)?;
+    let config = configuration::parse(arguments)?;
 
-    let mut state = Core::new(startup.core)?;
-    let storage = Files::open(&startup.storage_directory)?;
-    storage.recover(&mut state)?;
+    let mut core = Core::new(config.core)?;
+    let storage = Files::open(&config.storage_directory)?;
+    storage.recover(&mut core)?;
 
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, startup.port))?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, config.port))?;
     listener.set_nonblocking(true)?;
     let mut server = Server {
-        state,
+        core,
         storage,
         started: Instant::now(),
         cleanup_cursor: 0,
@@ -77,46 +85,50 @@ pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
     eprintln!(
         "listening {} entries_max={} disk_bytes_max={} core_pool_bytes={} core_pool_bytes_max={}",
         listener.local_addr()?,
-        startup.core.entries_max,
-        startup.core.disk_bytes_max,
-        startup.core_pool_bytes,
-        startup.core_pool_bytes_max,
+        config.core.entries_max,
+        config.core.disk_bytes_max,
+        config.core_pool_bytes,
+        config.core_pool_bytes_max,
     );
 
     loop {
-        let mut polls: [PollFd<'_>; CONNECTION_COUNT + 1] =
+        let mut poll_fds: [PollFd<'_>; CONNECTION_COUNT + 1] =
             std::array::from_fn(|_| PollFd::new(&listener, PollFlags::empty()));
-        polls[0] = PollFd::new(&listener, PollFlags::IN);
-        let mut verification_pending = false;
+        poll_fds[0] = PollFd::new(&listener, PollFlags::IN);
+        let mut has_pending_verification = false;
         for (index, connection) in connections.iter().enumerate() {
             if let Some(request) = &connection.request {
-                let sending = matches!(request.phase, Phase::Response(_) | Phase::Send(_));
-                polls[index + 1] = PollFd::new(
+                let is_sending = matches!(request.phase, Phase::Response(_) | Phase::Send(_));
+                poll_fds[index + 1] = PollFd::new(
                     &request.socket,
-                    if sending {
+                    if is_sending {
                         PollFlags::OUT
                     } else {
                         PollFlags::IN
                     },
                 );
-                verification_pending |= matches!(request.phase, Phase::Verify(_));
+                has_pending_verification |= matches!(request.phase, Phase::Verify(_));
             }
         }
 
-        let timeout = Timespec {
+        let poll_timeout = Timespec {
             tv_sec: 0,
-            tv_nsec: if verification_pending { 0 } else { 100_000_000 },
+            tv_nsec: if has_pending_verification {
+                0
+            } else {
+                POLL_IDLE_TIMEOUT_NS
+            },
         };
-        match poll(&mut polls, Some(&timeout)) {
+        match poll(&mut poll_fds, Some(&poll_timeout)) {
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => continue,
             Err(_) => return Err(Error::Io.into()),
         }
-        let accept_ready = polls[0].revents().contains(PollFlags::IN);
-        let events: [PollFlags; CONNECTION_COUNT] =
-            std::array::from_fn(|index| polls[index + 1].revents());
+        let is_accept_ready = poll_fds[0].revents().contains(PollFlags::IN);
+        let connection_events: [PollFlags; CONNECTION_COUNT] =
+            std::array::from_fn(|index| poll_fds[index + 1].revents());
 
-        if accept_ready {
+        if is_accept_ready {
             match listener.accept() {
                 Ok((socket, _)) => {
                     socket.set_nonblocking(true)?;
@@ -141,33 +153,37 @@ pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
             let Some(request) = &connections[index].request else {
                 continue;
             };
-            let expired = server.now_ms() >= request.deadline_ms;
+            let has_expired = server.now_ms() >= request.deadline_ms;
 
             // Capturing earlier could mix connection observations with a later core transition.
-            let views = if matches!(request.phase, Phase::Headers { .. }) {
+            let connection_views = if matches!(request.phase, Phase::Headers { .. }) {
                 std::array::from_fn(|slot| connections[slot].view(slot))
             } else {
                 [None; CONNECTION_COUNT]
             };
 
             let connection = &mut connections[index];
-            let event = events[index];
-            let keep = if expired || event.intersects(PollFlags::ERR | PollFlags::NVAL) {
-                false
+            let events = connection_events[index];
+            let has_socket_error = events.intersects(PollFlags::ERR | PollFlags::NVAL);
+            let connection_action = if has_expired || has_socket_error {
+                ConnectionAction::Close
             } else {
-                match server.step(connection, event, &views) {
-                    Ok(keep) => keep,
+                match server.step_connection(connection, events, &connection_views) {
+                    Ok(action) => action,
+
                     // These failures invalidate metadata authority, not merely the socket.
                     Err(Error::Core(failure)) => return Err(failure.into()),
                     Err(Error::State) => return Err(Error::State.into()),
                     Err(failure) => {
                         server.record_io_failure(failure);
-                        false
+                        ConnectionAction::Close
                     }
                 }
             };
 
-            if !keep || (event.contains(PollFlags::HUP) && !event.contains(PollFlags::IN)) {
+            let has_hangup_without_input =
+                events.contains(PollFlags::HUP) && !events.contains(PollFlags::IN);
+            if connection_action == ConnectionAction::Close || has_hangup_without_input {
                 server.close_connection(connection)?;
             }
         }
@@ -194,16 +210,16 @@ impl Server {
         match request.phase.into_owner() {
             Owner::None => {}
             Owner::Reservation(upload) => {
-                self.state.cancel_upload(upload)?;
+                self.core.cancel_upload(upload)?;
             }
             Owner::Upload(upload) => {
                 drop(upload.file);
-                self.state.cancel_upload(upload.id)?;
+                self.core.cancel_upload(upload.id)?;
             }
-            Owner::Reader(reader) => self.state.end_read(reader)?,
+            Owner::Reader(reader) => self.core.end_read(reader)?,
             Owner::Read(read) => {
                 drop(read.file);
-                self.state.end_read(read.reader)?;
+                self.core.end_read(read.reader)?;
             }
         }
 
@@ -211,64 +227,61 @@ impl Server {
     }
 
     fn cleanup_step(&mut self) -> Result<(), Error> {
-        let entries_max = self.state.config().entries_max;
+        let entries_max = self.core.config().entries_max;
         for _ in 0..CLEANUP_SCAN_MAX.min(entries_max) {
             let slot = self.cleanup_cursor;
             self.cleanup_cursor = (slot + 1) % entries_max;
-            let entry = self.state.entry_at(slot).ok_or(Error::State)?;
+            let entry = self.core.entry_at(slot).ok_or(Error::State)?;
             if entry.state() != EntryState::Garbage {
                 continue;
             }
 
-            let handle = entry.id();
-            if let Err(failure) = self.storage.remove_private(handle) {
+            let entry_id = entry.id();
+            if let Err(failure) = self.storage.remove_private(entry_id) {
                 self.record_io_failure(failure.into());
                 return Ok(());
             }
 
-            self.state.reaped(handle)?;
+            self.core.reaped(entry_id)?;
             return Ok(());
         }
         Ok(())
     }
 
-    fn admit(&mut self, key: Key, body_bytes: u64) -> Result<UploadId, Error> {
-        match self.state.begin_upload(key, body_bytes) {
+    fn admit_upload(&mut self, key: Key, body_bytes: u64) -> Result<UploadId, Error> {
+        match self.core.begin_upload(key, body_bytes) {
             Ok(upload) => return Ok(upload),
             Err(Failure::Capacity | Failure::MetadataFull) => {}
             Err(failure) => return Err(failure.into()),
         }
 
         // A partial scan could hide an eligible victim when the pool is sparsely occupied.
-        if let Some(victim) = self
-            .state
-            .eviction_candidate(self.state.config().entries_max)
-        {
-            let value = self.state.entry(victim).ok_or(Error::State)?.value();
+        if let Some(victim) = self.core.eviction_candidate(self.core.config().entries_max) {
+            let value = self.core.entry(victim).ok_or(Error::State)?.value();
             if let Err(failure) = self.storage.evict(value.key()) {
                 self.record_io_failure(failure.into());
                 return Err(failure.into());
             }
-            self.state.evicted(victim)?;
+            self.core.evicted(victim)?;
         }
 
-        Ok(self.state.begin_upload(key, body_bytes)?)
+        Ok(self.core.begin_upload(key, body_bytes)?)
     }
 
-    fn inspect(
+    fn respond_inspection(
         &self,
         request: &mut Request,
         buffer: &mut [u8],
         slot: usize,
-        connections: &[Option<ConnectionView>; CONNECTION_COUNT],
+        connection_views: &[Option<ConnectionView>; CONNECTION_COUNT],
     ) -> Result<(), Error> {
         let (allocation_count, allocated_bytes) = crate::allocation::counts();
         let capture = Capture {
             schema_version: 1,
             process_id: std::process::id(),
             adapter_event_position: self.event_position,
-            core: self.state.inspect(slot),
-            connections,
+            core: self.core.inspect(slot),
+            connections: connection_views,
             file_io_queue_depth: 0,
             io_failure_count: self.io_failure_count,
             last_io_failure: self.last_io_failure,
@@ -282,30 +295,30 @@ impl Server {
         request.respond(buffer, 200, body, "application/json")
     }
 
-    fn request(
+    fn handle_request(
         &mut self,
         request: &mut Request,
-        header: &[u8],
+        received_bytes: &[u8],
         head_bytes: usize,
         buffer: &mut [u8],
-        connections: &[Option<ConnectionView>; CONNECTION_COUNT],
+        connection_views: &[Option<ConnectionView>; CONNECTION_COUNT],
     ) -> Result<(), Error> {
-        let head = match protocol::parse(&header[..head_bytes]) {
+        let request_head = match protocol::parse(&received_bytes[..head_bytes]) {
             Ok(head) => head,
             Err(_) => return request.respond(buffer, 400, b"invalid request\n", "text/plain"),
         };
-        let route = match protocol::route(head.target) {
+        let route = match protocol::route(request_head.target) {
             Ok(route) => route,
             Err(_) => return request.respond(buffer, 404, b"not found\n", "text/plain"),
         };
-        let body_bytes = head.content_length.unwrap_or(0);
+        let body_bytes = request_head.content_length.unwrap_or(0);
 
         match route {
             Route::Inspection(slot) => {
-                if head.method != Method::Get || body_bytes != 0 {
+                if request_head.method != Method::Get || body_bytes != 0 {
                     return request.respond(buffer, 405, b"", "text/plain");
                 }
-                self.inspect(request, buffer, slot, connections)
+                self.respond_inspection(request, buffer, slot, connection_views)
             }
 
             Route::Collection => {
@@ -315,37 +328,23 @@ impl Server {
                 if body_bytes as usize > HEADER_BYTES_MAX - head_bytes {
                     return request.respond(buffer, 431, b"", "text/plain");
                 }
-                // The client can send the XML body in a later TCP segment.
-                if header.len() - head_bytes < body_bytes as usize {
+                // The body can arrive later. Keep collecting in the header phase until complete.
+                if received_bytes.len() - head_bytes < body_bytes as usize {
                     return Ok(());
                 }
-                if head.method != Method::Propfind {
+                if request_head.method != Method::Propfind {
                     return request.respond(buffer, 405, b"", "text/plain");
                 }
 
-                let mut output = [0; 512];
-                let mut xml = Cursor::new(&mut output[..]);
-                write!(
-                    xml,
-                    concat!(
-                        "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"><d:response>",
-                        "<d:href>{}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/>",
-                        "</d:resourcetype><d:getlastmodified>Thu, 01 Jan 1970 00:00:00 GMT",
-                        "</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status>",
-                        "</d:propstat></d:response></d:multistatus>",
-                    ),
-                    head.target,
-                )?;
-                let used_bytes = xml.position() as usize;
-                request.respond(buffer, 207, &output[..used_bytes], "application/xml")
+                respond_collection(request, buffer, request_head.target)
             }
 
-            Route::Object(key) => match head.method {
+            Route::Object(key) => match request_head.method {
                 Method::Put => {
-                    let Some(body_bytes) = head.content_length else {
+                    let Some(body_bytes) = request_head.content_length else {
                         return request.respond(buffer, 411, b"", "text/plain");
                     };
-                    let initial_body = &header[head_bytes..];
+                    let initial_body = &received_bytes[head_bytes..];
                     if initial_body.len() as u64 > body_bytes {
                         return request.respond(buffer, 400, b"", "text/plain");
                     }
@@ -371,9 +370,10 @@ impl Server {
         body_bytes: u64,
         initial_body: &[u8],
     ) -> Result<(), Error> {
-        let upload_id = match self.admit(key, body_bytes) {
+        let upload_id = match self.admit_upload(key, body_bytes) {
             Ok(upload_id) => upload_id,
             Err(failure) => {
+                // Before ownership transfers, all admission errors become HTTP rejections.
                 let status = match failure {
                     Error::Core(Failure::Oversize) => 413,
                     Error::Core(Failure::Busy) => 409,
@@ -383,13 +383,13 @@ impl Server {
             }
         };
         request.phase = Phase::CreatingUpload(upload_id);
-        let entry_id = self.state.upload(upload_id).ok_or(Error::State)?.entry();
+        let entry_id = self.core.upload(upload_id).ok_or(Error::State)?.entry();
 
         let file = match self.storage.create(entry_id) {
             Ok(file) => file,
             Err(failure) => {
                 self.record_io_failure(failure.into());
-                self.state.cancel_upload(upload_id)?;
+                self.core.cancel_upload(upload_id)?;
                 request.phase = Phase::Headers { used_bytes: 0 };
                 return request.respond(buffer, 507, b"file creation failed\n", "text/plain");
             }
@@ -409,7 +409,7 @@ impl Server {
         files::write_initial_envelope(&mut upload.file)?;
 
         buffer[..initial_body.len()].copy_from_slice(initial_body);
-        self.write_chunk(request, buffer, initial_body.len())
+        self.write_upload_chunk(request, buffer, initial_body.len())
     }
 
     fn begin_read(
@@ -418,9 +418,11 @@ impl Server {
         buffer: &mut [u8],
         key: Key,
     ) -> Result<(), Error> {
-        let reader_id = match self.state.begin_read(key) {
+        let reader_id = match self.core.begin_read(key) {
             Ok(Some(reader_id)) => reader_id,
             Ok(None) => return request.respond(buffer, 404, b"", "text/plain"),
+
+            // Failed admission owns no pin. Every admission failure receives 503.
             Err(_) => return request.respond(buffer, 503, b"", "text/plain"),
         };
         request.phase = Phase::OpeningRead(reader_id);
@@ -433,9 +435,11 @@ impl Server {
             }
         };
 
-        let entry_id = self.state.reader(reader_id).ok_or(Error::State)?.entry();
-        let value = self.state.entry(entry_id).ok_or(Error::State)?.value();
+        let entry_id = self.core.reader(reader_id).ok_or(Error::State)?.entry();
+        let value = self.core.entry(entry_id).ok_or(Error::State)?.value();
         let envelope_result = files::read_envelope(&file);
+
+        // Transfer the file and pin before handling failure so an error response retains both.
         request.phase = Phase::Verify(Verification {
             read: PinnedFile {
                 reader: reader_id,
@@ -461,7 +465,7 @@ impl Server {
         Ok(())
     }
 
-    fn write_chunk(
+    fn write_upload_chunk(
         &mut self,
         request: &mut Request,
         buffer: &mut [u8],
@@ -475,10 +479,10 @@ impl Server {
         upload.file.write_all(bytes)?;
         upload.hasher.update(bytes);
 
-        if !self
-            .state
-            .wrote(upload.id, upload.written_bytes, count_bytes as u64)?
-        {
+        let did_acknowledge_write =
+            self.core
+                .wrote(upload.id, upload.written_bytes, count_bytes as u64)?;
+        if !did_acknowledge_write {
             return Err(Error::State);
         }
         upload.written_bytes += count_bytes as u64;
@@ -495,22 +499,23 @@ impl Server {
         };
 
         let digest: Digest = upload.hasher.clone().finalize().into();
-        self.state.seal(upload.id, digest)?;
-        self.state.start_publish(upload.id)?;
-        let value = self.state.entry(upload.entry).ok_or(Error::State)?.value();
+        self.core.seal(upload.id, digest)?;
+        self.core.start_publish(upload.id)?;
+        let value = self.core.entry(upload.entry).ok_or(Error::State)?.value();
 
         let mut upload = request.take_upload()?;
-        let publication = self.storage.publish(&mut upload.file, upload.entry, value);
+        let publication_result = self.storage.publish(&mut upload.file, upload.entry, value);
         drop(upload.file);
+
         // Nothing else may open, evict or publish a name between rename and metadata application.
-        let mut response = match publication {
+        let mut response = match publication_result {
             Ok(()) => {
-                self.state.published(upload.id)?;
+                self.core.published(upload.id)?;
                 Response::encode(buffer, 201, b"", "text/plain")?
             }
             Err(failure) => {
                 self.record_io_failure(failure.into());
-                self.state.publication_failed(upload.id)?;
+                self.core.publication_failed(upload.id)?;
                 Response::encode(buffer, 507, b"publication failed\n", "text/plain")?
             }
         };
@@ -519,12 +524,12 @@ impl Server {
         Ok(())
     }
 
-    fn step(
+    fn step_connection(
         &mut self,
         connection: &mut Connection,
         events: PollFlags,
-        connections: &[Option<ConnectionView>; CONNECTION_COUNT],
-    ) -> Result<bool, Error> {
+        connection_views: &[Option<ConnectionView>; CONNECTION_COUNT],
+    ) -> Result<ConnectionAction, Error> {
         self.event_position = self.event_position.saturating_add(1);
         let request = connection.request.as_mut().ok_or(Error::State)?;
         let buffer = &mut connection.buffer;
@@ -532,21 +537,30 @@ impl Server {
         match &mut request.phase {
             Phase::Headers { used_bytes } => {
                 if !events.contains(PollFlags::IN) {
-                    return Ok(true);
+                    return Ok(ConnectionAction::KeepOpen);
                 }
                 let Some(count_bytes) =
                     receive(&request.socket, &mut connection.header[*used_bytes..])?
                 else {
-                    return Ok(true);
+                    return Ok(ConnectionAction::KeepOpen);
                 };
                 if count_bytes == 0 {
-                    return Ok(false);
+                    return Ok(ConnectionAction::Close);
                 }
 
                 *used_bytes += count_bytes;
-                let header = &connection.header[..*used_bytes];
-                if let Some(end) = header.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-                    self.request(request, header, end + 4, buffer, connections)?;
+                let received_bytes = &connection.header[..*used_bytes];
+                let terminator_offset = received_bytes
+                    .windows(4)
+                    .position(|bytes| bytes == b"\r\n\r\n");
+                if let Some(terminator_offset) = terminator_offset {
+                    self.handle_request(
+                        request,
+                        received_bytes,
+                        terminator_offset + 4,
+                        buffer,
+                        connection_views,
+                    )?;
                 } else if *used_bytes == HEADER_BYTES_MAX {
                     request.respond(buffer, 431, b"", "text/plain")?;
                 }
@@ -554,24 +568,24 @@ impl Server {
 
             Phase::Upload(upload) => {
                 if !events.contains(PollFlags::IN) {
-                    return Ok(true);
+                    return Ok(ConnectionAction::KeepOpen);
                 }
-                let wanted_bytes =
-                    TRANSFER_BYTES.min((upload.body_bytes - upload.written_bytes) as usize);
+                let remaining_bytes = upload.body_bytes - upload.written_bytes;
+                let wanted_bytes = TRANSFER_BYTES.min(remaining_bytes as usize);
                 let Some(count_bytes) = receive(&request.socket, &mut buffer[..wanted_bytes])?
                 else {
-                    return Ok(true);
+                    return Ok(ConnectionAction::KeepOpen);
                 };
                 if count_bytes == 0 {
-                    return Ok(false);
+                    return Ok(ConnectionAction::Close);
                 }
 
-                self.write_chunk(request, buffer, count_bytes)?;
+                self.write_upload_chunk(request, buffer, count_bytes)?;
             }
 
             Phase::Verify(verification) => {
-                let wanted_bytes = TRANSFER_BYTES
-                    .min((verification.read.body_bytes - verification.verified_bytes) as usize);
+                let remaining_bytes = verification.read.body_bytes - verification.verified_bytes;
+                let wanted_bytes = TRANSFER_BYTES.min(remaining_bytes as usize);
                 if wanted_bytes != 0 {
                     let count_bytes = files::read_at(
                         &verification.read.file,
@@ -590,7 +604,7 @@ impl Server {
                     if digest != verification.expected_digest {
                         self.record_io_failure(Error::ChecksumMismatch);
                         request.respond(buffer, 500, b"checksum mismatch\n", "text/plain")?;
-                        return Ok(true);
+                        return Ok(ConnectionAction::KeepOpen);
                     }
 
                     let mut output = Cursor::new(&mut buffer[..]);
@@ -609,17 +623,17 @@ impl Server {
 
             Phase::Send(download) => {
                 if !events.contains(PollFlags::OUT) {
-                    return Ok(true);
+                    return Ok(ConnectionAction::KeepOpen);
                 }
                 if download.output.sent_bytes < download.output.used_bytes {
                     return send(&request.socket, buffer, &mut download.output);
                 }
                 if download.read_bytes == download.read.body_bytes {
-                    return Ok(false);
+                    return Ok(ConnectionAction::Close);
                 }
 
-                let wanted_bytes =
-                    TRANSFER_BYTES.min((download.read.body_bytes - download.read_bytes) as usize);
+                let remaining_bytes = download.read.body_bytes - download.read_bytes;
+                let wanted_bytes = TRANSFER_BYTES.min(remaining_bytes as usize);
                 let count_bytes = files::read_at(
                     &download.read.file,
                     &mut buffer[..wanted_bytes],
@@ -638,10 +652,10 @@ impl Server {
 
             Phase::Response(response) => {
                 if !events.contains(PollFlags::OUT) {
-                    return Ok(true);
+                    return Ok(ConnectionAction::KeepOpen);
                 }
                 if response.output.sent_bytes == response.output.used_bytes {
-                    return Ok(false);
+                    return Ok(ConnectionAction::Close);
                 }
                 return send(&request.socket, buffer, &mut response.output);
             }
@@ -649,8 +663,26 @@ impl Server {
             // Setup has no suspension point. Reaching the poll loop here loses an applied outcome.
             Phase::CreatingUpload(_) | Phase::OpeningRead(_) => return Err(Error::State),
         }
-        Ok(true)
+        Ok(ConnectionAction::KeepOpen)
     }
+}
+
+fn respond_collection(request: &mut Request, buffer: &mut [u8], target: &str) -> Result<(), Error> {
+    let mut output = [0; COLLECTION_RESPONSE_BYTES_MAX];
+    let mut xml = Cursor::new(&mut output[..]);
+    write!(
+        xml,
+        concat!(
+            "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"><d:response>",
+            "<d:href>{}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/>",
+            "</d:resourcetype><d:getlastmodified>Thu, 01 Jan 1970 00:00:00 GMT",
+            "</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status>",
+            "</d:propstat></d:response></d:multistatus>",
+        ),
+        target,
+    )?;
+    let used_bytes = xml.position() as usize;
+    request.respond(buffer, 207, &output[..used_bytes], "application/xml")
 }
 
 fn receive(mut socket: &TcpStream, buffer: &mut [u8]) -> Result<Option<usize>, Error> {
@@ -668,12 +700,16 @@ fn receive(mut socket: &TcpStream, buffer: &mut [u8]) -> Result<Option<usize>, E
     }
 }
 
-fn send(mut socket: &TcpStream, buffer: &[u8], output: &mut Output) -> Result<bool, Error> {
+fn send(
+    mut socket: &TcpStream,
+    buffer: &[u8],
+    output: &mut Output,
+) -> Result<ConnectionAction, Error> {
     match socket.write(&buffer[output.sent_bytes..output.used_bytes]) {
-        Ok(0) => Ok(false),
+        Ok(0) => Ok(ConnectionAction::Close),
         Ok(count_bytes) => {
             output.sent_bytes += count_bytes;
-            Ok(true)
+            Ok(ConnectionAction::KeepOpen)
         }
         Err(error)
             if matches!(
@@ -681,7 +717,7 @@ fn send(mut socket: &TcpStream, buffer: &[u8], output: &mut Output) -> Result<bo
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
             ) =>
         {
-            Ok(true)
+            Ok(ConnectionAction::KeepOpen)
         }
         Err(error) => Err(error.into()),
     }
