@@ -208,10 +208,10 @@ class ClientSuite:
             raise RuntimeError(f"{name} failed: {log_path.read_text(errors='replace')[-4000:]}")
         return result
 
-    def start_backend(self, root_name: str) -> None:
+    def start_backend(self, root_name: str, *, capacity_bytes: int = 1024 * 1048576) -> None:
         root = self.work / root_name
         root.mkdir(exist_ok=True)
-        self.daemon = Daemon(root)
+        self.daemon = Daemon(root, capacity=capacity_bytes)
         self.daemon.port = self.backend_port
         self.daemon.start()
 
@@ -256,7 +256,7 @@ class ClientSuite:
             self.cache_active = False
             self.sccache_pid = None
 
-    def stats(self, name: str, environment: dict) -> dict:
+    def stats(self, name: str, environment: dict, *, successful_compilation: bool = False) -> dict:
         # Cache writes finish asynchronously after compiler output reaches the client.
         for _ in range(100):
             completed = subprocess.run(
@@ -269,7 +269,9 @@ class ClientSuite:
             value = json.loads(completed.stdout)
             stats = value["stats"]
             misses = sum(stats["cache_misses"]["counts"].values())
-            finished = stats["cache_writes"] + stats["cache_write_errors"] + stats["compile_fails"]
+            finished = stats["cache_writes"] + stats["cache_write_errors"]
+            if not successful_compilation:
+                finished += stats["compile_fails"]
             if finished >= misses:
                 write_json(self.evidence / f"{name}-stats.json", value)
                 return value
@@ -314,7 +316,7 @@ class ClientSuite:
             raise RuntimeError(f"{name}: wrong executable output: {result.stdout!r}")
         return hashlib.sha256(executable.read_bytes()).hexdigest()
 
-    def build(self, name: str, *, cached: bool = True) -> None:
+    def build(self, name: str, *, cached: bool = True, expected_hits: int | None = 0) -> dict:
         target = self.work / "target"
         if target.exists():
             shutil.rmtree(target)
@@ -341,16 +343,18 @@ class ClientSuite:
                 client_cpu_seconds += usage.get("window_reaped_children_cpu_seconds", 0)
         result["client_cpu_cores_used"] = client_cpu_seconds / result["seconds"]
         if cached:
-            result["stats"] = self.stats(name, environment)
+            result["stats"] = self.stats(name, environment, successful_compilation=True)
             self.stop_cache(name)
             stats = result["stats"]["stats"]
-            expected_hits = 33 if name in {"warm", "crash-restart"} else 0
             actual_hits = sum(stats["cache_hits"]["counts"].values())
-            if stats["cache_write_errors"] or actual_hits != expected_hits:
+            if expected_hits is not None and (
+                stats["cache_write_errors"] or actual_hits != expected_hits
+            ):
                 raise RuntimeError(
                     f"{name}: client conformance failed, inspect stats and HTTP trace"
                 )
         self.save_result(name, result)
+        return result
 
     def probe(
         self,
@@ -405,11 +409,11 @@ class ClientSuite:
         self.start_backend("cache")
         self.build("uncached-clean", cached=False)
         self.build("populate")
-        self.build("warm")
+        self.build("warm", expected_hits=33)
         self.capture("warm")
         self.stop_backend()
         self.start_backend("cache")
-        self.build("crash-restart")
+        self.build("crash-restart", expected_hits=33)
         self.stop_backend()
         self.start_backend("empty-cache")
         self.build("empty-restart")

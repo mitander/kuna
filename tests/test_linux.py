@@ -22,6 +22,7 @@ class LinuxRunTests(unittest.TestCase):
             ("fast", []),
             ("client", ["client-clone", "client-identity", "client"]),
             ("bench", ["benchmark"]),
+            ("history", ["client-clone", "client-identity", "client"]),
             ("all", ["client-clone", "client-identity", "client", "benchmark"]),
         ]:
             with self.subTest(lane=lane), tempfile.TemporaryDirectory() as directory:
@@ -40,7 +41,7 @@ class LinuxRunTests(unittest.TestCase):
 
                 with (
                     patch.object(run, "identify_source"),
-                    patch("linux.subprocess.run", side_effect=command),
+                    patch("linux.subprocess.run", side_effect=command) as commands,
                     patch.dict("os.environ"),
                 ):
                     run.execute()
@@ -64,6 +65,11 @@ class LinuxRunTests(unittest.TestCase):
                     summary["binary_sha256"], hashlib.sha256(b"tested executable").hexdigest()
                 )
                 self.assertEqual((artifacts / "kuna").read_bytes(), b"tested executable")
+                if lane == "history":
+                    self.assertIn(
+                        ["bash", str(root / "tests/setup-client.sh"), "history"],
+                        [call.args[0] for call in commands.call_args_list],
+                    )
 
     def test_source_manifest_covers_product_packages_and_build_configuration(self):
         root = Path(__file__).resolve().parent.parent
@@ -89,6 +95,7 @@ class LinuxRunTests(unittest.TestCase):
                     "crates/kuna-server/src/snapshots/cancel_reuse.json",
                     "xtask/src/main.rs",
                     "tests/test_server.py",
+                    "tests/client_history.py",
                 }.issubset(paths)
             )
             self.assertNotIn("build.rs", paths)

@@ -140,7 +140,7 @@ class LinuxRun:
             ],
         )
         shutil.copyfile(self.artifacts / "versions.log", self.artifacts / "versions.txt")
-        if self.summary["lane"] in ("all", "client"):
+        if self.summary["lane"] in ("all", "client", "history"):
             fixture = self.root / ".build/client-fixture"
             if fixture.exists():
                 raise RuntimeError("client fixture already exists, use a fresh owned checkout")
@@ -167,7 +167,10 @@ class LinuxRun:
                 ],
                 cwd=fixture,
             )
-            self.phase("client", ["bash", str(self.root / "tests/setup-client.sh")], cwd=fixture)
+            command = ["bash", str(self.root / "tests/setup-client.sh")]
+            if self.summary["lane"] == "history":
+                command.append("history")
+            self.phase("client", command, cwd=fixture)
         if self.summary["lane"] in ("all", "bench"):
             self.phase("benchmark", ["python3", str(self.root / "tests/benchmark.py")])
         self.summary["status"] = "passed"
@@ -177,7 +180,7 @@ class LinuxRun:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "lane", nargs="?", choices=["fast", "all", "client", "bench"], default="all"
+        "lane", nargs="?", choices=["fast", "all", "client", "bench", "history"], default="all"
     )
     arguments = parser.parse_args()
     if (platform.system(), platform.machine()) != ("Linux", "x86_64"):

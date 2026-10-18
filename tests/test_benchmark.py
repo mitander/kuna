@@ -3,12 +3,21 @@
 import hashlib
 import io
 import itertools
+import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from benchmark import request, response_outcome, workload
 from client import ClientSuite, process_usage
+from client_history import (
+    build_history,
+    history_observation,
+    observed_workload,
+    require_output,
+    store_snapshot,
+)
 
 
 class BenchmarkObserverTests(unittest.TestCase):
@@ -222,6 +231,112 @@ class BenchmarkObserverTests(unittest.TestCase):
         result = self.run_workload("PUT", pressure=True, inspect=True)
         self.assertEqual(result["statuses"], {"201": 2})
         self.assertIsNotNone(result["inspection_p99_ms"])
+
+
+class HistoryObserverTests(unittest.TestCase):
+    def test_history_separates_real_releases_from_bounded_invalidation(self):
+        steps = build_history()
+        self.assertEqual(
+            [step.revision.version for step in steps[:4]], ["15.0.0", "15.1.0", "15.2.0", "15.0.0"]
+        )
+        self.assertEqual([step.variant for step in steps[4:12]], list(range(1, 9)))
+        self.assertTrue(
+            all(step.rustflags.startswith("--cfg=kuna_history_") for step in steps[4:12])
+        )
+        self.assertEqual(steps[-1], steps[-2])
+
+    def test_workload_uses_client_requests_and_ignores_the_probe(self):
+        key = "a" * 64
+        workload = observed_workload(
+            [
+                {"method": "GET", "path": "/rust-ci/v1/.sccache_check", "status": 404},
+                {"method": "GET", "path": f"/rust-ci/v1/a/a/a/{key}", "status": 404},
+                {
+                    "method": "PUT",
+                    "path": f"/rust-ci/v1/a/a/a/{key}",
+                    "status": 201,
+                    "request_bytes": 3,
+                    "request_sha256": "independent-client-digest",
+                },
+            ]
+        )
+        self.assertEqual(
+            workload,
+            {
+                "offered_keys": [key],
+                "uploads": {key: {"body_bytes": 3, "sha256": "independent-client-digest"}},
+                "get_statuses": {"404": 1},
+            },
+        )
+
+    def test_reuse_and_eviction_come_from_independent_key_sets(self):
+        before = {"objects": {"a": {}, "b": {}}}
+        after = {
+            "objects": {"b": {}, "c": {}},
+            "metadata_records": 3,
+            "charged_bytes": 155,
+            "allocated_file_bytes": 12288,
+        }
+        observation = history_observation(before, after, {"a", "c"}, {"a", "b"})
+        self.assertEqual(observation["first_seen_keys"], 1)
+        self.assertEqual(observation["reused_keys"], 1)
+        self.assertEqual(observation["requested_resident_before"], 1)
+        self.assertEqual(observation["requested_absent_before"], 1)
+        self.assertEqual(observation["evicted_keys"], ["a"])
+        self.assertEqual(observation["added_resident_keys"], 1)
+        self.assertEqual(observation["resident_objects"], 2)
+        self.assertEqual(observation["charged_bytes"], 155)
+
+    def test_store_observer_checks_literal_envelopes_and_body_corruption(self):
+        digest = bytes.fromhex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        envelope = b"KUNA0001" + (3).to_bytes(8, "little") + digest
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".kuna").write_bytes(b"not an object")
+            path = root / ("a" * 64)
+            path.write_bytes(envelope + b"abc")
+            snapshot = store_snapshot(root)
+            self.assertEqual(snapshot["metadata_records"], 1)
+            self.assertEqual(snapshot["charged_bytes"], 51)
+            self.assertEqual(
+                snapshot["objects"][path.name], {"body_bytes": 3, "sha256": digest.hex()}
+            )
+            for broken in (
+                envelope + b"abd",
+                envelope + b"ab",
+                b"wrong!!!" + envelope[8:] + b"abc",
+            ):
+                path.write_bytes(broken)
+                with self.assertRaisesRegex(RuntimeError, "invalid envelope or body"):
+                    store_snapshot(root)
+
+    def test_output_control_cannot_be_overridden_by_hit_counters(self):
+        with self.assertRaisesRegex(RuntimeError, "uncached control"):
+            require_output({"binary_sha256": "wrong", "cache_hits": 999999}, "independent-expected")
+
+    def test_successful_build_waits_for_writes_not_unrelated_compile_failures(self):
+        suite = ClientSuite.__new__(ClientSuite)
+        suite.sccache = "sccache"
+        suite.evidence = Path("unused")
+        pending = {
+            "stats": {
+                "cache_misses": {"counts": {"Rust": 1}},
+                "cache_writes": 0,
+                "cache_write_errors": 0,
+                "compile_fails": 1,
+            }
+        }
+        settled = {"stats": {**pending["stats"], "cache_writes": 1}}
+        responses = [Mock(stdout=json.dumps(value)) for value in (pending, settled)]
+        with (
+            patch("client.subprocess.run", side_effect=responses) as command,
+            patch("client.write_json"),
+            patch("client.time.sleep"),
+        ):
+            self.assertEqual(suite.stats("build", {}, successful_compilation=True), settled)
+            self.assertEqual(command.call_count, 2)
+        with patch("client.subprocess.run", return_value=responses[0]), patch("client.write_json"):
+            self.assertEqual(suite.stats("invalid-source", {}), pending)
 
 
 if __name__ == "__main__":

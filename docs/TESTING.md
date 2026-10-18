@@ -262,12 +262,13 @@ KUNA_ARTIFACT_DIR="$PWD/.build/linux-results" bash tests/linux.sh
 
 Every lane provisions pinned tools, runs `ci`/`native` and checks exact-binary replay twice:
 
-| Argument to `tests/linux.sh` | Released client | Benchmark |
-| ---------------------------- | --------------- | --------- |
-| Omitted / `all`              | Yes             | Yes       |
-| `client`                     | Yes             | No        |
-| `bench`                      | No              | Yes       |
-| `fast`                       | No              | No        |
+| Argument to `tests/linux.sh` | Released client       | Benchmark |
+| ---------------------------- | --------------------- | --------- |
+| Omitted / `all`              | Yes                   | Yes       |
+| `client`                     | Yes                   | No        |
+| `bench`                      | No                    | Yes       |
+| `history`                    | Trace + build history | No        |
+| `fast`                       | No                    | No        |
 
 For faster feedback use `bash tests/linux.sh fast` with the same artifact-directory setup. That lane
 does not establish client or benchmark qualification.
@@ -279,6 +280,7 @@ does not establish client or benchmark qualification.
 | `client-completed.json`                 | All trace/fault checks passed                                                              |
 | `direct/repeat-N/client-completed.json` | That direct repetition passed                                                              |
 | `benchmark-completed.json`              | All benchmark repetitions/windows passed                                                   |
+| `history/history-completed.json`        | All build-history controls and matched runs passed                                         |
 | `KUNA_RUN_ID`, `KUNA_SOURCE_ID`         | Optional caller labels, recorded without verification                                      |
 
 **Completion requires a `passed` summary, successful command exit and the selected client/benchmark
@@ -314,8 +316,8 @@ independent search output. Trace conformance also requires:
 - Interrupted-upload invisibility, repair and a subsequent hit.
 - Runtime fallback and rejected startup against an unavailable backend.
 
-`setup-client.sh` runs trace conformance, then three matched direct repetitions under `direct/`,
-each with a fresh owned cache. Direct mode does not replace trace conformance.
+By default, `setup-client.sh` runs trace conformance, then three matched direct repetitions under
+`direct/`, each with a fresh owned cache. Direct mode does not replace trace conformance.
 
 To rerun inside the prepared ripgrep checkout, keep `SCCACHE_BINARY` and `KUNA_BINARY` set. Point
 `KUNA_ARTIFACT_DIR` to a new child of the Linux evidence directory, with `source-sha256.txt` in its
@@ -324,6 +326,33 @@ parent. Replace the Kuna checkout path below:
 ```sh
 python3 /path/to/kuna/tests/client.py --mode direct --repetitions 3
 ```
+
+### Build-history experiment
+
+Run `bash tests/linux.sh history` with a new `KUNA_ARTIFACT_DIR` as above. It runs the ordinary
+gates and trace conformance, then reuses `ClientSuite` through `tests/client_history.py`:
+
+- Build pinned ripgrep 15.0.0, 15.1.0 and 15.2.0, then revisit the oldest revision.
+- Separately force key churn with eight unused compiler-cfg variants. This is synthetic pressure,
+  not an estimate of normal team activity.
+- Revisit old/new inputs and repeat the newest build to observe whether warm hits return.
+
+An untimed trace records offered keys and upload sizes. Uncached builds supply independent
+executable hashes and search-output checks. Direct runs repeat the same sequence twice at 1 GiB and
+16 MiB quotas, reversing quota order on the second repetition. Product defaults, including 256
+metadata entries, remain unchanged.
+
+Each run's `history.json` records first-seen/reused keys, resident keys requested, namespace losses,
+retained bytes, client hits/write failures and build time. Per-step store files record external file
+observations, not candidate counters. Offered keys include unsuccessful client probes, so they are
+not counts of stored objects. Metadata counts include the stored startup probe. Namespace losses are
+before/after differences, not every eviction within a build. Envelope checks alone do not establish
+correct compiler output: each build must also match its uncached control. File scans happen outside
+timing but read the bodies, warming uncontrolled filesystem caches between builds.
+
+The top-level `history/history-completed.json` appears only after all controls and matched runs
+pass. Use the observations to distinguish retention loss from failed writes, not to infer production
+tails or arbitrary fresh-worker reuse.
 
 ### Benchmark workloads and outcomes
 
