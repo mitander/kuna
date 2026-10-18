@@ -14,9 +14,8 @@ part is to store whole values, bound resource use and make failures understandab
 - Bound resource use and work before admitting a request.
 - Keep code direct, name the domain facts, and challenge guarantees with independent tests.
 
-Measure before optimizing. [STYLE](STYLE.md) makes these principles concrete: naming, control flow,
-module structure, ownership, documentation and the checks that enforce them. Tools check the
-mechanical rules. Review still has to check that the code is understandable and the invariants hold.
+Measure before optimizing. [STYLE](STYLE.md) turns these principles into code conventions and
+checks. Tools check mechanical rules. Review still checks readability and invariants.
 [DESIGN](docs/DESIGN.md) explains the architectural choices and what would justify changing them.
 
 ## Limitations
@@ -45,9 +44,13 @@ selected profile. It does not expand today's support boundary.
 
 For now, run Kuna from a source checkout. There is no service installer.
 
-Install Rust through rustup, and have curl available. `rust-toolchain.toml` selects **Rust 1.98.0**.
-Run from this repository, using a fresh directory you own. Kuna refuses a nonempty directory without
-its ownership marker. Do not use it on valuable data.
+**Prerequisites:** Rust through rustup and curl. `rust-toolchain.toml` selects **Rust 1.98.0**. Use
+a fresh directory you own, never valuable data. Kuna refuses a nonempty directory without its
+ownership marker.
+
+### 1. Start the cache
+
+Run from this repository:
 
 ```sh
 cache_dir=$(mktemp -d)
@@ -58,7 +61,9 @@ Cargo builds the server, then runs it in the foreground with a 1 GiB logical obj
 That is not a hard device-space limit. Stop it with Ctrl-C. You can keep the directory to inspect or
 test recovery.
 
-In another terminal, store a value, read it back, then replace it at the same key:
+### 2. Store, read and replace a value
+
+In another terminal:
 
 ```sh
 key=$(printf '%064d' 0)
@@ -78,14 +83,15 @@ first value
 replacement value
 ```
 
-The all-zero key is just an example. The `0/0/0` path matches its first three digits. Real clients
-choose their own keys. Kuna treats values as opaque, replaceable bytes, not as files whose names
-must match their content hashes. The strings above exercise storage, not compiler-cache validity.
+The all-zero key is an example. `0/0/0` matches its first three digits. Real clients choose their
+own keys, which need not match content hashes. These strings exercise storage, not compiler-cache
+validity.
 
-A PUT writes a private file first. Only a complete value becomes visible. If a reader still has the
-old value open, replacement does not take that file away. The
-[replacement example](docs/DESIGN.md#replacement-with-an-active-reader) shows why both values need
-space until the old reader finishes.
+A PUT stays private until complete. Replacement does not take away an old reader's open file. The
+[replacement example](docs/DESIGN.md#replacement-with-an-active-reader) explains why both values
+need space until that reader finishes.
+
+### 3. Inspect ownership
 
 To see what the server is holding:
 
@@ -108,23 +114,33 @@ cargo xtask ci
 cargo xtask native
 ```
 
-`fetch` bootstraps xtask's dependencies. `setup` explicitly provisions pinned contributor tools and
-locked dependencies. It does not change shell configuration or install a service. The xtask launcher
-and checks stay offline. Missing tools produce a setup instruction, not an implicit download.
+| Command                | Purpose                                                   |
+| ---------------------- | --------------------------------------------------------- |
+| `cargo fetch --locked` | Bootstrap xtask dependencies                              |
+| `cargo xtask setup`    | Explicitly provision pinned tools and locked dependencies |
+| `cargo xtask ci`       | Run offline deterministic checks                          |
+| `cargo xtask native`   | Exercise real loopback sockets and owned storage          |
+| `cargo xtask fmt`      | Format Rust, Python and documentation                     |
 
-Use `cargo xtask fmt` to format Rust, Python and documentation. [Style](STYLE.md) owns the code
-conventions, including formatting and Rust documentation requirements. Stock Cargo commands keep
-their normal meanings.
+Setup changes no shell configuration and installs no service. The xtask launcher and checks stay
+offline. Missing tools produce a setup instruction, not a download. [STYLE](STYLE.md) owns code
+conventions and rustdoc requirements. Stock Cargo commands keep their normal meanings.
 
-The virtual workspace has two product packages: `crates/kuna-core` owns I/O-free policy and bounded
-Core observations. `crates/kuna-server` owns the `kuna` executable, storage, HTTP and simulation.
-The server is Cargo's default member. `xtask` is contributor tooling, not a product package.
+### Workspace owners
+
+| Package              | Responsibility                                                               |
+| -------------------- | ---------------------------------------------------------------------------- |
+| `crates/kuna-core`   | I/O-free policy and bounded Core observations                                |
+| `crates/kuna-server` | The `kuna` executable, storage, HTTP and simulation. Cargo's default member. |
+| `xtask`              | Contributor tooling, not a product package                                   |
 
 The server and deterministic simulator use the same Core implementation. That lets tests rearrange
 partial writes, disconnects and late completions without building a second cache. Run Core's own
 tests without compiling the server with `cargo test --locked -p kuna-core`.
 
-After setup, you can explore a deterministic simulation prefix:
+### Explore a deterministic history
+
+After setup, run a simulation prefix:
 
 ```sh
 cargo xtask explore -- --seed 7 --events 1000
