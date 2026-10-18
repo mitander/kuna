@@ -61,6 +61,17 @@ Cargo builds the server, then runs it in the foreground with a 1 GiB logical obj
 That is not a hard device-space limit. Stop it with Ctrl-C. You can keep the directory to inspect or
 test recovery.
 
+Entry and byte limits are independent. To use more entry slots, stop the server and restart with:
+
+```sh
+cargo run --locked --release --package kuna-server --bin kuna -- "$cache_dir" 8080 \
+  --entries-max 1024 --disk-bytes-max 1073741824
+```
+
+Defaults remain 256 entries and 1 GiB. `--core-pool-bytes-max` sets the startup Core-pool ceiling
+(default 64 MiB), not a process-RAM limit. Invalid settings fail before storage recovery. See the
+[resource budget](docs/DESIGN.md#protocol-and-resource-budget) before increasing limits.
+
 ### 2. Store, read and replace a value
 
 In another terminal:

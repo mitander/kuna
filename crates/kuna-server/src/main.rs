@@ -8,6 +8,7 @@
 // Measurement-only System allocator forwarding is the sole audited unsafe boundary.
 #[allow(unsafe_code)]
 mod allocation;
+mod configuration;
 mod diagnostic;
 mod files;
 mod inspection;

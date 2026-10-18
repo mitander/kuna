@@ -366,8 +366,9 @@ impl Read {
     }
 }
 
-/// Startup pool capacities and logical byte budget, validated by [`Core::new`].
-/// Pool capacities must be nonzero and fit u32. The byte budget must fit at least one envelope.
+/// Startup pool capacities and logical byte budget, validated by [`Config::pool_bytes`] and [`Core::new`].
+/// Pool capacities must be nonzero, fit u32 and have representable allocation layouts.
+/// The byte budget must fit at least one envelope.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Config {
     /// Logical body-plus-envelope budget, including garbage and pinned retired values.
@@ -390,6 +391,34 @@ impl Config {
             readers_max: 16,
         }
     }
+
+    /// Validates bounds and calculates the nominal payload bytes of all three startup pools.
+    /// Performs no allocation or I/O. Excludes allocator overhead, transport buffers, stacks and
+    /// filesystem cache. Applications can compare this value with a startup budget before allocating.
+    pub fn pool_bytes(self) -> Result<usize, Failure> {
+        let capacities = [self.entries_max, self.uploads_max, self.readers_max];
+        if self.disk_bytes_max < ENVELOPE_BYTES
+            || capacities
+                .iter()
+                .any(|&capacity| capacity == 0 || capacity > u32::MAX as usize)
+        {
+            return Err(Failure::InvalidConfig);
+        }
+
+        let entries_bytes = array_bytes::<Entry>(self.entries_max)?;
+        let uploads_bytes = array_bytes::<Upload>(self.uploads_max)?;
+        let readers_bytes = array_bytes::<Read>(self.readers_max)?;
+        entries_bytes
+            .checked_add(uploads_bytes)
+            .and_then(|bytes| bytes.checked_add(readers_bytes))
+            .ok_or(Failure::InvalidConfig)
+    }
+}
+
+fn array_bytes<T>(capacity: usize) -> Result<usize, Failure> {
+    std::alloc::Layout::array::<T>(capacity)
+        .map(|layout| layout.size())
+        .map_err(|_| Failure::InvalidConfig)
 }
 
 /// Owns authoritative pool records, transition order and logical storage charges.
@@ -414,14 +443,7 @@ pub struct Core {
 impl Core {
     /// Allocates fixed pools once. Invalid bounds and allocation failure leave no live core.
     pub fn new(config: Config) -> Result<Self, Failure> {
-        let capacities = [config.entries_max, config.uploads_max, config.readers_max];
-        if config.disk_bytes_max < ENVELOPE_BYTES
-            || capacities
-                .iter()
-                .any(|&capacity| capacity == 0 || capacity > u32::MAX as usize)
-        {
-            return Err(Failure::InvalidConfig);
-        }
+        config.pool_bytes()?;
 
         Ok(Self {
             entries: pool(config.entries_max)?,
@@ -915,6 +937,62 @@ mod tests {
         state.seal(upload, [1; 32]).unwrap();
         state.start_publish(upload).unwrap();
         state.published(upload).unwrap();
+    }
+
+    #[test]
+    fn unit_pool_budget_matches_allocated_payloads_and_rejects_invalid_layouts() {
+        for (entries_max, uploads_max, readers_max) in [(1, 1, 1), (2, 4, 8), (256, 16, 16)] {
+            let config = Config {
+                entries_max,
+                uploads_max,
+                readers_max,
+                disk_bytes_max: 1024,
+            };
+            let state = Core::new(config).unwrap();
+            assert_eq!(
+                (state.entries.len(), state.uploads.len(), state.reads.len()),
+                (entries_max, uploads_max, readers_max)
+            );
+            let payload_bytes = std::mem::size_of_val(&*state.entries)
+                + std::mem::size_of_val(&*state.uploads)
+                + std::mem::size_of_val(&*state.reads);
+            assert_eq!(config.pool_bytes().unwrap(), payload_bytes);
+        }
+
+        for config in [
+            Config::standard(47),
+            Config {
+                entries_max: 0,
+                ..Config::standard(48)
+            },
+            Config {
+                uploads_max: 0,
+                ..Config::standard(48)
+            },
+            Config {
+                readers_max: 0,
+                ..Config::standard(48)
+            },
+            Config {
+                entries_max: usize::MAX,
+                ..Config::standard(48)
+            },
+            Config {
+                uploads_max: usize::MAX,
+                ..Config::standard(48)
+            },
+            Config {
+                readers_max: usize::MAX,
+                ..Config::standard(48)
+            },
+        ] {
+            assert_eq!(config.pool_bytes(), Err(Failure::InvalidConfig));
+            assert_eq!(Core::new(config).unwrap_err(), Failure::InvalidConfig);
+        }
+        assert_eq!(
+            array_bytes::<Entry>(usize::MAX),
+            Err(Failure::InvalidConfig)
+        );
     }
 
     #[test]

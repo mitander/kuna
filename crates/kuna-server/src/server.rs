@@ -9,11 +9,10 @@ mod connection;
 use std::{
     io::{self, Cursor, Read as _, Write as _},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    path::Path,
     time::Instant,
 };
 
-use kuna_core::{Config, Core, Digest, ENVELOPE_BYTES, EntryState, Failure, Key, UploadId};
+use kuna_core::{Core, Digest, ENVELOPE_BYTES, EntryState, Failure, Key, UploadId};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use sha2::{Digest as _, Sha256};
 
@@ -21,6 +20,7 @@ use self::connection::{
     Connection, Output, Owner, Phase, PinnedFile, Request, Response, Upload, Verification,
 };
 use crate::{
+    configuration,
     files::{self, Files, TRANSFER_BYTES},
     inspection::{CAPTURE_BYTES_MAX, CONNECTION_COUNT, Capture, ConnectionView},
     protocol::{self, HEADER_BYTES_MAX, Method, Route},
@@ -55,20 +55,13 @@ struct Server {
 /// Recovers owned storage before opening a loopback listener. One turn bounds socket work, not
 /// syscall latency. A broken metadata relationship stops execution rather than authorizing new I/O.
 pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    if !(2..=3).contains(&arguments.len()) {
-        return Err("expected STORAGE_DIRECTORY PORT [DISK_BYTES_MAX]".into());
-    }
+    let startup = configuration::parse(arguments)?;
 
-    let port = arguments[1].parse::<u16>()?;
-    let disk_bytes_max = arguments
-        .get(2)
-        .map_or(Ok(1_073_741_824), |value| value.parse::<u64>())?;
-
-    let mut state = Core::new(Config::standard(disk_bytes_max))?;
-    let storage = Files::open(Path::new(&arguments[0]))?;
+    let mut state = Core::new(startup.core)?;
+    let storage = Files::open(&startup.storage_directory)?;
     storage.recover(&mut state)?;
 
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, startup.port))?;
     listener.set_nonblocking(true)?;
     let mut server = Server {
         state,
@@ -81,7 +74,14 @@ pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
     };
     let mut connections: [Connection; CONNECTION_COUNT] =
         std::array::from_fn(|_| Connection::new());
-    eprintln!("listening {}", listener.local_addr()?);
+    eprintln!(
+        "listening {} entries_max={} disk_bytes_max={} core_pool_bytes={} core_pool_bytes_max={}",
+        listener.local_addr()?,
+        startup.core.entries_max,
+        startup.core.disk_bytes_max,
+        startup.core_pool_bytes,
+        startup.core_pool_bytes_max,
+    );
 
     loop {
         let mut polls: [PollFd<'_>; CONNECTION_COUNT + 1] =

@@ -51,6 +51,11 @@ They exercise the maintained schema, not an HTTP-specific copy.
 
 ### Native storage and diagnostics
 
+- **Startup configuration:** Core tests compare calculated pool bytes with actual slice payloads.
+  `configuration.rs` tests defaults, legacy/named arguments, exact budget boundaries and invalid
+  values without allocating large pools. Native tests exercise independent entry/byte limits, 300
+  retained objects under a raised 512-entry limit, restart, and rejected settings preserving storage
+  before recovery or binding. Inspection keeps schema version 1 and fixed page bounds.
 - **Publication/restart/corruption:** replacement, killed-process restart, interrupted upload,
   pressure, failed eviction unlink and EOF after verified headers. Check external bodies/files and
   charges.

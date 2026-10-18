@@ -11,7 +11,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use kuna_core::EntryId;
+use kuna_core::{Config, EntryId};
 
 use super::*;
 use crate::{

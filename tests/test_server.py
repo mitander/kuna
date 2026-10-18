@@ -41,20 +41,22 @@ def unused_port() -> int:
 
 
 class Daemon:
-    def __init__(self, root: Path, capacity: int = 1024 * 1024 * 1024):
+    def __init__(
+        self, root: Path, capacity: int = 1024 * 1024 * 1024, *, entries_max: int | None = None
+    ):
         self.root = root
         self.capacity = capacity
+        self.entries_max = entries_max
         self.port = unused_port()
         self.process = None
         self.log = None
 
     def start(self) -> None:
         self.log = tempfile.TemporaryFile()
-        self.process = subprocess.Popen(
-            [str(binary_path()), str(self.root), str(self.port), str(self.capacity)],
-            stdout=self.log,
-            stderr=subprocess.STDOUT,
-        )
+        arguments = [str(binary_path()), str(self.root), str(self.port), str(self.capacity)]
+        if self.entries_max is not None:
+            arguments.extend(("--entries-max", str(self.entries_max)))
+        self.process = subprocess.Popen(arguments, stdout=self.log, stderr=subprocess.STDOUT)
         for _ in range(100):
             if self.process.poll() is not None:
                 self.log.seek(0)
@@ -265,6 +267,73 @@ class NativeServerTests(unittest.TestCase):
             client.sendall(f"PUT {self.path} HTTP/1.1\r\nContent-Length: 67108865\r\n\r\n".encode())
             self.assertIn(b" 413 ", client.recv(1024))
         self.assertEqual(self.daemon.snapshot()["reserved_bytes"], 0)
+
+    def test_entry_and_byte_limits_are_independent_and_survive_restart(self) -> None:
+        self.daemon.stop()
+        for label, entries_max, capacity_bytes, operations, retained_count in [
+            ("entries", 2, 4096, 5, 2),
+            ("bytes", 512, 104, 5, 2),
+            ("raised", 512, 1048576, 300, 300),
+        ]:
+            with self.subTest(label=label):
+                root = self.root / label
+                root.mkdir()
+                self.daemon = Daemon(root, capacity_bytes, entries_max=entries_max)
+                self.daemon.start()
+                expected = {}
+                for index in range(operations):
+                    key = hashlib.sha256(f"configured-{index}".encode()).hexdigest()
+                    payload = index.to_bytes(4, "little")
+                    expected[key] = payload
+                    self.assertEqual(self.daemon.request("PUT", object_path(key), payload)[0], 201)
+                retained = {key: value for key, value in expected.items() if (root / key).exists()}
+                self.assertEqual(len(retained), retained_count)
+                self.assertEqual(self.daemon.snapshot()["stored_bytes"], retained_count * 52)
+                self.assertEqual(self.daemon.snapshot()["disk_bytes_max"], capacity_bytes)
+                if label == "raised":
+                    page = json.loads(self.daemon.request("GET", "/_inspect?slot=496")[1])["core"]
+                    self.assertEqual(
+                        [entry["slot"] for entry in page["entries"]], list(range(496, 512))
+                    )
+                    self.assertIsNone(page["next_slot"])
+                self.daemon.stop(crash=True)
+                self.daemon.start()
+                for key, value in retained.items():
+                    self.assertEqual(self.daemon.request("GET", object_path(key)), (200, value))
+                self.daemon.stop()
+
+    def test_invalid_startup_limits_preserve_storage_before_recovery_and_bind(self) -> None:
+        for owned in (False, True):
+            root = self.root / f"invalid-{owned}"
+            root.mkdir()
+            if owned:
+                (root / ".kuna").write_bytes(b"")
+                (root / ".upload-1-1").write_bytes(b"private bytes must survive rejection")
+            before = {path.name: path.read_bytes() for path in root.iterdir()}
+            for options, diagnostic in [
+                (["--entries-max", "0"], b"InvalidConfig"),
+                (["--disk-bytes-max", "47"], b"InvalidConfig"),
+                (["--entries-max", "4294967296"], b"InvalidConfig"),
+                (["--entries-max", "4294967295"], b"Core pools require"),
+                (["--core-pool-bytes-max", "1"], b"Core pools require"),
+                (["--core-pool-bytes-max", "0"], b"positive"),
+                (["--entries-max", "4", "--entries-max", "8"], b"repeated"),
+            ]:
+                with self.subTest(owned=owned, options=options):
+                    # This port is already bound. Invalid settings must fail before that boundary,
+                    # before marker creation and before recovery can unlink the owned private file.
+                    rejected = subprocess.run(
+                        [str(binary_path()), str(root), str(self.daemon.port), *options],
+                        capture_output=True,
+                        timeout=3,
+                        check=False,
+                    )
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn(diagnostic, rejected.stderr)
+                    self.assertEqual(
+                        {path.name: path.read_bytes() for path in root.iterdir()}, before
+                    )
+        self.assertEqual(self.daemon.request("GET", "/_inspect")[0], 200)
 
     def test_pressure_remains_bounded(self) -> None:
         self.daemon.stop()

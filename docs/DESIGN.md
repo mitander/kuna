@@ -330,18 +330,29 @@ request rules, and every response closes its connection.
 
 ### Current capacities
 
-| Resource                                   |                                           Capacity |
-| ------------------------------------------ | -------------------------------------------------: |
-| Connections / uploads / reads              |                                       16 / 16 / 16 |
-| Metadata entries                           |         256, independently bounded from disk bytes |
-| Header bytes / fields per connection       |                                        8,192 / 128 |
-| Transfer bytes per connection              |                                             65,536 |
-| Object body bytes                          |                                         67,108,864 |
-| Collection request body bytes              |                                              1,024 |
-| Request lifetime                           | 10,000 ms, absolute, not renewed by trickled input |
-| Logical object bytes                       |                      CLI-configured, default 1 GiB |
-| File operations in flight / queued         |                                              1 / 0 |
-| Inspection entry/transfer records per page |                            At most 16 of each kind |
+| Resource                                   |                                                                  Capacity |
+| ------------------------------------------ | ------------------------------------------------------------------------: |
+| Connections / uploads / reads              |                                                              16 / 16 / 16 |
+| Metadata entries                           |                   `--entries-max`, default 256, independent of disk bytes |
+| Header bytes / fields per connection       |                                                               8,192 / 128 |
+| Transfer bytes per connection              |                                                                    65,536 |
+| Object body bytes                          |                                                                67,108,864 |
+| Collection request body bytes              |                                                                     1,024 |
+| Request lifetime                           |                        10,000 ms, absolute, not renewed by trickled input |
+| Logical object bytes                       | `--disk-bytes-max` or the legacy third positional argument, default 1 GiB |
+| Core pool payload bytes                    |                                   `--core-pool-bytes-max`, default 64 MiB |
+| File operations in flight / queued         |                                                                     1 / 0 |
+| Inspection entry/transfer records per page |                                                   At most 16 of each kind |
+
+Named limits follow `STORAGE_DIRECTORY PORT` in any order. Do not repeat an option or combine named
+and positional byte limits. Counts must be nonzero u32 values with representable allocation layouts.
+The storage budget must fit at least one 48-byte envelope, and the Core-pool ceiling must be
+positive.
+
+Settings are validated before pool allocation, storage recovery and listener creation. Limits apply
+at startup, not as an online resize. On restart, smaller limits can discard recognized excess cache
+values or hit the existing recovery-record bound. Do not treat shrinking a store as a lossless
+migration.
 
 ### Current memory ownership
 
@@ -351,6 +362,11 @@ Let E/U/R/C be entry/upload/read/connection capacities. Retained application hea
 M_heap_pools = E * sizeof(Entry) + U * sizeof(Upload) + R * sizeof(Read)
             + C * (header_bytes + transfer_bytes)
 ```
+
+`Config::pool_bytes` validates counts/layouts and calculates the three Core pool payloads with
+checked arithmetic before allocation. Startup rejects a result exceeding `--core-pool-bytes-max`.
+Upload and reader capacities remain fixed at 16. Larger entry settings do not imply qualified
+scaling performance.
 
 These are three pool allocations and two buffer allocations per connection. `Server` and the fixed
 connection-record array, including hash state, are stack-owned. The Rust global allocation meter
