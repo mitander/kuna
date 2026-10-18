@@ -328,6 +328,15 @@ request rules, and every response closes its connection.
 | Operator observation | Inspection endpoint                                                                                              |
 | Rejected features    | Duplicate lengths, transfer encoding, nonidentity content encoding, expectations and unsupported discovery depth |
 
+Response heads share one bounded encoder in
+[`server/response.rs`](../crates/kuna-server/src/server/response.rs). It supplies CRLF after every
+line and the final blank line for both buffered and streamed responses. Handlers select named
+response values whose status, body text and content type are declared in that module. Inspection and
+collection responses borrow their encoded bodies only until encoding into the connection buffer.
+Collection discovery uses an
+[indented XML template](../crates/kuna-server/src/server/response/collection.xml). Its whitespace is
+part of the body and included in `Content-Length`.
+
 ### Current capacities
 
 | Resource                                   |                                                                  Capacity |

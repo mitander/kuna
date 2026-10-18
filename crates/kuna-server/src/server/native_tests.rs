@@ -143,7 +143,7 @@ fn native_connection_actions_keep_waiting_and_sending_open_until_close() {
         .request
         .as_mut()
         .unwrap()
-        .respond(&mut connection.buffer, 200, b"ok", "text/plain")
+        .respond(&mut connection.buffer, response::INVALID_REQUEST)
         .unwrap();
     assert_eq!(
         fixture
@@ -183,7 +183,7 @@ fn native_connection_actions_keep_waiting_and_sending_open_until_close() {
     );
     let mut received = Vec::new();
     peer.read_to_end(&mut received).unwrap();
-    assert_eq!(received, b"HTTP/1.1 200 Result\r\nContent-Length: 2\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nok");
+    assert_eq!(received, b"HTTP/1.1 400 Result\r\nContent-Length: 16\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\ninvalid request\n");
 }
 
 #[test]
@@ -409,12 +409,11 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
         assert_eq!(fixture.server.core.entry(old).unwrap().reader_count(), 1);
 
         // Failed encoding must retain the previous response's pin for ordinary close settlement.
-        let result =
-            connection
-                .request
-                .as_mut()
-                .unwrap()
-                .respond(&mut [0; 1], 500, b"", "text/plain");
+        let result = connection
+            .request
+            .as_mut()
+            .unwrap()
+            .respond(&mut [0; 1], response::READ_FAILED);
         assert!(matches!(result, Err(Error::ResponseTooLarge)));
         assert_eq!(connection.view(0).unwrap().reader, view.reader);
 

@@ -5,9 +5,10 @@
 //! Connection phases own resources, including pins retained while sending an error response.
 
 mod connection;
+mod response;
 
 use std::{
-    io::{self, Cursor, Read as _, Write as _},
+    io::{self, Read as _, Write as _},
     net::{Ipv4Addr, TcpListener, TcpStream},
     time::Instant,
 };
@@ -29,7 +30,6 @@ use crate::{
 const REQUEST_LIFETIME_MS: u64 = 10_000;
 const CLEANUP_SCAN_MAX: usize = 16;
 const COLLECTION_BODY_BYTES_MAX: u64 = 1024;
-const COLLECTION_RESPONSE_BYTES_MAX: usize = 512;
 const POLL_IDLE_TIMEOUT_NS: i64 = 100_000_000;
 
 #[derive(Clone, Copy, Debug)]
@@ -292,7 +292,7 @@ impl Server {
 
         let mut output = [0; CAPTURE_BYTES_MAX];
         let body = crate::diagnostic::encode(&mut output, &capture).map_err(|_| Error::Encoding)?;
-        request.respond(buffer, 200, body, "application/json")
+        request.respond(buffer, response::inspection(body))
     }
 
     fn handle_request(
@@ -305,59 +305,61 @@ impl Server {
     ) -> Result<(), Error> {
         let request_head = match protocol::parse(&received_bytes[..head_bytes]) {
             Ok(head) => head,
-            Err(_) => return request.respond(buffer, 400, b"invalid request\n", "text/plain"),
+            Err(_) => return request.respond(buffer, response::INVALID_REQUEST),
         };
         let route = match protocol::route(request_head.target) {
             Ok(route) => route,
-            Err(_) => return request.respond(buffer, 404, b"not found\n", "text/plain"),
+            Err(_) => return request.respond(buffer, response::NOT_FOUND),
         };
         let body_bytes = request_head.content_length.unwrap_or(0);
 
         match route {
             Route::Inspection(slot) => {
                 if request_head.method != Method::Get || body_bytes != 0 {
-                    return request.respond(buffer, 405, b"", "text/plain");
+                    return request.respond(buffer, response::METHOD_NOT_ALLOWED);
                 }
                 self.respond_inspection(request, buffer, slot, connection_views)
             }
 
             Route::Collection => {
                 if body_bytes > COLLECTION_BODY_BYTES_MAX {
-                    return request.respond(buffer, 413, b"", "text/plain");
+                    return request.respond(buffer, response::COLLECTION_TOO_LARGE);
                 }
                 if body_bytes as usize > HEADER_BYTES_MAX - head_bytes {
-                    return request.respond(buffer, 431, b"", "text/plain");
+                    return request.respond(buffer, response::HEAD_TOO_LARGE);
                 }
                 // The body can arrive later. Keep collecting in the header phase until complete.
                 if received_bytes.len() - head_bytes < body_bytes as usize {
                     return Ok(());
                 }
                 if request_head.method != Method::Propfind {
-                    return request.respond(buffer, 405, b"", "text/plain");
+                    return request.respond(buffer, response::METHOD_NOT_ALLOWED);
                 }
 
-                respond_collection(request, buffer, request_head.target)
+                let mut output = [0; response::COLLECTION_BYTES_MAX];
+                let message = response::collection(&mut output, request_head.target)?;
+                request.respond(buffer, message)
             }
 
             Route::Object(key) => match request_head.method {
                 Method::Put => {
                     let Some(body_bytes) = request_head.content_length else {
-                        return request.respond(buffer, 411, b"", "text/plain");
+                        return request.respond(buffer, response::LENGTH_REQUIRED);
                     };
                     let initial_body = &received_bytes[head_bytes..];
                     if initial_body.len() as u64 > body_bytes {
-                        return request.respond(buffer, 400, b"", "text/plain");
+                        return request.respond(buffer, response::INVALID_BODY);
                     }
 
                     self.begin_upload(request, buffer, key, body_bytes, initial_body)
                 }
                 Method::Get => {
                     if body_bytes != 0 {
-                        return request.respond(buffer, 400, b"", "text/plain");
+                        return request.respond(buffer, response::INVALID_BODY);
                     }
                     self.begin_read(request, buffer, key)
                 }
-                _ => request.respond(buffer, 405, b"", "text/plain"),
+                _ => request.respond(buffer, response::METHOD_NOT_ALLOWED),
             },
         }
     }
@@ -374,12 +376,12 @@ impl Server {
             Ok(upload_id) => upload_id,
             Err(failure) => {
                 // Before ownership transfers, all admission errors become HTTP rejections.
-                let status = match failure {
-                    Error::Core(Failure::Oversize) => 413,
-                    Error::Core(Failure::Busy) => 409,
-                    _ => 507,
+                let rejection = match failure {
+                    Error::Core(Failure::Oversize) => response::UPLOAD_TOO_LARGE,
+                    Error::Core(Failure::Busy) => response::UPLOAD_CONFLICT,
+                    _ => response::UPLOAD_REJECTED,
                 };
-                return request.respond(buffer, status, b"upload rejected\n", "text/plain");
+                return request.respond(buffer, rejection);
             }
         };
         request.phase = Phase::CreatingUpload(upload_id);
@@ -391,7 +393,7 @@ impl Server {
                 self.record_io_failure(failure.into());
                 self.core.cancel_upload(upload_id)?;
                 request.phase = Phase::Headers { used_bytes: 0 };
-                return request.respond(buffer, 507, b"file creation failed\n", "text/plain");
+                return request.respond(buffer, response::FILE_CREATION_FAILED);
             }
         };
         request.phase = Phase::Upload(Upload {
@@ -420,10 +422,10 @@ impl Server {
     ) -> Result<(), Error> {
         let reader_id = match self.core.begin_read(key) {
             Ok(Some(reader_id)) => reader_id,
-            Ok(None) => return request.respond(buffer, 404, b"", "text/plain"),
+            Ok(None) => return request.respond(buffer, response::OBJECT_NOT_FOUND),
 
             // Failed admission owns no pin. Every admission failure receives 503.
-            Err(_) => return request.respond(buffer, 503, b"", "text/plain"),
+            Err(_) => return request.respond(buffer, response::READ_UNAVAILABLE),
         };
         request.phase = Phase::OpeningRead(reader_id);
 
@@ -431,7 +433,7 @@ impl Server {
             Ok(file) => file,
             Err(failure) => {
                 self.record_io_failure(failure.into());
-                return request.respond(buffer, 500, b"read failed\n", "text/plain");
+                return request.respond(buffer, response::READ_FAILED);
             }
         };
 
@@ -455,12 +457,12 @@ impl Server {
             Ok(envelope) => envelope,
             Err(failure) => {
                 self.record_io_failure(failure.into());
-                return request.respond(buffer, 500, b"corrupt object\n", "text/plain");
+                return request.respond(buffer, response::CORRUPT_OBJECT);
             }
         };
         if envelope.body_bytes != value.body_bytes() || envelope.digest != value.digest() {
             self.record_io_failure(Error::MetadataMismatch);
-            return request.respond(buffer, 500, b"corrupt metadata\n", "text/plain");
+            return request.respond(buffer, response::CORRUPT_METADATA);
         }
         Ok(())
     }
@@ -511,12 +513,12 @@ impl Server {
         let mut response = match publication_result {
             Ok(()) => {
                 self.core.published(upload.id)?;
-                Response::encode(buffer, 201, b"", "text/plain")?
+                Response::encode(buffer, response::UPLOAD_CREATED)?
             }
             Err(failure) => {
                 self.record_io_failure(failure.into());
                 self.core.publication_failed(upload.id)?;
-                Response::encode(buffer, 507, b"publication failed\n", "text/plain")?
+                Response::encode(buffer, response::PUBLICATION_FAILED)?
             }
         };
         response.transferred_bytes = upload.written_bytes;
@@ -550,19 +552,16 @@ impl Server {
 
                 *used_bytes += count_bytes;
                 let received_bytes = &connection.header[..*used_bytes];
-                let terminator_offset = received_bytes
-                    .windows(4)
-                    .position(|bytes| bytes == b"\r\n\r\n");
-                if let Some(terminator_offset) = terminator_offset {
+                if let Some(head_bytes) = protocol::complete_head_bytes(received_bytes) {
                     self.handle_request(
                         request,
                         received_bytes,
-                        terminator_offset + 4,
+                        head_bytes,
                         buffer,
                         connection_views,
                     )?;
                 } else if *used_bytes == HEADER_BYTES_MAX {
-                    request.respond(buffer, 431, b"", "text/plain")?;
+                    request.respond(buffer, response::HEAD_TOO_LARGE)?;
                 }
             }
 
@@ -603,17 +602,12 @@ impl Server {
                     let digest: Digest = verification.hasher.clone().finalize().into();
                     if digest != verification.expected_digest {
                         self.record_io_failure(Error::ChecksumMismatch);
-                        request.respond(buffer, 500, b"checksum mismatch\n", "text/plain")?;
+                        request.respond(buffer, response::CHECKSUM_MISMATCH)?;
                         return Ok(ConnectionAction::KeepOpen);
                     }
 
-                    let mut output = Cursor::new(&mut buffer[..]);
-                    write!(
-                        output,
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        verification.read.body_bytes,
-                    )?;
-                    let used_bytes = output.position() as usize;
+                    let used_bytes =
+                        response::encode_download_head(buffer, verification.read.body_bytes)?;
                     request.start_send(Output {
                         used_bytes,
                         sent_bytes: 0,
@@ -665,24 +659,6 @@ impl Server {
         }
         Ok(ConnectionAction::KeepOpen)
     }
-}
-
-fn respond_collection(request: &mut Request, buffer: &mut [u8], target: &str) -> Result<(), Error> {
-    let mut output = [0; COLLECTION_RESPONSE_BYTES_MAX];
-    let mut xml = Cursor::new(&mut output[..]);
-    write!(
-        xml,
-        concat!(
-            "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"><d:response>",
-            "<d:href>{}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/>",
-            "</d:resourcetype><d:getlastmodified>Thu, 01 Jan 1970 00:00:00 GMT",
-            "</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status>",
-            "</d:propstat></d:response></d:multistatus>",
-        ),
-        target,
-    )?;
-    let used_bytes = xml.position() as usize;
-    request.respond(buffer, 207, &output[..used_bytes], "application/xml")
 }
 
 fn receive(mut socket: &TcpStream, buffer: &mut [u8]) -> Result<Option<usize>, Error> {

@@ -245,6 +245,11 @@ class NativeServerTests(unittest.TestCase):
         )
         self.assertEqual(status, 207)
         properties = xml.fromstring(body)
+        self.assertEqual(properties.tag, "{DAV:}multistatus")
+        self.assertEqual(properties.findtext("./{DAV:}response/{DAV:}href"), "/rust-ci/v1/")
+        self.assertEqual(
+            properties.findtext("./{DAV:}response/{DAV:}propstat/{DAV:}status"), "HTTP/1.1 200 OK"
+        )
         self.assertEqual(
             properties.findtext(".//{DAV:}getlastmodified"), "Thu, 01 Jan 1970 00:00:00 GMT"
         )

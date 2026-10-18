@@ -4,17 +4,12 @@
 //! settles that ownership. The server closes descriptors and applies the matching core transition
 //! when the connection closes. Diagnostic phases are projections, not executable request state.
 
-use std::{
-    fs::File,
-    io::{Cursor, Write as _},
-    mem,
-    net::TcpStream,
-};
+use std::{fs::File, mem, net::TcpStream};
 
 use kuna_core::{Digest, EntryId, ReaderId, UploadId};
 use sha2::Sha256;
 
-use super::Error;
+use super::{Error, response};
 use crate::{
     files::TRANSFER_BYTES,
     inspection::{ConnectionPhase, ConnectionView},
@@ -134,15 +129,13 @@ impl Request {
 
     /// Encodes before moving ownership, retaining any upload or reader through response transmission.
     /// Encoding failure leaves the old phase available for close, but invalidates partial buffer bytes.
-    /// Status and content type must be trusted adapter values, not raw request input.
+    /// The message borrows its body only during encoding, not while the response is sent.
     pub(super) fn respond(
         &mut self,
         buffer: &mut [u8],
-        status: u16,
-        body: &[u8],
-        content_type: &str,
+        message: response::Message<'_>,
     ) -> Result<(), Error> {
-        let mut response = Response::encode(buffer, status, body, content_type)?;
+        let mut response = Response::encode(buffer, message)?;
         response.transferred_bytes = self.phase.transferred_bytes();
 
         // An early return during this transfer would drop resources without settling core ownership.
@@ -246,70 +239,18 @@ impl Phase {
 }
 
 impl Response {
-    /// Encodes trusted adapter headers and a complete body into caller-owned storage.
+    /// Encodes a declared message into caller-owned storage without acquiring request resources.
     /// Returns a resource-free response on success. Too-small output invalidates all partial bytes.
     /// [`Request::respond`] attaches existing ownership only after encoding succeeds.
-    pub(super) fn encode(
-        buffer: &mut [u8],
-        status: u16,
-        body: &[u8],
-        content_type: &str,
-    ) -> Result<Self, Error> {
-        let mut output = Cursor::new(&mut *buffer);
-        write!(
-            output,
-            concat!(
-                "HTTP/1.1 {status} Result\r\n",
-                "Content-Length: {}\r\n",
-                "Content-Type: {content_type}\r\n",
-                "Connection: close\r\n\r\n",
-            ),
-            body.len(),
-            status = status,
-            content_type = content_type,
-        )
-        .map_err(|_| Error::ResponseTooLarge)?;
-
-        let head_bytes = output.position() as usize;
-        if body.len() > buffer.len() - head_bytes {
-            return Err(Error::ResponseTooLarge);
-        }
-
-        buffer[head_bytes..head_bytes + body.len()].copy_from_slice(body);
+    pub(super) fn encode(buffer: &mut [u8], message: response::Message<'_>) -> Result<Self, Error> {
+        let used_bytes = message.encode(buffer)?;
         Ok(Self {
             output: Output {
-                used_bytes: head_bytes + body.len(),
+                used_bytes,
                 sent_bytes: 0,
             },
             retained: Owner::None,
             transferred_bytes: 0,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unit_response_encoding_checks_head_and_body_capacity() {
-        let expected = concat!(
-            "HTTP/1.1 507 Result\r\nContent-Length: 7\r\n",
-            "Content-Type: text/plain\r\nConnection: close\r\n\r\n",
-            "failure",
-        )
-        .as_bytes();
-        let mut buffer = [0; 256];
-        for capacity in 0..=buffer.len() {
-            let result = Response::encode(&mut buffer[..capacity], 507, b"failure", "text/plain");
-            if capacity < expected.len() {
-                assert!(matches!(result, Err(Error::ResponseTooLarge)));
-            } else {
-                let response = result.unwrap();
-                assert_eq!(&buffer[..response.output.used_bytes], expected);
-                assert_eq!(response.output.sent_bytes, 0);
-                assert!(matches!(response.retained, Owner::None));
-            }
-        }
     }
 }

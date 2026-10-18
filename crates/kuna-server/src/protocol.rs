@@ -9,6 +9,10 @@ use kuna_core::Key;
 pub(super) const HEADER_BYTES_MAX: usize = 8192;
 const HEADER_COUNT_MAX: usize = 128;
 
+/// HTTP line ending shared by strict request framing and response encoding.
+pub(super) const HTTP_LINE_TERMINATOR: &[u8] = b"\r\n";
+const HTTP_HEAD_TERMINATOR: &[u8] = b"\r\n\r\n";
+
 const PREFIX: &str = "/rust-ci/v1/";
 
 /// Validated target classification, not admission or filesystem authority.
@@ -98,11 +102,22 @@ pub(super) struct Head<'a> {
     pub(super) content_length: Option<u64>,
 }
 
+/// Returns the first complete head's byte length, including its terminator, or `None` if incomplete.
+/// Bytes after the head are ignored. This detects a boundary, not valid syntax or accepted framing.
+pub(super) fn complete_head_bytes(received_bytes: &[u8]) -> Option<usize> {
+    received_bytes
+        .windows(HTTP_HEAD_TERMINATOR.len())
+        .position(|bytes| bytes == HTTP_HEAD_TERMINATOR)
+        .map(|offset| offset + HTTP_HEAD_TERMINATOR.len())
+}
+
 /// Parses only a complete head, at most 8192 bytes and 128 fields. Rejects duplicate lengths,
 /// transfer encoding, nonidentity content encoding, expectations, and nonzero discovery depth.
 /// PROPFIND requires exactly one `Depth: 0`. Unsupported methods remain classified, not rejected here.
 pub(super) fn parse(bytes: &[u8]) -> Result<Head<'_>, Error> {
-    if bytes.len() > HEADER_BYTES_MAX || !bytes.ends_with(b"\r\n\r\n") || bytes.starts_with(b"\r\n")
+    if bytes.len() > HEADER_BYTES_MAX
+        || !bytes.ends_with(HTTP_HEAD_TERMINATOR)
+        || bytes.starts_with(HTTP_LINE_TERMINATOR)
     {
         return Err(Error::InvalidHeaders);
     }
@@ -266,6 +281,27 @@ mod tests {
     }
 
     #[test]
+    fn unit_complete_head_bytes_handles_partial_heads_and_trailing_body() {
+        let head = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        for prefix_bytes in 0..head.len() {
+            assert_eq!(complete_head_bytes(&head[..prefix_bytes]), None);
+        }
+        assert_eq!(complete_head_bytes(head), Some(head.len()));
+
+        let mut received = head.to_vec();
+        received.extend_from_slice(b"body\r\n\r\n");
+        assert_eq!(complete_head_bytes(&received), Some(head.len()));
+        assert_eq!(complete_head_bytes(b"GET / HTTP/1.1\n\n"), None);
+    }
+
+    #[test]
+    fn unit_head_boundary_detection_does_not_validate_syntax() {
+        let malformed = b"invalid\r\n\r\n";
+        assert_eq!(complete_head_bytes(malformed), Some(malformed.len()));
+        assert!(matches!(parse(malformed), Err(Error::InvalidHeaders)));
+    }
+
+    #[test]
     fn unit_strict_framing_and_header_boundaries() {
         for headers in [
             "Content-Length: 1\r\nContent-Length: 1",
@@ -296,7 +332,13 @@ mod tests {
                 .content_length,
             Some(0)
         );
-        assert!(parse(b"PUT / HTTP/1.1\nContent-Length: 1\n\n").is_err());
+        for malformed in [
+            b"\r\nGET / HTTP/1.1\r\n\r\n".as_slice(),
+            b"PUT / HTTP/1.1\nContent-Length: 1\n\n",
+            b"GET / HTTP/1.1\rX: value\r\n\r\n",
+        ] {
+            assert!(matches!(parse(malformed), Err(Error::InvalidHeaders)));
+        }
 
         let base = "GET / HTTP/1.1\r\nX: ";
         let maximum = format!(

@@ -44,6 +44,7 @@ They exercise the maintained schema, not an HTTP-specific copy.
 | Separate metadata/upload/byte limits, generation retirement and identity exhaustion | `kuna-core/src/lib.rs`: capacities 1, 2 and 4, byte edges and all three pool-generation limits. Failed admission cannot partially claim records.      |
 | Selected paths/framing only                                                         | `protocol.rs`: probe/prefix/fanout profile and negative path/header tables, including count/length bounds                                             |
 | No partial JSON success                                                             | `diagnostic.rs`: every buffer capacity below/at/above literal expected JSON                                                                           |
+| Response declarations and framing                                                   | `server/response.rs`: finite status/body inventory and literal buffered/streamed wire forms at every output capacity                                  |
 | Cancellation retains storage; stale completion cannot modify reuse                  | Debugging history, authoritative record comparisons, Core equality around inspection and reviewed semantic snapshot                                   |
 | Whole values and ownership across interleaving                                      | Real Core with one semantic model, 32 seeds × 1,000 events, repeated exactly. All 13 operation classes and six consequential conditions must execute. |
 | Replacement preserves old readers and charges                                       | Simulation table from zero bytes through the object limit: old pinned digest, new lookup and independent charges                                      |
@@ -66,6 +67,9 @@ They exercise the maintained schema, not an HTTP-specific copy.
   files, retained charges, rejected admission and healthy retry.
 - **Error-response pins:** cover missing files, bad envelopes, metadata mismatch and corruption.
   Replace while the response owns its pin, then close and check charges and new file bytes.
+- **Collection discovery:** the existing native E2E collection request parses XML independently and
+  checks its namespace, target, properties and status. Encoder units own capacity rejection, not a
+  second XML schema or whitespace snapshot.
 - **Bounded/redacted diagnostics:** repeated PUT/GET/inspection compares allocations and excludes
   payload/key/path/credential markers. Core tests check nonmutation.
 
