@@ -31,9 +31,9 @@
     ]
   },
   "includes": [
-    "src/**/*.rs",
+    "crates/**/*.rs",
+    "crates/*/Cargo.toml",
     "xtask/src/**/*.rs",
-    "build.rs",
     "tests/**/*.py",
     "xtask/dprint-exec.json",
     "README.md",

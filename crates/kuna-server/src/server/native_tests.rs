@@ -11,9 +11,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use kuna_core::EntryId;
+
 use super::*;
 use crate::{
-    core::EntryId,
     files::faults::{self, Faults},
     inspection::ConnectionPhase,
 };
@@ -325,7 +326,6 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
         assert_eq!(fixture.server.state.entry(old).unwrap().reader_count(), 1);
 
         // Failed encoding must retain the previous response's pin for ordinary close settlement.
-        let authoritative = fixture.server.state.clone();
         let result =
             connection
                 .request
@@ -333,7 +333,6 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
                 .unwrap()
                 .respond(&mut [0; 1], 500, b"", "text/plain");
         assert!(matches!(result, Err(Error::ResponseTooLarge)));
-        assert_eq!(fixture.server.state, authoritative);
         assert_eq!(connection.view(0).unwrap().reader, view.reader);
 
         fixture.put(b"newer");

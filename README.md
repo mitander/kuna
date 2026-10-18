@@ -43,7 +43,7 @@ its ownership marker. Do not use it on valuable data.
 
 ```sh
 cache_dir=$(mktemp -d)
-cargo run --locked --release --package kuna -- "$cache_dir" 8080 1073741824
+cargo run --locked --release --package kuna-server --bin kuna -- "$cache_dir" 8080 1073741824
 ```
 
 Cargo builds the server, then runs it in the foreground with a 1 GiB logical object-byte budget.
@@ -108,8 +108,13 @@ Use `cargo xtask fmt` to format Rust, Python and documentation. [Style](STYLE.md
 conventions, including formatting and Rust documentation requirements. Stock Cargo commands keep
 their normal meanings.
 
-The server and deterministic simulator use the same policy core. That lets tests rearrange partial
-writes, disconnects and late completions without building a second cache.
+The virtual workspace has two product packages: `crates/kuna-core` owns I/O-free policy and bounded
+Core observations. `crates/kuna-server` owns the `kuna` executable, storage, HTTP and simulation.
+The server is Cargo's default member. `xtask` is contributor tooling, not a product package.
+
+The server and deterministic simulator use the same Core implementation. That lets tests rearrange
+partial writes, disconnects and late completions without building a second cache. Run Core's own
+tests without compiling the server with `cargo test --locked -p kuna-core`.
 
 After setup, you can explore a deterministic simulation prefix:
 

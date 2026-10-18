@@ -3,7 +3,7 @@
 //! Targets are exact ASCII paths, not decoded filesystem names. Framing is a strict subset of
 //! httparse's accepted syntax. Every response closes the connection, with no pipelining semantics.
 
-use crate::core::{Key, lower_hex};
+use kuna_core::Key;
 
 /// Largest complete HTTP head accepted by the parser and retained by a connection's header buffer.
 pub(super) const HEADER_BYTES_MAX: usize = 8192;
@@ -58,7 +58,7 @@ pub(super) fn route(path: &str) -> Result<Route, Error> {
         .as_bytes();
     if matches!(suffix.len(), 2 | 4 | 6) {
         for &[digit, separator] in suffix.as_chunks::<2>().0 {
-            if !lower_hex(digit) || separator != b'/' {
+            if !(digit.is_ascii_digit() || (b'a'..=b'f').contains(&digit)) || separator != b'/' {
                 return Err(Error::InvalidPath);
             }
         }

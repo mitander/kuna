@@ -13,9 +13,21 @@ import unittest
 import xml.etree.ElementTree as xml
 from pathlib import Path
 
-BINARY = Path(
-    os.environ.get("KUNA_BINARY", Path(__file__).resolve().parents[1] / "target/release/kuna")
-).resolve()
+BINARY = None
+
+
+def binary_path() -> Path:
+    if BINARY is not None:
+        return BINARY
+    if explicit := os.environ.get("KUNA_BINARY"):
+        return Path(explicit).resolve()
+
+    root = Path(__file__).resolve().parents[1]
+    artifact = root / ".build/binary-path"
+    if not artifact.is_file():
+        raise RuntimeError("run cargo xtask ci first, or supply --binary /absolute/path/to/kuna")
+    path = Path(artifact.read_text().strip())
+    return (root / path).resolve()
 
 
 def object_path(key: str) -> str:
@@ -39,7 +51,7 @@ class Daemon:
     def start(self) -> None:
         self.log = tempfile.TemporaryFile()
         self.process = subprocess.Popen(
-            [str(BINARY), str(self.root), str(self.port), str(self.capacity)],
+            [str(binary_path()), str(self.root), str(self.port), str(self.capacity)],
             stdout=self.log,
             stderr=subprocess.STDOUT,
         )
@@ -156,7 +168,7 @@ class NativeServerTests(unittest.TestCase):
         self.assertFalse(private.exists())
 
         locked = subprocess.run(
-            [str(BINARY), str(self.root), str(unused_port())],
+            [str(binary_path()), str(self.root), str(unused_port())],
             capture_output=True,
             timeout=3,
             check=False,
@@ -171,7 +183,7 @@ class NativeServerTests(unittest.TestCase):
             if not owned:
                 (self.root / ".kuna").unlink()
             rejected = subprocess.run(
-                [str(BINARY), str(self.root), str(unused_port())],
+                [str(binary_path()), str(self.root), str(unused_port())],
                 capture_output=True,
                 timeout=3,
                 check=False,

@@ -5,8 +5,12 @@ editing, read the changed boundary in [DESIGN](docs/DESIGN.md) and [TESTING](doc
 the whole documentation tree. [README](README.md) is the entry point for trying the cache and
 changing its user-facing instructions.
 
-Kuna is under development, not an installed or remotely exposed service. Use the exact compiler in
-`rust-toolchain.toml` and the application `Cargo.lock`. Python fixtures use the standard library.
+Kuna is under development, not an installed or remotely exposed service. The virtual workspace owns
+`crates/kuna-core` (I/O-free policy and observations), `crates/kuna-server` (the `kuna` binary and
+simulation), and `xtask` (tooling). The server is the default member. Use the exact compiler in
+`rust-toolchain.toml` and the single workspace `Cargo.lock`. Python fixtures use the standard
+library. Run isolated policy tests with `cargo test --locked -p kuna-core`. The selected Engine
+package does not exist yet. It starts with the first working owned-write coordinator.
 
 Commands from the repository root:
 

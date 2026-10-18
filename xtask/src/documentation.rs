@@ -18,13 +18,18 @@ struct SharedDocumentation {
     shared_trait: bool,
 }
 
-/// Checks application, build-script and xtask declarations for source rustdoc, without expanding it.
+/// Checks product, build-script and xtask declarations for source rustdoc, without expanding it.
 /// Returns source-qualified failures for absent/empty literal docs or unreadable/unparseable source.
 pub(super) fn check(root: &Path) -> Result<(), String> {
-    let mut paths = vec![root.join("build.rs")];
-    for directory in [root.join("src"), root.join("xtask/src")] {
-        source_paths(&directory, &mut paths)?;
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(root.join("crates")).map_err(|error| error.to_string())? {
+        let package = entry.map_err(|error| error.to_string())?.path();
+        source_paths(&package.join("src"), &mut paths)?;
+        if package.join("build.rs").is_file() {
+            paths.push(package.join("build.rs"));
+        }
     }
+    source_paths(&root.join("xtask/src"), &mut paths)?;
     paths.sort();
 
     let mut missing = Vec::new();

@@ -15,20 +15,23 @@ and code coverage alone do not establish correctness.
 
 ## Choose the smallest proof owner
 
-| Boundary               | Location                                                | Purpose                                                                | Must not claim                                          |
-| ---------------------- | ------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------- |
-| Inline unit            | `unit_` tests beside implementation                     | Parsing, arithmetic, capacity/generation edges, encoding               | Filesystem or client correctness                        |
-| Simulation integration | `src/simulation.rs`, `sim_` tests                       | Real core with modeled I/O and independent values/resources            | Kernel, HTTP client or power-loss qualification         |
-| Native adapter         | Ignored `native_` tests in `src/server/native_tests.rs` | Real files, resource lifetimes and injected syscall outcomes           | HTTP behavior or faults in an uninstrumented artifact   |
-| Native E2E             | `tests/test_server.py`                                  | Exact executable, socket and owned temporary filesystem                | Remote access or every filesystem fault                 |
-| Released-client E2E    | `tests/client.py`                                       | Startup, compilation, population/hits, fallback and independent output | Arbitrary worker layouts or general cache soundness     |
-| Benchmark              | `tests/benchmark.py`                                    | Matched workload and cost observations                                 | Correctness by speed or a general operational advantage |
+| Boundary               | Location                                                                   | Purpose                                                                | Must not claim                                          |
+| ---------------------- | -------------------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------- |
+| Inline unit            | `unit_` tests beside implementation                                        | Parsing, arithmetic, capacity/generation edges, encoding               | Filesystem or client correctness                        |
+| Simulation integration | `crates/kuna-server/src/simulation.rs`, `sim_` tests                       | Real core with modeled I/O and independent values/resources            | Kernel, HTTP client or power-loss qualification         |
+| Native adapter         | Ignored `native_` tests in `crates/kuna-server/src/server/native_tests.rs` | Real files, resource lifetimes and injected syscall outcomes           | HTTP behavior or faults in an uninstrumented artifact   |
+| Native E2E             | `tests/test_server.py`                                                     | Exact executable, socket and owned temporary filesystem                | Remote access or every filesystem fault                 |
+| Released-client E2E    | `tests/client.py`                                                          | Startup, compilation, population/hits, fallback and independent output | Arbitrary worker layouts or general cache soundness     |
+| Benchmark              | `tests/benchmark.py`                                                       | Matched workload and cost observations                                 | Correctness by speed or a general operational advantage |
 
-Unit tests stay inline. The application is a binary package, not a public testing SDK. Identity
-tests require distinct Rust types, literal slot/generation encodings, and stale rejection after
-entry, upload and reader reuse. Inspection tests compare a complete capture to literal JSON at every
-caller-buffer boundary. They check fixed page/transfer bounds and full core equality before and
-after observation. These checks exercise the maintained schema, not an HTTP-specific copy.
+Unit tests stay inline with their package owner. Core is an unpublished library, not a public
+testing SDK. The application remains a binary package. `cargo test --locked -p kuna-core` runs
+policy and bounded-observation tests without compiling HTTP, storage or server code. Core depends
+only on serialization traits. Inspect its direction with `cargo tree --locked -p kuna-core`.
+Identity tests require distinct Rust types, literal slot/generation encodings, and stale rejection
+after entry, upload and reader reuse. Inspection tests compare a complete capture to literal JSON at
+every caller-buffer boundary. They check fixed page/transfer bounds and full core equality before
+and after observation. These checks exercise the maintained schema, not an HTTP-specific copy.
 `cargo xtask unit` and `cargo xtask sim` apply distinct filters. Verify that a focused filter
 actually runs tests. `cargo test --workspace` runs each unit/simulation/tooling test once. Native
 adapter tests are ignored there because they open files and loopback sockets. `cargo xtask native`
@@ -38,7 +41,7 @@ runs them explicitly in an optimized Rust test binary.
 
 | Guarantee                                                                                                | Proof owner and independent expectation                                                                                                                                                                                                                   |
 | -------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Separate metadata/upload/byte admission limits, generation retirement and identity exhaustion            | `core.rs` table properties at capacities 1, 2 and 4, byte edges and all three pool-generation limits. Failed admission cannot partially claim records.                                                                                                    |
+| Separate metadata/upload/byte admission limits, generation retirement and identity exhaustion            | `kuna-core/src/lib.rs` table properties at capacities 1, 2 and 4, byte edges and all three pool-generation limits. Failed admission cannot partially claim records.                                                                                       |
 | Only selected paths/framing reach admission                                                              | `protocol.rs` accepted probe/prefix/fanout profile and independent negative path/header tables, including count/length bounds.                                                                                                                            |
 | Bounded JSON output cannot become partial success                                                        | `diagnostic.rs`, every caller-buffer capacity below/at/above literal expected JSON bytes.                                                                                                                                                                 |
 | Cancellation releases request reservation, not uncollected storage. Stale completion cannot modify reuse | Simulation debugging history, authoritative record comparisons, full core equality around inspection in core tests, and the unchanged reviewed semantic snapshot.                                                                                         |
@@ -108,8 +111,9 @@ expected-value/resource oracle.
 
 Use the exact Rust compiler in `rust-toolchain.toml` for compilation and Clippy. Canonical
 formatting uses dprint's exec plugin with the dated nightly pin in `dprint.json` and
-`rustfmt-nightly.toml` for import grouping. The application lockfile is independent of the
-released-client fixture's compiler/lockfile.
+`rustfmt-nightly.toml` for import grouping. One workspace lockfile covers Core, server and xtask.
+Root profiles and lints are shared explicitly. The released-client fixture keeps its independent
+compiler/lockfile.
 
 On a fresh checkout, provision the tools explicitly. Run from the repository root:
 
@@ -168,7 +172,14 @@ adapter schedules, and executes the two existing proxy tests for partial transfe
 redaction. It uses new owned temporary directories and loopback listeners only. The existing client
 fixture remains the sole client harness. Cargo's artifact message selects the executable, including
 custom target directories. `.build/binary-path` passes that identity to the Linux runner, which
-never guesses another path.
+never guesses another path. Direct Python fixture launches use `KUNA_BINARY` or the same discovery
+file, not a hard-coded `target/release` path. The executable is named `kuna` in the `kuna-server`
+package.
+
+Replay source identity includes every product package's source, manifest and build script, plus the
+workspace manifest, lockfile, Cargo configuration and pinned tool configuration. The Linux evidence
+manifest also covers maintained fixtures and xtask. Paths are workspace-relative, so relocating the
+checkout or changing Cargo's target directory does not alter source identity.
 
 The native adapter tests inject failures at three syscall boundaries under `cfg(test)`: directory
 iteration, the initial private-envelope write, and private unlink. Thread-local guards scope faults
@@ -224,10 +235,10 @@ rejects repeated or unknown flags, missing values and more than one million even
 exploration is not an ordinary mandatory gate. There is no unbounded shared-host fuzzing,
 simulator-state restore or live process rollback.
 
-`src/snapshots/cancel_reuse.json` is the manually reviewed semantic expectation for cancellation,
-slot reuse and stale-completion rejection. There is no automatic update command. Any change needs an
-explanation of the invariant, not private formatting or a new implementation that disagrees with the
-oracle.
+`crates/kuna-server/src/snapshots/cancel_reuse.json` is the manually reviewed semantic expectation
+for cancellation, slot reuse and stale-completion rejection. There is no automatic update command.
+Any change needs an explanation of the invariant, not private formatting or a new implementation
+that disagrees with the oracle.
 
 ## Linux client and benchmark qualification
 

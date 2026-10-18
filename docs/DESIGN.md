@@ -38,6 +38,13 @@ counters saturate. `event_position` is an in-process observation position, not a
 
 ### Current synchronous adapter
 
+The root manifest is a virtual workspace with one lockfile, shared release profiles and inherited
+package metadata and lints. `crates/kuna-core` owns policy, typed keys and identities, accounting
+and bounded Core observations. It depends on serialization traits, not HTTP, storage or the server.
+`crates/kuna-server` owns CLI/configuration, HTTP, local storage, simulation and aggregate
+inspection. Its package name is `kuna-server`, its binary remains `kuna`, and it is the default
+workspace member. `xtask` remains contributor tooling.
+
 ```text
 HTTP adapter ───┐
                 ├──> Core transitions and immutable inspection
@@ -86,6 +93,11 @@ connection. Nonblocking sockets do not make disk I/O asynchronous.
 This is the selected asynchronous architecture, not the current adapter. It separates metadata
 policy from physical I/O so a slow private disk operation need not stall unrelated admissible work.
 One owner still applies every metadata transition.
+
+The first working owned-write coordinator introduces `kuna-engine`. The selected dependency
+direction is server → engine → core, with server → core also allowed for identities and immutable
+value facts. There is no Engine package or coordinator API in the current synchronous application.
+Core stays concrete and I/O-free, without an application-wide common-types package.
 
 ```text
 HTTP adapter ──> coordinator ──> Core
@@ -336,11 +348,13 @@ but preserves the full charge until cleanup.
 When admission fails, it helps to see what still owns the space. Inspection shows reservations,
 storage charges and reader ownership without exposing the cached values.
 
-`src/inspection.rs` owns the transport-independent schema, record bounds and connection-phase tags.
-The core produces a redacted page. The HTTP adapter adds connection and process observations, and
-`src/diagnostic.rs` encodes the capture into bounded JSON. Pool records are not serializable. Schema
-version 1 defines the field names and tags. Kuna does not embed an LLM-provider API. Incompatible
-schema changes require an explicit version change and consumer handling.
+`crates/kuna-core/src/inspection.rs` owns redacted Core page records and their bounds. Core produces
+these copied observations without application dependencies. `crates/kuna-server/src/inspection.rs`
+adds connection-phase tags, connection records and process capture. The HTTP adapter supplies those
+facts, and `crates/kuna-server/src/diagnostic.rs` encodes the capture into bounded JSON. Pool
+records are not serializable. Schema version 1 defines the field names and tags. Kuna does not embed
+an LLM-provider API. Incompatible schema changes require an explicit version change and consumer
+handling.
 
 `GET /_inspect` captures a page at a completed metadata-transition boundary. JSON includes schema
 versions, process/adapter/core event positions, connection phases, reservations, charges, transfer

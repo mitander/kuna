@@ -33,7 +33,7 @@ pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
         source_sha256: &'static str,
         compiler_version: &'static str,
         target: &'static str,
-        config: crate::core::Config,
+        config: kuna_core::Config,
         initial_state: &'static str,
         scheduler_version: u32,
         seed: u64,

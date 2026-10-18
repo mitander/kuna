@@ -70,7 +70,6 @@ class LinuxRun:
         paths = [
             "Cargo.toml",
             "Cargo.lock",
-            "build.rs",
             "rust-toolchain.toml",
             "rustfmt.toml",
             "rustfmt-nightly.toml",
@@ -79,10 +78,19 @@ class LinuxRun:
             ".cargo/config.toml",
             "xtask/Cargo.toml",
         ]
-        for directory in ["src", "xtask/src", "tests"]:
+        for package in (self.root / "crates").iterdir():
+            paths.append(str((package / "Cargo.toml").relative_to(self.root)))
+            if (package / "build.rs").is_file():
+                paths.append(str((package / "build.rs").relative_to(self.root)))
+        directories = [
+            *self.root.glob("crates/*/src"),
+            self.root / "xtask/src",
+            self.root / "tests",
+        ]
+        for directory in directories:
             paths.extend(
                 str(path.relative_to(self.root))
-                for path in (self.root / directory).rglob("*")
+                for path in directory.rglob("*")
                 if path.is_file() and "__pycache__" not in path.parts
             )
         manifest = "".join(

@@ -4,12 +4,11 @@
 //! eviction algorithm. Atomic rename and eventual I/O completion are modeled assumptions. Native
 //! filesystem and client lanes qualify different boundaries. Replay binds source and scheduler.
 
-use serde::Serialize;
-
-use crate::{
-    core::{Config, Core, Digest, EntryId, EntryState, Failure, Key, ReaderId, UploadId},
+use kuna_core::{
+    Config, Core, Digest, EntryId, EntryState, Failure, Key, ReaderId, UploadId,
     inspection::CoreSnapshot,
 };
+use serde::Serialize;
 
 const KEY_COUNT: usize = 8;
 const PENDING_UPLOADS_MAX: usize = 4;
@@ -912,7 +911,7 @@ mod tests {
 
     #[test]
     fn sim_active_reader_pins_replaced_value_and_limits_admission() {
-        for body_bytes in [0, 1, 50, crate::core::OBJECT_BYTES_MAX] {
+        for body_bytes in [0, 1, 50, kuna_core::OBJECT_BYTES_MAX] {
             let charge_bytes = body_bytes + 48;
             let mut state = Core::new(Config {
                 disk_bytes_max: 2 * charge_bytes + 24,

@@ -59,15 +59,15 @@ fn execute() -> Result<(), String> {
             cargo(&["test", "--offline", "--locked", "--workspace"])?;
             build_binary().map(|_| ())
         }
-        "unit" => cargo(&[
+        "unit" => cargo(&["test", "--offline", "--locked", "--workspace", "unit_"]),
+        "sim" => cargo(&[
             "test",
             "--offline",
             "--locked",
             "--package",
-            "kuna",
-            "unit_",
+            "kuna-server",
+            "sim_",
         ]),
-        "sim" => cargo(&["test", "--offline", "--locked", "--package", "kuna", "sim_"]),
         "native" => {
             let binary = build_binary()?;
             run(Command::new("python3")
@@ -80,7 +80,7 @@ fn execute() -> Result<(), String> {
                 "--locked",
                 "--release",
                 "--package",
-                "kuna",
+                "kuna-server",
                 "native_",
                 "--",
                 "--ignored",
@@ -105,6 +105,8 @@ fn execute() -> Result<(), String> {
                 "--locked",
                 "--release",
                 "--package",
+                "kuna-server",
+                "--bin",
                 "kuna",
                 "--",
                 "explore",
@@ -169,7 +171,7 @@ fn build_binary() -> Result<PathBuf, String> {
         "--locked",
         "--release",
         "--package",
-        "kuna",
+        "kuna-server",
         "--bin",
         "kuna",
         "--message-format=json-render-diagnostics",

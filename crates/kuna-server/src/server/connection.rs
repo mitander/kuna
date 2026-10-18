@@ -11,11 +11,11 @@ use std::{
     net::TcpStream,
 };
 
+use kuna_core::{Digest, EntryId, ReaderId, UploadId};
 use sha2::Sha256;
 
 use super::Error;
 use crate::{
-    core::{Digest, EntryId, ReaderId, UploadId},
     files::TRANSFER_BYTES,
     inspection::{ConnectionPhase, ConnectionView},
     protocol::HEADER_BYTES_MAX,

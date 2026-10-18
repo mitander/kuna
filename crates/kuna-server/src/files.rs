@@ -15,10 +15,9 @@ use std::{
     path::Path,
 };
 
+use kuna_core::{Core, Digest, ENVELOPE_BYTES, EntryId, Failure, Key, OBJECT_BYTES_MAX, Value};
 use rustix::fs::{self, AtFlags, Dir, FlockOperation, Mode, OFlags};
 use sha2::{Digest as _, Sha256};
-
-use crate::core::{Core, Digest, ENVELOPE_BYTES, EntryId, Failure, Key, OBJECT_BYTES_MAX, Value};
 
 /// Fixed transfer-buffer capacity shared by serving and startup body verification.
 pub(super) const TRANSFER_BYTES: usize = 64 * 1024;

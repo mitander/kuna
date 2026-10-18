@@ -65,6 +65,39 @@ class LinuxRunTests(unittest.TestCase):
                 )
                 self.assertEqual((artifacts / "kuna").read_bytes(), b"tested executable")
 
+    def test_source_manifest_covers_product_packages_and_build_configuration(self):
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as directory:
+            artifacts = Path(directory)
+            run = LinuxRun(root, artifacts, "fast")
+            run.identify_source()
+            manifest = (artifacts / "source-sha256.txt").read_text()
+            paths = {line.split("  ", 1)[1] for line in manifest.splitlines()}
+            self.assertTrue(
+                {
+                    "Cargo.toml",
+                    "Cargo.lock",
+                    ".cargo/config.toml",
+                    "rust-toolchain.toml",
+                    "dprint.json",
+                    "crates/kuna-core/Cargo.toml",
+                    "crates/kuna-core/src/lib.rs",
+                    "crates/kuna-core/src/inspection.rs",
+                    "crates/kuna-server/Cargo.toml",
+                    "crates/kuna-server/build.rs",
+                    "crates/kuna-server/src/main.rs",
+                    "crates/kuna-server/src/snapshots/cancel_reuse.json",
+                    "xtask/src/main.rs",
+                    "tests/test_server.py",
+                }.issubset(paths)
+            )
+            self.assertNotIn("build.rs", paths)
+            self.assertFalse(any(path.startswith("src/") for path in paths))
+            self.assertEqual(
+                run.summary["source_manifest_sha256"],
+                hashlib.sha256(manifest.encode()).hexdigest(),
+            )
+
     def test_failed_phase_retains_log_and_stops_before_native(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

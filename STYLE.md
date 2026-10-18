@@ -117,11 +117,13 @@ Keep transitions synchronous and explicit. Name the fact a lifecycle action appl
 which physical outcome permits settlement. Represent request phases with the resources they own,
 rather than unrelated optional fields. The
 [upload and publication contract](docs/DESIGN.md#upload-and-publication) owns cancellation and
-settlement. Plain records and one application package are the default. Async runtimes, additional
-crates, traits, shared mutable state, batching and specialized indexes need a concrete ownership or
-measured access-pattern benefit. A replacement must preserve failure, publication, reader-lifetime
-and cleanup semantics, not just method names. Real and simulated disk execution justify a small
-private interface. A hypothetical remote backend does not.
+settlement. Plain records remain the default. The workspace separates `kuna-core` policy from
+`kuna-server` application adapters. The selected `kuna-engine` package starts with the first working
+owned-write coordinator, not an empty scaffold. Async runtimes, further crates, traits, shared
+mutable state, batching and specialized indexes need a concrete ownership or measured access-pattern
+benefit. A replacement must preserve failure, publication, reader-lifetime and cleanup semantics,
+not just method names. Real and simulated disk execution justify a small private interface. A
+hypothetical remote backend does not.
 
 Pool exhaustion, oversize input, disconnects, disk-full and I/O errors are operating conditions.
 Return an observable failure or apply a documented cache-loss policy. Assertions protect internal
@@ -129,12 +131,14 @@ relationships after validated inputs and handled operating failures. Independent
 those relationships rather than rely on assertions inside the implementation.
 
 Keep fields and helpers private. Use `pub(super)` for parent-facing internals, `pub(crate)` only for
-necessary wider access, and `pub` for deliberate external interfaces. This executable is not a
-public SDK. Do not widen visibility just to reach implementation details from integration tests.
+necessary wider access, and `pub` for deliberate external interfaces. The product crates are
+unpublished, not a supported public SDK. Core's public surface serves the application through
+constructors, transitions and bounded immutable observations. Keep pool records and identity fields
+private. Do not widen visibility just to reach implementation details from integration tests.
 
-Application code denies unsafe Rust. The sole exception is `src/allocation.rs`, a measurement-only
-System allocator forwarder. It must preserve allocator contracts and cannot be a correctness
-premise. Use maintained dependencies for OS calls, HTTP syntax, cryptographic hashes and
+Application code denies unsafe Rust. The sole exception is `crates/kuna-server/src/allocation.rs`, a
+measurement-only System allocator forwarder. It must preserve allocator contracts and cannot be a
+correctness premise. Use maintained dependencies for OS calls, HTTP syntax, cryptographic hashes and
 serialization. Domain policy stays in the core, protocol and filesystem owners. Do not create a
 general style-rule framework.
 
@@ -174,11 +178,13 @@ behavior. Simulation is not native filesystem evidence.
 
 Useful worked examples, not mandatory function shapes:
 
-- `Core::published` in `src/core.rs` groups validation, visibility and accounting in one transition.
-- `Request::respond` in `src/server/connection.rs` preserves resource ownership across a fallible
-  encoding step. Diagnostic tags do not define runtime phases.
-- `sim_active_reader_pins_replaced_value_and_limits_admission` in `src/simulation.rs` tests value
-  lifetime and charges with independent expectations, not private pool layout.
+- `Core::published` in `crates/kuna-core/src/lib.rs` groups validation, visibility and accounting in
+  one transition.
+- `Request::respond` in `crates/kuna-server/src/server/connection.rs` preserves resource ownership
+  across a fallible encoding step. Diagnostic tags do not define runtime phases.
+- `sim_active_reader_pins_replaced_value_and_limits_admission` in
+  `crates/kuna-server/src/simulation.rs` tests value lifetime and charges with independent
+  expectations, not private pool layout.
 
 `cargo xtask docs-check` checks explicit shared declarations in maintained Rust source and runs
 warning-denying rustdoc with private-item rendering. `ci` includes it. The declaration check parses

@@ -13,6 +13,7 @@ use std::{
     time::Instant,
 };
 
+use kuna_core::{Config, Core, Digest, ENVELOPE_BYTES, EntryState, Failure, Key, UploadId};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use sha2::{Digest as _, Sha256};
 
@@ -20,7 +21,6 @@ use self::connection::{
     Connection, Output, Owner, Phase, PinnedFile, Request, Response, Upload, Verification,
 };
 use crate::{
-    core::{Config, Core, Digest, ENVELOPE_BYTES, EntryState, Failure, Key, UploadId},
     files::{self, Files, TRANSFER_BYTES},
     inspection::{CAPTURE_BYTES_MAX, CONNECTION_COUNT, Capture, ConnectionView},
     protocol::{self, HEADER_BYTES_MAX, Method, Route},

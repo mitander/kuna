@@ -1,27 +1,20 @@
-[package]
-name = "kuna"
+[workspace]
+members = ["crates/kuna-core", "crates/kuna-server", "xtask"]
+default-members = ["crates/kuna-server"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
 publish = false
-license.workspace = true
-
-[workspace]
-members = ["xtask"]
-default-members = ["."]
-resolver = "3"
-
-[workspace.package]
 license = "Apache-2.0"
 
-[dependencies]
+[workspace.dependencies]
 httparse = "=1.10.1"
 rustix = { version = "=1.1.5", features = ["event", "fs"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
-sha2 = "=0.10.9"
-
-[build-dependencies]
 sha2 = "=0.10.9"
 
 [profile.release]
@@ -45,6 +38,3 @@ todo = "warn"
 unimplemented = "warn"
 redundant_clone = "warn"
 wildcard_imports = "warn"
-
-[lints]
-workspace = true

@@ -3,70 +3,16 @@
 //! The metadata owner gathers one coherent capture without intervening transitions. A later page
 //! is a separate observation. Adapters transport these records through the bounded diagnostic
 //! encoder. Neither a capture nor a copied identity authorizes mutation or restores process state.
-//! Fields are crate-internal construction inputs, never references to authoritative pool records.
+//! Core owns its page records and bounds. This module adds only connection and process facts.
 
+use kuna_core::{ReaderId, UploadId, inspection::CoreSnapshot};
 use serde::Serialize;
-
-use crate::core::{EntryId, EntryState, Failure, ReaderId, RequestId, UploadId, UploadState};
-
-/// Maximum entry, upload or reader records of each kind on one inspection page.
-pub(super) const PAGE_RECORDS: usize = 16;
 
 /// Fixed connection slots shared by the synchronous adapter and its observation array.
 pub(super) const CONNECTION_COUNT: usize = 16;
 
 /// Largest serialized HTTP capture, excluding response headers.
 pub(super) const CAPTURE_BYTES_MAX: usize = 16 * 1024;
-
-/// Redacted entry-slot observation, including free slots whose obsolete length is not a charge.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-pub(super) struct EntryView {
-    pub(super) slot: usize,
-    pub(super) generation: u64,
-    pub(super) state: EntryState,
-    pub(super) body_bytes: u64,
-    pub(super) reader_count: u32,
-}
-
-/// Active upload observation placed at its original pool position in the page's transfer array.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-pub(super) struct UploadView {
-    pub(super) generation: u64,
-    pub(super) state: UploadState,
-    pub(super) request_id: RequestId,
-    pub(super) entry: EntryId,
-    pub(super) written_bytes: u64,
-}
-
-/// Active core pin, not proof of an open descriptor or completed response transmission.
-/// The redundant `active` field remains true for schema compatibility.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-pub(super) struct ReaderView {
-    pub(super) generation: u64,
-    pub(super) active: bool,
-    pub(super) request_id: RequestId,
-    pub(super) entry: EntryId,
-}
-
-/// One bounded, redacted core page. Transfer arrays preserve pool slots, including vacant records.
-/// Compare entry pages only at the same event position. `transfers_truncated` reports pool capacity
-/// beyond the page bound, not the number of omitted active transfers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-pub(super) struct CoreSnapshot {
-    pub(super) schema_version: u32,
-    pub(super) event_position: u64,
-    pub(super) reserved_bytes: u64,
-    pub(super) stored_bytes: u64,
-    pub(super) disk_bytes_max: u64,
-    pub(super) admission_rejection_count: u64,
-    pub(super) stale_count: u64,
-    pub(super) last_admission_failure: Option<Failure>,
-    pub(super) uploads: [Option<UploadView>; PAGE_RECORDS],
-    pub(super) readers: [Option<ReaderView>; PAGE_RECORDS],
-    pub(super) entries: [Option<EntryView>; PAGE_RECORDS],
-    pub(super) next_slot: Option<usize>,
-    pub(super) transfers_truncated: bool,
-}
 
 /// Stable observation tags. Runtime request phases project into these without sharing their state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -112,11 +58,10 @@ pub(super) struct Capture<'a> {
 
 #[cfg(test)]
 mod tests {
+    use kuna_core::{Config, Core, Failure, Key};
+
     use super::*;
-    use crate::{
-        core::{Config, Core, Key},
-        diagnostic::encode,
-    };
+    use crate::diagnostic::encode;
 
     #[test]
     fn unit_capture_preserves_literal_schema_and_buffer_failures() {
@@ -143,7 +88,6 @@ mod tests {
         assert_eq!(state.begin_upload(second_key, 2), Err(Failure::Busy));
         assert!(!state.wrote(published, 0, 3).unwrap());
 
-        let authoritative = state.clone();
         let mut connections = [None; CONNECTION_COUNT];
         connections[0] = Some(ConnectionView {
             slot: 0,
@@ -213,8 +157,6 @@ mod tests {
                 assert_eq!(result.unwrap(), expected);
             }
         }
-        assert_eq!(state, authoritative);
-
         for (phase, expected) in [
             (ConnectionPhase::Headers, b"\"headers\"".as_slice()),
             (ConnectionPhase::Upload, b"\"upload\"".as_slice()),
@@ -227,49 +169,34 @@ mod tests {
     }
 
     #[test]
-    fn unit_pages_bound_entries_and_transfers_without_mutation() {
+    fn unit_distinct_identities_preserve_literal_wire_spelling() {
         let mut state = Core::new(Config {
-            disk_bytes_max: 4096,
-            entries_max: 34,
-            uploads_max: 17,
-            readers_max: 17,
+            disk_bytes_max: 49,
+            entries_max: 1,
+            uploads_max: 1,
+            readers_max: 1,
         })
         .unwrap();
+        let key = Key::object(&[b'0'; 64]).unwrap();
+        let old_upload = state.begin_upload(key, 1).unwrap();
+        let old_entry = state.cancel_upload(old_upload).unwrap();
+        state.reaped(old_entry).unwrap();
+        let upload = state.begin_upload(key, 1).unwrap();
+        let entry = state.upload(upload).unwrap().entry();
+        state.wrote(upload, 0, 1).unwrap();
+        state.seal(upload, [9; 32]).unwrap();
+        state.start_publish(upload).unwrap();
+        state.published(upload).unwrap();
+        let old_reader = state.begin_read(key).unwrap().unwrap();
+        state.end_read(old_reader).unwrap();
+        let reader = state.begin_read(key).unwrap().unwrap();
 
-        for index in 0..17 {
-            let mut key_bytes = [b'0'; 64];
-            key_bytes[..2].copy_from_slice(format!("{index:02x}").as_bytes());
-            let key = Key::object(&key_bytes).unwrap();
-
-            let upload = state.begin_upload(key, 1).unwrap();
-            state.wrote(upload, 0, 1).unwrap();
-            state.seal(upload, [index; 32]).unwrap();
-            state.start_publish(upload).unwrap();
-            state.published(upload).unwrap();
-            state.begin_read(key).unwrap().unwrap();
-            state.begin_upload(key, 1).unwrap();
-        }
-
-        let authoritative = state.clone();
-        for (start, count, next) in [
-            (0, 16, Some(16)),
-            (16, 16, Some(32)),
-            (32, 2, None),
-            (34, 0, None),
-            (usize::MAX, 0, None),
-        ] {
-            let page = state.inspect(start);
-            assert_eq!(page.event_position, 119);
-            assert_eq!((page.reserved_bytes, page.stored_bytes), (833, 833));
-            assert_eq!(page.entries.iter().flatten().count(), count);
-            assert_eq!(page.next_slot, next);
-            if count != 0 {
-                assert_eq!(page.entries[0].unwrap().slot, start);
-            }
-            assert_eq!(page.uploads.iter().flatten().count(), 16);
-            assert_eq!(page.readers.iter().flatten().count(), 16);
-            assert!(page.transfers_truncated);
-        }
-        assert_eq!(state, authoritative);
+        let expected = br#"{"slot":0,"generation":2}"#;
+        let mut output = [0; 64];
+        assert_eq!(encode(&mut output, &entry).unwrap(), expected);
+        assert_eq!(encode(&mut output, &upload).unwrap(), expected);
+        assert_eq!(encode(&mut output, &reader).unwrap(), expected);
+        let request_id = state.inspect(0).readers[0].unwrap().request_id;
+        assert_eq!(encode(&mut output, &request_id).unwrap(), b"4");
     }
 }
