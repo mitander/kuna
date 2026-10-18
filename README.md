@@ -33,6 +33,14 @@ mechanical rules. Review still has to check that the code is understandable and 
   a local development lane. [Testing](docs/TESTING.md) explains what each lane checks and what
   remains unqualified.
 
+## Release direction
+
+The first release target is **experimental Linux x86-64 0.1.0** for one trusted Rust team.
+Production V1 is the intended destination, not a support promise for 0.1.0. Correctness, protected
+access and lifecycle qualification are required before release, not performance superiority. The
+[provisional operating contract](docs/DESIGN.md#provisional-operating-contract) describes the
+selected profile. It does not expand today's support boundary.
+
 ## Try it
 
 For now, run Kuna from a source checkout. There is no service installer.

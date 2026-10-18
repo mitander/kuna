@@ -10,6 +10,21 @@ The running Rust adapter is synchronous and loopback-only. The
 yet implemented. [Testing](TESTING.md) explains how current guarantees are checked and what remains
 unqualified.
 
+## Provisional operating contract
+
+Kuna targets one trusted Rust team using sccache's WebDAV backend. The initial workload is the
+existing [pinned ripgrep clean-build fixture](TESTING.md#linux-client-and-benchmark-qualification),
+not every Rust workspace. Initial sizing retains the
+[current metadata and byte budgets](#protocol-and-resource-budget), rather than projecting larger
+capacity from one build.
+
+The selected server profile is Debian 13 Linux x86-64 with baseline CPU settings and owned local
+ext4 storage on SSD. The [coordinator](#selected-coordinator-boundary) and
+[protected remote access boundary](#selected-remote-access-boundary) remain selected architecture,
+not current capabilities. Cross-root reuse, outage behavior, capacity costs and proxy behavior still
+need qualification. Measurements may revise this provisional profile, but not weaken complete-value,
+ownership or access guarantees merely to improve a result.
+
 ## Vocabulary
 
 Keys, digests and handles answer different questions. A key names a client's result. A digest checks
@@ -155,7 +170,8 @@ available + preparing + queued + executing + awaiting_application = Q
 
 Buffers have a separate bounded ownership equation. Not every operation needs a transfer buffer.
 Queue occupancy alone cannot establish either bound, and queued work cannot create a hidden growing
-buffer pool.
+buffer pool. Initially select four workers, eight operation credits and eight 64-KiB transfer
+buffers. This bounds owned work independently of the 16 connection slots.
 
 Shutdown stops admission, drains and applies outcomes, then joins workers assuming issued calls
 return. Safe Rust and `join` cannot cancel a permanently blocked syscall. These are design

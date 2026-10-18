@@ -303,6 +303,16 @@ every PUT. This includes client work and HTTP round trips, not just serializatio
 checks allocation growth against its initial capture. Rust allocation counters exclude libc, stacks,
 kernel buffers and page cache. `benchmark-completed.json` is written only after all windows pass.
 
+## Measurement discipline
+
+Keep direct timing separate from trace/fault conformance. Report offered, admitted and successful
+work separately, with distinct success, rejection, error and timeout latency. Fast rejection is not
+successful throughput. Match workloads and repeat comparisons before drawing conclusions.
+
+Record source, artifact and configuration identities, CPU policy, filesystem and page-cache state. A
+process restart is not a cold filesystem cache. Measure client CPU/memory and saturation alongside
+server, worker and proxy costs so a client bottleneck does not masquerade as server capacity.
+
 ## Exact-artifact checks
 
 Already have a binary to check? Test that binary. Rebuilding would test a different artifact:
