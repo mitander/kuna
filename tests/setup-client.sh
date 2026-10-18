@@ -29,4 +29,6 @@ export SCCACHE_BINARY="$PWD/.cache-client-tools/sccache-v0.18.0-x86_64-unknown-l
   getconf _NPROCESSORS_ONLN
 } > "$KUNA_ARTIFACT_DIR/client-versions.txt"
 cargo fetch --locked > "$KUNA_ARTIFACT_DIR/client-fetch.log" 2>&1
-python3 "$fixture_tools/client.py"
+python3 "$fixture_tools/client.py" --mode trace
+KUNA_ARTIFACT_DIR="$KUNA_ARTIFACT_DIR/direct" \
+  python3 "$fixture_tools/client.py" --mode direct --repetitions 3

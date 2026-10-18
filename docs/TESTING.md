@@ -276,21 +276,73 @@ offline builds. The client uses Rust 1.98.0 in its own Cargo workspace. It does 
 Cargo files. A preexisting fixture path is refused. No host package or service is installed. All
 listeners are temporary and loopback-only.
 
-The client suite checks clean uncached/populate/warm/retained-restart/empty-restart builds,
-independent search output and equal executable hashes. It requires 33 warm/restarted compiler hits,
-invalid compilation with E0425 and no output artifact, interrupted-upload invisibility and repair,
-runtime fallback and rejected startup against an unavailable backend. `client-completed.json` is
-written only after all checks pass.
+The default trace/fault client suite checks clean
+uncached/populate/warm/retained-restart/empty-restart builds, independent search output and equal
+executable hashes. It requires 33 warm/restarted compiler hits, invalid compilation with E0425 and
+no output artifact, interrupted-upload invisibility and repair, runtime fallback and rejected
+startup against an unavailable backend. `client-completed.json` is written only after all checks
+pass.
+
+`setup-client.sh` then runs three matched direct-mode repetitions under `direct/`. Each uses a fresh
+owned cache and repeats the five build phases, requiring the same hit expectations, executable
+hashes and search output. Direct mode creates no proxy and sends sccache straight to Kuna. It does
+not run fault schedules and does not replace trace conformance. To rerun manually inside the
+prepared ripgrep checkout, keep `SCCACHE_BINARY` and `KUNA_BINARY` set. Point `KUNA_ARTIFACT_DIR` to
+a new child of the Linux evidence directory, with `source-sha256.txt` in its parent, then run
+`python3 /path/to/kuna/tests/client.py --mode direct --repetitions 3`, replacing the Kuna checkout
+path.
+
+Build timers cover Cargo/compiler execution after sccache startup, excluding target removal,
+executable verification, stats settlement and shutdown. Trace mode additionally buffers, hashes and
+logs HTTP bodies in the Python proxy. Direct mode excludes that work, not normal sccache or compiler
+costs. Both modes record server, sccache and fixture CPU/memory. CPU spent in reaped compiler
+children is separate from sccache CPU. A 50 ms `/proc` sampler records peak summed RSS and process
+count for the command and sccache trees. Shared pages can be counted twice and short-lived peaks can
+be missed. High-water marks are process-lifetime observations, not per-build allocations. The
+sampler itself adds observer cost, but direct mode has no HTTP instrumentation. Trace records also
+describe observed object sizes, cardinality, repeated PUTs and GET misses independently of server
+counters. Direct mode intentionally has no per-object trace.
+
+Both fixtures bind configuration and executable digests to the Linux runner's source manifest, which
+covers every product package. They record CPU affinity/governor, mounts and page-cache limits. Build
+job counts and fresh-target state are explicit. Restart never establishes cold filesystem pages.
+These observations qualify the direct loopback fixture, not future workers, systemd or a deployed
+proxy.
 
 The benchmark uses 4 KiB, 1 MiB and 8 MiB objects at concurrency 1 and 8. Each key has its own
 expected value. Payloads and expected SHA-256 digests are prepared before timing, as are the PUTs
 that populate GET workloads. A successful PUT requires 201. A successful GET requires 200, the exact
-length and the expected digest. Allowed pressure failures are recorded, not counted as successful
+length and the expected digest. Pressure failures are recorded, not counted as successful
 throughput.
 
-Timings include HTTP work and client-side response hashing. Reported CPU seconds and RSS/high-water
-memory describe the server process, not the client. The benchmark also records statuses and p50/p99
-latency. Filesystem caches are not flushed. Short samples are not production-tail estimates.
+Transfer timings include connection setup, HTTP work, response streaming and client-side SHA-256.
+Payload generation, expected digests and GET population happen before timing. Results record their
+preparation time and retained payload/digest bytes, rather than hiding that memory cost. Requests
+run in bounded worker batches. This is closed-loop service observation, not an offered-rate capacity
+test.
+
+Each method reports offered work, verified successes and separate
+success/miss/rejection/error/timeout latency distributions. Empty distributions have null
+percentiles. Admission is a confirmed lower bound: verified successes prove admission, explicit
+rejection responses prove rejection, and other outcomes remain unknown. In particular, 507 can mean
+either rejection or a later storage failure. Only its exact `upload rejected` body identifies
+pre-admission rejection. Candidate inspection counters do not supply these expectations. Healthy
+windows require every offered operation to succeed.
+
+Server and client CPU, RSS and lifetime high-water memory are captured around each window. Client
+CPU cores used and worker occupancy help identify a saturated load generator. Response hashing and
+Python's threading costs remain in the transfer timing. `/proc` CPU accounting is quantized to clock
+ticks, so short windows can report zero or distorted CPU ratios. Neither low throughput nor full
+worker occupancy alone identifies the server as the bottleneck. Short samples are not
+production-tail estimates.
+
+The benchmark repeats the matched scenario sequence three times with fresh owned stores. Set
+`KUNA_BENCH_REPETITIONS` to 1–5 to change that bound. Each repetition retains per-window key
+cardinality, size distribution, offered reuse/replacement counts and unique payload bytes. Transfer
+windows share a store, so a first PUT in a window is not necessarily a new stored key. Hot-set
+windows repeat 128 operations over 16 keys. A separate GET window syncs the owned files and requests
+`POSIX_FADV_DONTNEED` before timing. This is cold-page advice, not verified eviction. Other GET
+windows immediately follow population and are likely warm. No global page-cache flush is performed.
 
 `tests/test_benchmark.py` challenges the actual observer with wrong same-length values, swapped
 keys, short/long bodies and invalid success statuses. These socket-free tests run in `ci`, not a
@@ -301,7 +353,8 @@ A separate 64 KiB workload exceeds the server's 16 MiB quota and metadata capaci
 processes compare identical empty-store pressure workloads, with and without an inspection after
 every PUT. This includes client work and HTTP round trips, not just serialization. Each window
 checks allocation growth against its initial capture. Rust allocation counters exclude libc, stacks,
-kernel buffers and page cache. `benchmark-completed.json` is written only after all windows pass.
+kernel buffers and page cache. `benchmark-completed.json` is written only after all repetitions and
+windows pass.
 
 ## Measurement discipline
 

@@ -4,9 +4,11 @@ Run setup-client.sh inside the pinned ripgrep checkout. Every cache, target
 directory and loopback socket belongs to this run.
 """
 
+import argparse
 import hashlib
 import json
 import os
+import resource
 import shutil
 import subprocess
 import tempfile
@@ -14,7 +16,7 @@ import threading
 import time
 from pathlib import Path
 
-from test_server import Daemon, unused_port
+from test_server import Daemon, binary_path, unused_port
 from trace_proxy import TraceProxy
 
 
@@ -22,8 +24,65 @@ def write_json(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
+def process_usage(pid: int) -> dict:
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    ticks = os.sysconf("SC_CLK_TCK")
+    memory = {}
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        name, _, value = line.partition(":")
+        if name in {"VmRSS", "VmHWM", "RssAnon", "RssFile"}:
+            memory[name + "_bytes"] = int(value.split()[0]) * 1024
+    return {
+        "cpu_seconds": (int(fields[11]) + int(fields[12])) / ticks,
+        "reaped_children_cpu_seconds": (int(fields[13]) + int(fields[14])) / ticks,
+        **memory,
+    }
+
+
+def process_tree_memory(root_pids: list[int]) -> dict:
+    pending = list(root_pids)
+    seen = set()
+    rss_bytes = 0
+    while pending:
+        pid = pending.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            rss_bytes += process_usage(pid).get("VmRSS_bytes", 0)
+            for task in Path(f"/proc/{pid}/task").iterdir():
+                pending.extend(int(child) for child in (task / "children").read_text().split())
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return {"rss_bytes": rss_bytes, "process_count": len(seen)}
+
+
+def measurement_identity(evidence: Path, configuration: dict) -> dict:
+    binary = binary_path()
+    manifest = evidence / "source-sha256.txt"
+    if not manifest.exists():
+        manifest = evidence.parent / "source-sha256.txt"
+    return {
+        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "source_manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+        "configuration": configuration,
+        "configuration_sha256": hashlib.sha256(
+            json.dumps(configuration, sort_keys=True).encode()
+        ).hexdigest(),
+        "cpu_affinity": sorted(os.sched_getaffinity(0)),
+        "cpu_policy": {
+            str(path): path.read_text().strip()
+            for path in Path("/sys/devices/system/cpu").glob("cpu*/cpufreq/scaling_governor")
+        },
+        "mounts": Path("/proc/mounts").read_text(),
+        "page_cache": "uncontrolled, not flushed; restart is not cold pages",
+    }
+
+
 class ClientSuite:
-    def __init__(self, work: Path, evidence: Path):
+    def __init__(self, work: Path, evidence: Path, *, mode: str = "trace"):
+        self.mode = mode
+        self.sccache_pid = None
         self.work = work
         self.evidence = evidence
         self.sccache = os.environ["SCCACHE_BINARY"]
@@ -53,9 +112,12 @@ class ClientSuite:
         self.backend_port = unused_port()
         self.daemon = None
         self.cache_active = False
-        self.proxy = TraceProxy(self.backend_port, evidence / "http.jsonl")
-        self.proxy_thread = threading.Thread(target=self.proxy.serve_forever, daemon=True)
-        self.proxy_thread.start()
+        self.proxy = None
+        self.proxy_thread = None
+        if mode == "trace":
+            self.proxy = TraceProxy(self.backend_port, evidence / "http.jsonl")
+            self.proxy_thread = threading.Thread(target=self.proxy.serve_forever, daemon=True)
+            self.proxy_thread.start()
         self.results = []
 
     def command(
@@ -67,21 +129,83 @@ class ClientSuite:
         expect_success: bool = True,
         timeout: int = 600,
     ) -> dict:
+        observed_pids = {"fixture_proxy": os.getpid()}
+        if self.daemon is not None:
+            observed_pids["server"] = self.daemon.process.pid
+        if self.sccache_pid is not None:
+            observed_pids["sccache"] = self.sccache_pid
+        usage_before = {name: process_usage(pid) for name, pid in observed_pids.items()}
+        children_before = resource.getrusage(resource.RUSAGE_CHILDREN)
         started = time.monotonic()
-        completed = subprocess.run(
-            arguments,
-            env=environment or self.environment,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=timeout,
-        )
+        log_path = self.evidence / f"{name}.log"
+        peak_tree_rss_bytes = 0
+        peak_process_count = 0
+        samples = 0
+        with (
+            log_path.open("wb") as log,
+            subprocess.Popen(
+                arguments, env=environment or self.environment, stdout=log, stderr=subprocess.STDOUT
+            ) as completed,
+        ):
+            while True:
+                roots = [completed.pid]
+                if self.sccache_pid is not None:
+                    roots.append(self.sccache_pid)
+                sample = process_tree_memory(roots)
+                peak_tree_rss_bytes = max(peak_tree_rss_bytes, sample["rss_bytes"])
+                peak_process_count = max(peak_process_count, sample["process_count"])
+                samples += 1
+                if time.monotonic() - started >= timeout:
+                    completed.kill()
+                    completed.wait()
+                    raise subprocess.TimeoutExpired(arguments, timeout)
+                try:
+                    completed.wait(timeout=0.05)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
         elapsed = time.monotonic() - started
-        (self.evidence / f"{name}.log").write_bytes(completed.stdout)
-        result = {"argv": arguments, "exit_code": completed.returncode, "seconds": elapsed}
+        children_after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        usage = {}
+        for label, pid in observed_pids.items():
+            try:
+                final = process_usage(pid)
+            except FileNotFoundError:
+                usage[label] = {"unavailable": "process exited before final capture"}
+            else:
+                usage[label] = {
+                    **final,
+                    "window_cpu_seconds": final["cpu_seconds"] - usage_before[label]["cpu_seconds"],
+                    "cpu_cores_used": (final["cpu_seconds"] - usage_before[label]["cpu_seconds"])
+                    / elapsed,
+                    "window_reaped_children_cpu_seconds": (
+                        final["reaped_children_cpu_seconds"]
+                        - usage_before[label]["reaped_children_cpu_seconds"]
+                    ),
+                }
+        result = {
+            "argv": arguments,
+            "exit_code": completed.returncode,
+            "seconds": elapsed,
+            "mode": self.mode,
+            "processes": usage,
+            "client_tree": {
+                "sampled_peak_rss_bytes": peak_tree_rss_bytes,
+                "peak_process_count": peak_process_count,
+                "samples": samples,
+                "sample_interval_seconds": 0.05,
+                "scope": "command and sccache descendants; shared RSS double-counted, short peaks may be missed",
+            },
+            "command_children_cpu_seconds": (
+                children_after.ru_utime
+                + children_after.ru_stime
+                - children_before.ru_utime
+                - children_before.ru_stime
+            ),
+            "children_lifetime_maxrss_bytes": children_after.ru_maxrss * 1024,
+        }
         if expect_success and completed.returncode:
-            raise RuntimeError(
-                f"{name} failed: {completed.stdout[-4000:].decode(errors='replace')}"
-            )
+            raise RuntimeError(f"{name} failed: {log_path.read_text(errors='replace')[-4000:]}")
         return result
 
     def start_backend(self, root_name: str) -> None:
@@ -99,23 +223,38 @@ class ClientSuite:
     def cache_environment(self) -> dict:
         environment = self.environment.copy()
         environment.update(
-            SCCACHE_WEBDAV_ENDPOINT=f"http://127.0.0.1:{self.proxy.server_port}",
+            SCCACHE_WEBDAV_ENDPOINT=(
+                f"http://127.0.0.1:{self.proxy.server_port if self.proxy else self.backend_port}"
+            ),
             SCCACHE_WEBDAV_KEY_PREFIX="rust-ci/v1",
         )
         return environment
 
     def start_cache(self, phase: str) -> dict:
-        self.proxy.phase = phase + "-startup"
+        if self.proxy:
+            self.proxy.phase = phase + "-startup"
         environment = self.cache_environment()
         self.command([self.sccache, "--start-server"], phase + "-start", environment=environment)
         self.cache_active = True
-        self.proxy.phase = phase
+        if self.proxy:
+            self.proxy.phase = phase
+        marker = f"SCCACHE_SERVER_UDS={self.environment['SCCACHE_SERVER_UDS']}".encode()
+        for path in Path("/proc").glob("[0-9]*/environ"):
+            try:
+                if marker in path.read_bytes().split(b"\0"):
+                    self.sccache_pid = int(path.parent.name)
+                    break
+            except (FileNotFoundError, PermissionError, ProcessLookupError):
+                continue
+        if self.sccache_pid is None:
+            raise RuntimeError("cannot observe this fixture's sccache process")
         return environment
 
     def stop_cache(self, phase: str) -> None:
         if self.cache_active:
             self.command([self.sccache, "--stop-server"], phase + "-stop", timeout=60)
             self.cache_active = False
+            self.sccache_pid = None
 
     def stats(self, name: str, environment: dict) -> dict:
         # Cache writes finish asynchronously after compiler output reaches the client.
@@ -138,6 +277,26 @@ class ClientSuite:
         raise RuntimeError(f"{name}: cache writes did not settle")
 
     def save_result(self, name: str, result: dict) -> None:
+        if self.proxy:
+            records = [record for record in self.proxy.records if record["phase"] == name]
+            puts = [record for record in records if record["method"] == "PUT"]
+            sizes = {}
+            for record in puts:
+                size = str(record["request_bytes"])
+                sizes[size] = sizes.get(size, 0) + 1
+            paths = {record["path"] for record in records if record["method"] in {"GET", "PUT"}}
+            put_paths = {record["path"] for record in puts}
+            result["trace_workload"] = {
+                "unique_keys": len(paths),
+                "put_size_distribution": sizes,
+                "put_body_bytes": sum(record["request_bytes"] for record in puts),
+                "unique_put_keys": len(put_paths),
+                "repeated_puts": len(puts) - len(put_paths),
+                "get_misses": sum(
+                    record.get("status") == 404 for record in records if record["method"] == "GET"
+                ),
+                "observer": "proxy records, not candidate counters; includes client probe",
+            }
         self.results.append({"name": name, **result})
         write_json(self.evidence / "results.json", self.results)
         print(name, json.dumps(result), flush=True)
@@ -163,13 +322,24 @@ class ClientSuite:
         if cached:
             environment = self.start_cache(name)
             environment["RUSTC_WRAPPER"] = self.sccache
-        self.proxy.phase = name
+        if self.proxy:
+            self.proxy.phase = name
         result = self.command(
             ["cargo", "build", "--locked", "--offline", "-j", "4", "--bin", "rg"],
             name,
             environment=environment,
         )
         result["binary_sha256"] = self.verify_binary(name)
+        result["build_jobs"] = 4
+        result["target_state"] = "fresh"
+        result["page_cache"] = "uncontrolled, not flushed"
+        client_cpu_seconds = result["command_children_cpu_seconds"]
+        for label in ("sccache", "fixture_proxy"):
+            usage = result["processes"].get(label, {})
+            client_cpu_seconds += usage.get("window_cpu_seconds", 0)
+            if label == "sccache":
+                client_cpu_seconds += usage.get("window_reaped_children_cpu_seconds", 0)
+        result["client_cpu_cores_used"] = client_cpu_seconds / result["seconds"]
         if cached:
             result["stats"] = self.stats(name, environment)
             self.stop_cache(name)
@@ -244,6 +414,15 @@ class ClientSuite:
         self.start_backend("empty-cache")
         self.build("empty-restart")
 
+        if self.mode == "direct":
+            clean = [result for result in self.results if "binary_sha256" in result]
+            if len({result["binary_sha256"] for result in clean}) != 1:
+                raise RuntimeError("direct clean-build executable hashes differ")
+            write_json(
+                self.evidence / "client-completed.json", {"completed": True, "mode": self.mode}
+            )
+            return
+
         source = self.work / "probe.rs"
         source.write_text("pub fn cached_value() -> u32 { 42 }\n")
         interrupted = self.probe("interrupted", interrupt=True)
@@ -305,20 +484,44 @@ class ClientSuite:
             self.stop_cache("cleanup")
         finally:
             self.stop_backend()
-            self.proxy.shutdown()
-            self.proxy.server_close()
-            self.proxy_thread.join(timeout=10)
+            if self.proxy:
+                self.proxy.shutdown()
+                self.proxy.server_close()
+                self.proxy_thread.join(timeout=10)
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("trace", "direct"), default="trace")
+    parser.add_argument("--repetitions", type=int, choices=range(1, 6), default=1)
+    arguments = parser.parse_args()
     evidence = Path(os.environ["KUNA_ARTIFACT_DIR"]).resolve()
     evidence.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="kuna-client-") as directory:
-        suite = ClientSuite(Path(directory), evidence)
-        try:
-            suite.run()
-        finally:
-            suite.close()
+    write_json(
+        evidence / "client-identity.json",
+        measurement_identity(
+            evidence,
+            {
+                **vars(arguments),
+                "build_jobs": 4,
+                "incremental": False,
+                "backend_quota_bytes": 1024 * 1048576,
+                "key_prefix": "rust-ci/v1",
+                "sccache_sha256": hashlib.sha256(
+                    Path(os.environ["SCCACHE_BINARY"]).read_bytes()
+                ).hexdigest(),
+            },
+        ),
+    )
+    for repetition in range(arguments.repetitions):
+        output = evidence if arguments.repetitions == 1 else evidence / f"repeat-{repetition}"
+        output.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="kuna-client-") as directory:
+            suite = ClientSuite(Path(directory), output, mode=arguments.mode)
+            try:
+                suite.run()
+            finally:
+                suite.close()
 
 
 if __name__ == "__main__":
