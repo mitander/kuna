@@ -16,10 +16,11 @@ use crate::{
     protocol::HEADER_BYTES_MAX,
 };
 
-/// One reusable socket slot with header and transfer buffers retained across requests.
+/// One reusable socket slot with request-prefix and transfer buffers retained across requests.
+/// The prefix holds the head and any body bytes buffered with it.
 pub(super) struct Connection {
     pub(super) request: Option<Request>,
-    pub(super) header: Box<[u8]>,
+    pub(super) request_prefix: Box<[u8]>,
     pub(super) buffer: Box<[u8]>,
 }
 
@@ -33,7 +34,7 @@ pub(super) struct Request {
 
 /// Request lifecycle payloads, independent of diagnostic tag spelling.
 /// Setup phases must settle before returning to the poll loop, even when the syscall fails.
-/// Header occupancy includes any body prefix received with the head.
+/// Prefix occupancy includes any body bytes buffered with the head.
 pub(super) enum Phase {
     Headers { used_bytes: usize },
     CreatingUpload(UploadId),
@@ -106,7 +107,7 @@ impl Connection {
     pub(super) fn new() -> Self {
         Self {
             request: None,
-            header: vec![0; HEADER_BYTES_MAX].into_boxed_slice(),
+            request_prefix: vec![0; HEADER_BYTES_MAX].into_boxed_slice(),
             buffer: vec![0; TRANSFER_BYTES].into_boxed_slice(),
         }
     }

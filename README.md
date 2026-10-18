@@ -118,13 +118,6 @@ keys, paths, credentials and payloads. It is an observation, not a checkpoint yo
 Contributor checks also need Python 3.10 or later. The Python fixtures use only the standard
 library. From the repository root:
 
-```sh
-cargo fetch --locked
-cargo xtask setup
-cargo xtask ci
-cargo xtask native
-```
-
 | Command                | Purpose                                                   |
 | ---------------------- | --------------------------------------------------------- |
 | `cargo fetch --locked` | Bootstrap xtask dependencies                              |

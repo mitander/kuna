@@ -11,8 +11,26 @@ use kuna_core::{
 use serde::Serialize;
 
 const KEY_COUNT: usize = 8;
+const PINNED_READS_MAX: usize = MODEL_CONFIG.readers_max;
+
+// Physical owners can outlive cancellation and reuse of their Core upload slots.
 const PENDING_UPLOADS_MAX: usize = 4;
-const PINNED_READS_MAX: usize = 2;
+
+// These workload facts and the RNG draw order define scheduler version 3.
+const INITIAL_VALUE_COUNT: usize = 2;
+const INITIAL_BODY_BYTES: u64 = 32;
+const HOT_KEY_COUNT: usize = 2;
+const WORKLOAD_WINDOW_EVENTS: u32 = 512;
+const FAULT_WINDOW_EVENTS: u32 = 128;
+const WRITE_CHUNK_BYTES_MAX: u64 = 17;
+const READ_RELEASE_INTERVAL_EVENTS: u32 = 4;
+const RESTART_INTERVAL_EVENTS: u32 = 127;
+const EVICTION_SCAN_MAX: usize = 3;
+const SIGNATURE_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+const SIGNATURE_PRIME: u64 = 0x100000001b3;
+
+// Keep this charge fact independent of Core's accounting helpers and constants.
+const EXPECTED_ENVELOPE_BYTES: u64 = 48;
 
 /// Small production-core bounds that force metadata overlap in the source-bound replay history.
 pub(super) const MODEL_CONFIG: Config = Config {
@@ -22,8 +40,14 @@ pub(super) const MODEL_CONFIG: Config = Config {
     readers_max: 2,
 };
 
+/// Names the source-bound initial value fixture recorded in replay bookmarks.
+pub(super) const INITIAL_STATE_ID: &str = "two_complete_values_v1";
+
 /// Identity of operation selection and RNG draw order, recorded alongside source and seed.
 pub(super) const SCHEDULER_VERSION: u32 = 3;
+
+/// Largest event prefix accepted by both exploration and its CLI adapter.
+pub(super) const EVENT_COUNT_MAX: u32 = 1_000_000;
 
 /// Unexpected core rejection or an independently checked semantic invariant failure.
 #[derive(Debug)]
@@ -66,7 +90,7 @@ fn digest_for(value: u8) -> Digest {
 }
 
 // Derive charges and ownership from records, without using accounting helpers as expectations.
-fn audit(state: &Core) -> Result<(), Error> {
+fn audit_core_records(state: &Core) -> Result<(), Error> {
     let mut reserved_bytes = 0;
     let mut stored_bytes = 0;
 
@@ -100,9 +124,9 @@ fn audit(state: &Core) -> Result<(), Error> {
 
         match entry.state() {
             EntryState::Free => require(reader_count == 0, "free entry pinned")?,
-            EntryState::Private => reserved_bytes += value.body_bytes() + 48,
+            EntryState::Private => reserved_bytes += value.body_bytes() + EXPECTED_ENVELOPE_BYTES,
             EntryState::Live | EntryState::Retired | EntryState::Garbage => {
-                stored_bytes += value.body_bytes() + 48
+                stored_bytes += value.body_bytes() + EXPECTED_ENVELOPE_BYTES
             }
         }
 
@@ -228,15 +252,15 @@ pub(super) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
         "inspection changes authority",
     )?;
 
-    let stale_accepted = state.wrote(old, 3, 7)?;
+    let was_stale_accepted = state.wrote(old, 3, 7)?;
     require(
-        !stale_accepted
+        !was_stale_accepted
             && state
                 .upload(reused)
                 .is_some_and(|upload| upload.written_bytes() == 0),
         "stale completion changed reused upload",
     )?;
-    result.stale_accepted = Some(stale_accepted);
+    result.stale_accepted = Some(was_stale_accepted);
     result.finished = state.inspect(0);
     if stop_after == DebugStage::StaleRejected {
         return Ok(result);
@@ -248,7 +272,7 @@ pub(super) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
     state.seal(reused, digest_for(1))?;
     state.start_publish(reused)?;
     state.published(reused)?;
-    audit(&state)?;
+    audit_core_records(&state)?;
     result.finished = state.inspect(0);
     Ok(result)
 }
@@ -353,11 +377,16 @@ pub(super) struct RunResult {
     coverage: u16,
     published_count: u32,
     semantic_coverage: SemanticCoverage,
+
+    // Internal schedule observation, excluded from the versioned replay payload.
+    #[serde(skip)]
+    healthy_published_count: u32,
 }
 
 fn value_digest(value: Value) -> Digest {
     let mut digest = [0; 32];
-    digest[..8].copy_from_slice(&value.version.to_le_bytes());
+    let version_bytes = value.version.to_le_bytes();
+    digest[..version_bytes.len()].copy_from_slice(&version_bytes);
     digest
 }
 
@@ -381,23 +410,24 @@ impl Random {
 
 /// Runs a bounded prefix from two specified complete values. Every event compares independent
 /// value/ownership observations against the real core. Permanent I/O stalls are not modeled liveness.
-pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
-    require(steps <= 1_000_000, "event prefix exceeds bound")?;
+pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
+    require(event_count <= EVENT_COUNT_MAX, "event prefix exceeds bound")?;
 
     let mut state = Core::new(MODEL_CONFIG)?;
     let mut random = Random(seed);
     let mut disk: [Option<Value>; KEY_COUNT] = [None; KEY_COUNT];
     let mut pending: [Option<PendingUpload>; PENDING_UPLOADS_MAX] = [None; PENDING_UPLOADS_MAX];
     let mut pinned: [Option<PinnedValue>; PINNED_READS_MAX] = [None; PINNED_READS_MAX];
-    let mut signature = 0xcbf29ce484222325_u64 ^ seed;
+    let mut signature = SIGNATURE_OFFSET_BASIS ^ seed;
     let mut coverage = 0;
     let mut published_count = 0;
-    let mut semantic = SemanticCoverage::default();
+    let mut healthy_published_count = 0;
+    let mut semantic_coverage = SemanticCoverage::default();
 
-    for (index, slot) in disk.iter_mut().enumerate().take(2) {
+    for (index, slot) in disk.iter_mut().enumerate().take(INITIAL_VALUE_COUNT) {
         let value = Value {
             version: index as u64 + 1,
-            body_bytes: 32,
+            body_bytes: INITIAL_BODY_BYTES,
         };
         *slot = Some(value);
         publish(
@@ -408,17 +438,17 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
         )?;
     }
 
-    for event in 0..steps {
+    for event_index in 0..event_count {
         let mut key_index = random.below(KEY_COUNT as u64);
         if random.below(2) == 1 {
-            key_index %= 2;
+            key_index %= HOT_KEY_COUNT;
         }
         let transfer_index = random.below(PENDING_UPLOADS_MAX as u64);
         let read_index = random.below(PINNED_READS_MAX as u64);
         let mut operation = Operation::ALL[random.below(Operation::ALL.len() as u64)];
 
-        let healthy_window = event % 512 >= 128;
-        if healthy_window
+        let is_healthy_window = event_index % WORKLOAD_WINDOW_EVENTS >= FAULT_WINDOW_EVENTS;
+        if is_healthy_window
             && matches!(
                 operation,
                 Operation::FailIo | Operation::CancelUpload | Operation::Restart
@@ -430,7 +460,7 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
         match operation {
             Operation::BeginUpload if pending[transfer_index].is_none() => {
                 let value = Value {
-                    version: u64::from(event) + 3,
+                    version: u64::from(event_index) + INITIAL_VALUE_COUNT as u64 + 1,
                     body_bytes: 1 + random.below(64) as u64,
                 };
                 match state.begin_upload(key_for(key_index as u8), value.body_bytes) {
@@ -449,7 +479,7 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
                         });
                         coverage |= operation.coverage_bit();
                     }
-                    Err(Failure::MetadataFull) => semantic.metadata_exhaustion += 1,
+                    Err(Failure::MetadataFull) => semantic_coverage.metadata_exhaustion += 1,
                     Err(Failure::Busy | Failure::Capacity | Failure::UploadsFull) => {}
                     Err(failure) => return Err(failure.into()),
                 }
@@ -460,7 +490,8 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
                     && request.pending_io.is_none()
                     && request.written_bytes < request.value.body_bytes
                 {
-                    let count_bytes = 17.min(request.value.body_bytes - request.written_bytes);
+                    let remaining_bytes = request.value.body_bytes - request.written_bytes;
+                    let count_bytes = WRITE_CHUNK_BYTES_MAX.min(remaining_bytes);
                     request.pending_io = Some(PendingIo::Write { count_bytes });
                     coverage |= operation.coverage_bit();
                 }
@@ -473,7 +504,7 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
                         PendingIo::Publish => {
                             for pin in pinned.iter().flatten() {
                                 if pin.key_index == request.key_index {
-                                    semantic.replacement_with_pinned_reader += 1;
+                                    semantic_coverage.replacement_with_pinned_reader += 1;
                                 }
                             }
 
@@ -483,6 +514,9 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
                             state.published(request.upload)?;
                             pending[transfer_index] = None;
                             published_count += 1;
+                            if is_healthy_window {
+                                healthy_published_count += 1;
+                            }
                         }
                         PendingIo::Write { count_bytes } => {
                             if request.phase == Phase::Cancelled
@@ -491,24 +525,22 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
                                     .any(|upload| upload.id().slot() == request.upload.slot())
                                 && state.upload(request.upload).is_none()
                             {
-                                semantic.stale_completion_after_reuse += 1;
+                                semantic_coverage.stale_completion_after_reuse += 1;
                             }
 
-                            let accepted =
+                            let was_write_accepted =
                                 state.wrote(request.upload, request.written_bytes, count_bytes)?;
                             require(
-                                accepted == (request.phase != Phase::Cancelled),
+                                was_write_accepted == (request.phase != Phase::Cancelled),
                                 "completion acceptance",
                             )?;
-                            if accepted {
-                                require(
-                                    !state.wrote(
-                                        request.upload,
-                                        request.written_bytes,
-                                        count_bytes,
-                                    )?,
-                                    "duplicate write accepted",
+                            if was_write_accepted {
+                                let was_duplicate_accepted = state.wrote(
+                                    request.upload,
+                                    request.written_bytes,
+                                    count_bytes,
                                 )?;
+                                require(!was_duplicate_accepted, "duplicate write accepted")?;
                                 request.written_bytes += count_bytes;
                             }
 
@@ -525,10 +557,10 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
                     && request.pending_io.is_some()
                 {
                     if request.phase == Phase::Publishing {
-                        semantic.failed_publication += 1;
+                        semantic_coverage.failed_publication += 1;
                     }
                     if request.phase == Phase::Writing && request.written_bytes > 0 {
-                        semantic.failed_write_after_partial += 1;
+                        semantic_coverage.failed_write_after_partial += 1;
                     }
 
                     if request.phase == Phase::Publishing {
@@ -571,7 +603,7 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
                         )?;
                     } else if request.phase != Phase::Cancelled {
                         if request.pending_io.is_some() {
-                            semantic.cancel_with_pending_io += 1;
+                            semantic_coverage.cancel_with_pending_io += 1;
                         }
                         state.cancel_upload(request.upload)?;
                         request.phase = Phase::Cancelled;
@@ -600,7 +632,7 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
             }
             Operation::EndRead => {
                 if let Some(reader) = pinned[read_index]
-                    && event % 4 == 0
+                    && event_index % READ_RELEASE_INTERVAL_EVENTS == 0
                 {
                     state.end_read(reader.reader)?;
                     pinned[read_index] = None;
@@ -608,7 +640,7 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
                 }
             }
             Operation::Evict => {
-                if let Some(victim) = state.eviction_candidate(3) {
+                if let Some(victim) = state.eviction_candidate(EVICTION_SCAN_MAX) {
                     let selected = state
                         .entry(victim)
                         .ok_or(Error::Check("missing victim"))?
@@ -628,7 +660,7 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
                     coverage |= operation.coverage_bit();
                 }
             }
-            Operation::Restart if event % 127 == 0 => {
+            Operation::Restart if event_index % RESTART_INTERVAL_EVENTS == 0 => {
                 state = Core::new(MODEL_CONFIG)?;
                 pending = [None; PENDING_UPLOADS_MAX];
                 pinned = [None; PINNED_READS_MAX];
@@ -666,16 +698,17 @@ pub(super) fn run(seed: u64, steps: u32) -> Result<RunResult, Error> {
             Operation::BeginUpload | Operation::BeginRead | Operation::Restart => {}
         }
 
-        audit(&state)?;
+        audit_core_records(&state)?;
         check_model(&state, &disk, &pending, &pinned, &mut signature)?;
     }
 
     Ok(RunResult {
         signature,
-        events: steps,
+        events: event_count,
         coverage,
         published_count,
-        semantic_coverage: semantic,
+        healthy_published_count,
+        semantic_coverage,
     })
 }
 
@@ -697,7 +730,7 @@ fn check_model(
                 state.upload(private.upload).is_none(),
                 "cancelled request retains upload slot",
             )?;
-            stored_bytes += private.value.body_bytes + 48;
+            stored_bytes += private.value.body_bytes + EXPECTED_ENVELOPE_BYTES;
         } else {
             let upload = state
                 .upload(private.upload)
@@ -715,7 +748,7 @@ fn check_model(
                     && value.key() == key_for(private.key_index),
                 "private value correspondence",
             )?;
-            reserved_bytes += private.value.body_bytes + 48;
+            reserved_bytes += private.value.body_bytes + EXPECTED_ENVELOPE_BYTES;
         }
     }
 
@@ -742,11 +775,11 @@ fn check_model(
                     && observed.body_bytes() == value.body_bytes,
                 "lookup value",
             )?;
-            stored_bytes += value.body_bytes + 48;
+            stored_bytes += value.body_bytes + EXPECTED_ENVELOPE_BYTES;
             observed_digest = value_digest(*value);
         }
         for byte in observed_digest {
-            *signature = (*signature ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            *signature = (*signature ^ u64::from(byte)).wrapping_mul(SIGNATURE_PRIME);
         }
     }
 
@@ -769,14 +802,14 @@ fn check_model(
             "pinned value",
         )?;
 
-        let still_linked =
+        let is_still_linked =
             disk[pin.key_index as usize].is_some_and(|value| value.version == pin.value.version);
-        let counted = pinned[..index]
+        let is_already_counted = pinned[..index]
             .iter()
             .flatten()
             .any(|other| other.value.version == pin.value.version);
-        if !still_linked && !counted {
-            stored_bytes += pin.value.body_bytes + 48;
+        if !is_still_linked && !is_already_counted {
+            stored_bytes += pin.value.body_bytes + EXPECTED_ENVELOPE_BYTES;
         }
     }
 
@@ -856,36 +889,70 @@ mod tests {
             version: 2,
             body_bytes: 3,
         };
-        let mut disk = [None; 8];
+        let mut disk = [None; KEY_COUNT];
         disk[0] = Some(expected);
         let mut signature = 0;
 
         publish(&mut state, key_for(0), 3, value_digest(wrong)).unwrap();
         assert!(matches!(
-            check_model(&state, &disk, &[None; 4], &[None; 2], &mut signature),
+            check_model(
+                &state,
+                &disk,
+                &[None; PENDING_UPLOADS_MAX],
+                &[None; PINNED_READS_MAX],
+                &mut signature,
+            ),
             Err(Error::Check("lookup value"))
         ));
 
         publish(&mut state, key_for(0), 3, value_digest(expected)).unwrap();
         let reader = state.begin_read(key_for(0)).unwrap().unwrap();
         assert!(matches!(
-            check_model(&state, &disk, &[None; 4], &[None; 2], &mut signature),
+            check_model(
+                &state,
+                &disk,
+                &[None; PENDING_UPLOADS_MAX],
+                &[None; PINNED_READS_MAX],
+                &mut signature,
+            ),
             Err(Error::Check("reader/model bijection"))
         ));
         state.end_read(reader).unwrap();
-        check_model(&state, &disk, &[None; 4], &[None; 2], &mut signature).unwrap();
+        check_model(
+            &state,
+            &disk,
+            &[None; PENDING_UPLOADS_MAX],
+            &[None; PINNED_READS_MAX],
+            &mut signature,
+        )
+        .unwrap();
     }
 
     #[test]
     fn sim_interleaved_faults_independent_values_and_ownership() {
         let mut coverage = 0;
-        let mut published_count = 0;
+        let mut healthy_published_count = 0;
+        let mut fault_window_published_count = 0;
         let mut semantic = [0; 6];
         for seed in 0..32 {
+            let initial = run(seed, 0).unwrap();
+            assert_eq!(initial.healthy_published_count, 0);
             let first = run(seed, 1000).unwrap_or_else(|error| panic!("seed {seed}: {error}"));
             assert_eq!(first, run(seed, 1000).unwrap());
             coverage |= first.coverage;
-            published_count += first.published_count;
+            healthy_published_count += first.healthy_published_count;
+
+            let fault_start = WORKLOAD_WINDOW_EVENTS;
+            let fault_end = fault_start + FAULT_WINDOW_EVENTS;
+            let before_fault = run(seed, fault_start).unwrap();
+            let after_fault = run(seed, fault_end).unwrap();
+            assert_eq!(
+                before_fault.healthy_published_count, after_fault.healthy_published_count,
+                "fault-window publications credited as healthy for seed {seed}",
+            );
+            fault_window_published_count +=
+                after_fault.published_count - before_fault.published_count;
+
             let counters = first.semantic_coverage;
             for (sum, count) in semantic.iter_mut().zip([
                 counters.cancel_with_pending_io,
@@ -902,17 +969,22 @@ mod tests {
             semantic.iter().all(|&count| count != 0),
             "missing semantic coverage: {semantic:?}"
         );
+        // The literal protects scheduler version 3, even if the candidate operation list changes.
         assert_eq!(coverage, 0x1fff);
         assert!(
-            published_count > 0,
+            healthy_published_count > 0,
             "healthy windows must publish new values"
+        );
+        assert!(
+            fault_window_published_count > 0,
+            "the fault-window control must include actual publications"
         );
     }
 
     #[test]
     fn sim_active_reader_pins_replaced_value_and_limits_admission() {
         for body_bytes in [0, 1, 50, kuna_core::OBJECT_BYTES_MAX] {
-            let charge_bytes = body_bytes + 48;
+            let charge_bytes = body_bytes + EXPECTED_ENVELOPE_BYTES;
             let mut state = Core::new(Config {
                 disk_bytes_max: 2 * charge_bytes + 24,
                 entries_max: 4,
@@ -940,28 +1012,43 @@ mod tests {
             let next = state.begin_upload(key_for(1), 1).unwrap();
             let garbage = state.cancel_upload(next).unwrap();
             state.reaped(garbage).unwrap();
-            audit(&state).unwrap();
+            audit_core_records(&state).unwrap();
         }
     }
 
     #[test]
     fn sim_restart_between_publication_stages_admits_only_complete_values() {
-        for crash_stage in 0..5 {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+        enum CrashStage {
+            Reserved,
+            BodyWritten,
+            Sealed,
+            Renamed,
+            MetadataApplied,
+        }
+
+        for (crash_stage, expected_version) in [
+            (CrashStage::Reserved, 1),
+            (CrashStage::BodyWritten, 1),
+            (CrashStage::Sealed, 1),
+            (CrashStage::Renamed, 2),
+            (CrashStage::MetadataApplied, 2),
+        ] {
             let mut state = Core::new(Config::standard(4096)).unwrap();
             let mut disk_value = 1;
             publish(&mut state, key_for(0), 32, digest_for(1)).unwrap();
             let upload = state.begin_upload(key_for(0), 32).unwrap();
-            if crash_stage >= 1 {
+            if crash_stage >= CrashStage::BodyWritten {
                 state.wrote(upload, 0, 32).unwrap();
             }
-            if crash_stage >= 2 {
+            if crash_stage >= CrashStage::Sealed {
                 state.seal(upload, digest_for(2)).unwrap();
             }
-            if crash_stage >= 3 {
+            if crash_stage >= CrashStage::Renamed {
                 state.start_publish(upload).unwrap();
                 disk_value = 2;
             }
-            if crash_stage >= 4 {
+            if crash_stage >= CrashStage::MetadataApplied {
                 state.published(upload).unwrap();
             }
 
@@ -973,9 +1060,10 @@ mod tests {
                     .unwrap()
                     .value()
                     .digest(),
-                digest_for(if crash_stage < 3 { 1 } else { 2 })
+                digest_for(expected_version),
+                "crash after {crash_stage:?}",
             );
-            audit(&state).unwrap();
+            audit_core_records(&state).unwrap();
         }
     }
 }

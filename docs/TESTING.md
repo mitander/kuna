@@ -45,6 +45,7 @@ They exercise the maintained schema, not an HTTP-specific copy.
 | Selected paths/framing only                                                         | `protocol.rs`: probe/prefix/fanout profile and negative path/header tables, including count/length bounds                                             |
 | No partial JSON success                                                             | `diagnostic.rs`: every buffer capacity below/at/above literal expected JSON                                                                           |
 | Response declarations and framing                                                   | `server/response.rs`: finite status/body inventory and literal buffered/streamed wire forms at every output capacity                                  |
+| Admission failure classification                                                    | `server.rs`: finite Core-failure inventory distinguishes expected HTTP rejections from unchanged propagated invariant failures                        |
 | Cancellation retains storage; stale completion cannot modify reuse                  | Debugging history, authoritative record comparisons, Core equality around inspection and reviewed semantic snapshot                                   |
 | Whole values and ownership across interleaving                                      | Real Core with one semantic model, 32 seeds × 1,000 events, repeated exactly. All 13 operation classes and six consequential conditions must execute. |
 | Replacement preserves old readers and charges                                       | Simulation table from zero bytes through the object limit: old pinned digest, new lookup and independent charges                                      |
@@ -61,15 +62,18 @@ They exercise the maintained schema, not an HTTP-specific copy.
   pressure, failed eviction unlink and EOF after verified headers. Check external bodies/files and
   charges.
 - **Startup safety:** independently encoded `KUNA0001` fixture, private-file removal, exclusive-lock
-  rejection and preservation of unknown/unowned data. Inline literal envelope/name tests.
+  rejection and preservation of unknown/unowned data. Inline literal envelope tests and canonical
+  private-name round trips/rejection tables.
 - **Storage failure ownership:** inject enumeration errors before directory claim and during
   recovery, initial-envelope failure at 0/7 written bytes and failed private unlink. Observe real
   files, retained charges, rejected admission and healthy retry.
-- **Error-response pins:** cover missing files, bad envelopes, metadata mismatch and corruption.
-  Replace while the response owns its pin, then close and check charges and new file bytes.
+- **Error-response pins:** cover missing files, bad envelopes including unrepresentable body
+  lengths, metadata mismatch and corruption. Replace while the response owns its pin, then close and
+  check charges and new file bytes.
 - **Collection discovery:** the existing native E2E collection request parses XML independently and
-  checks its namespace, target, properties and status. Encoder units own capacity rejection, not a
-  second XML schema or whitespace snapshot.
+  checks its namespace, target, properties and status. Core captures before and after discovery also
+  check that PROPFIND and rejected MKCOL leave metadata unchanged. Encoder units own capacity
+  rejection, not a second XML schema or whitespace snapshot.
 - **Bounded/redacted diagnostics:** repeated PUT/GET/inspection compares allocations and excludes
   payload/key/path/credential markers. Core tests check nonmutation.
 
@@ -82,6 +86,8 @@ validation.
 Keep fixed ordering/crash schedules when random exploration cannot reliably reach a boundary. Prefer
 properties over single-operation examples when they cover the same defect. Never copy Core
 pools/counters/eviction algorithms into the model or regenerate snapshots just to make code pass.
+[Sharing facts](../STYLE.md#share-facts-not-expected-results) distinguishes declared fixture inputs
+from independent expected results.
 
 Challenge important observers with known wrong outcomes, such as a same-length wrong body. The
 candidate must not generate its own expected value. Do not add a general mutation framework or
@@ -124,9 +130,11 @@ All six consequential conditions must execute:
 6. Failed write after a partial write.
 
 Every semantic counter must be nonzero across the fixed seeds. Operation coverage alone is
-insufficient. Healthy windows must publish new values, not only reject work. Negative controls
-require the actual oracle to reject a same-length wrong value and an active reader without a model
-pin.
+insufficient. Healthy-window publications are counted separately from total publications. The seeded
+test requires healthy progress and checks a fault-only interval containing actual publications:
+those must not advance the healthy count. This internal observation does not change replay JSON.
+Negative controls also require the actual oracle to reject a same-length wrong value and an active
+reader without a model pin.
 
 Preserve scheduler version 3's named-operation choice order, coverage bits and RNG draw order when
 refactoring. Healthy progress assumes I/O completes, cleanup retries continue, readers eventually

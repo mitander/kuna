@@ -32,7 +32,7 @@ const CLEANUP_SCAN_MAX: usize = 16;
 const COLLECTION_BODY_BYTES_MAX: u64 = 1024;
 const POLL_IDLE_TIMEOUT_NS: i64 = 100_000_000;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Error {
     Io,
     UnexpectedEof,
@@ -375,12 +375,7 @@ impl Server {
         let upload_id = match self.admit_upload(key, body_bytes) {
             Ok(upload_id) => upload_id,
             Err(failure) => {
-                // Before ownership transfers, all admission errors become HTTP rejections.
-                let rejection = match failure {
-                    Error::Core(Failure::Oversize) => response::UPLOAD_TOO_LARGE,
-                    Error::Core(Failure::Busy) => response::UPLOAD_CONFLICT,
-                    _ => response::UPLOAD_REJECTED,
-                };
+                let rejection = upload_rejection(failure)?;
                 return request.respond(buffer, rejection);
             }
         };
@@ -424,8 +419,10 @@ impl Server {
             Ok(Some(reader_id)) => reader_id,
             Ok(None) => return request.respond(buffer, response::OBJECT_NOT_FOUND),
 
-            // Failed admission owns no pin. Every admission failure receives 503.
-            Err(_) => return request.respond(buffer, response::READ_UNAVAILABLE),
+            Err(failure) => {
+                let rejection = read_rejection(failure)?;
+                return request.respond(buffer, rejection);
+            }
         };
         request.phase = Phase::OpeningRead(reader_id);
 
@@ -541,8 +538,10 @@ impl Server {
                 if !events.contains(PollFlags::IN) {
                     return Ok(ConnectionAction::KeepOpen);
                 }
-                let Some(count_bytes) =
-                    receive(&request.socket, &mut connection.header[*used_bytes..])?
+                let Some(count_bytes) = receive(
+                    &request.socket,
+                    &mut connection.request_prefix[*used_bytes..],
+                )?
                 else {
                     return Ok(ConnectionAction::KeepOpen);
                 };
@@ -551,7 +550,7 @@ impl Server {
                 }
 
                 *used_bytes += count_bytes;
-                let received_bytes = &connection.header[..*used_bytes];
+                let received_bytes = &connection.request_prefix[..*used_bytes];
                 if let Some(head_bytes) = protocol::complete_head_bytes(received_bytes) {
                     self.handle_request(
                         request,
@@ -699,6 +698,25 @@ fn send(
     }
 }
 
+fn upload_rejection(failure: Error) -> Result<response::Message<'static>, Error> {
+    match failure {
+        Error::Core(Failure::Oversize) => Ok(response::UPLOAD_TOO_LARGE),
+        Error::Core(Failure::Busy) => Ok(response::UPLOAD_CONFLICT),
+        Error::Core(
+            Failure::Capacity | Failure::MetadataFull | Failure::UploadsFull | Failure::Exhausted,
+        )
+        | Error::Io => Ok(response::UPLOAD_REJECTED),
+        failure => Err(failure),
+    }
+}
+
+fn read_rejection(failure: Failure) -> Result<response::Message<'static>, Error> {
+    match failure {
+        Failure::ReadersFull | Failure::Exhausted => Ok(response::READ_UNAVAILABLE),
+        failure => Err(failure.into()),
+    }
+}
+
 impl Error {
     fn tag(self) -> &'static str {
         match self {
@@ -737,6 +755,58 @@ impl From<Failure> for Error {
 impl From<files::Error> for Error {
     fn from(_: files::Error) -> Self {
         Self::Io
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rejection_status(rejection: Result<response::Message<'_>, Error>) -> Result<u16, Error> {
+        let message = rejection?;
+        let mut buffer = [0; 256];
+        let used_bytes = message.encode(&mut buffer).unwrap();
+        let mut headers = [httparse::EMPTY_HEADER; 4];
+        let mut parsed = httparse::Response::new(&mut headers);
+        assert!(matches!(
+            parsed.parse(&buffer[..used_bytes]).unwrap(),
+            httparse::Status::Complete(_)
+        ));
+        Ok(parsed.code.unwrap())
+    }
+
+    #[test]
+    fn unit_admission_rejects_operating_failures_and_propagates_invariant_failures() {
+        for (failure, upload_status, read_status) in [
+            (Failure::InvalidConfig, None, None),
+            (Failure::Allocation, None, None),
+            (Failure::Busy, Some(409), None),
+            (Failure::Capacity, Some(507), None),
+            (Failure::MetadataFull, Some(507), None),
+            (Failure::UploadsFull, Some(507), None),
+            (Failure::ReadersFull, None, Some(503)),
+            (Failure::Oversize, Some(413), None),
+            (Failure::Stale, None, None),
+            (Failure::Length, None, None),
+            (Failure::State, None, None),
+            (Failure::Exhausted, Some(507), Some(503)),
+        ] {
+            assert_eq!(
+                rejection_status(upload_rejection(Error::Core(failure))),
+                upload_status.ok_or(Error::Core(failure)),
+                "upload admission: {failure:?}",
+            );
+            assert_eq!(
+                rejection_status(read_rejection(failure)),
+                read_status.ok_or(Error::Core(failure)),
+                "read admission: {failure:?}",
+            );
+        }
+        assert_eq!(rejection_status(upload_rejection(Error::Io)), Ok(507));
+        assert_eq!(
+            rejection_status(upload_rejection(Error::State)),
+            Err(Error::State)
+        );
     }
 }
 

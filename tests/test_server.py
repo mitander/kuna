@@ -236,10 +236,11 @@ class NativeServerTests(unittest.TestCase):
         self.assertEqual(self.daemon.request("GET", self.path), (200, b"old"))
         self.assertEqual(list(self.root.glob(".upload-*")), [])
 
-    def test_probe_collections_and_inspection_do_not_mutate(self) -> None:
+    def test_probe_round_trip_and_read_only_discovery(self) -> None:
         probe = "/rust-ci/v1/.sccache_check"
         self.assertEqual(self.daemon.request("PUT", probe, b"Hello, World!")[0], 201)
         self.assertEqual(self.daemon.request("GET", probe), (200, b"Hello, World!"))
+        before_discovery = self.daemon.snapshot()
         status, body = self.daemon.request(
             "PROPFIND", "/rust-ci/v1/", b"<allprop/>", {"Depth": "0"}
         )
@@ -255,7 +256,7 @@ class NativeServerTests(unittest.TestCase):
         )
         self.assertIsNotNone(properties.find(".//{DAV:}resourcetype/{DAV:}collection"))
         self.assertEqual(self.daemon.request("MKCOL", "/rust-ci/v1/")[0], 405)
-        self.assertEqual(self.daemon.snapshot(), self.daemon.snapshot())
+        self.assertEqual(self.daemon.snapshot(), before_discovery)
 
     def test_malformed_framing_oversize_and_traversal(self) -> None:
         requests = [

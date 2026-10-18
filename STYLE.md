@@ -24,9 +24,14 @@ Use `snake_case` for functions, variables and files, `PascalCase` for types and
 last: `body_bytes`, `deadline_ms`, `reader_count`, `disk_bytes_max`. A slot is reusable storage, a
 handle includes its generation, and an identity is not an array index.
 
-Prefer descriptive words. Short indices are fine in small local loops. Use `Option` for absence,
-concrete enums for alternatives and typed errors for operating failures. Keep external descriptor
-sentinels inside dependencies. Name configuration facts instead of embedding unexplained capacities.
+Prefer descriptive words that name a value's role and actual contents. A buffer containing a head
+and body prefix is not just a header. Short indices are fine in small local loops. Boolean names
+should read as predicates, such as `has_pending_verification` or `was_write_accepted`. Use named
+outcomes when a boolean would hide an action or lifecycle decision.
+
+Use `Option` for absence, concrete enums for states and alternative outcomes, and typed errors for
+operating failures. Keep external descriptor sentinels inside dependencies. Name configuration facts
+instead of embedding unexplained capacities. Do not replace every literal with a constant.
 
 ### Group by responsibility
 
@@ -37,6 +42,11 @@ initializers and homogeneous tables need no internal blank lines.
 Keep validation, state changes, I/O and settlement visible. Prefer direct control flow over
 branch-heavy iterator chains. Helpers own coherent rules or mechanisms, not a line-count reduction.
 There is no function-length or assertion-count target.
+
+Introduce a local when its name explains a meaningful fact or separates calculation, mutation and
+decision. Do not extract expressions just because they contain `&&` or `||`. Preserve evaluation
+order: naming a subexpression must not move arithmetic before its bounds check or make fallible work
+eager.
 
 For example, `Core::published` validates the upload, replaces visibility, then settles the
 reservation:
@@ -96,6 +106,17 @@ Fold it back when removing it only eliminates a forwarding hop.
 
 ## Ownership and boundaries
 
+### Share facts, not expected results
+
+Give each production fact one semantic owner. Consumers share that declaration or derive dependent
+dimensions from it. Simulation fixtures can reuse their declared input configuration. Equal numbers
+with different meanings are not a reason to couple them.
+
+Oracle expectations stay independent of the candidate they check. For example, storage encoding uses
+`kuna_core::ENVELOPE_BYTES`, but the semantic model's expected envelope charge remains an
+independent format fact. Literal wire fixtures and expected operation coverage must not shrink to
+match a changed implementation. Document intentional independence once at its owner.
+
 ### Policy and identities
 
 One owner mutates metadata. `Core` owns private, startup-sized pools. Transitions perform no I/O,
@@ -128,10 +149,15 @@ relationships, not rely on assertions inside the implementation.
 
 ### Interfaces and mechanisms
 
-Plain records remain the default. The workspace separates `kuna-core` policy from `kuna-server`
-adapters. Selected `kuna-engine` starts with the first working owned-write coordinator, not an empty
-scaffold. Async runtimes, further crates, traits, shared mutable state, batching and specialized
-indexes need a concrete ownership or measured access-pattern benefit.
+Plain records remain the default. Use records and named constants for fixed declarations that need
+no matching behavior. Use enums for states and outcomes whose alternatives matter to callers.
+Handlers select domain outcomes, encoders own wire syntax, and resource owners apply and settle
+physical outcomes. Do not hide unexpected invariant failures behind ordinary rejection responses.
+
+The workspace separates `kuna-core` policy from `kuna-server` adapters. Selected `kuna-engine`
+starts with the first working owned-write coordinator, not an empty scaffold. Async runtimes,
+further crates, traits, shared mutable state, batching and specialized indexes need a concrete
+ownership or measured access-pattern benefit.
 
 A replacement must preserve failure, publication, reader-lifetime and cleanup semantics, not just
 method names. Real and simulated disk execution justify a small private interface. A hypothetical
@@ -194,8 +220,9 @@ and simulation is not native filesystem evidence.
 Useful examples, not templates:
 
 - `Core::published` in `crates/kuna-core/src/lib.rs`: validation, visibility and accounting.
-- `Request::respond` in `crates/kuna-server/src/server/connection.rs`: ownership across fallible
-  encoding. Diagnostic tags do not define runtime phases.
+- `Message` in `crates/kuna-server/src/server/response.rs` and `Request::respond` in
+  `crates/kuna-server/src/server/connection.rs`: declared data and bounded encoding stay separate
+  from resource ownership. Diagnostic tags do not define runtime phases.
 - `sim_active_reader_pins_replaced_value_and_limits_admission` in
   `crates/kuna-server/src/simulation.rs`: independent value lifetime and charge checks, not pool
   layout.

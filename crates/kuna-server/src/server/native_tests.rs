@@ -192,7 +192,7 @@ fn native_enumeration_errors_never_claim_empty_or_finish_recovery() {
     let directory = OwnedDirectory::new();
     {
         let _fault = faults::install(Faults {
-            enumeration_after: Some(0),
+            enumeration_calls_before_failure: Some(0),
             ..Faults::default()
         });
         assert!(matches!(Files::open(&directory.0), Err(files::Error::Io)));
@@ -214,7 +214,7 @@ fn native_enumeration_errors_never_claim_empty_or_finish_recovery() {
     let mut state = Core::new(Config::standard(1024)).unwrap();
     {
         let _fault = faults::install(Faults {
-            enumeration_after: Some(1),
+            enumeration_calls_before_failure: Some(1),
             ..Faults::default()
         });
         assert!(matches!(storage.recover(&mut state), Err(files::Error::Io)));
@@ -235,8 +235,8 @@ fn native_initial_envelope_failure_keeps_file_and_charge_until_cleanup() {
     for prefix_bytes in [0, 7] {
         let mut fixture = Fixture::new(148);
         let (mut connection, _peer) = connected_pair();
-        let header = connection.header.as_ptr();
-        let buffer = connection.buffer.as_ptr();
+        let request_prefix_pointer = connection.request_prefix.as_ptr();
+        let transfer_buffer_pointer = connection.buffer.as_ptr();
         let _fault = faults::install(Faults {
             initial_envelope_prefix_bytes: Some(prefix_bytes),
             ..Faults::default()
@@ -276,8 +276,8 @@ fn native_initial_envelope_failure_keeps_file_and_charge_until_cleanup() {
         let cancelled = fixture.server.core.inspect(0);
         assert_eq!((cancelled.reserved_bytes, cancelled.stored_bytes), (0, 148));
         assert!(private[0].exists());
-        assert_eq!(connection.header.as_ptr(), header);
-        assert_eq!(connection.buffer.as_ptr(), buffer);
+        assert_eq!(connection.request_prefix.as_ptr(), request_prefix_pointer);
+        assert_eq!(connection.buffer.as_ptr(), transfer_buffer_pointer);
 
         fixture.server.cleanup_step().unwrap();
         assert!(!private[0].exists());
@@ -309,7 +309,7 @@ fn native_failed_private_unlink_retains_charge_and_blocks_admission_until_retry(
 
     {
         let _fault = faults::install(Faults {
-            private_unlink: true,
+            should_fail_private_unlink: true,
             ..Faults::default()
         });
         fixture.server.cleanup_step().unwrap();
@@ -349,6 +349,7 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
     enum Damage {
         Missing,
         Envelope,
+        LengthOverflow,
         Metadata,
         Body,
     }
@@ -356,6 +357,7 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
     for damage in [
         Damage::Missing,
         Damage::Envelope,
+        Damage::LengthOverflow,
         Damage::Metadata,
         Damage::Body,
     ] {
@@ -365,12 +367,13 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
         match damage {
             Damage::Missing => fs::remove_file(&path).unwrap(),
             Damage::Envelope => fs::write(&path, b"broken").unwrap(),
-            Damage::Metadata | Damage::Body => {
+            Damage::LengthOverflow | Damage::Metadata | Damage::Body => {
                 let mut bytes = fs::read(&path).unwrap();
-                if matches!(damage, Damage::Metadata) {
-                    bytes[16] ^= 1;
-                } else {
-                    bytes[48..].copy_from_slice(b"bad");
+                match damage {
+                    Damage::LengthOverflow => bytes[8..16].copy_from_slice(&u64::MAX.to_le_bytes()),
+                    Damage::Metadata => bytes[16] ^= 1,
+                    Damage::Body => bytes[48..].copy_from_slice(b"bad"),
+                    Damage::Missing | Damage::Envelope => unreachable!(),
                 }
                 fs::write(&path, bytes).unwrap();
             }

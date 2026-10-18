@@ -51,7 +51,7 @@ pub(super) const COLLECTION_TOO_LARGE: Message<'static> = Message::text(413, b""
 /// Rejects upload admission when the declared object exceeds its byte limit.
 pub(super) const UPLOAD_TOO_LARGE: Message<'static> = Message::text(413, b"upload rejected\n");
 
-/// Rejects a request whose head or buffered collection body cannot fit the header buffer.
+/// Rejects a request whose head or buffered collection body cannot fit the request-prefix buffer.
 pub(super) const HEAD_TOO_LARGE: Message<'static> = Message::text(431, b"");
 
 /// Reports failure to open a pinned value's file.

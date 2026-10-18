@@ -90,9 +90,9 @@ and records for private operations/pins. It does not copy pool layout or evictio
 
 #### Request lifetime
 
-The server owns 16 connection slots. Each keeps its fixed header and transfer buffers across
-requests. An active request owns its socket and phase-specific resources. For example, a GET moves
-its pin and file through these phases:
+The server owns 16 connection slots. Each keeps fixed request-prefix and transfer buffers across
+requests. The prefix holds the head and any body bytes buffered with it. An active request owns its
+socket and phase-specific resources. For example, a GET moves its pin and file through these phases:
 
 ```text
 OpeningRead(pin) --> Verify(file + pin) --> Send(file + pin)
@@ -106,6 +106,10 @@ not control them.
 
 The poll loop transfers at most 64 KiB per turn so idle sockets cannot monopolize progress. Only one
 synchronous file operation runs at a time. A stalled syscall can still stall every connection.
+
+Expected admission failures, such as capacity, conflicts or request-identity exhaustion, receive
+HTTP rejections. Unexpected metadata or state failures propagate to the driver and stop serving.
+They must not be flattened into ordinary capacity responses.
 
 ### Selected coordinator boundary
 

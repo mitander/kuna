@@ -9,15 +9,16 @@ use std::{
 use sha2::{Digest, Sha256};
 
 fn main() {
-    let compiler = Command::new(env::var_os("RUSTC").expect("Cargo supplies RUSTC"))
+    let compiler_output = Command::new(env::var_os("RUSTC").expect("Cargo supplies RUSTC"))
         .arg("--version")
         .output()
         .expect("read compiler identity");
-    assert!(compiler.status.success());
+    assert!(compiler_output.status.success());
 
-    let compiler = String::from_utf8(compiler.stdout).expect("compiler identity is UTF-8");
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let channel = include_str!("../../rust-toolchain.toml")
+    let compiler_version =
+        String::from_utf8(compiler_output.stdout).expect("compiler identity is UTF-8");
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let toolchain_channel = include_str!("../../rust-toolchain.toml")
         .lines()
         .find_map(|line| {
             line.strip_prefix("channel = \"")
@@ -25,20 +26,24 @@ fn main() {
         })
         .expect("quoted toolchain channel");
     assert!(
-        compiler.starts_with(&format!("rustc {channel} ")),
+        compiler_version.starts_with(&format!("rustc {toolchain_channel} ")),
         "use rust-toolchain.toml's exact compiler"
     );
 
-    let mut paths = Vec::new();
-    for entry in fs::read_dir(root.join("crates")).expect("enumerate product packages") {
-        let package = entry.expect("read product package").path();
-        let directory = package
-            .strip_prefix(&root)
+    let mut source_paths = Vec::new();
+    for entry in fs::read_dir(workspace_root.join("crates")).expect("enumerate product packages") {
+        let package_directory = entry.expect("read product package").path();
+        let relative_directory = package_directory
+            .strip_prefix(&workspace_root)
             .expect("package is in workspace");
-        sources(&root, &directory.join("src"), &mut paths);
-        paths.push(directory.join("Cargo.toml"));
-        if package.join("build.rs").is_file() {
-            paths.push(directory.join("build.rs"));
+        collect_source_paths(
+            &workspace_root,
+            &relative_directory.join("src"),
+            &mut source_paths,
+        );
+        source_paths.push(relative_directory.join("Cargo.toml"));
+        if package_directory.join("build.rs").is_file() {
+            source_paths.push(relative_directory.join("build.rs"));
         }
     }
     for path in [
@@ -51,40 +56,53 @@ fn main() {
         "dprint.json",
         "ruff.toml",
     ] {
-        paths.push(PathBuf::from(path));
+        source_paths.push(PathBuf::from(path));
     }
-    paths.sort();
+    source_paths.sort();
 
-    println!("cargo:rerun-if-changed={}", root.join("crates").display());
-    let mut hash = Sha256::new();
-    for path in paths {
-        println!("cargo:rerun-if-changed={}", root.join(&path).display());
-        hash.update(path.to_str().expect("source paths are UTF-8"));
-        hash.update([0]);
-        hash.update(fs::read(root.join(&path)).expect("read source identity"));
-        hash.update([0]);
+    println!(
+        "cargo:rerun-if-changed={}",
+        workspace_root.join("crates").display()
+    );
+    let mut source_identity = Sha256::new();
+    for path in source_paths {
+        println!(
+            "cargo:rerun-if-changed={}",
+            workspace_root.join(&path).display()
+        );
+        source_identity.update(path.to_str().expect("source paths are UTF-8"));
+        source_identity.update([0]);
+        source_identity.update(fs::read(workspace_root.join(&path)).expect("read source identity"));
+        source_identity.update([0]);
     }
 
-    println!("cargo:rustc-env=KUNA_SOURCE_SHA256={:x}", hash.finalize());
-    println!("cargo:rustc-env=KUNA_COMPILER={}", compiler.trim());
+    println!(
+        "cargo:rustc-env=KUNA_SOURCE_SHA256={:x}",
+        source_identity.finalize()
+    );
+    println!("cargo:rustc-env=KUNA_COMPILER={}", compiler_version.trim());
     println!(
         "cargo:rustc-env=KUNA_TARGET={}",
         env::var("TARGET").expect("Cargo supplies TARGET")
     );
 }
 
-fn sources(root: &Path, directory: &Path, paths: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(root.join(directory)).expect("enumerate source") {
+fn collect_source_paths(
+    workspace_root: &Path,
+    relative_directory: &Path,
+    paths: &mut Vec<PathBuf>,
+) {
+    for entry in fs::read_dir(workspace_root.join(relative_directory)).expect("enumerate source") {
         let entry = entry.expect("read source directory entry");
-        let absolute = entry.path();
-        let path = absolute
-            .strip_prefix(root)
+        let absolute_path = entry.path();
+        let relative_path = absolute_path
+            .strip_prefix(workspace_root)
             .expect("source is in workspace")
             .to_owned();
         if entry.file_type().expect("source file type").is_dir() {
-            sources(root, &path, paths);
+            collect_source_paths(workspace_root, &relative_path, paths);
         } else {
-            paths.push(path);
+            paths.push(relative_path);
         }
     }
 }

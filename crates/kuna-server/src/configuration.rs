@@ -14,7 +14,7 @@ const USAGE: &str = "expected STORAGE_DIRECTORY PORT [DISK_BYTES_MAX] [--disk-by
 /// Validated startup settings. Core capacities fit the platform and the selected pool budget.
 /// Defaults retain 256 entries, 16 uploads/readers and a 1 GiB logical storage budget.
 #[derive(Debug)]
-pub(super) struct Startup {
+pub(super) struct ServerConfig {
     pub(super) storage_directory: PathBuf,
     pub(super) port: u16,
     pub(super) core: Config,
@@ -73,7 +73,7 @@ impl std::error::Error for Error {}
 /// Parses required directory/port and optional decimal byte/entry limits, without I/O or pool allocation.
 /// The legacy third positional byte limit remains accepted. Supplying it together with the named
 /// byte option, repeating an option, or exceeding the Core-pool budget is an error.
-pub(super) fn parse(arguments: &[String]) -> Result<Startup, Error> {
+pub(super) fn parse(arguments: &[String]) -> Result<ServerConfig, Error> {
     if arguments.len() < 2 {
         return Err(Error::Usage);
     }
@@ -132,7 +132,7 @@ pub(super) fn parse(arguments: &[String]) -> Result<Startup, Error> {
         });
     }
 
-    Ok(Startup {
+    Ok(ServerConfig {
         storage_directory: PathBuf::from(&arguments[0]),
         port,
         core,

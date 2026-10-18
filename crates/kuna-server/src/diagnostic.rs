@@ -12,8 +12,8 @@ pub(super) fn encode<'a, T: Serialize>(
 ) -> Result<&'a [u8], serde_json::Error> {
     let mut output = Cursor::new(&mut *buffer);
     serde_json::to_writer(&mut output, value)?;
-    let used = output.position() as usize;
-    Ok(&buffer[..used])
+    let used_bytes = output.position() as usize;
+    Ok(&buffer[..used_bytes])
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 
 use kuna_core::Key;
 
-/// Largest complete HTTP head accepted by the parser and retained by a connection's header buffer.
+/// Largest accepted HTTP head and capacity of each connection's request-prefix buffer.
 pub(super) const HEADER_BYTES_MAX: usize = 8192;
 const HEADER_COUNT_MAX: usize = 128;
 

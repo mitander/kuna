@@ -9,11 +9,48 @@ use serde::Serialize;
 
 use crate::simulation::{self, DebugStage};
 
+const SEED_DEFAULT: u64 = 1;
+const EVENT_COUNT_DEFAULT: u32 = 1000;
+const CAPTURE_BYTES_MAX: usize = 32 * 1024;
+
 #[derive(Debug, Eq, PartialEq)]
 struct Options {
     seed: u64,
     events: u32,
-    stage: DebugStage,
+    debug_stage: DebugStage,
+}
+
+#[derive(Serialize)]
+struct Bookmark {
+    schema_version: u32,
+    source_sha256: &'static str,
+    compiler_version: &'static str,
+    target: &'static str,
+    config: kuna_core::Config,
+    initial_state: &'static str,
+    scheduler_version: u32,
+    seed: u64,
+    event_prefix: u32,
+    debug_stage: DebugStage,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum RunStatus {
+    Passed,
+    Failed,
+}
+
+#[derive(Serialize)]
+struct Capture<'a> {
+    status: RunStatus,
+    bookmark: &'a Bookmark,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    simulation: Option<simulation::RunResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    debug: Option<simulation::DebugResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<String>,
 }
 
 /// Runs `[--seed N] [--events N] [--debug-stage STAGE]` and writes one bounded capture to stdout.
@@ -24,34 +61,8 @@ pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
     let Options {
         seed,
         events,
-        stage,
+        debug_stage,
     } = parse_options(arguments)?;
-
-    #[derive(Serialize)]
-    struct Bookmark {
-        schema_version: u32,
-        source_sha256: &'static str,
-        compiler_version: &'static str,
-        target: &'static str,
-        config: kuna_core::Config,
-        initial_state: &'static str,
-        scheduler_version: u32,
-        seed: u64,
-        event_prefix: u32,
-        debug_stage: DebugStage,
-    }
-
-    #[derive(Serialize)]
-    struct Capture<'a> {
-        status: &'static str,
-        bookmark: &'a Bookmark,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        simulation: Option<simulation::RunResult>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        debug: Option<simulation::DebugResult>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        failure: Option<String>,
-    }
 
     let bookmark = Bookmark {
         schema_version: 2,
@@ -59,55 +70,48 @@ pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
         compiler_version: env!("KUNA_COMPILER"),
         target: env!("KUNA_TARGET"),
         config: simulation::MODEL_CONFIG,
-        initial_state: "two_complete_values_v1",
+        initial_state: simulation::INITIAL_STATE_ID,
         scheduler_version: simulation::SCHEDULER_VERSION,
         seed,
         event_prefix: events,
-        debug_stage: stage,
+        debug_stage,
     };
 
     let result = simulation::run(seed, events)
-        .and_then(|result| simulation::debug_flow(stage).map(|debug| (result, debug)));
-    let (capture, passed) = match result {
-        Ok((result, debug)) => (
-            Capture {
-                status: "passed",
-                bookmark: &bookmark,
-                simulation: Some(result),
-                debug: Some(debug),
-                failure: None,
-            },
-            true,
-        ),
-        Err(error) => (
-            Capture {
-                status: "failed",
-                bookmark: &bookmark,
-                simulation: None,
-                debug: None,
-                failure: Some(error.to_string()),
-            },
-            false,
-        ),
+        .and_then(|result| simulation::debug_flow(debug_stage).map(|debug| (result, debug)));
+    let capture = match result {
+        Ok((result, debug)) => Capture {
+            status: RunStatus::Passed,
+            bookmark: &bookmark,
+            simulation: Some(result),
+            debug: Some(debug),
+            failure: None,
+        },
+        Err(error) => Capture {
+            status: RunStatus::Failed,
+            bookmark: &bookmark,
+            simulation: None,
+            debug: None,
+            failure: Some(error.to_string()),
+        },
     };
 
-    let mut buffer = [0; 32768];
+    let mut buffer = [0; CAPTURE_BYTES_MAX];
     let body = crate::diagnostic::encode(&mut buffer, &capture)?;
     let mut output = io::stdout().lock();
     output.write_all(body)?;
     output.write_all(b"\n")?;
 
-    if passed {
-        Ok(())
-    } else {
-        Err("simulation failed, preserve the bookmark above".into())
+    match capture.status {
+        RunStatus::Passed => Ok(()),
+        RunStatus::Failed => Err("simulation failed, preserve the bookmark above".into()),
     }
 }
 
 fn parse_options(arguments: &[String]) -> Result<Options, Box<dyn std::error::Error>> {
     let mut seed = None;
     let mut events = None;
-    let mut stage = None;
+    let mut debug_stage = None;
     let mut arguments = arguments.iter();
     while let Some(flag) = arguments.next() {
         let value = arguments
@@ -116,21 +120,21 @@ fn parse_options(arguments: &[String]) -> Result<Options, Box<dyn std::error::Er
         match flag.as_str() {
             "--seed" if seed.is_none() => seed = Some(value.parse::<u64>()?),
             "--events" if events.is_none() => events = Some(value.parse::<u32>()?),
-            "--debug-stage" if stage.is_none() => {
-                stage = Some(DebugStage::parse(value).ok_or("invalid debug stage")?);
+            "--debug-stage" if debug_stage.is_none() => {
+                debug_stage = Some(DebugStage::parse(value).ok_or("invalid debug stage")?);
             }
             _ => return Err(format!("unknown or repeated option: {flag}").into()),
         }
     }
 
-    let events = events.unwrap_or(1000);
-    if events > 1_000_000 {
-        return Err("at most 1000000 events per run".into());
+    let events = events.unwrap_or(EVENT_COUNT_DEFAULT);
+    if events > simulation::EVENT_COUNT_MAX {
+        return Err(format!("at most {} events per run", simulation::EVENT_COUNT_MAX).into());
     }
     Ok(Options {
-        seed: seed.unwrap_or(1),
+        seed: seed.unwrap_or(SEED_DEFAULT),
         events,
-        stage: stage.unwrap_or(DebugStage::Complete),
+        debug_stage: debug_stage.unwrap_or(DebugStage::Complete),
     })
 }
 
@@ -139,8 +143,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unit_run_status_preserves_capture_tags() {
+        let mut buffer = [0; 16];
+        for (status, expected) in [
+            (RunStatus::Passed, b"\"passed\"".as_slice()),
+            (RunStatus::Failed, b"\"failed\"".as_slice()),
+        ] {
+            assert_eq!(
+                crate::diagnostic::encode(&mut buffer, &status).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn unit_named_options_preserve_defaults_and_allow_any_order() {
-        for (arguments, seed, events, stage) in [
+        for (arguments, seed, events, debug_stage) in [
             (vec![], 1, 1000, DebugStage::Complete),
             (vec!["--seed", "7"], 7, 1000, DebugStage::Complete),
             (vec!["--events", "0"], 1, 0, DebugStage::Complete),
@@ -164,7 +182,7 @@ mod tests {
                 Options {
                     seed,
                     events,
-                    stage
+                    debug_stage
                 }
             );
         }

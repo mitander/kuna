@@ -23,7 +23,14 @@ use sha2::{Digest as _, Sha256};
 pub(super) const TRANSFER_BYTES: usize = 64 * 1024;
 
 const MAGIC: &[u8; 8] = b"KUNA0001";
+const BODY_LENGTH_OFFSET: usize = MAGIC.len();
+const DIGEST_OFFSET: usize = BODY_LENGTH_OFFSET + size_of::<u64>();
+const KEY_NAME_BYTES: usize = 65;
+const PRIVATE_NAME_BYTES_MAX: usize = 80;
+const PRIVATE_NAME_PREFIX: &str = ".upload-";
+const PROBE_NAME: &CStr = c"probe";
 const MARKER: &CStr = c".kuna";
+const DIRECTORY_METADATA_RECORD_COUNT: usize = 3;
 
 const READ_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
@@ -79,21 +86,21 @@ pub(super) struct Envelope {
 
 /// Encodes the storage envelope without validating body length or hashing payload bytes.
 /// Publication supplies sealed value facts. Private initialization uses a zero-length placeholder.
-pub(super) fn envelope(body_bytes: u64, digest: Digest) -> [u8; 48] {
-    let mut bytes = [0; 48];
-    bytes[..8].copy_from_slice(MAGIC);
-    bytes[8..16].copy_from_slice(&body_bytes.to_le_bytes());
-    bytes[16..].copy_from_slice(&digest);
+pub(super) fn encode_envelope(body_bytes: u64, digest: Digest) -> [u8; ENVELOPE_BYTES as usize] {
+    let mut bytes = [0; ENVELOPE_BYTES as usize];
+    bytes[..BODY_LENGTH_OFFSET].copy_from_slice(MAGIC);
+    bytes[BODY_LENGTH_OFFSET..DIGEST_OFFSET].copy_from_slice(&body_bytes.to_le_bytes());
+    bytes[DIGEST_OFFSET..].copy_from_slice(&digest);
     bytes
 }
 
 /// Writes only the private placeholder envelope. The caller must already own the file and its
 /// cleanup obligation because a failed write can leave an empty or partially initialized inode.
 pub(super) fn write_initial_envelope(file: &mut File) -> Result<(), Error> {
-    let bytes = envelope(0, [0; 32]);
+    let bytes = encode_envelope(0, [0; 32]);
 
     #[cfg(test)]
-    if let Some(prefix_bytes) = faults::initial_envelope_prefix() {
+    if let Some(prefix_bytes) = faults::take_initial_envelope_prefix() {
         file.write_all(&bytes[..prefix_bytes])?;
         return Err(Error::Io);
     }
@@ -105,7 +112,7 @@ pub(super) fn write_initial_envelope(file: &mut File) -> Result<(), Error> {
 /// Validates the envelope and regular-file length without moving the descriptor's cursor.
 /// This does not hash the body. Serving and recovery must verify its bytes independently.
 pub(super) fn read_envelope(file: &File) -> Result<Envelope, Error> {
-    let mut bytes = [0; 48];
+    let mut bytes = [0; ENVELOPE_BYTES as usize];
     file.read_exact_at(&mut bytes, 0).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
             Error::Corrupt
@@ -114,37 +121,47 @@ pub(super) fn read_envelope(file: &File) -> Result<Envelope, Error> {
         }
     })?;
 
-    if &bytes[..8] != MAGIC {
+    if &bytes[..BODY_LENGTH_OFFSET] != MAGIC {
         return Err(Error::Corrupt);
     }
 
-    let mut length = [0; 8];
-    length.copy_from_slice(&bytes[8..16]);
-    let body_bytes = u64::from_le_bytes(length);
+    let mut length_bytes = [0; size_of::<u64>()];
+    length_bytes.copy_from_slice(&bytes[BODY_LENGTH_OFFSET..DIGEST_OFFSET]);
+    let body_bytes = u64::from_le_bytes(length_bytes);
     let metadata = file.metadata()?;
-    if body_bytes > OBJECT_BYTES_MAX || !metadata.is_file() || metadata.len() != body_bytes + 48 {
+    if body_bytes > OBJECT_BYTES_MAX {
+        return Err(Error::Corrupt);
+    }
+    let is_regular_file = metadata.is_file();
+    let has_exact_length = metadata.len() == body_bytes + ENVELOPE_BYTES;
+    if !is_regular_file || !has_exact_length {
         return Err(Error::Corrupt);
     }
 
     let mut digest = [0; 32];
-    digest.copy_from_slice(&bytes[16..]);
+    digest.copy_from_slice(&bytes[DIGEST_OFFSET..]);
     Ok(Envelope { body_bytes, digest })
 }
 
-fn key_name(key: Key, buffer: &mut [u8; 65]) -> Result<&CStr, Error> {
+fn key_name(key: Key, buffer: &mut [u8; KEY_NAME_BYTES]) -> Result<&CStr, Error> {
     match key {
-        Key::Probe => Ok(c"probe"),
+        Key::Probe => Ok(PROBE_NAME),
         Key::Object(key) => {
-            buffer[..64].copy_from_slice(&key.bytes());
-            buffer[64] = 0;
+            let key_bytes = key.bytes();
+            buffer[..key_bytes.len()].copy_from_slice(&key_bytes);
+            buffer[key_bytes.len()] = 0;
             CStr::from_bytes_with_nul(buffer).map_err(|_| Error::DirectoryNotOwned)
         }
     }
 }
 
-fn private_name(slot: usize, generation: u64, buffer: &mut [u8; 80]) -> Result<&CStr, Error> {
+fn private_name(
+    slot: usize,
+    generation: u64,
+    buffer: &mut [u8; PRIVATE_NAME_BYTES_MAX],
+) -> Result<&CStr, Error> {
     let mut output = Cursor::new(&mut buffer[..]);
-    write!(output, ".upload-{slot}-{generation}\0")?;
+    write!(output, "{PRIVATE_NAME_PREFIX}{slot}-{generation}\0")?;
     let used_bytes = output.position() as usize;
     CStr::from_bytes_with_nul(&buffer[..used_bytes]).map_err(|_| Error::Io)
 }
@@ -152,7 +169,7 @@ fn private_name(slot: usize, generation: u64, buffer: &mut [u8; 80]) -> Result<&
 // A reserved prefix alone does not establish ownership. Only names this adapter can generate
 // authorize recovery deletion. Unknown names must survive a failed startup unchanged.
 fn private_name_parts(name: &[u8]) -> Option<(u32, u64)> {
-    let suffix = std::str::from_utf8(name.strip_prefix(b".upload-")?).ok()?;
+    let suffix = std::str::from_utf8(name.strip_prefix(PRIVATE_NAME_PREFIX.as_bytes())?).ok()?;
     let (slot, generation) = suffix.split_once('-')?;
     for number in [slot, generation] {
         if number.is_empty()
@@ -223,7 +240,7 @@ impl Files {
     /// The caller retains the reservation and cleanup obligation on failure, even if no pathname
     /// was created. Record descriptor ownership before the first envelope write can fail.
     pub(super) fn create(&self, entry: EntryId) -> Result<File, Error> {
-        let mut name = [0; 80];
+        let mut name = [0; PRIVATE_NAME_BYTES_MAX];
         let file = fs::openat(
             &self.root,
             private_name(entry.slot(), entry.generation(), &mut name)?,
@@ -238,11 +255,11 @@ impl Files {
     /// `reaped`: first settle outstanding I/O and close all private descriptors.
     pub(super) fn remove_private(&self, entry: EntryId) -> Result<(), Error> {
         #[cfg(test)]
-        if faults::private_unlink_fails() {
+        if faults::should_fail_private_unlink() {
             return Err(Error::Io);
         }
 
-        let mut name = [0; 80];
+        let mut name = [0; PRIVATE_NAME_BYTES_MAX];
         match fs::unlinkat(
             &self.root,
             private_name(entry.slot(), entry.generation(), &mut name)?,
@@ -264,10 +281,10 @@ impl Files {
         value: Value,
     ) -> Result<(), Error> {
         file.seek(SeekFrom::Start(0))?;
-        file.write_all(&envelope(value.body_bytes(), value.digest()))?;
+        file.write_all(&encode_envelope(value.body_bytes(), value.digest()))?;
 
-        let mut private = [0; 80];
-        let mut name = [0; 65];
+        let mut private = [0; PRIVATE_NAME_BYTES_MAX];
+        let mut name = [0; KEY_NAME_BYTES];
         fs::renameat(
             &self.root,
             private_name(entry.slot(), entry.generation(), &mut private)?,
@@ -281,7 +298,7 @@ impl Files {
     /// core pin and the namespace boundary until this result is applied, including failed opens.
     /// Startup recovery instead owns the directory exclusively, before metadata has been rebuilt.
     pub(super) fn open_read(&self, key: Key) -> Result<File, Error> {
-        let mut name = [0; 65];
+        let mut name = [0; KEY_NAME_BYTES];
         let file = File::from(fs::openat(
             &self.root,
             key_name(key, &mut name)?,
@@ -298,7 +315,7 @@ impl Files {
     /// through selection, unlink and successful `evicted` application. Failed unlink retains the charge.
     /// Startup recovery can discard recognized corrupt or excess files before metadata admission.
     pub(super) fn evict(&self, key: Key) -> Result<(), Error> {
-        let mut name = [0; 65];
+        let mut name = [0; KEY_NAME_BYTES];
         fs::unlinkat(&self.root, key_name(key, &mut name)?, AtFlags::empty())?;
         Ok(())
     }
@@ -307,9 +324,10 @@ impl Files {
     /// Private files and recognized corrupt/excess values may be discarded. Unknown names stop it.
     /// Start with fresh metadata. Failure can leave partial metadata and completed cleanup, so discard
     /// that core before retrying recovery. Startup must not begin serving on a partial result.
-    pub(super) fn recover(&self, state: &mut Core) -> Result<(), Error> {
-        let config = state.config();
-        let records_max = config.entries_max * 2 + config.uploads_max + 3;
+    pub(super) fn recover(&self, core: &mut Core) -> Result<(), Error> {
+        let config = core.config();
+        let records_max =
+            config.entries_max * 2 + config.uploads_max + DIRECTORY_METADATA_RECORD_COUNT;
         let mut record_count = 0;
         let mut buffer = [0; TRANSFER_BYTES];
 
@@ -321,19 +339,19 @@ impl Files {
             }
 
             let name = record.file_name();
-            let bytes = name.to_bytes();
-            if matches!(bytes, b"." | b".." | b".kuna") {
+            let name_bytes = name.to_bytes();
+            if matches!(name_bytes, b"." | b"..") || name == MARKER {
                 continue;
             }
-            if private_name_parts(bytes).is_some() {
+            if private_name_parts(name_bytes).is_some() {
                 fs::unlinkat(&self.root, name, AtFlags::empty())?;
                 continue;
             }
 
-            let key = if bytes == b"probe" {
+            let key = if name == PROBE_NAME {
                 Key::Probe
             } else {
-                Key::object(bytes).ok_or(Error::DirectoryNotOwned)?
+                Key::object(name_bytes).ok_or(Error::DirectoryNotOwned)?
             };
 
             let file = self.open_read(key)?;
@@ -346,7 +364,7 @@ impl Files {
                 Err(error) => return Err(error),
             };
 
-            let upload = match state.begin_upload(key, envelope.body_bytes) {
+            let upload = match core.begin_upload(key, envelope.body_bytes) {
                 Ok(upload) => upload,
                 Err(Failure::Capacity | Failure::MetadataFull) => {
                     self.evict(key)?;
@@ -354,10 +372,10 @@ impl Files {
                 }
                 Err(failure) => return Err(failure.into()),
             };
-            state.wrote(upload, 0, envelope.body_bytes)?;
-            state.seal(upload, envelope.digest)?;
-            state.start_publish(upload)?;
-            state.published(upload)?;
+            core.wrote(upload, 0, envelope.body_bytes)?;
+            core.seal(upload, envelope.digest)?;
+            core.start_publish(upload)?;
+            core.published(upload)?;
         }
         Ok(())
     }
@@ -371,7 +389,8 @@ fn verify_stored_value(file: &File, buffer: &mut [u8; TRANSFER_BYTES]) -> Result
     let mut read_bytes = 0;
 
     while read_bytes < envelope.body_bytes {
-        let wanted_bytes = TRANSFER_BYTES.min((envelope.body_bytes - read_bytes) as usize);
+        let remaining_bytes = envelope.body_bytes - read_bytes;
+        let wanted_bytes = TRANSFER_BYTES.min(remaining_bytes as usize);
         let count_bytes = read_at(
             file,
             &mut buffer[..wanted_bytes],
@@ -397,7 +416,7 @@ fn directory_records(
     let mut records = Dir::read_from(root)?;
     Ok(std::iter::from_fn(move || {
         #[cfg(test)]
-        if faults::enumeration_fails() {
+        if faults::should_fail_enumeration() {
             return Some(Err(rustix::io::Errno::IO));
         }
 
@@ -421,13 +440,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unit_envelope_and_generation_names_keep_storage_contract() {
+    fn unit_envelope_preserves_literal_storage_format() {
         let mut expected = [7; 48];
         expected[..8].copy_from_slice(b"KUNA0001");
         expected[8..16].copy_from_slice(&[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]);
-        assert_eq!(envelope(0x0102030405060708, [7; 32]), expected);
+        assert_eq!(encode_envelope(0x0102030405060708, [7; 32]), expected);
+    }
 
+    #[test]
+    fn unit_private_names_round_trip_canonical_bounds_and_reject_aliases() {
         let mut name = [0; 80];
+        for slot in [0, 1, u32::MAX] {
+            for generation in [1, 2, u64::MAX] {
+                let encoded = private_name(slot as usize, generation, &mut name).unwrap();
+                assert_eq!(
+                    private_name_parts(encoded.to_bytes()),
+                    Some((slot, generation))
+                );
+            }
+        }
         assert_eq!(
             private_name(u32::MAX as usize, u64::MAX, &mut name)
                 .unwrap()
