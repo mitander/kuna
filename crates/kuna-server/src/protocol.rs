@@ -281,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn unit_complete_head_bytes_handles_partial_heads_and_trailing_body() {
+    fn unit_complete_head_bytes_detects_only_the_first_boundary() {
         let head = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
         for prefix_bytes in 0..head.len() {
             assert_eq!(complete_head_bytes(&head[..prefix_bytes]), None);
@@ -292,10 +292,7 @@ mod tests {
         received.extend_from_slice(b"body\r\n\r\n");
         assert_eq!(complete_head_bytes(&received), Some(head.len()));
         assert_eq!(complete_head_bytes(b"GET / HTTP/1.1\n\n"), None);
-    }
 
-    #[test]
-    fn unit_head_boundary_detection_does_not_validate_syntax() {
         let malformed = b"invalid\r\n\r\n";
         assert_eq!(complete_head_bytes(malformed), Some(malformed.len()));
         assert!(matches!(parse(malformed), Err(Error::InvalidHeaders)));

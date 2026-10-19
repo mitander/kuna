@@ -19,6 +19,10 @@ from pathlib import Path
 from test_server import Daemon, binary_path, unused_port
 from trace_proxy import TraceProxy
 
+BUILD_JOBS = 4
+BACKEND_CAPACITY_BYTES = 1024 * 1048576
+PROCESS_SAMPLE_INTERVAL_SECONDS = 0.05
+
 
 def write_json(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
@@ -26,15 +30,17 @@ def write_json(path: Path, value: object) -> None:
 
 def process_usage(pid: int) -> dict:
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-    ticks = os.sysconf("SC_CLK_TCK")
+    ticks_per_second = os.sysconf("SC_CLK_TCK")
+    user_ticks, system_ticks, children_user_ticks, children_system_ticks = map(int, fields[11:15])
     memory = {}
     for line in Path(f"/proc/{pid}/status").read_text().splitlines():
         name, _, value = line.partition(":")
         if name in {"VmRSS", "VmHWM", "RssAnon", "RssFile"}:
             memory[name + "_bytes"] = int(value.split()[0]) * 1024
     return {
-        "cpu_seconds": (int(fields[11]) + int(fields[12])) / ticks,
-        "reaped_children_cpu_seconds": (int(fields[13]) + int(fields[14])) / ticks,
+        "cpu_seconds": (user_ticks + system_ticks) / ticks_per_second,
+        "reaped_children_cpu_seconds": (children_user_ticks + children_system_ticks)
+        / ticks_per_second,
         **memory,
     }
 
@@ -111,7 +117,7 @@ class ClientSuite:
         (work / "sccache.toml").write_text("")
         self.backend_port = unused_port()
         self.daemon = None
-        self.cache_active = False
+        self.is_cache_active = False
         self.proxy = None
         self.proxy_thread = None
         if mode == "trace":
@@ -134,38 +140,38 @@ class ClientSuite:
             observed_pids["server"] = self.daemon.process.pid
         if self.sccache_pid is not None:
             observed_pids["sccache"] = self.sccache_pid
-        usage_before = {name: process_usage(pid) for name, pid in observed_pids.items()}
-        children_before = resource.getrusage(resource.RUSAGE_CHILDREN)
-        started = time.monotonic()
+        usage_before = {label: process_usage(pid) for label, pid in observed_pids.items()}
+        children_usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        started_at = time.monotonic()
         log_path = self.evidence / f"{name}.log"
         peak_tree_rss_bytes = 0
         peak_process_count = 0
-        samples = 0
+        sample_count = 0
         with (
             log_path.open("wb") as log,
             subprocess.Popen(
                 arguments, env=environment or self.environment, stdout=log, stderr=subprocess.STDOUT
-            ) as completed,
+            ) as process,
         ):
             while True:
-                roots = [completed.pid]
+                roots = [process.pid]
                 if self.sccache_pid is not None:
                     roots.append(self.sccache_pid)
                 sample = process_tree_memory(roots)
                 peak_tree_rss_bytes = max(peak_tree_rss_bytes, sample["rss_bytes"])
                 peak_process_count = max(peak_process_count, sample["process_count"])
-                samples += 1
-                if time.monotonic() - started >= timeout:
-                    completed.kill()
-                    completed.wait()
+                sample_count += 1
+                if time.monotonic() - started_at >= timeout:
+                    process.kill()
+                    process.wait()
                     raise subprocess.TimeoutExpired(arguments, timeout)
                 try:
-                    completed.wait(timeout=0.05)
+                    process.wait(timeout=PROCESS_SAMPLE_INTERVAL_SECONDS)
                     break
                 except subprocess.TimeoutExpired:
                     continue
-        elapsed = time.monotonic() - started
-        children_after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        elapsed_seconds = time.monotonic() - started_at
+        children_usage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
         usage = {}
         for label, pid in observed_pids.items():
             try:
@@ -177,7 +183,7 @@ class ClientSuite:
                     **final,
                     "window_cpu_seconds": final["cpu_seconds"] - usage_before[label]["cpu_seconds"],
                     "cpu_cores_used": (final["cpu_seconds"] - usage_before[label]["cpu_seconds"])
-                    / elapsed,
+                    / elapsed_seconds,
                     "window_reaped_children_cpu_seconds": (
                         final["reaped_children_cpu_seconds"]
                         - usage_before[label]["reaped_children_cpu_seconds"]
@@ -185,33 +191,35 @@ class ClientSuite:
                 }
         result = {
             "argv": arguments,
-            "exit_code": completed.returncode,
-            "seconds": elapsed,
+            "exit_code": process.returncode,
+            "seconds": elapsed_seconds,
             "mode": self.mode,
             "processes": usage,
             "client_tree": {
                 "sampled_peak_rss_bytes": peak_tree_rss_bytes,
                 "peak_process_count": peak_process_count,
-                "samples": samples,
-                "sample_interval_seconds": 0.05,
+                "samples": sample_count,
+                "sample_interval_seconds": PROCESS_SAMPLE_INTERVAL_SECONDS,
                 "scope": "command and sccache descendants; shared RSS double-counted, short peaks may be missed",
             },
             "command_children_cpu_seconds": (
-                children_after.ru_utime
-                + children_after.ru_stime
-                - children_before.ru_utime
-                - children_before.ru_stime
+                children_usage_after.ru_utime
+                + children_usage_after.ru_stime
+                - children_usage_before.ru_utime
+                - children_usage_before.ru_stime
             ),
-            "children_lifetime_maxrss_bytes": children_after.ru_maxrss * 1024,
+            "children_lifetime_maxrss_bytes": children_usage_after.ru_maxrss * 1024,
         }
-        if expect_success and completed.returncode:
+        if expect_success and process.returncode:
             raise RuntimeError(f"{name} failed: {log_path.read_text(errors='replace')[-4000:]}")
         return result
 
-    def start_backend(self, root_name: str, *, capacity_bytes: int = 1024 * 1048576) -> None:
+    def start_backend(
+        self, root_name: str, *, capacity_bytes: int = BACKEND_CAPACITY_BYTES
+    ) -> None:
         root = self.work / root_name
         root.mkdir(exist_ok=True)
-        self.daemon = Daemon(root, capacity=capacity_bytes)
+        self.daemon = Daemon(root, disk_bytes_max=capacity_bytes)
         self.daemon.port = self.backend_port
         self.daemon.start()
 
@@ -235,7 +243,7 @@ class ClientSuite:
             self.proxy.phase = phase + "-startup"
         environment = self.cache_environment()
         self.command([self.sccache, "--start-server"], phase + "-start", environment=environment)
-        self.cache_active = True
+        self.is_cache_active = True
         if self.proxy:
             self.proxy.phase = phase
         marker = f"SCCACHE_SERVER_UDS={self.environment['SCCACHE_SERVER_UDS']}".encode()
@@ -251,9 +259,9 @@ class ClientSuite:
         return environment
 
     def stop_cache(self, phase: str) -> None:
-        if self.cache_active:
+        if self.is_cache_active:
             self.command([self.sccache, "--stop-server"], phase + "-stop", timeout=60)
-            self.cache_active = False
+            self.is_cache_active = False
             self.sccache_pid = None
 
     def stats(self, name: str, environment: dict, *, successful_compilation: bool = False) -> dict:
@@ -268,11 +276,11 @@ class ClientSuite:
             )
             value = json.loads(completed.stdout)
             stats = value["stats"]
-            misses = sum(stats["cache_misses"]["counts"].values())
-            finished = stats["cache_writes"] + stats["cache_write_errors"]
+            miss_count = sum(stats["cache_misses"]["counts"].values())
+            settled_count = stats["cache_writes"] + stats["cache_write_errors"]
             if not successful_compilation:
-                finished += stats["compile_fails"]
-            if finished >= misses:
+                settled_count += stats["compile_fails"]
+            if settled_count >= miss_count:
                 write_json(self.evidence / f"{name}-stats.json", value)
                 return value
             time.sleep(0.1)
@@ -327,12 +335,12 @@ class ClientSuite:
         if self.proxy:
             self.proxy.phase = name
         result = self.command(
-            ["cargo", "build", "--locked", "--offline", "-j", "4", "--bin", "rg"],
+            ["cargo", "build", "--locked", "--offline", "-j", str(BUILD_JOBS), "--bin", "rg"],
             name,
             environment=environment,
         )
         result["binary_sha256"] = self.verify_binary(name)
-        result["build_jobs"] = 4
+        result["build_jobs"] = BUILD_JOBS
         result["target_state"] = "fresh"
         result["page_cache"] = "uncontrolled, not flushed"
         client_cpu_seconds = result["command_children_cpu_seconds"]
@@ -369,7 +377,7 @@ class ClientSuite:
             shutil.rmtree(output)
         output.mkdir()
         environment = self.start_cache(name)
-        self.proxy.interrupt_next_put = interrupt
+        self.proxy.should_interrupt_next_put = interrupt
         if stop_backend:
             self.stop_backend()
         result = self.command(
@@ -472,7 +480,7 @@ class ClientSuite:
             expect_success=False,
         )
         if startup["exit_code"] == 0:
-            self.cache_active = True
+            self.is_cache_active = True
             raise RuntimeError("unexpected startup success against absent server")
         self.save_result("unavailable-startup", startup)
         clean = [result for result in self.results if "binary_sha256" in result]
@@ -507,9 +515,9 @@ def main() -> None:
             evidence,
             {
                 **vars(arguments),
-                "build_jobs": 4,
+                "build_jobs": BUILD_JOBS,
                 "incremental": False,
-                "backend_quota_bytes": 1024 * 1048576,
+                "backend_quota_bytes": BACKEND_CAPACITY_BYTES,
                 "key_prefix": "rust-ci/v1",
                 "sccache_sha256": hashlib.sha256(
                     Path(os.environ["SCCACHE_BINARY"]).read_bytes()

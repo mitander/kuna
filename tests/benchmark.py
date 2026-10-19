@@ -8,24 +8,42 @@ import os
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 from client import measurement_identity, process_usage, write_json
 from test_server import Daemon, object_path
 
 SUCCESS_STATUS = {"GET": 200, "PUT": 201}
+READ_CHUNK_BYTES = 64 * 1024
+TRANSFER_QUOTA_BYTES = 1024 * 1048576
+PRESSURE_QUOTA_BYTES = 16 * 1048576
+
+# The observer owns this literal rejection expectation, independently of server declarations.
+EXPECTED_UPLOAD_REJECTION_SHA256 = hashlib.sha256(b"upload rejected\n").digest()
 
 
-def request(port: int, method: str, path: str, body: bytes | None) -> tuple[int, int, bytes]:
+class ResponseObservation(NamedTuple):
+    status: int
+    body_bytes: int
+    body_sha256: bytes
+
+
+class ExpectedValue(NamedTuple):
+    body_bytes: int
+    body_sha256: bytes
+
+
+def request(port: int, method: str, path: str, body: bytes | None) -> ResponseObservation:
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     try:
         connection.request(method, path, body)
         response = connection.getresponse()
         received_bytes = 0
         digest = hashlib.sha256()
-        while block := response.read(65536):
+        while block := response.read(READ_CHUNK_BYTES):
             received_bytes += len(block)
             digest.update(block)
-        return response.status, received_bytes, digest.digest()
+        return ResponseObservation(response.status, received_bytes, digest.digest())
     finally:
         connection.close()
 
@@ -39,11 +57,12 @@ def workload(
     method: str,
     *,
     pressure: bool = False,
-    inspect: bool = False,
+    include_inspection: bool = False,
     key_count: int | None = None,
     cold_pages_root: Path | None = None,
 ) -> dict:
-    success_status = SUCCESS_STATUS[method]
+    if method not in SUCCESS_STATUS:
+        raise KeyError(method)
     key_count = operation_count if key_count is None else key_count
     if not 0 < key_count <= operation_count or concurrency < 1:
         raise ValueError("workload requires positive bounded keys, operations and concurrency")
@@ -53,13 +72,14 @@ def workload(
         identity = f"{size_bytes}-{index}".encode()
         path = object_path(hashlib.sha256(identity).hexdigest())
         payloads[path] = hashlib.shake_256(identity).digest(size_bytes)
-    expected_digests = {
-        path: hashlib.sha256(payload).digest() for path, payload in payloads.items()
+    expected_values = {
+        path: ExpectedValue(size_bytes, hashlib.sha256(payload).digest())
+        for path, payload in payloads.items()
     }
     if method == "GET":
         for path, payload in payloads.items():
-            status, _, _ = request(port, "PUT", path, payload)
-            if status != SUCCESS_STATUS["PUT"]:
+            response = request(port, "PUT", path, payload)
+            if response.status != SUCCESS_STATUS["PUT"]:
                 raise RuntimeError("benchmark preparation failed")
 
     page_advice_files = 0
@@ -81,31 +101,23 @@ def workload(
     def operation(path: str) -> tuple[float, int | None, str, float | None]:
         request_started_at = time.monotonic()
         try:
-            status, received_bytes, digest = request(
-                port, method, path, payloads[path] if method == "PUT" else None
-            )
+            response = request(port, method, path, payloads[path] if method == "PUT" else None)
         except TimeoutError:
-            status, received_bytes, digest = None, 0, b""
-            outcome = "timeout"
+            status, outcome = None, "timeout"
         except (OSError, http.client.HTTPException):
-            status, received_bytes, digest = None, 0, b""
-            outcome = "error"
+            status, outcome = None, "error"
         else:
-            outcome = response_outcome(method, status, digest)
+            status = response.status
+            outcome = response_outcome(method, response, expected_values[path])
         elapsed_ms = (time.monotonic() - request_started_at) * 1000
         inspection_latency_ms = None
-        if inspect:
+        if include_inspection:
             inspection_started_at = time.monotonic()
-            inspection_status, _, _ = request(port, "GET", "/_inspect", None)
-            if inspection_status != 200:
+            inspection_response = request(port, "GET", "/_inspect", None)
+            if inspection_response.status != 200:
                 raise RuntimeError("inspection failed under pressure")
             inspection_latency_ms = (time.monotonic() - inspection_started_at) * 1000
 
-        if method == "GET" and status == success_status:
-            if received_bytes != size_bytes:
-                raise RuntimeError("benchmark download length mismatch")
-            if digest != expected_digests[path]:
-                raise RuntimeError("benchmark download value mismatch")
         return elapsed_ms, status, outcome, inspection_latency_ms
 
     paths = list(payloads)
@@ -125,15 +137,18 @@ def workload(
     server_usage_after = process_usage(pid)
     client_usage_after = process_usage(os.getpid())
 
-    succeeded = len(latency_groups["success"])
-    rejected = len(latency_groups["rejection"])
+    successful_count = len(latency_groups["success"])
+    rejected_count = len(latency_groups["rejection"])
     client_cpu_seconds = client_usage_after["cpu_seconds"] - client_usage_before["cpu_seconds"]
     service_seconds = sum(sum(values) for values in latency_groups.values()) / 1000
     return {
         "offered": operation_count,
-        "admitted": {"confirmed": succeeded, "unknown": operation_count - succeeded - rejected},
-        "successful": succeeded,
-        "rejected": rejected,
+        "admitted": {
+            "confirmed": successful_count,
+            "unknown": operation_count - successful_count - rejected_count,
+        },
+        "successful": successful_count,
+        "rejected": rejected_count,
         "latency_ms": {name: latency_summary(values) for name, values in latency_groups.items()},
         "client": {
             **client_usage_after,
@@ -165,9 +180,9 @@ def workload(
         "operations": operation_count,
         "method": method,
         "pressure": pressure,
-        "inspection": inspect,
+        "inspection": include_inspection,
         "seconds": elapsed_seconds,
-        "successful_mib_per_second": succeeded * size_bytes / 1048576 / elapsed_seconds,
+        "successful_mib_per_second": successful_count * size_bytes / 1048576 / elapsed_seconds,
         "cpu_seconds": server_usage_after["cpu_seconds"] - server_usage_before["cpu_seconds"],
         "statuses": status_counts,
         "process": server_usage_after,
@@ -184,8 +199,14 @@ def latency_summary(values: list[float]) -> dict:
     }
 
 
-def response_outcome(method: str, status: int, digest: bytes) -> str:
+def response_outcome(method: str, response: ResponseObservation, expected: ExpectedValue) -> str:
+    status = response.status
     if status == SUCCESS_STATUS[method]:
+        if method == "GET":
+            if response.body_bytes != expected.body_bytes:
+                raise RuntimeError("benchmark download length mismatch")
+            if response.body_sha256 != expected.body_sha256:
+                raise RuntimeError("benchmark download value mismatch")
         return "success"
     if 200 <= status < 300:
         raise RuntimeError(f"benchmark response violated its admission profile: {status}")
@@ -194,7 +215,7 @@ def response_outcome(method: str, status: int, digest: bytes) -> str:
     # 507 also reports create/publication failures. Only the exact rejection body
     # proves pre-admission rejection, independently of candidate inspection counters.
     if status in {409, 413, 503} or (
-        status == 507 and digest == hashlib.sha256(b"upload rejected\n").digest()
+        status == 507 and response.body_sha256 == EXPECTED_UPLOAD_REJECTION_SHA256
     ):
         return "rejection"
     return "error"
@@ -236,7 +257,8 @@ def benchmark(evidence: Path) -> None:
                     for method in ("PUT", "GET")
                 ]
             )
-            daemon = Daemon(root, capacity=16 * 1048576 if pressure else 1024 * 1048576)
+            capacity_bytes = PRESSURE_QUOTA_BYTES if pressure else TRANSFER_QUOTA_BYTES
+            daemon = Daemon(root, disk_bytes_max=capacity_bytes)
             try:
                 daemon.start()
                 initial = capture(daemon.port)
@@ -282,7 +304,7 @@ def benchmark(evidence: Path) -> None:
         for enabled in (False, True):
             root = Path(directory) / f"inspection-{enabled}"
             root.mkdir()
-            daemon = Daemon(root, capacity=16 * 1048576)
+            daemon = Daemon(root, disk_bytes_max=PRESSURE_QUOTA_BYTES)
             try:
                 daemon.start()
                 initial = capture(daemon.port)
@@ -295,7 +317,7 @@ def benchmark(evidence: Path) -> None:
                     384,
                     "PUT",
                     pressure=True,
-                    inspect=enabled,
+                    include_inspection=enabled,
                 )
                 if result["successful"] == 0:
                     raise RuntimeError("inspection workload did not make healthy progress")
@@ -322,8 +344,8 @@ def main() -> None:
             evidence,
             {
                 "repetitions": repetitions,
-                "transfer_quota_bytes": 1024 * 1048576,
-                "pressure_quota_bytes": 16 * 1048576,
+                "transfer_quota_bytes": TRANSFER_QUOTA_BYTES,
+                "pressure_quota_bytes": PRESSURE_QUOTA_BYTES,
                 "response_hashing": True,
             },
         ),

@@ -16,10 +16,10 @@ class RecordingBackend(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_PUT(self) -> None:
-        length = int(self.headers["Content-Length"])
-        self.server.received = self.rfile.read(length)
+        declared_body_bytes = int(self.headers["Content-Length"])
+        self.server.received = self.rfile.read(declared_body_bytes)
         self.server.finished.set()
-        if len(self.server.received) < length:
+        if len(self.server.received) < declared_body_bytes:
             return
         self.send_response(201)
         self.send_header("Content-Length", "0")
@@ -29,23 +29,18 @@ class RecordingBackend(http.server.BaseHTTPRequestHandler):
 class TraceProxyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
         self.backend = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RecordingBackend)
+        self.addCleanup(self.backend.server_close)
         self.backend.finished = threading.Event()
         self.backend.received = None
         self.proxy = TraceProxy(self.backend.server_port, Path(self.directory.name) / "http.jsonl")
-        self.threads = []
+        self.addCleanup(self.proxy.server_close)
         for server in (self.backend, self.proxy):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            self.threads.append(thread)
-
-    def tearDown(self) -> None:
-        for server in (self.proxy, self.backend):
-            server.shutdown()
-            server.server_close()
-        for thread in self.threads:
-            thread.join(timeout=5)
-        self.directory.cleanup()
+            self.addCleanup(thread.join, timeout=5)
+            self.addCleanup(server.shutdown)
 
     def recorded_event(self) -> dict:
         for _ in range(100):
@@ -79,7 +74,7 @@ class TraceProxyTests(unittest.TestCase):
         self.assertNotIn("synthetic-test-value", json.dumps(event))
 
     def test_interrupt_reaches_backend_as_partial_declared_body(self) -> None:
-        self.proxy.interrupt_next_put = True
+        self.proxy.should_interrupt_next_put = True
         connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=5)
         try:
             connection.request("PUT", "/prefix/a/b/c/abcdef", b"x" * 128)
@@ -89,7 +84,7 @@ class TraceProxyTests(unittest.TestCase):
             connection.close()
         self.assertTrue(self.backend.finished.wait(5))
         self.assertEqual(self.backend.received, b"x" * 64)
-        self.assertFalse(self.proxy.interrupt_next_put)
+        self.assertFalse(self.proxy.should_interrupt_next_put)
         event = self.recorded_event()
         self.assertEqual(event["request_bytes"], 128)
         self.assertEqual(event["forwarded_bytes"], 64)

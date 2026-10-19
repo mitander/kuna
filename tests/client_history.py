@@ -17,7 +17,7 @@ from pathlib import Path
 
 from client import ClientSuite, measurement_identity, write_json
 
-METADATA_ENTRIES = 256
+METADATA_ENTRIES_MAX = 256
 QUOTAS_BYTES = (1024 * 1048576, 16 * 1048576)
 OBJECT_NAME = re.compile(r"[0-9a-f]{64}")
 
@@ -239,7 +239,10 @@ def measure_history(
             else:
                 raise RuntimeError("private history storage did not settle")
             after = store_snapshot(root)
-            if after["metadata_records"] > METADATA_ENTRIES or after["charged_bytes"] > quota_bytes:
+            if (
+                after["metadata_records"] > METADATA_ENTRIES_MAX
+                or after["charged_bytes"] > quota_bytes
+            ):
                 raise RuntimeError("independent history storage bounds failed")
             known_keys = seen | set(workload["offered_keys"])
             if not set(after["objects"]) <= known_keys:
@@ -274,7 +277,7 @@ def run(evidence: Path, repetitions: int) -> None:
     configuration = {
         "repetitions": repetitions,
         "quotas_bytes": QUOTAS_BYTES,
-        "metadata_entries": METADATA_ENTRIES,
+        "metadata_entries": METADATA_ENTRIES_MAX,
         "inputs": [{**asdict(build), "rustflags": build.rustflags} for build in steps],
         "synthetic_churn": "eight unused cfg variants, not observed team activity",
         "page_cache": "uncontrolled; untimed file snapshots read bodies between builds",
@@ -303,7 +306,7 @@ def run(evidence: Path, repetitions: int) -> None:
         )
         workloads = [step["workload"] for step in reference]
         distinct_keys = set().union(*(set(workload["offered_keys"]) for workload in workloads))
-        if len(distinct_keys) <= METADATA_ENTRIES:
+        if len(distinct_keys) <= METADATA_ENTRIES_MAX:
             raise RuntimeError("bounded churn did not exceed the metadata limit")
         for repetition in range(repetitions):
             quotas = QUOTAS_BYTES if repetition % 2 == 0 else tuple(reversed(QUOTAS_BYTES))

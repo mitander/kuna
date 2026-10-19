@@ -23,7 +23,7 @@ class TraceProxy(http.server.ThreadingHTTPServer):
         self.backend_port = backend_port
         self.trace_path = trace_path
         self.phase = "setup"
-        self.interrupt_next_put = False
+        self.should_interrupt_next_put = False
         self.lock = threading.Lock()
         self.records: list[dict] = []
 
@@ -42,12 +42,12 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
 
     def handle_request(self) -> None:
         proxy = self.server
-        length = int(self.headers.get("Content-Length", "0"))
+        declared_body_bytes = int(self.headers.get("Content-Length", "0"))
         if self.headers.get("Transfer-Encoding"):
             self.send_error(501, "client fixture requires Content-Length")
             return
 
-        body = self.rfile.read(length)
+        body = self.rfile.read(declared_body_bytes)
         event = {
             "phase": proxy.phase,
             "time": time.time(),
@@ -78,28 +78,28 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
         }
         headers["Connection"] = "close"
         with proxy.lock:
-            interrupt = (
-                proxy.interrupt_next_put
+            should_interrupt = (
+                proxy.should_interrupt_next_put
                 and self.command == "PUT"
                 and not self.path.endswith(".sccache_check")
             )
-            if interrupt:
-                proxy.interrupt_next_put = False
+            if should_interrupt:
+                proxy.should_interrupt_next_put = False
 
         try:
-            if interrupt:
+            if should_interrupt:
                 upstream.putrequest(self.command, self.path)
                 for key, value in headers.items():
                     upstream.putheader(key, value)
                 upstream.endheaders()
-                partial = body[: max(1, len(body) // 2)]
-                upstream.send(partial)
+                partial_body = body[: max(1, len(body) // 2)]
+                upstream.send(partial_body)
                 upstream.sock.shutdown(socket.SHUT_RDWR)
                 upstream.close()
                 event.update(
                     status=None,
                     fault="interrupted_upstream_put",
-                    forwarded_bytes=len(partial),
+                    forwarded_bytes=len(partial_body),
                     response_bytes=0,
                 )
                 self.close_connection = True

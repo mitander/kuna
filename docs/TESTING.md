@@ -30,10 +30,11 @@ SDK. The application remains a binary package. `cargo test --locked -p kuna-core
 policy/observation tests without compiling the server. `cargo tree --locked -p kuna-core` shows its
 serialization-only dependency direction.
 
-Identity tests use distinct Rust types, literal slot/generation encodings and stale rejection after
-entry/upload/reader reuse. Inspection tests compare complete captures to literal JSON at every
-caller-buffer boundary, check page/transfer bounds and compare full Core state before/after capture.
-They exercise the maintained schema, not an HTTP-specific copy.
+Core identity tests check distinct Rust types and stale rejection after entry/upload/reader reuse.
+Core inspection tests own page/transfer bounds and full-state nonmutation. Application capture tests
+own the literal JSON schema, including identity encodings, redaction and the fixed HTTP budget. The
+generic diagnostic encoder owns every caller-buffer boundary. These tests exercise maintained
+records, not an HTTP-specific schema copy.
 
 ## Guarantee map
 
@@ -210,8 +211,8 @@ Cargo's artifact message selects `kuna` from `kuna-server`, including custom tar
 
 Replay source identity covers every product package's source, manifest and build script, plus the
 workspace manifest, lockfile, Cargo configuration and pinned tool configuration. Linux evidence also
-covers maintained fixtures and xtask. Workspace-relative paths make identity independent of checkout
-location and Cargo target directory.
+covers maintained fixtures and xtask, including the local exec-plugin descriptor. Workspace-relative
+paths make identity independent of checkout location and Cargo target directory.
 
 Native adapter tests inject directory-iteration, initial-envelope-write and private-unlink failures
 under `cfg(test)`. Thread-local guards scope faults to one test using the real adapter/server, not a
@@ -405,16 +406,18 @@ outcomes remain unknown. HTTP 507 also covers later storage failures. Only the e
 `upload rejected` body proves pre-admission rejection. Candidate counters do not supply these
 expectations.
 
-Socket-free `tests/test_benchmark.py` challenges the actual observer with wrong same-length bodies,
-swapped keys, short/long bodies and invalid success statuses. It runs in `ci`, not a second harness.
-Status-and-length-only runs do not establish correct-value qualification.
+Socket-free `tests/test_benchmark.py` checks the response policy directly with a finite status
+inventory, bounded length variations and a wrong same-length digest. `response_outcome` cannot
+return GET success before validating both length and value. Workload tests retain per-key
+swapped-value controls, streaming/hash checks and outcome accounting. They run in `ci`, not a second
+harness. Status-and-length-only runs do not establish correct-value qualification.
 
 ### What measurements include
 
 | Timing          | Included / excluded                                                                                                     |
 | --------------- | ----------------------------------------------------------------------------------------------------------------------- |
 | Client build    | Cargo/compiler work after sccache startup. Excludes target removal, executable checks, stats settlement and shutdown.   |
-| Transfer        | Connection setup, HTTP, response streaming, client-side SHA-256 and Python threading                                    |
+| Transfer        | Connection setup, HTTP, response streaming, client-side SHA-256, response validation and Python threading               |
 | Preparation     | Payloads, expected digests and GET population before timing. Record preparation time and retained payload/digest bytes. |
 | Inspection pair | Extra client work and HTTP round trips, not just serialization                                                          |
 

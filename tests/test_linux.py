@@ -94,12 +94,20 @@ class LinuxRunTests(unittest.TestCase):
                     "crates/kuna-server/src/main.rs",
                     "crates/kuna-server/src/snapshots/cancel_reuse.json",
                     "xtask/src/main.rs",
+                    "xtask/dprint-exec.json",
                     "tests/test_server.py",
                     "tests/client_history.py",
                 }.issubset(paths)
             )
             self.assertNotIn("build.rs", paths)
             self.assertFalse(any(path.startswith("src/") for path in paths))
+            for line in manifest.splitlines():
+                observed_sha256, relative_path = line.split("  ", 1)
+                with self.subTest(path=relative_path):
+                    self.assertEqual(
+                        observed_sha256,
+                        hashlib.sha256((root / relative_path).read_bytes()).hexdigest(),
+                    )
             self.assertEqual(
                 run.summary["source_manifest_sha256"],
                 hashlib.sha256(manifest.encode()).hexdigest(),

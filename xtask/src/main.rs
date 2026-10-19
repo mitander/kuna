@@ -9,6 +9,11 @@ use std::{
     process::{Command, ExitCode},
 };
 
+enum FormatMode {
+    Write,
+    Check,
+}
+
 fn main() -> ExitCode {
     match execute() {
         Ok(()) => ExitCode::SUCCESS,
@@ -25,8 +30,8 @@ fn execute() -> Result<(), String> {
 
     let mut arguments = env::args().skip(1);
     let lane = arguments.next().unwrap_or_else(|| "help".into());
-    let remaining: Vec<String> = arguments.collect();
-    if !remaining.is_empty() && lane != "explore" {
+    let lane_arguments: Vec<String> = arguments.collect();
+    if !lane_arguments.is_empty() && lane != "explore" {
         return Err(format!("{lane} does not accept arguments"));
     }
 
@@ -35,11 +40,11 @@ fn execute() -> Result<(), String> {
             tools::setup()?;
             cargo(&["fetch", "--locked"])
         }
-        "fmt" => format(false),
-        "fmt-check" => format(true),
+        "fmt" => format(FormatMode::Write),
+        "fmt-check" => format(FormatMode::Check),
         "docs-check" => check_documentation(),
         "ci" => {
-            format(true)?;
+            format(FormatMode::Check)?;
             cargo(&[
                 "clippy",
                 "--offline",
@@ -112,7 +117,7 @@ fn execute() -> Result<(), String> {
                 "explore",
             ]);
             command.args(
-                remaining
+                lane_arguments
                     .iter()
                     .filter(|argument| argument.as_str() != "--"),
             );
@@ -128,18 +133,21 @@ fn execute() -> Result<(), String> {
     }
 }
 
-fn format(check: bool) -> Result<(), String> {
+fn format(mode: FormatMode) -> Result<(), String> {
     let tools = tools::Tools::local();
     tools.check()?;
 
-    if check {
-        run(Command::new(&tools.ruff).args(["check", "tests"]))?;
-        run(Command::new("bash").args(["-n", "tests/linux.sh"]))?;
-        run(Command::new("bash").args(["-n", "tests/setup-client.sh"]))?;
-        tools.dprint("check")
-    } else {
-        run(Command::new(&tools.ruff).args(["check", "--fix", "tests"]))?;
-        tools.dprint("fmt")
+    match mode {
+        FormatMode::Check => {
+            run(Command::new(&tools.ruff).args(["check", "tests"]))?;
+            run(Command::new("bash").args(["-n", "tests/linux.sh"]))?;
+            run(Command::new("bash").args(["-n", "tests/setup-client.sh"]))?;
+            tools.dprint("check")
+        }
+        FormatMode::Write => {
+            run(Command::new(&tools.ruff).args(["check", "--fix", "tests"]))?;
+            tools.dprint("fmt")
+        }
     }
 }
 
@@ -177,8 +185,8 @@ fn build_binary() -> Result<PathBuf, String> {
         "--message-format=json-render-diagnostics",
     ]);
     eprintln!("+ {command:?}");
-    let messages = stdout(&mut command)?;
-    let binary = artifact_path(&messages)?;
+    let messages = capture_stdout(&mut command)?;
+    let binary = parse_kuna_executable(&messages)?;
 
     std::fs::create_dir_all(".build").map_err(|error| error.to_string())?;
     std::fs::write(".build/binary-path", format!("{}\n", binary.display()))
@@ -187,7 +195,7 @@ fn build_binary() -> Result<PathBuf, String> {
     Ok(binary)
 }
 
-fn artifact_path(messages: &str) -> Result<PathBuf, String> {
+fn parse_kuna_executable(messages: &str) -> Result<PathBuf, String> {
     let mut binary = None;
     for line in messages.lines() {
         let message: serde_json::Value = serde_json::from_str(line)
@@ -216,7 +224,7 @@ fn run(command: &mut Command) -> Result<(), String> {
     }
 }
 
-fn stdout(command: &mut Command) -> Result<String, String> {
+fn capture_stdout(command: &mut Command) -> Result<String, String> {
     let output = command.output().map_err(|error| error.to_string())?;
     if !output.status.success() {
         return Err(format!(
@@ -236,7 +244,7 @@ mod tests {
     fn unit_native_artifact_uses_cargo_path_not_a_default_target() {
         let artifact = r#"{"reason":"compiler-artifact","target":{"name":"kuna"},"executable":"/custom-output/release/kuna"}"#;
         assert_eq!(
-            artifact_path(artifact).unwrap(),
+            parse_kuna_executable(artifact).unwrap(),
             Path::new("/custom-output/release/kuna")
         );
 
@@ -246,8 +254,8 @@ mod tests {
             "not JSON",
             "",
         ] {
-            assert!(artifact_path(invalid).is_err());
+            assert!(parse_kuna_executable(invalid).is_err());
         }
-        assert!(artifact_path(&format!("{artifact}\n{artifact}")).is_err());
+        assert!(parse_kuna_executable(&format!("{artifact}\n{artifact}")).is_err());
     }
 }

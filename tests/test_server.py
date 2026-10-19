@@ -42,10 +42,14 @@ def unused_port() -> int:
 
 class Daemon:
     def __init__(
-        self, root: Path, capacity: int = 1024 * 1024 * 1024, *, entries_max: int | None = None
+        self,
+        root: Path,
+        disk_bytes_max: int = 1024 * 1024 * 1024,
+        *,
+        entries_max: int | None = None,
     ):
         self.root = root
-        self.capacity = capacity
+        self.disk_bytes_max = disk_bytes_max
         self.entries_max = entries_max
         self.port = unused_port()
         self.process = None
@@ -53,7 +57,7 @@ class Daemon:
 
     def start(self) -> None:
         self.log = tempfile.TemporaryFile()
-        arguments = [str(binary_path()), str(self.root), str(self.port), str(self.capacity)]
+        arguments = [str(binary_path()), str(self.root), str(self.port), str(self.disk_bytes_max)]
         if self.entries_max is not None:
             arguments.extend(("--entries-max", str(self.entries_max)))
         self.process = subprocess.Popen(arguments, stdout=self.log, stderr=subprocess.STDOUT)
@@ -91,6 +95,16 @@ class Daemon:
         finally:
             connection.close()
 
+    def request_raw(self, request: bytes) -> tuple[int, bytes]:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as connection:
+            connection.sendall(request)
+            response = http.client.HTTPResponse(connection)
+            try:
+                response.begin()
+                return response.status, response.read()
+            finally:
+                response.close()
+
     def snapshot(self) -> dict:
         status, body = self.request("GET", "/_inspect")
         if status != 200:
@@ -101,15 +115,13 @@ class Daemon:
 class NativeServerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory(prefix="kuna-native-")
+        self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         self.daemon = Daemon(self.root)
+        self.addCleanup(lambda: self.daemon.stop())
         self.daemon.start()
         self.key = hashlib.sha256(b"compiler inputs, not payload").hexdigest()
         self.path = object_path(self.key)
-
-    def tearDown(self) -> None:
-        self.daemon.stop()
-        self.directory.cleanup()
 
     def test_publication_replacement_restart_and_corruption(self) -> None:
         self.assertEqual(self.daemon.request("GET", self.path)[0], 404)
@@ -265,13 +277,10 @@ class NativeServerTests(unittest.TestCase):
             b"PROPFIND / HTTP/1.1\r\nDepth: infinity\r\n\r\n",
         ]
         for request in requests:
-            with socket.create_connection(("127.0.0.1", self.daemon.port), timeout=5) as client:
-                client.sendall(request)
-                self.assertIn(b" 400 ", client.recv(1024))
+            self.assertEqual(self.daemon.request_raw(request)[0], 400)
         self.assertEqual(self.daemon.request("GET", "/../../etc/passwd")[0], 404)
-        with socket.create_connection(("127.0.0.1", self.daemon.port), timeout=5) as client:
-            client.sendall(f"PUT {self.path} HTTP/1.1\r\nContent-Length: 67108865\r\n\r\n".encode())
-            self.assertIn(b" 413 ", client.recv(1024))
+        oversized = f"PUT {self.path} HTTP/1.1\r\nContent-Length: 67108865\r\n\r\n".encode()
+        self.assertEqual(self.daemon.request_raw(oversized)[0], 413)
         self.assertEqual(self.daemon.snapshot()["reserved_bytes"], 0)
 
     def test_entry_and_byte_limits_are_independent_and_survive_restart(self) -> None:
@@ -343,7 +352,7 @@ class NativeServerTests(unittest.TestCase):
 
     def test_pressure_remains_bounded(self) -> None:
         self.daemon.stop()
-        self.daemon = Daemon(self.root, capacity=1024)
+        self.daemon = Daemon(self.root, disk_bytes_max=1024)
         self.daemon.start()
         for index in range(24):
             key = hashlib.sha256(str(index).encode()).hexdigest()

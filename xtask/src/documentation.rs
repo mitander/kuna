@@ -15,7 +15,7 @@ use syn::{
 struct SharedDocumentation {
     missing: Vec<String>,
     scope: Vec<String>,
-    shared_trait: bool,
+    is_shared_trait: bool,
 }
 
 /// Checks product, build-script and xtask declarations for source rustdoc, without expanding it.
@@ -24,12 +24,12 @@ pub(super) fn check(root: &Path) -> Result<(), String> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(root.join("crates")).map_err(|error| error.to_string())? {
         let package = entry.map_err(|error| error.to_string())?.path();
-        source_paths(&package.join("src"), &mut paths)?;
+        collect_source_paths(&package.join("src"), &mut paths)?;
         if package.join("build.rs").is_file() {
             paths.push(package.join("build.rs"));
         }
     }
-    source_paths(&root.join("xtask/src"), &mut paths)?;
+    collect_source_paths(&root.join("xtask/src"), &mut paths)?;
     paths.sort();
 
     let mut missing = Vec::new();
@@ -53,7 +53,10 @@ pub(super) fn check(root: &Path) -> Result<(), String> {
     }
 }
 
-fn source_paths(directory: &Path, paths: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
+fn collect_source_paths(
+    directory: &Path,
+    paths: &mut Vec<std::path::PathBuf>,
+) -> Result<(), String> {
     for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         let path = entry.path();
@@ -62,7 +65,7 @@ fn source_paths(directory: &Path, paths: &mut Vec<std::path::PathBuf>) -> Result
             .map_err(|error| error.to_string())?
             .is_dir()
         {
-            source_paths(&path, paths)?;
+            collect_source_paths(&path, paths)?;
         } else if path.extension().is_some_and(|extension| extension == "rs") {
             paths.push(path);
         }
@@ -185,16 +188,16 @@ impl<'ast> Visit<'ast> for SharedDocumentation {
     }
 
     fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
-        let previous = self.shared_trait;
-        self.shared_trait = !matches!(item.vis, Visibility::Inherited);
+        let was_shared_trait = self.is_shared_trait;
+        self.is_shared_trait = !matches!(item.vis, Visibility::Inherited);
         self.scope.push(item.ident.to_string());
         visit::visit_item_trait(self, item);
         self.scope.pop();
-        self.shared_trait = previous;
+        self.is_shared_trait = was_shared_trait;
     }
 
     fn visit_trait_item(&mut self, item: &'ast TraitItem) {
-        if self.shared_trait {
+        if self.is_shared_trait {
             match item {
                 TraitItem::Fn(item) => self.require(&item.attrs, &item.sig.ident),
                 TraitItem::Const(item) => self.require(&item.attrs, &item.ident),

@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from benchmark import request, response_outcome, workload
+from benchmark import ExpectedValue, ResponseObservation, request, response_outcome, workload
 from client import ClientSuite, process_usage
 from client_history import (
     build_history,
@@ -18,6 +18,58 @@ from client_history import (
     require_output,
     store_snapshot,
 )
+
+
+class ResponsePolicyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.expected = ExpectedValue(
+            3, bytes.fromhex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        )
+
+    def test_method_status_and_rejection_inventory(self) -> None:
+        empty_digest = hashlib.sha256(b"").digest()
+        for method, status, body_bytes, digest, outcome in [
+            ("GET", 200, 3, self.expected.body_sha256, "success"),
+            ("PUT", 201, 0, empty_digest, "success"),
+            ("GET", 404, 0, empty_digest, "miss"),
+            ("PUT", 404, 0, empty_digest, "error"),
+            ("GET", 500, 0, empty_digest, "error"),
+            ("PUT", 409, 0, empty_digest, "rejection"),
+            ("PUT", 413, 0, empty_digest, "rejection"),
+            ("GET", 503, 0, empty_digest, "rejection"),
+            ("PUT", 507, 0, empty_digest, "error"),
+            ("PUT", 507, 16, hashlib.sha256(b"upload rejected\n").digest(), "rejection"),
+            ("PUT", 507, 19, hashlib.sha256(b"publication failed\n").digest(), "error"),
+        ]:
+            with self.subTest(method=method, status=status, digest=digest):
+                response = ResponseObservation(status, body_bytes, digest)
+                self.assertEqual(response_outcome(method, response, self.expected), outcome)
+
+    def test_get_requires_exact_length_and_value(self) -> None:
+        for body_bytes in range(7):
+            response = ResponseObservation(200, body_bytes, self.expected.body_sha256)
+            with self.subTest(body_bytes=body_bytes):
+                if body_bytes == 3:
+                    self.assertEqual(response_outcome("GET", response, self.expected), "success")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "download length mismatch"):
+                        response_outcome("GET", response, self.expected)
+        wrong = ResponseObservation(200, 3, hashlib.sha256(b"abd").digest())
+        with self.assertRaisesRegex(RuntimeError, "download value mismatch"):
+            response_outcome("GET", wrong, self.expected)
+
+    def test_unexpected_success_statuses_are_not_admissions(self) -> None:
+        for method, status in [
+            ("GET", 201),
+            ("GET", 204),
+            ("GET", 206),
+            ("PUT", 200),
+            ("PUT", 204),
+        ]:
+            with self.subTest(method=method, status=status):
+                response = ResponseObservation(status, 3, self.expected.body_sha256)
+                with self.assertRaisesRegex(RuntimeError, "admission profile"):
+                    response_outcome(method, response, self.expected)
 
 
 class BenchmarkObserverTests(unittest.TestCase):
@@ -63,7 +115,7 @@ class BenchmarkObserverTests(unittest.TestCase):
         self.connections.append(connection)
         return connection
 
-    def run_workload(self, method, *, pressure=False, inspect=False):
+    def run_workload(self, method, *, pressure=False, include_inspection=False):
         return workload(
             port=0,
             pid=0,
@@ -72,8 +124,20 @@ class BenchmarkObserverTests(unittest.TestCase):
             operation_count=2,
             method=method,
             pressure=pressure,
-            inspect=inspect,
+            include_inspection=include_inspection,
         )
+
+    def test_invalid_workload_inputs_do_not_issue_requests(self):
+        inputs = dict(port=0, pid=0, size_bytes=64, concurrency=1, operation_count=2, method="PUT")
+        for changes, expected_error in [
+            ({"method": "POST"}, KeyError),
+            ({"operation_count": 0}, ValueError),
+            ({"key_count": 3}, ValueError),
+            ({"concurrency": 0}, ValueError),
+        ]:
+            with self.subTest(changes=changes), self.assertRaises(expected_error):
+                workload(**(inputs | changes))
+        self.assertEqual(self.connections, [])
 
     def test_request_counts_and_hashes_streamed_bytes(self):
         self.values["/value"] = b"abc"
@@ -96,11 +160,6 @@ class BenchmarkObserverTests(unittest.TestCase):
         for connection in self.connections:
             connection.close.assert_called_once()
 
-    def test_same_length_wrong_body_is_not_a_success(self):
-        self.get_body = lambda _path, body: bytes([body[0] ^ 1]) + body[1:]
-        with self.assertRaisesRegex(RuntimeError, "download value mismatch"):
-            self.run_workload("GET")
-
     def test_another_keys_value_is_not_a_success(self):
         def wrong_key(path, _body):
             return next(body for key, body in self.values.items() if key != path)
@@ -108,27 +167,6 @@ class BenchmarkObserverTests(unittest.TestCase):
         self.get_body = wrong_key
         with self.assertRaisesRegex(RuntimeError, "download value mismatch"):
             self.run_workload("GET")
-
-    def test_short_and_oversize_downloads_are_not_successes(self):
-        for transform in (lambda body: body[:-1], lambda body: body + b"!"):
-            with self.subTest(transform=transform):
-                self.get_body = lambda _path, body, transform=transform: transform(body)
-                with self.assertRaisesRegex(RuntimeError, "download length mismatch"):
-                    self.run_workload("GET")
-
-    def test_get_rejects_other_success_statuses(self):
-        for status in (201, 204, 206):
-            with self.subTest(status=status):
-                self.get_status = status
-                with self.assertRaisesRegex(RuntimeError, "admission profile"):
-                    self.run_workload("GET")
-
-    def test_put_rejects_other_success_statuses(self):
-        for status in (200, 204):
-            with self.subTest(status=status):
-                self.put_status = status
-                with self.assertRaisesRegex(RuntimeError, "admission profile"):
-                    self.run_workload("PUT")
 
     def test_preparation_rejects_unsuccessful_put(self):
         self.put_status = 204
@@ -160,18 +198,11 @@ class BenchmarkObserverTests(unittest.TestCase):
         self.assertEqual(result["latency_ms"]["timeout"]["count"], 2)
         self.assertEqual(result["successful_mib_per_second"], 0)
 
-    def test_rejection_is_not_an_admission_and_507_is_ambiguous(self):
+    def test_rejection_is_not_recorded_as_an_admission(self):
         self.put_status = 503
         result = self.run_workload("PUT", pressure=True)
         self.assertEqual(result["admitted"], {"confirmed": 0, "unknown": 0})
         self.assertEqual(result["latency_ms"]["rejection"]["count"], 2)
-        self.assertEqual(response_outcome("PUT", 507, b""), "error")
-        self.assertEqual(
-            response_outcome("PUT", 507, hashlib.sha256(b"upload rejected\n").digest()), "rejection"
-        )
-        self.assertEqual(
-            response_outcome("PUT", 507, hashlib.sha256(b"publication failed\n").digest()), "error"
-        )
 
     def test_reuse_reports_independent_cardinality_and_payload_cost(self):
         result = workload(0, 0, 64, 1, 6, "GET", key_count=2)
@@ -228,7 +259,7 @@ class BenchmarkObserverTests(unittest.TestCase):
         self.assertEqual(usage["VmHWM_bytes"], 9216)
 
     def test_inspection_uses_the_same_request_contract(self):
-        result = self.run_workload("PUT", pressure=True, inspect=True)
+        result = self.run_workload("PUT", pressure=True, include_inspection=True)
         self.assertEqual(result["statuses"], {"201": 2})
         self.assertIsNotNone(result["inspection_p99_ms"])
 

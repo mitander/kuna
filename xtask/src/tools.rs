@@ -6,29 +6,55 @@ use std::{
     process::Command,
 };
 
-use super::{run, stdout};
+use super::{capture_stdout, run};
 
 const FORMAT_TOOLCHAIN: &str = "nightly-2026-07-03";
 const DPRINT_VERSION: &str = "0.60.1";
 const RUFF_VERSION: &str = "0.16.6";
-const DPRINT_DIGESTS: [&str; 4] = [
-    "5612c587a34dfbbda37162d46755f9e8c6a4efba7950920b2a308ea84ce0886a",
-    "03fd8908f9b418bdc4701347ff0527a59d1c08db2bc09a9f5d8101eb711e7fe2",
-    "551fd5b0ce32a83682f6aaa425317db54402451a0ab66b46c0e11e17900f7db8",
-    "b495103be1c01ba097449d73af3d76bbcef3deb291b87e9b7db6e8d12d497ef6",
-];
-const RUFF_DIGESTS: [&str; 4] = [
-    "0696335ef16615d8c7445ad438750eb0f55b3da6f153df21265a7c6d5750254f",
-    "3c1b99f65b8bf2df64ff099ee072e11b4652813e2c164ec875a26fc9e99be88f",
-    "87cce7e591603efa979be9044ac00835638a5d9052947070b6e2e7c0cdb21940",
-    "77513748c833b435b82453ba20e07db808ef6c5121945ede80a6cf21bee468a4",
-];
 const EXEC_VERSION: &str = "0.8.0";
-const EXEC_DIGESTS: [&str; 4] = [
-    "63d1b8ce91de1a8c28f0452bd99e31afed2d9e97f82263cc48f50e76b4cf24ef",
-    "5466142ea72e1ba4485468a4d79542444bf1b4b1c7084c45de7464ef4b2a56bc",
-    "b690ac15fdeaa870f6927553e426daaa4b09223be39d95b2b67d6f6f098e2201",
-    "f05acbb0f0fa4cdab2b9df752c6df4db98fff28b56e8c9abe4757554c9607b94",
+
+struct HostTools {
+    architecture: &'static str,
+    operating_system: &'static str,
+    target: &'static str,
+    dprint_sha256: &'static str,
+    ruff_sha256: &'static str,
+    exec_sha256: &'static str,
+}
+
+const HOST_TOOLS: [HostTools; 4] = [
+    HostTools {
+        architecture: "x86_64",
+        operating_system: "linux",
+        target: "x86_64-unknown-linux-gnu",
+        dprint_sha256: "5612c587a34dfbbda37162d46755f9e8c6a4efba7950920b2a308ea84ce0886a",
+        ruff_sha256: "0696335ef16615d8c7445ad438750eb0f55b3da6f153df21265a7c6d5750254f",
+        exec_sha256: "63d1b8ce91de1a8c28f0452bd99e31afed2d9e97f82263cc48f50e76b4cf24ef",
+    },
+    HostTools {
+        architecture: "aarch64",
+        operating_system: "linux",
+        target: "aarch64-unknown-linux-gnu",
+        dprint_sha256: "03fd8908f9b418bdc4701347ff0527a59d1c08db2bc09a9f5d8101eb711e7fe2",
+        ruff_sha256: "3c1b99f65b8bf2df64ff099ee072e11b4652813e2c164ec875a26fc9e99be88f",
+        exec_sha256: "5466142ea72e1ba4485468a4d79542444bf1b4b1c7084c45de7464ef4b2a56bc",
+    },
+    HostTools {
+        architecture: "x86_64",
+        operating_system: "macos",
+        target: "x86_64-apple-darwin",
+        dprint_sha256: "551fd5b0ce32a83682f6aaa425317db54402451a0ab66b46c0e11e17900f7db8",
+        ruff_sha256: "87cce7e591603efa979be9044ac00835638a5d9052947070b6e2e7c0cdb21940",
+        exec_sha256: "b690ac15fdeaa870f6927553e426daaa4b09223be39d95b2b67d6f6f098e2201",
+    },
+    HostTools {
+        architecture: "aarch64",
+        operating_system: "macos",
+        target: "aarch64-apple-darwin",
+        dprint_sha256: "b495103be1c01ba097449d73af3d76bbcef3deb291b87e9b7db6e8d12d497ef6",
+        ruff_sha256: "77513748c833b435b82453ba20e07db808ef6c5121945ede80a6cf21bee468a4",
+        exec_sha256: "f05acbb0f0fa4cdab2b9df752c6df4db98fff28b56e8c9abe4757554c9607b94",
+    },
 ];
 const PLUGINS: [(&str, &str); 3] = [
     (
@@ -65,7 +91,7 @@ impl Tools {
     }
 
     /// Runs installed version probes and verifies plugin checksums without installing anything.
-    /// Missing or mismatched tools fail with an explicit setup instruction.
+    /// Version and checksum mismatches include a setup instruction. Missing tools are not installed.
     pub(super) fn check(&self) -> Result<(), String> {
         for (path, expected) in [
             (
@@ -74,7 +100,7 @@ impl Tools {
             ),
             (self.ruff.clone(), format!("ruff {RUFF_VERSION}")),
         ] {
-            let observed = stdout(Command::new(path).arg("--version"))
+            let observed = capture_stdout(Command::new(path).arg("--version"))
                 .map_err(|error| format!("{error}\nRun cargo xtask setup."))?;
             if observed != expected {
                 return Err(format!(
@@ -83,12 +109,17 @@ impl Tools {
             }
         }
         for (name, digest) in PLUGINS {
-            verify(&self.root.join("plugins").join(name), digest)?;
+            verify_checksum(&self.root.join("plugins").join(name), digest)?;
         }
-        let (target, index) = host_target()?;
-        verify(&self.exec_archive(target), EXEC_DIGESTS[index])?;
-        stdout(local_rustup().args(["which", "--toolchain", FORMAT_TOOLCHAIN, "rustfmt"]))
-            .map_err(|error| format!("{error}\nRun cargo xtask setup."))?;
+        let host = host_tools(env::consts::ARCH, env::consts::OS)?;
+        verify_checksum(&self.exec_archive(host.target), host.exec_sha256)?;
+        capture_stdout(rustup_without_auto_install().args([
+            "which",
+            "--toolchain",
+            FORMAT_TOOLCHAIN,
+            "rustfmt",
+        ]))
+        .map_err(|error| format!("{error}\nRun cargo xtask setup."))?;
         Ok(())
     }
 
@@ -107,28 +138,26 @@ impl Tools {
     }
 }
 
-fn local_rustup() -> Command {
+fn rustup_without_auto_install() -> Command {
     let mut command = Command::new("rustup");
     // Rustup 1.29 defaults to installing missing toolchains, even during `which`.
     command.env("RUSTUP_AUTO_INSTALL", "0");
     command
 }
 
-fn host_target() -> Result<(&'static str, usize), String> {
-    match (env::consts::ARCH, env::consts::OS) {
-        ("x86_64", "linux") => Ok(("x86_64-unknown-linux-gnu", 0)),
-        ("aarch64", "linux") => Ok(("aarch64-unknown-linux-gnu", 1)),
-        ("x86_64", "macos") => Ok(("x86_64-apple-darwin", 2)),
-        ("aarch64", "macos") => Ok(("aarch64-apple-darwin", 3)),
-        (arch, os) => Err(format!("no pinned tools for {arch}-{os}")),
-    }
+fn host_tools(architecture: &str, operating_system: &str) -> Result<&'static HostTools, String> {
+    HOST_TOOLS
+        .iter()
+        .find(|host| host.architecture == architecture && host.operating_system == operating_system)
+        .ok_or_else(|| format!("no pinned tools for {architecture}-{operating_system}"))
 }
 
 /// Provisions Rust components and checksum-pinned local formatters using network access.
 /// May leave completed provisioning on failure. Does not fetch Cargo dependencies, alter shell
 /// configuration or change the default toolchain. Only the explicit setup lane calls this function.
 pub(super) fn setup() -> Result<(), String> {
-    let (target, index) = host_target()?;
+    let host = host_tools(env::consts::ARCH, env::consts::OS)?;
+    let target = host.target;
     let tools = Tools::local();
 
     fs::create_dir_all(tools.root.join("bin")).map_err(|error| error.to_string())?;
@@ -148,12 +177,12 @@ pub(super) fn setup() -> Result<(), String> {
     ]))?;
 
     let dprint_archive = tools.root.join("dprint.zip");
-    download(
+    download_verified(
         &format!(
             "https://github.com/dprint/dprint/releases/download/{DPRINT_VERSION}/dprint-{target}.zip"
         ),
         &dprint_archive,
-        DPRINT_DIGESTS[index],
+        host.dprint_sha256,
     )?;
     run(Command::new("unzip")
         .args(["-o", "-q"])
@@ -164,12 +193,12 @@ pub(super) fn setup() -> Result<(), String> {
     fs::remove_file(dprint_archive).map_err(|error| error.to_string())?;
 
     let ruff_archive = tools.root.join("ruff.tar.gz");
-    download(
+    download_verified(
         &format!(
             "https://github.com/astral-sh/ruff/releases/download/{RUFF_VERSION}/ruff-{target}.tar.gz"
         ),
         &ruff_archive,
-        RUFF_DIGESTS[index],
+        host.ruff_sha256,
     )?;
     run(Command::new("tar")
         .arg("-xzf")
@@ -180,26 +209,26 @@ pub(super) fn setup() -> Result<(), String> {
     fs::remove_file(ruff_archive).map_err(|error| error.to_string())?;
 
     for (name, digest) in PLUGINS {
-        download(
+        download_verified(
             &format!("https://plugins.dprint.dev/{name}"),
             &tools.root.join("plugins").join(name),
             digest,
         )?;
     }
-    download(
+    download_verified(
         &format!(
             "https://plugins.dprint.dev/dprint/dprint-plugin-exec/{EXEC_VERSION}/asset/dprint-plugin-exec-{target}.zip"
         ),
         &tools.exec_archive(target),
-        EXEC_DIGESTS[index],
+        host.exec_sha256,
     )?;
     tools.check()?;
 
     tools.dprint("output-file-paths")
 }
 
-fn download(url: &str, path: &Path, digest: &str) -> Result<(), String> {
-    if path.is_file() && verify(path, digest).is_ok() {
+fn download_verified(url: &str, path: &Path, digest: &str) -> Result<(), String> {
+    if path.is_file() && verify_checksum(path, digest).is_ok() {
         return Ok(());
     }
 
@@ -218,16 +247,16 @@ fn download(url: &str, path: &Path, digest: &str) -> Result<(), String> {
         .arg(path)
         .arg(url))?;
 
-    if let Err(error) = verify(path, digest) {
+    if let Err(error) = verify_checksum(path, digest) {
         let _ = fs::remove_file(path);
         return Err(error);
     }
     Ok(())
 }
 
-fn verify(path: &Path, digest: &str) -> Result<(), String> {
-    let observed = stdout(Command::new("shasum").args(["-a", "256"]).arg(path))
-        .or_else(|_| stdout(Command::new("sha256sum").arg(path)))?;
+fn verify_checksum(path: &Path, digest: &str) -> Result<(), String> {
+    let observed = capture_stdout(Command::new("shasum").args(["-a", "256"]).arg(path))
+        .or_else(|_| capture_stdout(Command::new("sha256sum").arg(path)))?;
     if observed.split_whitespace().next() != Some(digest) {
         return Err(format!(
             "{}: checksum mismatch. Run cargo xtask setup.",
@@ -253,7 +282,7 @@ mod tests {
             )
         );
         assert_eq!(
-            local_rustup().get_envs().collect::<Vec<_>>(),
+            rustup_without_auto_install().get_envs().collect::<Vec<_>>(),
             vec![("RUSTUP_AUTO_INSTALL".as_ref(), Some("0".as_ref()))]
         );
 
@@ -281,32 +310,42 @@ mod tests {
         let manifest: serde_json::Value =
             serde_json::from_str(include_str!("../dprint-exec.json")).unwrap();
         let tools = Tools::at(Path::new(".dev-tools"));
-        for (index, (host, target)) in [
-            ("linux-x86_64", "x86_64-unknown-linux-gnu"),
-            ("linux-aarch64", "aarch64-unknown-linux-gnu"),
-            ("darwin-x86_64", "x86_64-apple-darwin"),
-            ("darwin-aarch64", "aarch64-apple-darwin"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            assert_eq!(manifest[host]["checksum"], EXEC_DIGESTS[index]);
+        for (architecture, operating_system, manifest_host, target) in [
+            (
+                "x86_64",
+                "linux",
+                "linux-x86_64",
+                "x86_64-unknown-linux-gnu",
+            ),
+            (
+                "aarch64",
+                "linux",
+                "linux-aarch64",
+                "aarch64-unknown-linux-gnu",
+            ),
+            ("x86_64", "macos", "darwin-x86_64", "x86_64-apple-darwin"),
+            ("aarch64", "macos", "darwin-aarch64", "aarch64-apple-darwin"),
+        ] {
+            let host = host_tools(architecture, operating_system).unwrap();
+            assert_eq!(host.target, target);
+            assert_eq!(manifest[manifest_host]["checksum"], host.exec_sha256);
             assert_eq!(
-                manifest[host]["reference"],
+                manifest[manifest_host]["reference"],
                 format!("../{}", tools.exec_archive(target).display())
             );
         }
         assert_eq!(manifest["version"], EXEC_VERSION);
+        for (architecture, operating_system) in [("riscv64", "linux"), ("x86_64", "windows")] {
+            assert!(host_tools(architecture, operating_system).is_err());
+        }
     }
 
     #[test]
     fn unit_pins_cover_each_host() {
-        for digest in DPRINT_DIGESTS
-            .into_iter()
-            .chain(RUFF_DIGESTS)
-            .chain(EXEC_DIGESTS)
-            .chain(PLUGINS.map(|(_, digest)| digest))
-        {
+        let host_digests = HOST_TOOLS
+            .iter()
+            .flat_map(|host| [host.dprint_sha256, host.ruff_sha256, host.exec_sha256]);
+        for digest in host_digests.chain(PLUGINS.map(|(_, digest)| digest)) {
             assert_eq!(digest.len(), 64);
             assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
         }

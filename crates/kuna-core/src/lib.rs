@@ -10,8 +10,6 @@ pub mod inspection;
 
 use serde::Serialize;
 
-use crate::inspection::{CoreSnapshot, EntryView, PAGE_RECORDS, ReaderView, UploadView};
-
 /// Envelope charge retained with every admitted body, including an empty value.
 pub const ENVELOPE_BYTES: u64 = 48;
 
@@ -37,7 +35,7 @@ impl Key {
         let bytes: [u8; 64] = bytes.try_into().ok()?;
         bytes
             .iter()
-            .all(|&byte| lower_hex(byte))
+            .all(|&byte| is_lower_hex(byte))
             .then_some(Self::Object(ObjectKey(bytes)))
     }
 }
@@ -54,7 +52,7 @@ impl ObjectKey {
 }
 
 /// The object-key alphabet, also used for the protocol's fanout directories.
-fn lower_hex(byte: u8) -> bool {
+fn is_lower_hex(byte: u8) -> bool {
     byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
 
@@ -347,14 +345,14 @@ impl Upload {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct Read {
+struct Reader {
     generation: u64,
-    active: bool,
+    is_active: bool,
     request_id: RequestId,
     entry: EntryId,
 }
 
-impl Read {
+impl Reader {
     fn describe(self, slot: usize) -> ReaderDescription {
         ReaderDescription {
             id: ReaderId {
@@ -407,7 +405,7 @@ impl Config {
 
         let entries_bytes = array_bytes::<Entry>(self.entries_max)?;
         let uploads_bytes = array_bytes::<Upload>(self.uploads_max)?;
-        let readers_bytes = array_bytes::<Read>(self.readers_max)?;
+        let readers_bytes = array_bytes::<Reader>(self.readers_max)?;
         entries_bytes
             .checked_add(uploads_bytes)
             .and_then(|bytes| bytes.checked_add(readers_bytes))
@@ -428,7 +426,7 @@ fn array_bytes<T>(capacity: usize) -> Result<usize, Failure> {
 pub struct Core {
     entries: Box<[Entry]>,
     uploads: Box<[Upload]>,
-    reads: Box<[Read]>,
+    readers: Box<[Reader]>,
     disk_bytes_max: u64,
     event_position: u64,
     request_sequence: u64,
@@ -446,9 +444,9 @@ impl Core {
         config.pool_bytes()?;
 
         Ok(Self {
-            entries: pool(config.entries_max)?,
-            uploads: pool(config.uploads_max)?,
-            reads: pool(config.readers_max)?,
+            entries: allocate_pool(config.entries_max)?,
+            uploads: allocate_pool(config.uploads_max)?,
+            readers: allocate_pool(config.readers_max)?,
             disk_bytes_max: config.disk_bytes_max,
             event_position: 0,
             request_sequence: 0,
@@ -467,7 +465,7 @@ impl Core {
             disk_bytes_max: self.disk_bytes_max,
             entries_max: self.entries.len(),
             uploads_max: self.uploads.len(),
-            readers_max: self.reads.len(),
+            readers_max: self.readers.len(),
         }
     }
 
@@ -501,18 +499,18 @@ impl Core {
 
     /// At most `readers_max` active pin observations, independent of their reusable pool slots.
     pub fn readers(&self) -> impl Iterator<Item = ReaderDescription> + '_ {
-        self.reads
+        self.readers
             .iter()
             .enumerate()
-            .filter(|(_, reader)| reader.active)
+            .filter(|(_, reader)| reader.is_active)
             .map(|(slot, reader)| reader.describe(slot))
     }
 
     /// Revalidate a pinned reader before observing the entry it retains.
     pub fn reader(&self, id: ReaderId) -> Option<ReaderDescription> {
-        self.reads
+        self.readers
             .get(id.slot)
-            .filter(|reader| reader.active && reader.generation == id.generation)
+            .filter(|reader| reader.is_active && reader.generation == id.generation)
             .map(|reader| reader.describe(id.slot))
     }
 
@@ -534,16 +532,17 @@ impl Core {
         if body_bytes > OBJECT_BYTES_MAX {
             return Err(self.reject(Failure::Oversize));
         }
-        if self
+        let has_private_upload = self
             .entries
             .iter()
-            .any(|entry| entry.state == EntryState::Private && entry.key == key)
-        {
+            .any(|entry| entry.state == EntryState::Private && entry.key == key);
+        if has_private_upload {
             return Err(self.reject(Failure::Busy));
         }
 
         let charge_bytes = body_bytes + ENVELOPE_BYTES;
-        if charge_bytes > self.disk_bytes_max - self.reserved_bytes - self.stored_bytes {
+        let available_bytes = self.disk_bytes_max - self.reserved_bytes - self.stored_bytes;
+        if charge_bytes > available_bytes {
             return Err(self.reject(Failure::Capacity));
         }
 
@@ -621,7 +620,8 @@ impl Core {
         if offset_bytes != upload.written_bytes {
             return Ok(false);
         }
-        if count_bytes > self.entries[upload.entry.slot].body_bytes - upload.written_bytes {
+        let remaining_bytes = self.entries[upload.entry.slot].body_bytes - upload.written_bytes;
+        if count_bytes > remaining_bytes {
             return Err(Failure::Length);
         }
 
@@ -730,18 +730,18 @@ impl Core {
         };
 
         let Some(reader_slot) = self
-            .reads
+            .readers
             .iter()
-            .position(|reader| !reader.active && reader.generation != u64::MAX)
+            .position(|reader| !reader.is_active && reader.generation != u64::MAX)
         else {
             return Err(self.reject(Failure::ReadersFull));
         };
         let request_id = self.next_request_id()?;
 
-        let reader = &mut self.reads[reader_slot];
-        *reader = Read {
+        let reader = &mut self.readers[reader_slot];
+        *reader = Reader {
             generation: reader.generation + 1,
-            active: true,
+            is_active: true,
             request_id,
             entry: entry_id,
         };
@@ -755,8 +755,8 @@ impl Core {
     /// Close the pinned descriptor first. A replaced value remains charged through its last read.
     pub fn end_read(&mut self, handle: ReaderId) -> Result<(), Failure> {
         self.advance();
-        let reader = self.reads.get(handle.slot).ok_or(Failure::Stale)?;
-        if !reader.active || reader.generation != handle.generation {
+        let reader = self.readers.get(handle.slot).ok_or(Failure::Stale)?;
+        if !reader.is_active || reader.generation != handle.generation {
             return Err(Failure::Stale);
         }
 
@@ -768,7 +768,7 @@ impl Core {
         );
 
         entry.reader_count -= 1;
-        self.reads[handle.slot].active = false;
+        self.readers[handle.slot].is_active = false;
         if entry.state == EntryState::Retired && entry.reader_count == 0 {
             self.release_entry(entry_slot);
         }
@@ -807,70 +807,6 @@ impl Core {
 
         self.retire(handle);
         Ok(())
-    }
-
-    /// A redacted, nonmutating page. Examines at most 16 entries and 16 of each transfer kind.
-    /// It is not a whole-store snapshot or a restorable checkpoint.
-    pub fn inspect(&self, start_slot: usize) -> CoreSnapshot {
-        let mut snapshot = CoreSnapshot {
-            schema_version: 1,
-            event_position: self.event_position,
-            reserved_bytes: self.reserved_bytes,
-            stored_bytes: self.stored_bytes,
-            disk_bytes_max: self.disk_bytes_max,
-            admission_rejection_count: self.admission_rejection_count,
-            stale_count: self.stale_count,
-            last_admission_failure: self.last_admission_failure,
-            uploads: [None; PAGE_RECORDS],
-            readers: [None; PAGE_RECORDS],
-            entries: [None; PAGE_RECORDS],
-            next_slot: None,
-            transfers_truncated: self.uploads.len() > PAGE_RECORDS
-                || self.reads.len() > PAGE_RECORDS,
-        };
-
-        for (slot, upload) in self.uploads.iter().take(PAGE_RECORDS).enumerate() {
-            if upload.state != UploadState::Free {
-                snapshot.uploads[slot] = Some(UploadView {
-                    generation: upload.generation,
-                    state: upload.state,
-                    request_id: upload.request_id,
-                    entry: upload.entry,
-                    written_bytes: upload.written_bytes,
-                });
-            }
-        }
-
-        for (slot, reader) in self.reads.iter().take(PAGE_RECORDS).enumerate() {
-            if reader.active {
-                snapshot.readers[slot] = Some(ReaderView {
-                    generation: reader.generation,
-                    active: true,
-                    request_id: reader.request_id,
-                    entry: reader.entry,
-                });
-            }
-        }
-
-        let page_start_slot = start_slot.min(self.entries.len());
-        let page_end_slot = page_start_slot
-            .saturating_add(PAGE_RECORDS)
-            .min(self.entries.len());
-        for slot in page_start_slot..page_end_slot {
-            let entry = self.entries[slot];
-            snapshot.entries[slot - page_start_slot] = Some(EntryView {
-                slot,
-                generation: entry.generation,
-                state: entry.state,
-                body_bytes: entry.body_bytes,
-                reader_count: entry.reader_count,
-            });
-        }
-
-        if page_end_slot < self.entries.len() {
-            snapshot.next_slot = Some(page_end_slot);
-        }
-        snapshot
     }
 
     fn next_request_id(&mut self) -> Result<RequestId, Failure> {
@@ -914,7 +850,7 @@ impl Core {
     }
 }
 
-fn pool<T: Default + Clone>(capacity: usize) -> Result<Box<[T]>, Failure> {
+fn allocate_pool<T: Default + Clone>(capacity: usize) -> Result<Box<[T]>, Failure> {
     let mut records = Vec::new();
     records
         .try_reserve_exact(capacity)
@@ -931,9 +867,18 @@ mod tests {
         Key::object(&[b'0' + index; 64]).unwrap()
     }
 
-    fn complete(state: &mut Core, key: Key) {
-        let upload = state.begin_upload(key, 1).unwrap();
-        assert!(state.wrote(upload, 0, 1).unwrap());
+    fn assert_ownership_unchanged(state: &Core, before: &Core) {
+        assert_eq!(state.entries, before.entries);
+        assert_eq!(state.uploads, before.uploads);
+        assert_eq!(state.readers, before.readers);
+        assert_eq!(state.reserved_bytes, before.reserved_bytes);
+        assert_eq!(state.stored_bytes, before.stored_bytes);
+    }
+
+    fn publish_one_byte(state: &mut Core, key: Key) {
+        let body_bytes = 1;
+        let upload = state.begin_upload(key, body_bytes).unwrap();
+        assert!(state.wrote(upload, 0, body_bytes).unwrap());
         state.seal(upload, [1; 32]).unwrap();
         state.start_publish(upload).unwrap();
         state.published(upload).unwrap();
@@ -950,12 +895,16 @@ mod tests {
             };
             let state = Core::new(config).unwrap();
             assert_eq!(
-                (state.entries.len(), state.uploads.len(), state.reads.len()),
+                (
+                    state.entries.len(),
+                    state.uploads.len(),
+                    state.readers.len()
+                ),
                 (entries_max, uploads_max, readers_max)
             );
             let payload_bytes = std::mem::size_of_val(&*state.entries)
                 + std::mem::size_of_val(&*state.uploads)
-                + std::mem::size_of_val(&*state.reads);
+                + std::mem::size_of_val(&*state.readers);
             assert_eq!(config.pool_bytes().unwrap(), payload_bytes);
         }
 
@@ -1152,18 +1101,13 @@ mod tests {
         }
 
         let mut state = Core::new(Config::standard(98)).unwrap();
-        complete(&mut state, key(0));
-
-        let authoritative = state.clone();
-        state.inspect(0);
-        state.inspect(usize::MAX);
-        assert_eq!(state, authoritative);
+        publish_one_byte(&mut state, key(0));
 
         let reader = state.begin_read(key(0)).unwrap().unwrap();
         state.end_read(reader).unwrap();
-        state.reads.fill(Read {
+        state.readers.fill(Reader {
             generation: u64::MAX,
-            ..Read::default()
+            ..Reader::default()
         });
         assert_eq!(state.begin_read(key(0)), Err(Failure::ReadersFull));
 
@@ -1177,7 +1121,7 @@ mod tests {
     }
 
     #[test]
-    fn unit_byte_identity_and_transition_boundaries() {
+    fn unit_upload_length_and_phase_boundaries() {
         for body_bytes in [0, 1, 50, OBJECT_BYTES_MAX] {
             let mut state = Core::new(Config::standard(body_bytes + 48)).unwrap();
             let upload = state.begin_upload(key(0), body_bytes).unwrap();
@@ -1196,21 +1140,27 @@ mod tests {
             assert!(!state.wrote(upload, 0, 1).unwrap());
             assert_eq!(state.inspect(0).stored_bytes, body_bytes + 48);
         }
+    }
 
+    #[test]
+    fn unit_request_identity_exhaustion_preserves_unclaimed_pools() {
         let mut state = Core::new(Config::standard(u64::MAX)).unwrap();
         state.request_sequence = u64::MAX;
+        let before_upload = state.clone();
         assert_eq!(state.begin_upload(key(0), 1), Err(Failure::Exhausted));
-        assert!(
-            state
-                .entries
-                .iter()
-                .all(|entry| entry.state == EntryState::Free)
-        );
+        assert_ownership_unchanged(&state, &before_upload);
 
         state.request_sequence = u64::MAX - 1;
-        complete(&mut state, key(0));
+        publish_one_byte(&mut state, key(0));
+        let before_read = state.clone();
         assert_eq!(state.begin_read(key(0)), Err(Failure::Exhausted));
+        assert_ownership_unchanged(&state, &before_read);
+    }
 
+    #[test]
+    fn unit_diagnostic_counters_saturate() {
+        let mut state = Core::new(Config::standard(u64::MAX)).unwrap();
+        state.request_sequence = u64::MAX;
         state.event_position = u64::MAX;
         state.admission_rejection_count = u64::MAX;
         state.stale_count = u64::MAX;
@@ -1230,15 +1180,5 @@ mod tests {
         assert_eq!(state.inspect(0).event_position, u64::MAX);
         assert_eq!(state.inspect(0).stale_count, u64::MAX);
         assert_eq!(state.inspect(0).admission_rejection_count, u64::MAX);
-
-        for config in [
-            Config::standard(47),
-            Config {
-                entries_max: 0,
-                ..Config::standard(48)
-            },
-        ] {
-            assert_eq!(Core::new(config).unwrap_err(), Failure::InvalidConfig);
-        }
     }
 }

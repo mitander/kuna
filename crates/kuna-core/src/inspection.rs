@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 
-use crate::{EntryId, EntryState, Failure, RequestId, UploadState};
+use crate::{Core, EntryId, EntryState, Failure, RequestId, UploadState};
 
 /// Maximum entry, upload or reader records of each kind on one inspection page.
 pub const PAGE_RECORDS: usize = 16;
@@ -87,28 +87,95 @@ pub struct CoreSnapshot {
     pub transfers_truncated: bool,
 }
 
+impl Core {
+    /// A redacted, nonmutating page, examining at most [`PAGE_RECORDS`] of each record kind.
+    /// It is not a whole-store snapshot or a restorable checkpoint.
+    pub fn inspect(&self, start_slot: usize) -> CoreSnapshot {
+        let mut snapshot = CoreSnapshot {
+            schema_version: 1,
+            event_position: self.event_position,
+            reserved_bytes: self.reserved_bytes,
+            stored_bytes: self.stored_bytes,
+            disk_bytes_max: self.disk_bytes_max,
+            admission_rejection_count: self.admission_rejection_count,
+            stale_count: self.stale_count,
+            last_admission_failure: self.last_admission_failure,
+            uploads: [None; PAGE_RECORDS],
+            readers: [None; PAGE_RECORDS],
+            entries: [None; PAGE_RECORDS],
+            next_slot: None,
+            transfers_truncated: self.uploads.len() > PAGE_RECORDS
+                || self.readers.len() > PAGE_RECORDS,
+        };
+
+        for (slot, upload) in self.uploads.iter().take(PAGE_RECORDS).enumerate() {
+            if upload.state != UploadState::Free {
+                snapshot.uploads[slot] = Some(UploadView {
+                    generation: upload.generation,
+                    state: upload.state,
+                    request_id: upload.request_id,
+                    entry: upload.entry,
+                    written_bytes: upload.written_bytes,
+                });
+            }
+        }
+
+        for (slot, reader) in self.readers.iter().take(PAGE_RECORDS).enumerate() {
+            if reader.is_active {
+                snapshot.readers[slot] = Some(ReaderView {
+                    generation: reader.generation,
+                    active: true,
+                    request_id: reader.request_id,
+                    entry: reader.entry,
+                });
+            }
+        }
+
+        let page_start_slot = start_slot.min(self.entries.len());
+        let page_end_slot = page_start_slot
+            .saturating_add(PAGE_RECORDS)
+            .min(self.entries.len());
+        for slot in page_start_slot..page_end_slot {
+            let entry = self.entries[slot];
+            snapshot.entries[slot - page_start_slot] = Some(EntryView {
+                slot,
+                generation: entry.generation,
+                state: entry.state,
+                body_bytes: entry.body_bytes,
+                reader_count: entry.reader_count,
+            });
+        }
+
+        if page_end_slot < self.entries.len() {
+            snapshot.next_slot = Some(page_end_slot);
+        }
+        snapshot
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{Config, Core, Key};
 
     #[test]
     fn unit_pages_bound_entries_and_transfers_without_mutation() {
+        const TRANSFER_COUNT: usize = 17;
         let mut state = Core::new(Config {
             disk_bytes_max: 4096,
-            entries_max: 34,
-            uploads_max: 17,
-            readers_max: 17,
+            entries_max: 2 * TRANSFER_COUNT,
+            uploads_max: TRANSFER_COUNT,
+            readers_max: TRANSFER_COUNT,
         })
         .unwrap();
 
-        for index in 0..17 {
+        for index in 0..TRANSFER_COUNT {
             let mut key_bytes = [b'0'; 64];
             key_bytes[..2].copy_from_slice(format!("{index:02x}").as_bytes());
             let key = Key::object(&key_bytes).unwrap();
 
             let upload = state.begin_upload(key, 1).unwrap();
             state.wrote(upload, 0, 1).unwrap();
-            state.seal(upload, [index; 32]).unwrap();
+            state.seal(upload, [index as u8; 32]).unwrap();
             state.start_publish(upload).unwrap();
             state.published(upload).unwrap();
             state.begin_read(key).unwrap().unwrap();

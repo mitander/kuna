@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class LinuxRun:
-    def __init__(self, root: Path, artifacts: Path, lane: str):
+    def __init__(self, root: Path, artifacts: Path, lane: str) -> None:
         self.root = root
         self.artifacts = artifacts
         self.summary = {
@@ -27,14 +27,14 @@ class LinuxRun:
             "phases": [],
         }
 
-    def save(self):
+    def save(self) -> None:
         pending = self.artifacts / "summary.pending"
         pending.write_text(json.dumps(self.summary, indent=2) + "\n")
         pending.replace(self.artifacts / "summary.json")
 
     def phase(
         self, name: str, command: list[str], cwd: Path | None = None, output: str | None = None
-    ):
+    ) -> None:
         record = {"name": name, "status": "running", "log": f"{name}.log"}
         self.summary["phases"].append(record)
         self.save()
@@ -66,7 +66,7 @@ class LinuxRun:
                 flush=True,
             )
 
-    def identify_source(self):
+    def identify_source(self) -> None:
         paths = [
             "Cargo.toml",
             "Cargo.lock",
@@ -77,6 +77,7 @@ class LinuxRun:
             "ruff.toml",
             ".cargo/config.toml",
             "xtask/Cargo.toml",
+            "xtask/dprint-exec.json",
         ]
         for package in (self.root / "crates").iterdir():
             paths.append(str((package / "Cargo.toml").relative_to(self.root)))
@@ -101,7 +102,7 @@ class LinuxRun:
         self.summary["source_manifest_sha256"] = hashlib.sha256(manifest.encode()).hexdigest()
         self.save()
 
-    def execute(self):
+    def execute(self) -> None:
         self.identify_source()
         self.phase("bootstrap", ["cargo", "fetch", "--locked"])
         self.phase("setup", ["cargo", "xtask", "setup"])
@@ -111,9 +112,9 @@ class LinuxRun:
         if not binary.is_absolute():
             binary = self.root / binary
         shutil.copyfile(binary, self.artifacts / "kuna")
-        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-        (self.artifacts / "binary-sha256.txt").write_text(f"{digest}  kuna\n")
-        self.summary["binary_sha256"] = digest
+        binary_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest()
+        (self.artifacts / "binary-sha256.txt").write_text(f"{binary_sha256}  kuna\n")
+        self.summary["binary_sha256"] = binary_sha256
         self.save()
         os.environ["KUNA_BINARY"] = str(binary)
 
