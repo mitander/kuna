@@ -15,6 +15,34 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def source_paths(root: Path) -> list[str]:
+    """Select qualification inputs, independent of checkout location and Git HEAD."""
+    paths = [
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        "rustfmt.toml",
+        "rustfmt-nightly.toml",
+        "dprint.json",
+        "ruff.toml",
+        ".cargo/config.toml",
+        "xtask/Cargo.toml",
+        "xtask/dprint-exec.json",
+    ]
+    for package in (root / "crates").iterdir():
+        paths.append(str((package / "Cargo.toml").relative_to(root)))
+        if (package / "build.rs").is_file():
+            paths.append(str((package / "build.rs").relative_to(root)))
+    directories = [*root.glob("crates/*/src"), root / "xtask/src", root / "tests"]
+    for directory in directories:
+        paths.extend(
+            str(path.relative_to(root))
+            for path in directory.rglob("*")
+            if path.is_file() and "__pycache__" not in path.parts
+        )
+    return sorted(paths)
+
+
 class LinuxRun:
     def __init__(self, root: Path, artifacts: Path, lane: str) -> None:
         self.root = root
@@ -67,36 +95,9 @@ class LinuxRun:
             )
 
     def identify_source(self) -> None:
-        paths = [
-            "Cargo.toml",
-            "Cargo.lock",
-            "rust-toolchain.toml",
-            "rustfmt.toml",
-            "rustfmt-nightly.toml",
-            "dprint.json",
-            "ruff.toml",
-            ".cargo/config.toml",
-            "xtask/Cargo.toml",
-            "xtask/dprint-exec.json",
-        ]
-        for package in (self.root / "crates").iterdir():
-            paths.append(str((package / "Cargo.toml").relative_to(self.root)))
-            if (package / "build.rs").is_file():
-                paths.append(str((package / "build.rs").relative_to(self.root)))
-        directories = [
-            *self.root.glob("crates/*/src"),
-            self.root / "xtask/src",
-            self.root / "tests",
-        ]
-        for directory in directories:
-            paths.extend(
-                str(path.relative_to(self.root))
-                for path in directory.rglob("*")
-                if path.is_file() and "__pycache__" not in path.parts
-            )
         manifest = "".join(
             f"{hashlib.sha256((self.root / path).read_bytes()).hexdigest()}  {path}\n"
-            for path in sorted(paths)
+            for path in source_paths(self.root)
         )
         (self.artifacts / "source-sha256.txt").write_text(manifest)
         self.summary["source_manifest_sha256"] = hashlib.sha256(manifest.encode()).hexdigest()

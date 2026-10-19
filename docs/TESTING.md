@@ -306,6 +306,57 @@ completion checks.** A killed runner can leave `running` evidence. The directory
 executable, identities and results. `tests/test_linux.py` uses fake commands in CI, not Linux or
 application qualification.
 
+### Verify retained evidence
+
+Check a completed lane's directory against the tested source contents:
+
+```sh
+python3 tests/verify_evidence.py /path/to/linux-results --lane all
+```
+
+The required `--lane` prevents a smaller lane from satisfying a larger request. The verifier is
+read-only. It never executes the retained binary, invokes the queue, downloads tools or reruns a
+client. Exit zero means the retained evidence is internally consistent with the selected source. It
+does **not** establish successful queue or command exit. Verify that outcome separately. JSON output
+states `evidence: consistent` and `queue_outcome: not_verified`.
+
+The verifier checks:
+
+- The exact selected phase inventory, passed phase records and regular phase-log files.
+- The complete source-path inventory and actual SHA-256 of each local input, not Git HEAD equality.
+- The retained executable against both recorded digests, and equal successful bounded replays.
+  Replay checks require the supported bookmark/result schemas, the selected product-source identity,
+  matching event prefixes and the reviewed fixed-history semantic expectation.
+- Selected client completion markers, measurement identities/configuration digests, uncached output
+  controls, warm hits, invalid compilation and recorded interruption/repair/fallback controls.
+- Benchmark repetition/window inventories, workload controls, outcome accounting, healthy progress,
+  page advice and the matched inspection pair.
+- History completion, uncached controls, matched step inputs/workloads/outputs, recorded store
+  bounds and enough distinct offered keys to exercise metadata pressure. Each output must match its
+  own input's control, not merely one of the retained control hashes.
+
+These are consistency checks on saved observations, not authentication or a second client harness.
+The verifier cannot reconstruct unretained compiler executables, replay historical HTTP responses,
+prove the producer was honest or turn a missing platform lane into qualification. Pressure-window
+errors remain distinct from successful operations and do not invalidate healthy progress by
+themselves. Saved windows omit response bodies, so a 507 error/rejection split can be checked only
+for consistency, not independent rejection proof.
+
+`--source-root /path/to/tested-checkout` selects a different trusted source checkout. Use this for
+older evidence after local code changes. Added, missing or changed qualification inputs are errors.
+A different Git HEAD with identical input contents is acceptable. `--run-id` and `--source-id` can
+check expected caller labels, but those labels do not supply content or execution proof.
+
+Use stationary, completed evidence and a trusted stationary source checkout. Paths are relative to
+these selected roots. Reads reject traversal, symlinks, hard links and nonregular files using
+component-relative descriptors. Detected size/timestamp changes fail verification, but this is not
+an atomic snapshot or support for hostile concurrent writers. Each root has a 4,000-file and 512-MiB
+cumulative read budget. JSON and source files are limited to 4 MiB each, the executable to 128 MiB,
+and phase logs to the remaining budget without parsing their contents. Filesystem calls have no hard
+wall-clock deadline. Malformed, missing, mismatched or incomplete evidence exits nonzero without
+changing the directory. `tests/test_evidence.py` supplies offline negative controls in
+`cargo xtask ci`.
+
 ### Released-client modes
 
 | Component       | Identity / isolation                                                                                                                        |
