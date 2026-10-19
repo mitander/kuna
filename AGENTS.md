@@ -1,51 +1,39 @@
 # Contributing
 
-Start with [STYLE](STYLE.md). Then read the changed boundary in [DESIGN](docs/DESIGN.md) and
-[TESTING](docs/TESTING.md), not the whole documentation tree. [README](README.md) owns the quick
-start and user-facing instructions.
+Read [STYLE](STYLE.md), then the affected part of [DESIGN](docs/DESIGN.md) and
+[TESTING](docs/TESTING.md). [README](README.md) has setup and running instructions. You don't need
+to read the whole documentation set for a local change.
 
-## Commands
+From the repository root:
 
-Run from the repository root:
+- Bootstrap with `cargo fetch --locked`, then `cargo xtask setup`.
+- Format with `cargo xtask fmt`, then check an ordinary change with `cargo xtask ci`.
+- Use `cargo xtask native` for the executable, real storage and loopback sockets.
 
-```sh
-cargo fetch --locked
-cargo xtask setup
-cargo xtask ci
-cargo xtask native
-cargo xtask explore -- --seed 7 --events 1000
-```
+Use `rust-toolchain.toml` and the workspace `Cargo.lock`. Python fixtures use the standard library.
+The deterministic gate runs offline without installing tools or opening sockets.
+[TESTING](docs/TESTING.md#ordinary-completion-and-targeted-lanes) owns lane selection, Linux client
+runs and exact-artifact checks.
 
-`fetch` bootstraps dependencies. `setup` explicitly provisions the dated nightly formatter, isolated
-checksum-pinned Ruff/dprint and dependencies. The xtask launcher and checks stay offline. `ci` owns
-deterministic checks and compilation without installing tools or opening sockets. `native` exercises
-the actual binary with owned storage and temporary loopback listeners.
+Before changing behavior, identify the invariant and the observation that could expose its failure.
+Keep expected values and semantic snapshots independent of the implementation. Read each changed
+function in full after formatting, inspect the finished diff and run the owning checks.
 
-Use the exact compiler in `rust-toolchain.toml` and the single workspace `Cargo.lock`. Python
-fixtures use the standard library. Run isolated policy tests with
-`cargo test --locked -p kuna-core`. The virtual workspace separates `kuna-core` policy,
-`kuna-server` application/simulation and `xtask` tooling. The server is the default member. The
-selected Engine package starts with the first working owned-write coordinator, not an empty
-scaffold.
+Keep one metadata owner and one writer per checkout. Preserve unrelated edits and user data. Keep
+units beside their implementation, simulation integration in its runner and E2E checks at the
+OS/client boundary. Don't expose internals as a testing SDK or add another cache/client harness. The
+selected Engine package starts with a working owned-write coordinator, not an empty scaffold.
 
-## Change and review
+DESIGN records the system being built. Preserve it through refactors and partial implementation. An
+intentional change needs its reason and consequences stated. Resolve a conflict with code rather
+than rewriting the document to make it disappear. Update only documentation whose meaning, procedure
+or links changed. Keep unimplemented design labelled.
 
-- Keep one metadata owner and one writer per checkout. Preserve unrelated edits and user data.
-- Name the invariant and proof owner before editing. Update the owning contract when behavior
-  changes.
-- Distinguish current implementation from selected design. Keep expectations and semantic snapshots
-  independent.
-- Follow STYLE's Rust casing, descriptive names, unit-qualified fields and grouping example. Run
-  `cargo xtask fmt`, then review changed function bodies. Formatting is not readability review.
-- Keep units inline, simulation integration in its runner and E2E checks at the OS/client boundary.
-  Do not expose internals as a public testing SDK or add another cache/client harness.
-- Run the owning lane and inspect the finished diff. Client/benchmark and exact-artifact changes
-  also need the Linux procedures in TESTING. Build-only cross-compilation is not executed support
-  evidence.
-
-`cargo xtask docs-check` checks shared Rust declarations and rustdoc links. STYLE owns the prose
-contract, including parent-facing items. Recovery, publication, access control and hostile-input
-changes need independent read-only review. Missing required evidence means incomplete.
+Recovery, publication, access-control and hostile-input changes need independent read-only review.
+Client, benchmark and exact-artifact changes also need the Linux procedures in TESTING.
+Cross-compilation doesn't test runtime behavior. Report missing required tests or review as
+incomplete. `cargo xtask docs-check` checks shared declarations and rustdoc links.
+[STYLE](STYLE.md#documentation-and-checks) owns the caller-documentation requirements.
 
 Kuna is under development, not an installed or remotely exposed service. **Do not commit, publish,
 deploy, install a service or expose a listener beyond loopback without explicit permission.**

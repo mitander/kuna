@@ -1,410 +1,332 @@
-# How Kuna works
+# Design
 
-Start with two requests: a PUT replacing a value and a GET still reading the old one. The new bytes
-must stay private until complete. The old reader must keep its file, even after replacement. Those
-two facts explain much of the ownership and accounting below.
+Kuna stores compiler results in ordinary files. The goals are fast service from a full cache,
+predictable resource use and straightforward operation.
 
-The running Rust adapter is synchronous and loopback-only. The
-[selected coordinator](#selected-coordinator-boundary) and
-[remote access boundary](#selected-remote-access-boundary) describe chosen architecture that is not
-yet implemented. [Testing](TESTING.md) explains how current guarantees are checked and what remains
-unqualified.
+One metadata owner controls visibility and resource accounting. Admission reserves capacity before
+disk work starts. Uploads stay private until complete, and readers can retain an old value through
+replacement. The selected coordinator separates disk execution from metadata processing while
+retaining ownership of work that outlives a request.
 
-Follow a value through [publication](#upload-and-publication),
-[replacement](#replacement-with-an-active-reader) and [recovery](#storage-and-recovery). For sizing,
-use the [resource budget](#protocol-and-resource-budget).
+This is the design being built. The current server is synchronous and loopback-only. Engine, disk
+workers and protected remote access are still to be implemented. The [README](../README.md) covers
+running the current code.
 
-## Provisional operating contract
+- [Uploads and cleanup](#upload-and-publication)
+- [Readers, replacement and eviction](#reads-replacement-and-eviction)
+- [Metadata and disk work](#metadata-and-disk-work)
+- [Storage and recovery](#storage-and-recovery)
+- [Protocol and budgets](#protocol-and-resource-budget)
+- [Inspection and test control](#inspection-and-test-control)
+- [Transport and access](#transport-and-access)
 
-| Dimension        | Selected profile                                                                                                          |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Users/client     | One trusted Rust team using sccache's WebDAV backend                                                                      |
-| Initial workload | [Pinned ripgrep clean-build fixture](TESTING.md#linux-client-and-benchmark-qualification), not every Rust workspace       |
-| Initial sizing   | Retain the [current metadata/byte budgets](#protocol-and-resource-budget), not larger capacities projected from one build |
-| Server           | Debian 13 Linux x86-64, baseline CPU settings                                                                             |
-| Storage          | Owned local ext4 on SSD                                                                                                   |
+## Upload and publication
 
-The coordinator and protected remote boundary are selected, not implemented. Cross-root reuse,
-outage behavior, capacity costs and proxy behavior still need qualification. Measurements may revise
-this profile, not weaken complete-value, ownership or access guarantees.
+A PUT arrives with a client key and a declared length. The key looks like a content hash, but it
+names the client's compilation inputs, not the bytes we're about to store. Two complete uploads
+under the same key can contain different bytes. We keep our own SHA-256 digest of the body.
 
-## Vocabulary
+Path, framing and length checks come first. Admission then reserves an upload record, a new entry
+and enough space for the entire body plus its 48-byte envelope. The file hasn't been created yet,
+but the space has already been claimed. Accepting a request and hoping there will be room when it
+finishes would let concurrent uploads overcommit the store.
 
-Keys, digests and handles answer different questions. A key names a client's result. A digest checks
-stored bytes. A handle identifies one incarnation of a metadata record.
+The adapter creates a private generation-named file and records ownership before its first fallible
+write. Chunks go through a fixed buffer. `written_bytes` advances only after a successful write. At
+the declared length, Kuna finishes the digest and seals the entry. Publication writes the envelope
+and renames the private file over the key's filename. The owner applies that physical result to
+metadata before allowing another namespace operation, then reports success.
 
-| Term               | Meaning and source type                                                                                                                     |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Object key         | Opaque client identity, `Key::Object(ObjectKey)`. Exactly 64 validated lowercase hex bytes, not a payload digest. `Key::Probe` is separate. |
-| Stored-byte digest | `Digest = [u8; 32]`, SHA-256 of the body. Detects byte changes, not an incorrect compilation result.                                        |
-| Request identity   | Monotonic `RequestId(u64)` for admitted reads/uploads, not every HTTP request. No cross-restart identity claim.                             |
-| Pool identity      | Distinct `EntryId`, `UploadId` and `ReaderId` types with private slot/generation fields. Capacities cannot exceed `u32::MAX`.               |
-| Entry              | One private, live, retired or garbage value, including key, length, digest and reader count.                                                |
-| Upload             | A request's entry handle, written-byte position and receiving/ready/publishing state.                                                       |
-| Read               | A request's pinned entry handle. Its owned file remains valid across replacement.                                                           |
-| Reservation        | The full declared body plus envelope charge for an unfinished upload.                                                                       |
-| Garbage            | Cancelled private storage, charged until I/O settles and unlink succeeds.                                                                   |
-| Retired entry      | An unlinked complete value still pinned by at least one reader.                                                                             |
-| Diagnostic capture | A bounded observation, not a restorable checkpoint.                                                                                         |
-| Replay bookmark    | Source/configuration/initial-state/seed/event-prefix identity sufficient to rerun a simulator prefix.                                       |
+A second writer for that key receives 409 while the first private entry exists. The old complete
+value remains available until publication, unless admission pressure has already evicted it. An
+interrupted replacement may therefore leave the old value or a miss. It must never leave a partially
+uploaded value available to readers.
 
-Generations never wrap. A slot at `u64::MAX` is permanently unavailable until restart. Request
-identity exhaustion rejects new requests. No old completion survives a process restart. Diagnostic
-counters saturate. `event_position` is an in-process observation position, not a durable order.
+### Why uploads stay private
 
-## Ownership and dependency direction
+In the first client experiment, we interrupted a 4,550-byte upload after forwarding 2,275 bytes. The
+WebDAV server, [rclone 1.75.2](https://github.com/rclone/rclone/releases/tag/v1.75.2), kept the
+truncated file. On the next GET it returned that file with HTTP 200.
+[sccache](https://github.com/mozilla/sccache/tree/v0.18.0) rejected the archive, compiled the result
+again and replaced it. The next build hit the repaired entry.
 
-### Current synchronous adapter
+Client archive checks recovered the build, but the server had already returned an incomplete object.
+Kuna's private uploads keep interrupted writes out of the visible namespace without depending on
+that client recovery.
 
-The root manifest is a virtual workspace with one lockfile, shared release profiles and inherited
-package metadata and lints.
+### Cancellation and cleanup
 
-| Package              | Owns                                                                        | Dependency boundary                                      |
-| -------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------- |
-| `crates/kuna-core`   | Policy, typed keys/identities, accounting and bounded Core observations     | Serialization traits, not HTTP, storage or server        |
-| `crates/kuna-server` | CLI/configuration, HTTP, local storage, simulation and aggregate inspection | Application package, default member, binary named `kuna` |
-| `xtask`              | Contributor tooling                                                         | Not a product package                                    |
+Cancelling a receiving or ready upload releases its request's reservation and moves the full charge
+to garbage. The request slot is reusable. The private file still needs cleanup, and issued I/O still
+needs its outcome applied. Those owners outlive the request that started them.
+
+Late chunks carry the old upload generation and offset and cannot advance a replacement request. A
+bounded collector retries private unlink independently of the connection. Failed unlink keeps the
+entry and its charge. Successful cleanup, including confirmed absence, permits reaping. Closing the
+descriptor alone doesn't tell us whether the file was removed.
+
+Publication has a different cancellation rule. Once it begins, `cancel_upload` rejects cancellation.
+The owner must apply `published` or an observed `publication_failed`, even if there's nobody left to
+receive a reply. A lost reply or unknown rename outcome cannot be treated as a failed publish and
+retried blindly. Retain ownership and stop affected admission until the outcome is resolved.
+
+## Reads, replacement and eviction
+
+A read pins a live entry and opens its file before another conflicting transition proceeds.
+Replacing the filename leaves that open descriptor referring to the old file. New readers open the
+replacement. The old reader carries on from the same file it started with.
+
+This matters to storage accounting. Take a 1 KiB value A and replace it with a 2 KiB value B while a
+GET still holds A. Each file also has a 48-byte envelope. With enough room and no other operations:
+
+<a id="replacement-with-an-active-reader"></a>
+
+| Point               | New GET sees | Existing GET holds | Reserved bytes | Stored bytes |
+| ------------------- | ------------ | ------------------ | -------------: | -----------: |
+| B is private        | A            | A                  |          2,096 |        1,072 |
+| B is published      | B            | A                  |              0 |        3,168 |
+| Existing GET closes | B            | Nothing            |              0 |        2,096 |
+
+At publication the directory no longer names A, but its bytes still occupy storage. Its last reader
+closes the file, releases the pin, and only then can the charge go away. Reserving just the size
+difference between A and B would miss this overlap. We reserve B in full, which can reject a
+replacement near capacity even when the new body is smaller.
+
+The file must close before its pin is released. This also applies to an error response that retains
+a file and pin while it is being sent. Request phases own those resources explicitly. A diagnostic
+phase tag is only a report of that state.
+
+### Why read a GET twice?
+
+Kuna checks the envelope length and digest against metadata, then reads and hashes the body before
+sending HTTP 200. It seeks back and reads the same file to stream the response. This costs a hash
+pass and a second read, but avoids needing an object-sized buffer to verify the value first.
+
+The storage directory must have no external writers. Verification can't prevent a new hardware read
+error on the second pass. If transmission fails, the connection closes. Client archive validation
+provides another check on the received result.
+
+Skipping verification before 200 would change the integrity contract. It needs an explicit decision
+supported by measurements and independent qualification, rather than being slipped into a faster
+read path.
+
+### Admission and eviction
+
+Entry lookup is a linear scan. Eviction rotates through the fixed entry array, selecting an unpinned
+live value. Admission can scan the pool once, evict one value and retry once. A shorter scan could
+miss the only eligible victim in a sparse pool. Evicting repeatedly until a request fits would let
+one request keep the owner busy for much longer.
+
+We accept the resulting rejections: several evictions might have made room, but the one-victim
+policy gives each request a bound on its work. Pins, full pools or insufficient reserved space can
+still prevent admission. An index or a different eviction policy needs measurements showing where
+this one fails at the intended capacity, plus its own resource bounds.
+
+## Metadata and disk work
+
+Core owns the entry, upload and reader pools and decides visibility and logical charges. Pool
+storage is allocated at startup. A transition neither allocates nor reads a clock, calls the OS or
+generates randomness. The adapter supplies those facts. One owner applies the transitions in order.
+
+That order is useful when a physical operation and its metadata update have to agree. It also means
+metadata processing is serialized. If that work saturates a CPU while disk and network are idle, we
+have a reason to revisit the choice.
+
+<a id="selected-coordinator-boundary"></a>
+
+The coordinator in `kuna-engine` owns one private Core, pending operations, admission rollback,
+namespace ordering and settlement. The server owns HTTP, local file execution, the executor and
+controlled simulation. The package direction is server -> engine -> core. Server also uses Core's
+identities and immutable facts. Mutable metadata stays with its owner.
 
 ```text
-HTTP adapter ───┐
-                ├──> Core transitions and immutable inspection
-simulator ──────┘          │
-                          └── plain records, no OS/clock/RNG/allocation in transitions
-
-HTTP adapter ──> Files ──> std + rustix
-simulator ──────> modeled private files, complete values, pending I/O and pinned reads
-independent model/checker ──> semantic values and ownership/resource observations
+HTTP / simulator --calls--> coordinator --calls--> Core
+                                 |  ^
+                            jobs |  | completions
+                                 v  |
+                                 executor --I/O--> files
 ```
 
-One metadata owner serializes transitions, deciding visibility and charges. `Core::new` allocates
-three boxed pools at startup. Records and identity fields are private. Inspection encodes identities
-as `{slot, generation}`.
+_Figure 1. Selected architecture. Call arrows show control flow. Job/completion arrows show
+ownership transfer of files, buffers, hash state and outcomes. The independent oracle is omitted._
 
-Adapters receive copied descriptions through bounded scans and generation-checked lookups, not
-mutable records. Copying an identity grants neither lifetime nor permission. After another
-transition, revalidate it before issuing work. Storage receives only key, length and digest in
-`Value`, without metadata state or pins.
+Each operation has an identity and a phase record that owns its state. Jobs take files, fixed
+buffers and hash state into I/O. Ordinary success and failure return the resources, actual partial
+progress and a physical outcome. Rejected submission returns its job, allowing admission to roll
+back. The coordinator applies each physical outcome exactly once, including outcomes belonging to
+obsolete requests.
 
-The real adapter and simulator call the same Core. The oracle instead keeps a map of complete values
-and records for private operations/pins. It does not copy pool layout or eviction algorithms.
+Real and modeled execution use the same small private operation interface. Core remains concrete and
+independent of filesystem and runtime types. Thread-specific `Send` requirements belong at the
+worker boundary. Further traits, packages or backend machinery need a demonstrated ownership or
+access-pattern benefit.
 
-#### Request lifetime
+### Keeping namespace operations in order
 
-The server owns 16 connection slots. Each keeps fixed request-prefix and transfer buffers across
-requests. The prefix holds the head and any body bytes buffered with it. An active request owns its
-socket and phase-specific resources. For example, a GET moves its pin and file through these phases:
+Rename can finish before the coordinator applies its completion. In that interval, a reader opening
+the new filename against old metadata could get the wrong file. A coordinator-owned fence holds
+read-open, publication and eviction apart until both the filesystem result and metadata transition
+are applied. Holding a token without enforcing that order would accomplish nothing.
 
 ```text
-OpeningRead(pin) --> Verify(file + pin) --> Send(file + pin)
-      |                    |
-      +-- 500 response ----+--> Response(retained owner)
+acquire fence --> namespace I/O --> result ready --> apply result to Core --> release fence
 ```
 
-A 500 response can still own its file and pin. Closing a request drops its file before releasing the
-pin or cancelling an upload. Connections retain buffers for reuse. Diagnostic tags describe phases,
-not control them.
+_Figure 2. Known-outcome path for read-open, publication and eviction. Unknown or lost outcomes keep
+the fence held instead of reaching release._
 
-The poll loop transfers at most 64 KiB per turn so idle sockets cannot monopolize progress. Only one
-synchronous file operation runs at a time. A stalled syscall can still stall every connection.
+Private write chunks and already-open readers don't need this fence. They can progress while it is
+held if they have the resources to do so. Other namespace work waits for it. Ambiguous or lost
+outcomes retain the fence and resources and stop affected admission.
 
-Expected admission failures, such as capacity, conflicts or request-identity exhaustion, receive
-HTTP rejections. Unexpected metadata or state failures propagate to the driver and stop serving.
-They must not be flattened into ordinary capacity responses.
+### Credits and buffers
 
-### Selected coordinator boundary
+Workers share a bounded job queue. Its receiver mutex is held for dequeue, never across I/O or a
+Core transition. Per-worker round-robin queues could leave work behind a stuck worker while another
+worker is free.
 
-**Selected, not implemented.** Separating metadata from physical I/O lets a slow private operation
-avoid stalling unrelated admissible work. One owner still applies every metadata transition.
-
-The first working owned-write coordinator introduces `kuna-engine`: server → engine → core, with
-server → core allowed for identities and immutable facts. No Engine package/API exists yet. Core
-stays concrete and I/O-free, without an application-wide common-types package.
-
-```text
-HTTP adapter ──> coordinator ──> Core
-                     │            policy and metadata transitions
-                     │ owned jobs
-                     v
-                bounded executor ──> local storage
-                     │
-                     └── owned completions ──> coordinator
-
-simulator ──> the same coordinator and Core, with controlled execution and modeled storage
-inspection <── immutable observations at an applied-transition boundary
-```
-
-| Boundary        | Responsibility                                                            | Interface obligation                                                                               |
-| --------------- | ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| Core            | Policy, metadata pools and logical charges                                | Private records, typed identities, bounded descriptions, no OS/clock/RNG/allocation in transitions |
-| Coordinator     | Admission rollback, pending operations, namespace ordering and settlement | Apply every physical outcome once, even when its request is obsolete                               |
-| Disk operations | Immutable arguments and owned file/buffer/hash state                      | Return resources and explicit progress on ordinary success and failure                             |
-| Executor        | Submission, completion delivery and worker lifecycle                      | Rejected submission returns its job. Queue capacity does not define total ownership                |
-| Local storage   | Ordinary files, envelope, publication and recovery                        | Preserve partial-I/O, reader-lifetime, cleanup and cache-loss contracts                            |
-| Inspection      | Bounded, versioned, redacted records                                      | Observe applied state without changing policy. Transport does not own the schema                   |
-
-#### Jobs, cancellation and settlement
-
-Operation identities do not replace entry, upload, reader or request identities. Phase-specific
-records own the state. Jobs move files, fixed buffers and hash state into disk work. Completions
-return those resources with the physical outcome and actual progress. Rejected submission returns
-the job so admission can roll back.
-
-Cancellation suppresses a response, not settlement. Work retains its file, buffer, charge and
-namespace fence until its outcome is applied, even after request-slot reuse. Ambiguous/lost outcomes
-retain ownership and stop affected admission. They do not permit reclamation or blind publication
-retries.
-
-A small private disk contract supports real/simulated execution, not a public SDK or hypothetical
-remote backend. Core is not generic over a filesystem/runtime. Threaded `Send` requirements stay at
-the worker boundary.
-
-#### Namespace ordering
-
-A rename can finish before Core reflects it. A coordinator-owned fence prevents the next read-open,
-publication or eviction until both the filesystem result and metadata transition have been applied.
-A token's lifetime alone does not prove that order.
-
-Private chunks and already-open reads need no fence. A slow namespace operation can delay other
-namespace work.
-
-#### Worker credits, buffers and shutdown
-
-Workers share a bounded job queue. Its receiver mutex covers dequeue, never I/O or Core state.
-Per-worker round-robin queues can strand work behind a stalled worker. Operation credits survive
-dequeue and completion delivery until the coordinator applies the outcome. For Q credits:
+A dequeue doesn't free an operation credit. That operation still exists, and its completion can
+still be waiting for the owner to apply it. With Q credits:
 
 ```text
 available + preparing + queued + executing + awaiting_application = Q
 ```
 
-Buffers have a separate bound: not every operation needs one. Queue occupancy proves neither
-ownership bound and cannot justify a growing buffer pool. Initially select four workers, eight
-operation credits and eight 64-KiB buffers, independently of the 16 connection slots.
+Transfer buffers have a separate bound because some operations don't need one. Counting channel
+occupancy would miss both executing jobs and unapplied completions. The starting budgets are:
 
-Shutdown stops admission, drains/applies outcomes, then joins workers assuming calls return. Safe
-Rust and `join` cannot cancel a permanently blocked syscall. Worker/shutdown qualification remains
-unexecuted.
+| Resource          |      Count | What it bounds                                                 |
+| ----------------- | ---------: | -------------------------------------------------------------- |
+| Data connections  |         16 | Admitted client connections                                    |
+| Operation credits |          8 | Preparing, queued, executing and unapplied operations together |
+| Transfer buffers  | 8 × 64 KiB | Buffers owned by operations, separately from credits           |
+| Disk workers      |          4 | Concurrent disk execution                                      |
 
-## Upload and publication
+Shutdown stops admission, drains and applies outcomes, then joins the workers. This relies on issued
+filesystem calls returning. Safe Rust and `join` cannot cancel a permanently blocked syscall. Worker
+startup, panic, disconnect, completion delivery and shutdown need actual worker tests.
 
-A PUT does not write over the visible value. It builds a private file, then publishes that file only
-when the body is complete:
+<a id="vocabulary"></a>
 
-1. Validate path, framing and declared length before admission.
-2. Reserve one upload, one new entry and the full body-plus-envelope charge.
-3. Create a private generation-named file. Record ownership before its first fallible write.
-4. Stream chunks into it. Advance `written_bytes` only after a successful write.
-5. Require exact length, finish SHA-256 and seal the entry.
-6. Enter `publishing`, write the envelope and rename the private file over the key's name.
-7. Apply the rename result to metadata before another namespace operation. Only then return success.
+### Keys, identities and copies
 
-A second writer for the same key receives 409 while the first private entry exists. A complete
-replacement may contain different bytes. Keys are not content-addressed identities. The old value
-remains readable until replacement, unless capacity eviction already removed it. An interrupted
-replacement can preserve the old value or yield a miss. It must never publish partial bytes.
+`Key::Object(ObjectKey)` contains exactly 64 validated lowercase hex bytes. `Key::Probe` is
+separate. The stored-byte `Digest` is a 32-byte SHA-256 value. Neither certifies the compilation
+result.
 
-### Cancellation and cleanup
+- `RequestId(u64)` is monotonic within the process. It is issued to admitted reads/uploads, not
+  every HTTP request.
+- `EntryId`, `UploadId` and `ReaderId` each identify one incarnation of an entry record, upload
+  record or pinned read, respectively.
+- An operation identity identifies a disk operation, separate from its request and pool records.
 
-```text
-receiving ── disconnect ──> charged garbage ── I/O settled + successful unlink ──> reap
-publishing ─ disconnect ──> apply publication outcome, even without a response
-```
+The three pool identity types have private slot and generation fields. Entry records can be private,
+live, retired or garbage. Uploads track their entry and written position through receiving, ready
+and publishing states. Reads pin entries.
 
-Before publication, cancellation moves the full reservation to garbage accounting. The upload slot
-can be reused, but private storage/outstanding I/O retain independent ownership. Late chunks are
-rejected by upload generation and offset.
+A copied handle identifies one use of a slot. It doesn't retain the resource. Adapters get bounded,
+copied descriptions and revalidate before issuing work. Storage gets immutable key, length and
+digest facts, not metadata records or pins.
 
-Once publication starts, `cancel_upload` rejects cancellation. The adapter must apply `published` or
-an observed `publication_failed`, even after disconnection. An unknown outcome is not failure.
-
-No synchronous call remains in flight after returning. The bounded collector retries private unlink
-independently of connection lifetime. Failed unlink retains charge and entry slot. Only successful
-cleanup, including confirmed absence, permits reaping. Dropping a `File` is not that proof.
-
-## Reads, replacement and eviction
-
-A read pins a live entry and opens its file before the owner can process another metadata
-transition. Replacement unlinks the old name, not an existing reader's descriptor. The old entry
-stays charged until the file closes and its last reader releases it.
-
-### Why read a GET twice?
-
-Kuna reads a stored body twice for a successful GET. This checks stored bytes without holding the
-whole object in memory. It checks the envelope length and digest against metadata, then verifies the
-body before sending HTTP 200. It rereads the same file to stream the response.
-
-The storage directory must have no external writers. A new hardware read error can still cut
-transmission short. A transmission error closes the connection. Client archive validation provides
-another defense.
-
-### Replacement with an active reader
-
-Suppose a GET has value A open when a PUT starts replacing it with B. A has a 1 KiB body and B has a
-2 KiB body. Each value also costs a 48-byte envelope. Assume enough capacity for both values and no
-other operations:
-
-| Moment                  | New GET sees | Existing GET holds | Reserved bytes | Stored bytes |
-| ----------------------- | ------------ | ------------------ | -------------: | -----------: |
-| B is private            | A            | A                  |          2,096 |        1,072 |
-| B is published          | B            | A                  |              0 |        3,168 |
-| The existing GET closes | B            | Nothing            |              0 |        2,096 |
-
-Publication changes the name that new readers open. It does not change the existing reader's file.
-That reader's pin keeps A's full charge until the descriptor closes and the pin is released.
-Reserving only the size difference, or releasing A's charge at publication, would hide storage that
-still has an owner.
-
-### Admission and eviction
-
-Eviction is a bounded search, not an LRU list. Admission can scan the fixed metadata pool once and
-evict at most one unpinned live value before retrying once. Selection rotates through the array.
-Scanning fewer entries could miss an eligible victim in a sparse store, so the bound is the
-configured entry count.
-
-Pinned values, full pools or insufficient reservation budget can reject admission. Kuna does not
-promise to admit a request under arbitrary saturation or keep evicting in an unbounded loop.
+Generations never wrap. A slot at `u64::MAX` is unavailable until restart, and request identity
+exhaustion rejects new requests. Pool capacities cannot exceed `u32::MAX`. No old completion
+survives the process restarting. Diagnostic counters saturate.
 
 ## Storage and recovery
 
-### Owned directory and file format
+Kuna uses an explicitly supplied local directory, an ownership marker and an exclusive lock. First
+use requires a successful enumeration showing that the directory is empty. Later opens reject
+symlink following, including a symlink as the final directory component. An unknown file isn't ours
+to remove just because its name resembles a private upload.
 
-Storage uses ordinary files in one owned local directory, with an ownership marker and exclusive
-lock.
+Complete objects use the validated lowercase hexadecimal key as their filename. The probe is
+`probe`, and the ownership marker is `.kuna`. Private uploads use `.upload-{slot}-{generation}`,
+with a canonical u32 slot and nonzero u64 generation, without leading zeros.
 
-| Name/format      | Rule                                                                                               |
-| ---------------- | -------------------------------------------------------------------------------------------------- |
-| Complete object  | Lowercase hexadecimal key validated by `Key::object`                                               |
-| Probe            | Fixed name                                                                                         |
-| Private upload   | Canonical `.upload-{slot}-{generation}`: u32 slot, nonzero u64 generation, no leading zeros        |
-| Ownership marker | `.kuna`                                                                                            |
-| Envelope         | `KUNA0001`, 48 bytes: eight magic/version bytes, little-endian body length, 32-byte SHA-256 digest |
+The 48-byte object envelope contains eight magic/version bytes (`KUNA0001`), a little-endian body
+length and a 32-byte body digest.
 
-`ObjectKey` prevents HTTP/recovery adapters from constructing unchecked names. A prefix such as
-`.upload-notes` does not prove ownership. Open only an existing, explicitly supplied directory.
-Reject traversal, encoded aliases and symlink-following opens, including a symlink as the final
-directory component. Create a first-use marker only after a successful empty enumeration.
+`ObjectKey` keeps unchecked names out of the storage interface. `.upload-notes`, for example,
+doesn't match the private-file grammar and doesn't establish ownership.
 
-This local format is not a frozen public interchange format. Earlier prototype caches have no
-migration/compatibility support. Discard them and start with an empty directory.
+Recovery examines at most `2 * entries_max + uploads_max + 3` directory records. It removes
+recognized private files, verifies complete files and rebuilds bounded metadata through Core's
+admission/publication transitions.
 
-### Bounded recovery
+An invalid envelope or digest makes the value a miss. Recognized values beyond capacity can be
+discarded. An unknown name, enumeration error or I/O error stops startup.
 
-Recovery examines at most `2 * entries_max + uploads_max + 3` directory records. It removes private
-files, validates complete files and rebuilds bounded metadata with Core admission/publication
-accounting.
+[`rustix::fs::Dir`](https://docs.rs/rustix/latest/rustix/fs/struct.Dir.html) returns enumeration
+errors as results, so an error cannot masquerade as the end of the directory. Recovery can allocate
+at startup within the record bound.
 
-| Observation              | Recovery policy                                             |
-| ------------------------ | ----------------------------------------------------------- |
-| Invalid envelope/digest  | Miss                                                        |
-| Capacity excess          | Can be discarded                                            |
-| Unknown name             | Stop startup                                                |
-| Enumeration or I/O error | Stop startup, never treat it as successful end-of-directory |
+A process crash may lose a reply after publication. Recovery accepts complete, verified files, and
+rename preserves open readers across replacement. That is the boundary checked by native kill and
+restart tests. There is no fsync or acknowledged power-loss persistence policy. The entire cache may
+be lost after power loss.
 
-`rustix::fs::Dir` surfaces enumeration errors as results. Recovery allocation is startup work and
-can vary with directory contents, within the record bound.
-
-### Crash, power loss and corruption are different
-
-| Failure       | Guarantee and limit                                                                                                                                                                     |
-| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Process crash | Rename supplies complete-name replacement. A reply may be lost after publication. Recovery accepts only complete, verified files. The native lane kills/restarts with retained storage. |
-| Power loss    | No persistence promise and no `fsync`. The entire cache may be lost. Atomic rename alone is not durability.                                                                             |
-| Corruption    | Verification detects changed bytes, not a wrong client key/result. Trusted writers can store a structurally valid but incorrect compilation result.                                     |
-
-The [Linux rename contract](https://man7.org/linux/man-pages/man2/rename.2.html) preserves open
-files during replacement. The [fsync contract](https://man7.org/linux/man-pages/man2/fsync.2.html)
-distinguishes file data from directory-entry persistence. No replication, custom storage engine,
-direct I/O or stronger persistence policy is selected.
+The Linux [rename](https://man7.org/linux/man-pages/man2/rename.2.html) and
+[fsync](https://man7.org/linux/man-pages/man2/fsync.2.html) contracts explain the distinction
+between name replacement, open files and persistence. No replication, custom storage engine or
+direct I/O is selected. The local format is not a frozen public interchange format. Changes require
+an explicit compatibility or cache-loss policy. Earlier prototype caches have no migration support.
 
 ## Protocol and resource budget
 
-### Accepted request profile
+The protocol is the request profile of sccache 0.18.0. [httparse](https://docs.rs/httparse/) parses
+HTTP syntax, then Kuna checks paths, framing and resource admission. Object paths are
+`/rust-ci/v1/a/b/c/KEY`, with the first three lowercase-hex key digits repeated as fanout. The
+startup probe is `/rust-ci/v1/.sccache_check`. Matching uses exact ASCII spellings, without decoding
+aliases into filesystem paths. Traversal and encoded aliases are rejected.
 
-Parsing HTTP is not permission to use the cache. `httparse` supplies syntax. Kuna applies its own
-request rules, and every response closes its connection.
+GET and PUT operate on objects. PROPFIND requires exactly one `Depth: 0` and reports collection type
+and `getlastmodified`. Recognized collections already exist, so MKCOL returns 405 and creates no
+directory. Every response closes the connection.
 
-| Boundary             | Rule                                                                                                             |
-| -------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| Framing              | Strict CRLF heads and one numeric Content-Length                                                                 |
-| Objects              | GET/PUT                                                                                                          |
-| Collections          | PROPFIND with one `Depth: 0`, including collection type and `getlastmodified`                                    |
-| MKCOL                | 405. Recognized collections already exist, so no storage directory is created.                                   |
-| Operator observation | Inspection endpoint                                                                                              |
-| Rejected features    | Duplicate lengths, transfer encoding, nonidentity content encoding, expectations and unsupported discovery depth |
+Heads use strict CRLF framing. A supplied Content-Length must be numeric and unique. Duplicate
+lengths, transfer encoding, nonidentity content encoding, expectations and unsupported discovery
+depth are rejected. Parsing alone gives no authority to open a file or claim cache capacity.
 
-Response heads share one bounded encoder in
-[`server/response.rs`](../crates/kuna-server/src/server/response.rs). It supplies CRLF after every
-line and the final blank line for both buffered and streamed responses. Handlers select named
-response values whose status, body text and content type are declared in that module. Inspection and
-collection responses borrow their encoded bodies only until encoding into the connection buffer.
-Collection discovery uses an
-[indented XML template](../crates/kuna-server/src/server/response/collection.xml). Its whitespace is
-part of the body and included in `Content-Length`.
+Response declarations and head encoding share one bounded owner in
+[`server/response.rs`](../crates/kuna-server/src/server/response.rs). It supplies CRLF after each
+line and the final blank line for buffered and streamed responses. The
+[collection XML](../crates/kuna-server/src/server/response/collection.xml) keeps its indentation as
+body bytes included in Content-Length. Collection and inspection bodies are borrowed until encoding
+into the connection buffer. Output exhaustion is an error, not partial success.
 
-### Current capacities
-
-| Resource                                   |                                                                  Capacity |
-| ------------------------------------------ | ------------------------------------------------------------------------: |
-| Connections / uploads / reads              |                                                              16 / 16 / 16 |
-| Metadata entries                           |                   `--entries-max`, default 256, independent of disk bytes |
-| Header bytes / fields per connection       |                                                               8,192 / 128 |
-| Transfer bytes per connection              |                                                                    65,536 |
-| Object body bytes                          |                                                                67,108,864 |
-| Collection request body bytes              |                                                                     1,024 |
-| Request lifetime                           |                        10,000 ms, absolute, not renewed by trickled input |
-| Logical object bytes                       | `--disk-bytes-max` or the legacy third positional argument, default 1 GiB |
-| Core pool payload bytes                    |                                   `--core-pool-bytes-max`, default 64 MiB |
-| File operations in flight / queued         |                                                                     1 / 0 |
-| Inspection entry/transfer records per page |                                                   At most 16 of each kind |
-
-Named limits follow `STORAGE_DIRECTORY PORT` in any order. Do not repeat an option or combine named
-and positional byte limits. Counts must be nonzero u32 values with representable allocation layouts.
-The storage budget must fit at least one 48-byte envelope, and the Core-pool ceiling must be
-positive.
-
-Settings are validated before pool allocation, storage recovery and listener creation. Limits apply
-at startup, not as an online resize. On restart, smaller limits can discard recognized excess cache
-values or hit the existing recovery-record bound. Do not treat shrinking a store as a lossless
-migration.
-
-### Current memory ownership
-
-Let E/U/R/C be entry/upload/read/connection capacities. Retained application heap storage is:
+The current startup form is:
 
 ```text
-M_heap_pools = E * sizeof(Entry) + U * sizeof(Upload) + R * sizeof(Read)
-            + C * (header_bytes + transfer_bytes)
+kuna STORAGE_DIRECTORY PORT [DISK_BYTES_MAX]
+     [--disk-bytes-max N] [--entries-max N] [--core-pool-bytes-max N]
 ```
 
-`Config::pool_bytes` validates counts/layouts and calculates the three Core pool payloads with
-checked arithmetic before allocation. Startup rejects a result exceeding `--core-pool-bytes-max`.
-Upload and reader capacities remain fixed at 16. Larger entry settings do not imply qualified
-scaling performance.
+Named limits follow the directory and port in any order. Repeated options and mixing named and
+positional byte limits are errors. Counts must be nonzero u32 values with representable allocation
+layouts. The storage budget must fit one 48-byte envelope, and the Core-pool ceiling must be
+positive. Validation happens before pool allocation, recovery and binding. Limits apply at startup.
+Reducing them can discard recognized excess values or hit the recovery-record bound. Shrinking a
+store is not a lossless migration.
 
-These are three pool allocations and two buffer allocations per connection. `Server` and the fixed
-connection-record array, including hash state, are stack-owned. The Rust global allocation meter
-reports cumulative calls and requested bytes, not live heap usage. It also observes Rust
-library/runtime startup and recovery allocations. Libc allocation, allocator bookkeeping, stack
-reservation, kernel buffers and filesystem cache are separate. Use process CPU, RSS and resident
-high-water marks in addition to allocation observations.
+| Resource                                       |                                                Current limit |
+| ---------------------------------------------- | -----------------------------------------------------------: |
+| Connections / uploads / reads                  |                                                 16 / 16 / 16 |
+| Entries                                        |                                 `--entries-max`, default 256 |
+| Head bytes / fields per connection             |                                                  8,192 / 128 |
+| Transfer buffer per connection                 |                                                 65,536 bytes |
+| Object body                                    |                                             67,108,864 bytes |
+| Collection request body                        |                                                  1,024 bytes |
+| Absolute request lifetime                      |                     10,000 ms, not renewed by trickled input |
+| Logical object bytes                           | `--disk-bytes-max` or legacy positional value, default 1 GiB |
+| Core pool payloads                             |                      `--core-pool-bytes-max`, default 64 MiB |
+| Synchronous file operations in flight / queued |                                                        1 / 0 |
+| Inspection entries / transfers per page        |                                      At most 16 of each kind |
 
-### Selected worker memory budget
+Pool exhaustion, conflict, oversized input, disconnect and disk-full are operating conditions. They
+get an observable failure or the documented cache-loss policy. Unexpected metadata/state failures
+propagate to the driver and stop serving. They cannot be flattened into ordinary capacity responses.
 
-For the selected worker architecture, retained storage also includes operation records and worker
-stacks. With C connections, T transfer buffers, Q operation credits and W workers:
-
-```text
-M = core pools + C * (Connection + header_bytes)
-  + T * transfer_bytes + Q * Operation + W * configured_stack_bytes
-```
-
-T/Q include preparing, queued, issued and completion-pending ownership. This is the selected
-architecture's budget, not the current adapter's allocation layout. Worker-stack and runtime
-overhead need measurement, separate from logical object bytes and kernel memory.
-
-### Logical storage charges
-
-Storage accounting obeys:
+Logical storage follows:
 
 ```text
 reserved_bytes + stored_bytes <= disk_bytes_max
@@ -412,149 +334,146 @@ stored_bytes = live + reader-pinned retired + garbage charges
 charge = declared_body_bytes + 48
 ```
 
-This bounds logical object/envelope bytes, not physical device allocation. Block rounding,
-directories, inodes and journal space are outside it. An operator needs headroom or a qualified
-filesystem quota for a hard device-space ceiling. Disk-full is still a handled condition. The design
-does not control the kernel page cache.
+This counts logical body and envelope bytes. Filesystem block rounding, directories, inodes and the
+journal need headroom or a qualified device quota. The kernel page cache is outside this bound.
 
-For a 1 MiB PUT, admission reserves 1 MiB plus 48 bytes. Chunks stream through a fixed buffer. Bytes
-arriving with the head are copied once into that buffer. The adapter hashes and writes each body
-byte. GET hashes one pass, then reads and transmits another. Cancellation releases the request slot
-but preserves the full charge until cleanup.
+The current synchronous server has three Core pool allocations and two buffer allocations per
+connection. For capacities E/U/R/C:
+
+```text
+M_heap_pools = E * sizeof(Entry) + U * sizeof(Upload) + R * sizeof(Read)
+            + C * (header_bytes + transfer_bytes)
+```
+
+- **Core pools:** `Config::pool_bytes` checks counts, layouts and arithmetic before allocating and
+  rejects results above the ceiling. Upload/read capacities remain 16.
+- **Connection storage:** `Server` and the fixed connection array, including hash state, are
+  stack-owned. Each connection retains its request-prefix and transfer buffers.
+- **Transfer path:** the prefix can include body bytes received with the head. Those bytes are
+  copied once into the transfer buffer. PUT hashes and writes each byte, while GET hashes one pass
+  and sends a second.
+- **Loop progress:** at most 64 KiB is transferred per turn. A synchronous call has settled when it
+  returns, but a stuck call stalls the whole server.
+
+The worker design adds operation records and stacks. With C data connections, T buffers, Q credits
+and W workers:
+
+```text
+M = core pools + C * (Connection + header_bytes)
+  + T * transfer_bytes + Q * Operation + W * configured_stack_bytes
+```
+
+T/Q include preparing, queued, issued and completion-pending owners. Operator admission has a
+separate bounded budget. Worker stacks/runtime overhead need measurement. The Rust allocation meter
+counts calls and requested bytes over time, including library/runtime startup and recovery. Live
+heap, allocator bookkeeping, libc, stacks, kernel buffers and filesystem cache need separate
+observations. Process CPU, RSS and high-water memory complement the allocation count. Raising an
+entry limit doesn't establish scaling performance.
+
+### Performance tradeoffs
+
+Measure service from a populated cache under mixed reads, uploads and reclamation. Track successful
+throughput, read/write tail latency, useful retention, CPU and memory at declared resident counts.
+Ordinary files keep payloads outside the metadata pools, but filesystem cache still consumes memory.
+Include cleanup and proxy companions when comparing deployments. Low empty-store RSS or fast
+rejection doesn't establish useful service.
+
+Keep full replacement reservations and verification before HTTP 200. Their overlap, hashing and
+second read are accepted costs of the ownership and integrity contracts. Larger entry pools, worker
+overhead and cold-page reads need measurement. Neither a larger startup limit nor a same-root warm
+build establishes production scalability or fresh-worker usefulness.
 
 ## Inspection and test control
 
-When admission fails, it helps to see what still owns the space. Inspection shows reservations,
-storage charges and reader ownership without exposing the cached values.
+`GET /_inspect` captures bounded pages after completed metadata transitions. It reports schema
+versions, process/adapter/Core event positions, connection phases, reservations, charges, transfer
+owners, entry states, queue depth and rejection/failure counters. Failure names are static tags.
+Keys, headers, credentials, paths and payloads stay out, including from error messages.
 
-### Schema and implementation owners
+Core owns its page records and bounds in `crates/kuna-core/src/inspection.rs`. Application records
+and capture belong to `crates/kuna-server/src/inspection.rs`, and bounded JSON encoding to
+`diagnostic.rs`. HTTP supplies observations and transports the response. It doesn't define the
+schema. Pool records aren't serializable.
 
-| Owner                                  | Responsibility                                                                                          |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `crates/kuna-core/src/inspection.rs`   | Redacted Core page records and bounds, copied without application dependencies                          |
-| `crates/kuna-server/src/inspection.rs` | Connection-phase tags, connection records and process capture, using facts supplied by the HTTP adapter |
-| `crates/kuna-server/src/diagnostic.rs` | Encode the capture into bounded JSON                                                                    |
+Schema version 1 fixes field names/tags and represents pool identities as `{slot, generation}`.
+Incompatible changes require a version change and consumer handling. `?slot=N` advances the entry
+page. Pages are independent observations, so discard a multipage view if event positions differ. The
+event position is in-process ordering, not a durable log. Admission counters count attempts,
+including a failed admission followed by eviction/retry, rather than unique offered requests.
 
-Pool records are not serializable. Schema version 1 defines field names/tags. Incompatible changes
-require an explicit version change and consumer handling.
+Capture uses immutable Core access and caller-owned fixed buffers. Buffer exhaustion cannot return
+partial success. Tests compare authoritative state before and after capture. Measure the connection,
+CPU and scheduler time spent on observation.
 
-### Capture and pagination
+A diagnostic capture records what was observed. A replay bookmark identifies compiler/source,
+configuration, initial state, seed, scheduler version and event prefix so that history can be rerun.
+A seed alone won't reproduce it across source changes. Restoring state would also need RNG,
+filesystem, pending-I/O and scheduler state. Production HTTP exposes no fault injection, mutation
+control or rollback. Human and agent tools stay outside the runtime.
 
-`GET /_inspect` captures a page after a completed metadata transition. It reports schema versions,
-process/adapter/Core event positions, connection phases, reservations, charges, transfer owners,
-entry states, queue depth and rejection/failure counters. Failure names are static tags. Keys,
-headers, credentials, paths and payloads are absent, including from error messages.
-
-Admission counters count attempts, including failed admission followed by successful eviction/retry.
-They are not counts of unique offered requests.
-
-`?slot=N` advances the entry page. Pages are independent observations, not a frozen whole-store
-snapshot. Discard a multipage view if event positions differ.
-
-Caller-owned fixed buffers and immutable Core access bound inspection work/output. Serialization
-cannot return partial success on buffer exhaustion. Tests compare authoritative state before/after
-capture. Inspection costs CPU, a connection and scheduler time. Report that cost in measurements.
-
-### Replay is not production control
-
-The replay CLI explores pending/partial/duplicate/failed I/O, cancellation, publication, held reads,
-eviction, restart and inspection. A fixed debugging history covers cancellation, slot reuse, stale
-completion and success. Its reviewed snapshot retains the cleanup charge.
-
-A bookmark binds compiler/source, configuration, the two-value initial store, seed, scheduler
-version and event position. A seed alone is not portable across source changes. Full state restore
-is absent: it would also need RNG, filesystem, pending-I/O and scheduler state. Production HTTP
-exposes no fault injection, mutation control, rollback or simulation commands.
+The simulator runs production transitions against a simpler independent value/resource model. It can
+schedule partial writes, failed rename, cancellation and late completions. It can't supply kernel
+behavior. If native defects repeatedly fall outside the model, revisit that boundary rather than
+just adding seeds. [TESTING](TESTING.md) has the actual histories, observers and commands.
 
 ## Transport and access
 
-### Current access boundary
+<a id="selected-remote-access-boundary"></a>
 
-Kuna binds only to the IPv4 loopback address. It has no TLS or authentication and assumes trusted
-local accounts. Inspection shares that listener without a separate operator access control.
+The planned deployment is one unprivileged Kuna service, [Caddy](https://caddyserver.com/docs/) for
+TLS and authentication, and owned local ext4 storage on SSD. The selected starting OS is Debian 13
+Linux x86-64 with baseline CPU settings. Read-only clients, writers and operators have separate
+access.
 
-Do not expose this listener to a network or use it with untrusted writers. A reverse proxy alone
-does not establish a qualified deployment. Protected remote access and service installation are not
-supported by the current implementation.
-
-### Selected remote access boundary
-
-The selected design places Caddy in front of a protected Unix-socket upstream. This reuses
-maintained TLS and authentication rather than adding custom cryptography to the cache. Caddy
-supports
-[Basic authentication with hashed credentials](https://caddyserver.com/docs/caddyfile/directives/basic_auth)
-and
-[Unix-socket upstreams](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#upstream-addresses).
-This boundary is not installed or qualified.
+Write access covers the whole cache: a writer can replace an entry regardless of who created it. A
+writer can submit a structurally valid but incorrect compilation result, and a body checksum can't
+identify that mistake.
 
 ```text
-client ── TLS/auth ──> Caddy ── protected Unix socket ──> Kuna
-operator ── separate protected boundary ──> inspection
+client   --TLS/auth--> Caddy --protected Unix socket--> Kuna cache routes
+operator --------separate protected access-----------> Kuna inspection/readiness
 ```
 
-| Boundary             | Selected access rule                                                                           |
-| -------------------- | ---------------------------------------------------------------------------------------------- |
-| Writers              | Only trusted writers may mutate objects.                                                       |
-| Read-only clients    | GET and PROPFIND, not PUT or MKCOL. No anonymous fallback.                                     |
-| Transport            | TLS protects credentials/payloads. Strip authorization headers before forwarding.              |
-| Direct daemon access | Network clients cannot reach it. Socket/storage permissions prevent unprivileged local bypass. |
-| Inspection           | Outside the public proxy, behind a separate protected operator boundary                        |
-| Diagnostics/logs     | Never include credential values                                                                |
+_Figure 3. Selected access paths. The public proxy excludes inspection and readiness. The operator
+transport and its admission mechanism remain open._
 
-For sccache 0.18.0, `SCCACHE_WEBDAV_RW_MODE=READ_ONLY` skips the write probe, so read-only clients
-need no probe-write exception. The
-[released configuration](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Webdav.md) and
-[startup check](https://github.com/mozilla/sccache/blob/v0.18.0/src/cache/cache.rs#L318) ground this
-choice. They do not establish executed authorization evidence.
+Caddy supports
+[hashed Basic credentials](https://caddyserver.com/docs/caddyfile/directives/basic_auth) and
+[Unix-socket upstreams](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#upstream-addresses).
+The proxy adds a failure boundary and configuration we have to test with the client. If that split
+proves impractical, a maintained in-process library is an alternative. Custom cryptography isn't.
 
-## Design choices
+Read-only credentials permit GET and PROPFIND, and deny PUT and MKCOL. There is no anonymous
+fallback. TLS protects credentials and payloads. Authorization headers are stripped before
+forwarding, and credentials stay out of source, logs, diagnostics and captures. Network clients
+cannot bypass Caddy to reach the daemon. Socket and storage permissions prevent unprivileged local
+bypass.
 
-These costs protect complete values, explicit ownership and bounded work. Reconsider a choice only
-with evidence that its replacement preserves those guarantees.
+Public cache routes are explicitly allowed. Malformed/encoded aliases and public inspection or
+readiness routes are denied. Operator access has its own protected boundary. In sccache 0.18.0,
+`SCCACHE_WEBDAV_RW_MODE=READ_ONLY` skips the write probe, so no probe-write exception is needed. See
+the [released configuration](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Webdav.md) and
+[startup code](https://github.com/mozilla/sccache/blob/v0.18.0/src/cache/cache.rs#L318).
 
-### Ownership and capacity choices
+Readiness distinguishes startup/recovery, healthy operation, data saturation, unknown physical
+outcomes and draining. A running process alone doesn't establish it. When the owner remains
+runnable, operator requests need a bounded route independent of exhausted data slots/credits. If the
+owner itself can't execute, a bounded external probe reports timeout or unavailability. It cannot
+cancel a permanently blocked syscall.
 
-| Choice                                  | Protects                                                       | Costs                                          |
-| --------------------------------------- | -------------------------------------------------------------- | ---------------------------------------------- |
-| One metadata owner and explicit handles | One transition order. Stale records cannot authorize new work. | Handle validation and explicit lifecycle state |
-| Bounded arrays and rotating eviction    | Visible memory/work limits and operating failures              | Linear lookup and imperfect eviction           |
-| Full replacement reservation            | Ownership of both old readers and new bytes                    | Rejection near capacity                        |
+<a id="provisional-operating-contract"></a>
 
-Alternatives and reasons to revisit:
+The starting client workload is clean Rust builds with sccache 0.18.0. The outage recipe has to
+bound the extra time spent by the whole build, including startup, failed cache work, retries and
+fallback. A timeout restarted for every compiler request could leave the build waiting much longer
+than its budget. That bound needs an executable recipe and matched uncached builds to check it.
 
-- **Metadata owner:** a blocking request handler is simpler. Reconsider when owner CPU saturates
-  while disk/network remain idle.
-- **Arrays:** dynamic maps and unbounded LRU are an alternative. Reconsider when metadata cost
-  dominates at accepted capacity.
-- **Reservation:** reserving only the size difference is an alternative. Reconsider only with a
-  reclamation policy that preserves reader and space bounds.
+Cross-root reuse, normalization, useful capacity and proxy settings still need testing for this
+workload. Measurements can revise the settings with explicit reasons while preserving publication,
+ownership and access rules. The service must preserve these rules through installation, readiness,
+restart, upgrade and safe removal, with an explicit cache-data retention policy.
 
-### Storage integrity choices
-
-| Choice                         | Protects                                                         | Costs                      |
-| ------------------------------ | ---------------------------------------------------------------- | -------------------------- |
-| Private files plus rename      | Whole old/new value or miss                                      | Temporary space and rename |
-| Verify before GET, then reread | Corruption detection before success without object-sized buffers | Hash pass and second read  |
-
-- **Publication alternative:** writing directly to the final path. Reconsider only with another
-  independently qualified complete-publication mechanism.
-- **Verification alternative:** trusting disk/client validation. Reconsider when measured cost
-  justifies an explicit integrity-contract decision.
-
-### Access, observation and tooling choices
-
-| Choice                                     | Protects                                                           | Costs                                                |
-| ------------------------------------------ | ------------------------------------------------------------------ | ---------------------------------------------------- |
-| External TLS/access boundary (selected)    | Reuse of maintained crypto/auth                                    | Proxy and deployment qualification                   |
-| Bounded semantic inspection                | Diagnosis without secrets or whole-state copies                    | Schema maintenance and scheduler cost                |
-| Real-Core simulation and independent model | Failure exploration without copying Core internals into the oracle | Scheduler/model maintenance and explicit assumptions |
-| Standard tooling and one bounded encoder   | Familiar workflow and bounded diagnostics                          | Dependency/tool pins and a fixed writer              |
-
-- **Access alternative:** a loopback-only product. Reconsider when operational/cross-boundary
-  failures justify an in-process maintained library.
-- **Inspection alternative:** ad hoc text logs. Reconsider when captures do not help reproduce or
-  localize failures.
-- **Simulation alternative:** separate examples. Reconsider when native defects repeatedly lie
-  outside the selected seam.
-- **Tooling alternative:** a custom lexical policy engine. Reconsider when a concrete missing
-  invariant warrants a smaller specialized check.
+Experimental Linux x86-64 0.1.0 needs correctness, protected access and resource-lifecycle evidence,
+including worker failure and shutdown, plus the assembled installed client/operator journey.
+Production V1 follows use of that release. Performance comparisons inform the work. A universal win
+over another cache is not a release condition.

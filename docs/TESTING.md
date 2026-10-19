@@ -1,229 +1,38 @@
-# Testing Kuna
+# Testing
 
-For a normal change, run this from the repository root:
+Run `cargo xtask ci` for an ordinary change. File/socket work also needs `cargo xtask native`. The
+commands below run from the repository root after setup. The Linux section covers the released
+client and measurements.
 
-```sh
-cargo xtask ci
+**Command reference:** [ordinary checks](#running-checks),
+[Linux client and benchmarks](#linux-client-and-benchmark-qualification),
+[an existing binary](#exact-artifact-checks).
+
+## A cancellation history you can stop
+
+The cancellation test starts a ten-byte upload, acknowledges three bytes, then cancels it. The
+reservation drops to zero. There are still 58 bytes charged to storage: the ten-byte body and its
+48-byte envelope. That charge stays until cleanup succeeds.
+
+Next it starts a twenty-byte upload. There's only one upload slot, so it has to reuse the old one.
+Then it delivers the remaining seven bytes from the cancelled upload. The slot number matches, but
+the generation doesn't. `wrote` returns false and the new upload's written position stays at zero.
+After the old operation settles and cleanup is observed, the test reaps its charge and publishes the
+new value.
+
+```text
+upload slot   cancel --> reuse with new generation --> reject old notification
+old storage   58 bytes retained --------------------> settle I/O + cleanup --> reap
 ```
 
-Need a different boundary? Use the [completion lanes](#ordinary-completion-and-targeted-lanes). For
-a late completion, start with the [cancellation replay](#replay-debug-control-and-snapshots). For
-client behavior and costs, use the [Linux lane](#linux-client-and-benchmark-qualification).
+_Figure 1. Separate resource lifecycles in the fixed modeled history. Arrows show order within each
+row. The new upload is published after the old cleanup._
 
-A correct body is not enough: a cache must also retain ownership of open files and charged storage.
-Tests therefore check values and resources independently of candidate counters. Choose the smallest
-boundary that can expose the defect. Coverage and speed alone do not establish correctness.
+We keep this sequence as a fixed history. You can stop between cancellation, slot reuse and the late
+completion and inspect the state at each point. The random scheduler also exercises these cases, but
+having this sequence available makes it easier to work on.
 
-## Choose the smallest proof owner
-
-| Boundary        | Owner                                                                                        | Establishes / limit                                                                                             |
-| --------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| Inline unit     | `unit_` tests beside implementation                                                          | Parsing, arithmetic, capacity/generation edges and encoding, not filesystems or clients                         |
-| Simulation      | [simulation.rs](../crates/kuna-server/src/simulation.rs), `sim_` tests                       | Real Core with modeled I/O, not kernel, HTTP-client or power-loss qualification                                 |
-| Native adapter  | [native_tests.rs](../crates/kuna-server/src/server/native_tests.rs), ignored `native_` tests | Real files/resources and injected syscall outcomes, not faults in the ordinary executable or HTTP qualification |
-| Native E2E      | `tests/test_server.py`                                                                       | Exact executable, socket and owned storage, not remote access or every filesystem fault                         |
-| Released client | `tests/client.py`                                                                            | Compilation, cache use, fallback and independent output, not arbitrary workers or general cache soundness       |
-| Benchmark       | `tests/benchmark.py`                                                                         | Matched workloads and costs, not correctness by speed or a general operational advantage                        |
-
-Units stay inline with their package owner. Core is an unpublished library, not a public testing
-SDK. The application remains a binary package. `cargo test --locked -p kuna-core` runs
-policy/observation tests without compiling the server. `cargo tree --locked -p kuna-core` shows its
-serialization-only dependency direction.
-
-Core identity tests check distinct Rust types and stale rejection after entry/upload/reader reuse.
-Core inspection tests own page/transfer bounds and full-state nonmutation. Application capture tests
-own the literal JSON schema, including identity encodings, redaction and the fixed HTTP budget. The
-generic diagnostic encoder owns every caller-buffer boundary. These tests exercise maintained
-records, not an HTTP-specific schema copy.
-
-## Guarantee map
-
-### Policy and modeled lifecycles
-
-| Guarantee                                                                           | Independent proof                                                                                                                                     |
-| ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Separate metadata/upload/byte limits, generation retirement and identity exhaustion | `kuna-core/src/lib.rs`: capacities 1, 2 and 4, byte edges and all three pool-generation limits. Failed admission cannot partially claim records.      |
-| Selected paths/framing only                                                         | `protocol.rs`: probe/prefix/fanout profile and negative path/header tables, including count/length bounds                                             |
-| No partial JSON success                                                             | `diagnostic.rs`: every buffer capacity below/at/above literal expected JSON                                                                           |
-| Response declarations and framing                                                   | `server/response.rs`: finite status/body inventory and literal buffered/streamed wire forms at every output capacity                                  |
-| Admission failure classification                                                    | `server.rs`: finite Core-failure inventory distinguishes expected HTTP rejections from unchanged propagated invariant failures                        |
-| Cancellation retains storage; stale completion cannot modify reuse                  | Debugging history, authoritative record comparisons, Core equality around inspection and reviewed semantic snapshot                                   |
-| Whole values and ownership across interleaving                                      | Real Core with one semantic model, 32 seeds × 1,000 events, repeated exactly. All 13 operation classes and six consequential conditions must execute. |
-| Replacement preserves old readers and charges                                       | Simulation table from zero bytes through the object limit: old pinned digest, new lookup and independent charges                                      |
-| Restart yields a whole old/new value, never private partial bytes                   | Five publication crash boundaries against an independently modeled namespace                                                                          |
-
-### Native storage and diagnostics
-
-- **Startup configuration:** Core tests compare calculated pool bytes with actual slice payloads.
-  `configuration.rs` tests defaults, legacy/named arguments, exact budget boundaries and invalid
-  values without allocating large pools. Native tests exercise independent entry/byte limits, 300
-  retained objects under a raised 512-entry limit, restart, and rejected settings preserving storage
-  before recovery or binding. Inspection keeps schema version 1 and fixed page bounds.
-- **Publication/restart/corruption:** replacement, killed-process restart, interrupted upload,
-  pressure, failed eviction unlink and EOF after verified headers. Check external bodies/files and
-  charges.
-- **Startup safety:** independently encoded `KUNA0001` fixture, private-file removal, exclusive-lock
-  rejection and preservation of unknown/unowned data. Inline literal envelope tests and canonical
-  private-name round trips/rejection tables.
-- **Storage failure ownership:** inject enumeration errors before directory claim and during
-  recovery, initial-envelope failure at 0/7 written bytes and failed private unlink. Observe real
-  files, retained charges, rejected admission and healthy retry.
-- **Error-response pins:** cover missing files, bad envelopes including unrepresentable body
-  lengths, metadata mismatch and corruption. Replace while the response owns its pin, then close and
-  check charges and new file bytes.
-- **Collection discovery:** the existing native E2E collection request parses XML independently and
-  checks its namespace, target, properties and status. Core captures before and after discovery also
-  check that PROPFIND and rejected MKCOL leave metadata unchanged. Encoder units own capacity
-  rejection, not a second XML schema or whitespace snapshot.
-- **Bounded/redacted diagnostics:** repeated PUT/GET/inspection compares allocations and excludes
-  payload/key/path/credential markers. Core tests check nonmutation.
-
-### Client checks and observer controls
-
-The Linux fixture requires 33 warm/restarted hits, equal executable hashes, independent search
-output, invalid-Rust rejection and interrupted-upload invisibility. Hits must not bypass compilation
-validation.
-
-Keep fixed ordering/crash schedules when random exploration cannot reliably reach a boundary. Prefer
-properties over single-operation examples when they cover the same defect. Never copy Core
-pools/counters/eviction algorithms into the model or regenerate snapshots just to make code pass.
-[Sharing facts](../STYLE.md#share-facts-not-expected-results) distinguishes declared fixture inputs
-from independent expected results.
-
-Challenge important observers with known wrong outcomes, such as a same-length wrong body. The
-candidate must not generate its own expected value. Do not add a general mutation framework or
-numerical test quota. Use compiler, Clippy and bounded-serialization checks for mechanical
-properties.
-
-## Simulation contract
-
-The simulator owns scheduling, RNG, modeled private I/O and the complete namespace. The oracle
-stores complete values by key and pins by version, not a second metadata free list, generation
-algorithm or eviction policy. The runner exercises the real Core.
-
-After every event, independent checks derive:
-
-- One upload owner per private entry and at most one live value per key.
-- A bijection between model pins and active Core readers, including generation/stable entry
-  identity.
-- Full reservations and live/retired/garbage charges, independently of production counters.
-- The configured resource inequality and expected lookup/pinned values.
-
-The scheduler separates issued writes from completions. It delivers partial/duplicate outcomes,
-cancels pending I/O, delivers stale completions after reuse, fails writes/renames, holds readers
-through replacement/eviction and restarts from the modeled complete namespace.
-
-| Workload choice                                       | Purpose                                              |
-| ----------------------------------------------------- | ---------------------------------------------------- |
-| Two specified initial complete values                 | Read/eviction exploration independent of new uploads |
-| Fault-heavy prefixes alternating with healthy windows | Safety under faults and observed progress afterward  |
-| Two hot keys and longer-held reads                    | Deliberate overlap                                   |
-| Four-entry pool                                       | Metadata pressure                                    |
-| Separate byte properties                              | Reservation pressure                                 |
-
-All six consequential conditions must execute:
-
-1. Cancellation with pending I/O.
-2. Stale completion after reuse.
-3. Failed publication.
-4. Replacement with a pinned reader.
-5. Metadata exhaustion.
-6. Failed write after a partial write.
-
-Every semantic counter must be nonzero across the fixed seeds. Operation coverage alone is
-insufficient. Healthy-window publications are counted separately from total publications. The seeded
-test requires healthy progress and checks a fault-only interval containing actual publications:
-those must not advance the healthy count. This internal observation does not change replay JSON.
-Negative controls also require the actual oracle to reject a same-length wrong value and an active
-reader without a model pin.
-
-Preserve scheduler version 3's named-operation choice order, coverage bits and RNG draw order when
-refactoring. Healthy progress assumes I/O completes, cleanup retries continue, readers eventually
-release and enabled operations are selected. Permanent faults/pins can prevent admission.
-
-These are bounded safety and observed-progress schedules, not exhaustive state-space or universal
-liveness proofs. Filesystem behavior is modeled. The OS adapter must preserve rename/metadata,
-reader and cleanup ownership. Keep that environment separate from the expected-value/resource
-oracle.
-
-## Ordinary completion and targeted lanes
-
-### Setup and commands
-
-On a fresh checkout:
-
-```sh
-cargo fetch --locked
-cargo xtask setup
-```
-
-Use the exact compiler in `rust-toolchain.toml` and one workspace lockfile. Root profiles/lints are
-shared. The released-client fixture has its own compiler/lockfile.
-[STYLE](../STYLE.md#use-the-canonical-formatter) owns formatter pins and selection.
-
-Setup explicitly provisions tools/dependencies and checks identities without changing the default
-toolchain, shell or hooks. The xtask launcher and checks use locked offline resolution. Missing
-tools fail with a setup instruction. The checksum-pinned exec archive uses `xtask/dprint-exec.json`,
-a local descriptor without remote references, so an empty dprint cache cannot download plugins
-during checks.
-
-| Change                                                  | Required lane                            |
-| ------------------------------------------------------- | ---------------------------------------- |
-| Normal completion                                       | `cargo xtask ci`                         |
-| Cross-cutting runtime                                   | `ci` plus `cargo xtask native`           |
-| Client boundary                                         | Also run the Linux released-client lane  |
-| Recovery, publication, access or hostile-input handling | Also obtain independent read-only review |
-
-During iteration, choose the focused owner. These already run in `ci`, so do not repeat them all
-immediately before it:
-
-```sh
-cargo xtask fmt-check
-cargo xtask docs-check
-cargo xtask unit
-cargo xtask sim
-```
-
-`unit` and `sim` use distinct filters. Check that a focused filter actually ran tests.
-`cargo test --workspace` runs units/simulation/tooling once, ignoring the socket/filesystem adapter
-tests that `native` explicitly runs in an optimized Rust test binary.
-
-### What each lane proves
-
-- **`ci`:** formatting, strict workspace/all-target Clippy, shared-interface docs, warning-denying
-  private-item rustdoc, units, Linux runner/benchmark observer regressions, bounded simulation and
-  release compilation. No sockets, downloads, service installation, client backend or benchmark
-  execution.
-- **`docs-check`:** explicit shared Rust declarations and private-item rustdoc. Presence/links are
-  not truthful prose. [STYLE](../STYLE.md#documentation-and-checks) owns that contract.
-- **`native`:** optimized binary, real sockets/filesystems, ignored adapter schedules and two proxy
-  tests for partial transfer/credential redaction. Only new owned temporary storage and loopback
-  listeners.
-
-The CI workflow uses these commands, but a workflow file is not an executed hosted result. Review
-cannot replace an unrun native path. The existing client fixture remains the sole client harness.
-
-### Artifacts and injected faults
-
-Cargo's artifact message selects `kuna` from `kuna-server`, including custom target directories.
-`.build/binary-path` carries that identity to the Linux runner. Direct Python launches use
-`KUNA_BINARY` or that file, never a guessed `target/release` path.
-
-Replay source identity covers every product package's source, manifest and build script, plus the
-workspace manifest, lockfile, Cargo configuration and pinned tool configuration. Linux evidence also
-covers maintained fixtures and xtask, including the local exec-plugin descriptor. Workspace-relative
-paths make identity independent of checkout location and Cargo target directory.
-
-Native adapter tests inject directory-iteration, initial-envelope-write and private-unlink failures
-under `cfg(test)`. Thread-local guards scope faults to one test using the real adapter/server, not a
-replacement backend. The ordinary executable has no fault controls. Injected outcomes do not prove
-the kernel produced those errors in the application binary.
-
-## Replay, debug control and snapshots
-
-### Stop a cancellation history
-
-Stop the fixed history before and after a cancelled upload's slot is reused:
+<a id="replay-debug-control-and-snapshots"></a>
 
 ```sh
 cargo xtask explore -- --seed 7 --events 1000 --debug-stage reservation_released > capture.json
@@ -232,165 +41,317 @@ cargo xtask explore -- --seed 7 --events 1000 --debug-stage stale_rejected > sta
 cargo xtask explore -- --seed 7 --events 1000 --debug-stage complete > complete.json
 ```
 
-| Stop at                | What to observe                                                    |
-| ---------------------- | ------------------------------------------------------------------ |
-| `reservation_released` | Reservation released, but 58 garbage bytes remain charged          |
-| `slot_reused`          | Reused slot has a new upload generation                            |
-| `stale_rejected`       | Old completion cannot advance the new upload                       |
-| `complete`             | Zero reservation, 68 stored bytes, one rejected stale notification |
+At each stop point, check:
 
-Cancellation releases a reservation, not storage awaiting cleanup. Slot reuse gives old completions
-no permission to change the new upload.
+- `reservation_released`: no reservation, but 58 bytes of garbage remain charged.
+- `slot_reused`: the same upload slot has a new generation.
+- `stale_rejected`: the old completion was rejected, and the new upload's written position is still
+  zero.
+- `complete`: no reservation, 68 stored bytes and one rejected stale notification.
 
-### Preserve a replay
+The random scheduler separately stops at the requested event prefix. N+1 runs one event beyond N. A
+bookmark binds source SHA-256, compiler, target, configuration, the two-value initial store,
+scheduler version, seed and prefix. Version 3 uses source-owned SplitMix64 and an FNV semantic
+signature. Preserve operation choice order, coverage bits and RNG draw order when refactoring.
 
-The random scheduler separately stops at the requested prefix. N+1 advances one event beyond N.
-Results bind source SHA-256, compiler, target, configuration, initial-state identity, scheduler
-version, seed and prefix. Version 3 uses source-owned SplitMix64 and an FNV semantic signature.
-
-Failures emit the bookmark and exit nonzero. Invalid arguments or output failure can prevent a
-complete capture. **Preserve stdout and stderr, not only the seed.** For deeper optional
-exploration:
+Failures emit a bookmark and exit nonzero. Keep stdout and stderr, not just the seed. Bad arguments
+or output failure can prevent a complete capture. For a longer run:
 
 ```sh
 cargo xtask explore -- --seed 19 --events 100000 > replay-19.json
 ```
 
-| CLI rule       | Bound                                                                |
-| -------------- | -------------------------------------------------------------------- |
-| Defaults       | `--seed 1 --events 1000 --debug-stage complete`                      |
-| Flag order     | Any                                                                  |
-| Rejected input | Repeated/unknown flags, missing values, more than one million events |
+Defaults are `--seed 1 --events 1000 --debug-stage complete`. Flags can appear in any order.
+Repeated/unknown flags, missing values and event counts above one million are rejected. The runner
+replays from the beginning. A capture doesn't contain enough state to restore the simulator or roll
+back a live process.
 
-There is no unbounded shared-host fuzzing, simulator-state restore or live process rollback.
-`crates/kuna-server/src/snapshots/cancel_reuse.json` is the reviewed
-cancellation/reuse/stale-completion expectation. It has no automatic update command. Explain changes
-by the invariant, not private layout or an implementation that disagrees with the oracle.
+`crates/kuna-server/src/snapshots/cancel_reuse.json` is the reviewed expected result of the fixed
+history. There is no automatic update command. Change it when the expected behavior changes, not to
+match a new private layout or accommodate a failing implementation.
+
+## Running checks
+
+<a id="ordinary-completion-and-targeted-lanes"></a>
+<a id="setup-and-commands"></a>
+
+On a fresh checkout:
+
+```sh
+cargo fetch --locked
+cargo xtask setup
+```
+
+Setup downloads checksum-pinned tools and locked dependencies. It leaves the default toolchain,
+shell and hooks unchanged. Later xtask commands use locked offline resolution. Missing tools produce
+a setup instruction. The local `xtask/dprint-exec.json` descriptor has no remote references, so an
+empty dprint cache cannot trigger a plugin download during a check.
+
+Use the compiler in `rust-toolchain.toml` and the single workspace lockfile. The root owns profiles
+and lints. The client fixture has its own compiler/lockfile.
+[STYLE](../STYLE.md#use-the-canonical-formatter) explains formatter selection.
+
+Run `cargo xtask ci` for ordinary completion. Cross-cutting runtime changes also need
+`cargo xtask native`. Client, benchmark or exact-artifact changes need the applicable Linux lane as
+well. Recovery, publication, access or hostile-input changes also need independent read-only review.
+
+During iteration, use the focused owner:
+
+- `cargo xtask fmt-check`: canonical formatting, Python lints and shell syntax.
+- `cargo xtask docs-check`: shared Rust declarations and rustdoc.
+- `cargo xtask unit`: the workspace's `unit_` tests.
+- `cargo xtask sim`: the server's `sim_` tests.
+- `cargo test --locked -p kuna-core`: Core tests without compiling the server.
+- `cargo tree --locked -p kuna-core`: Core's dependency direction.
+
+The first four already run in `ci`, so there's no need to repeat them all immediately before it.
+Check that a test filter actually ran tests. `cargo test --workspace` runs units, simulation and
+tooling, leaving the ignored native adapter tests for `native`.
+
+`ci` checks formatting, strict all-target workspace Clippy, shared-interface documentation,
+warning-denying private-item rustdoc, units, offline fixture-observer regressions, bounded
+simulation and release compilation. It opens no sockets and does not execute a client or benchmark.
+`docs-check` checks Rust declarations and rustdoc links. Prose still needs review against the code.
+
+`native` uses the built release executable, real files and loopback sockets, ignored adapter tests
+in an optimized Rust test binary, and two proxy tests for partial transfer/credential redaction. All
+storage and listeners belong to the test. Report the command and tested source/artifact, rather than
+treating a CI workflow definition as evidence that it ran.
+
+Cargo's artifact messages locate the `kuna` binary from `kuna-server`, including with a custom
+target directory. The path is saved in `.build/binary-path`. Python launches use `KUNA_BINARY` or
+that file. They don't assume `target/release/kuna`.
+
+## What the tests observe
+
+<a id="choose-the-smallest-proof-owner"></a>
+
+A response can have the right body and still leave an open file or an early-released charge behind.
+Choose observations that can expose the defect at its owner. Keep units beside the implementation,
+simulation integration in its runner and E2E checks at the OS/client boundary. Don't widen
+visibility to make an integration-test SDK.
+
+- Inline `unit_` tests check parsing, arithmetic, capacity/generation edges, literal encodings and
+  buffer limits.
+- [simulation.rs](../crates/kuna-server/src/simulation.rs) runs `sim_` tests against production Core
+  transitions, modeled I/O and independent values/resources.
+- [native_tests.rs](../crates/kuna-server/src/server/native_tests.rs) runs ignored `native_` tests
+  with actual files/resources and controlled syscall outcomes.
+- [test_server.py](../tests/test_server.py) checks the executable, socket, wire responses and owned
+  storage.
+- [client.py](../tests/client.py) checks released client builds, cache use, fallback and independent
+  output.
+- [benchmark.py](../tests/benchmark.py) measures matched workload outcomes and costs.
+
+### Guarantee map
+
+**Core and identities.** Tests exercise separate entry/upload/byte limits at capacities 1, 2 and 4,
+byte boundaries, generation retirement and request-identity exhaustion. Failed admission cannot
+partially claim records. Identity tests check distinct Rust types and stale rejection after
+entry/upload/reader reuse. Core inspection checks page/transfer bounds and nonmutation of the full
+state.
+
+**Wire and inspection.** Protocol tables check probe/prefix/fanout paths and rejected heads,
+including count and length bounds. Application capture checks literal JSON schema, identity
+spelling, redaction and the fixed HTTP budget. The diagnostic encoder tries every caller-buffer
+capacity below, at and above the literal result. Response units check the finite status/body
+inventory and buffered/streamed framing at output-capacity boundaries. Admission classification
+distinguishes expected HTTP rejection from unchanged propagation of invariant failures.
+
+**Publication histories.** The simulator compares values and owners after every event. Fixed cases
+hold readers through replacement from zero bytes through the object limit, compare old pinned
+content with new lookup, and derive charges independently. Five publication crash boundaries check
+restart against a separately modeled namespace. The cancellation history and semantic snapshot
+retain the cleanup charge through slot reuse and late completion.
+
+**Native ownership.** Tests observe files, descriptors, bodies and charges across replacement,
+killed-process restart, interrupted upload, corruption, pressure, failed eviction unlink and EOF
+after verified headers. Error-response paths retain and release pins too. Startup tests protect
+unknown/unowned data, enforce the exclusive lock, use independent envelope fixtures and check
+rejected settings before recovery or binding. Supported entry/byte changes are checked through
+retention and restart.
+
+**Injected faults.** Native adapter cases cover directory enumeration before claim and during
+recovery, initial-envelope writes after file creation, and private unlink. Thread-local `cfg(test)`
+guards scope these outcomes to the adapter test. Observe real files, retained charges, rejection and
+healthy retry. This injection runs in the Rust test binary. The ordinary executable has no fault
+controls.
+
+**Collection discovery.** E2E parses XML independently and checks namespace, target, properties and
+status. Before/after Core captures check that PROPFIND and rejected MKCOL don't mutate metadata.
+Encoder units cover capacity without a second XML schema or whitespace snapshot. Inspection checks
+bounds, redaction, nonmutation and allocation observations at the relevant boundary.
+
+**Observer controls.** A wrong body of the right length must fail, as must values swapped between
+keys. The model must reject a reader with no matching pin. An expected result produced by the
+implementation under test would hide the same error on both sides.
+[STYLE](../STYLE.md#shared-facts-and-independent-expectations) explains the intentional separation.
+Keep individual regressions beside their implementation instead of cataloguing each new test here.
+
+## Simulation contract
+
+The runner calls production Core. It owns scheduling, RNG, modeled private I/O and the complete
+namespace. The oracle stores complete values by key and pins by version. It doesn't reproduce
+production pool layout, generations or eviction decisions.
+
+After each event, it derives:
+
+- One upload owner per private entry and at most one live value per key.
+- A correspondence between model pins and Core readers, including generation and stable entry
+  identity.
+- Complete reservation/live/retired/garbage charges and the resource inequality.
+- Expected lookup and pinned values.
+
+Those checks are independent of production counters.
+
+The scheduler separates issued writes from their completions. It can split or duplicate completions,
+cancel pending work, deliver stale outcomes after slot reuse, fail writes/renames, hold readers
+through replacement/eviction and restart from the modeled complete namespace. Two specified complete
+values start the history so reads and eviction don't depend on new uploads succeeding. Two hot keys,
+long-held readers and a four-entry pool produce overlap and metadata pressure. Separate byte
+properties test reservation pressure. Fault-heavy intervals alternate with healthy ones.
+
+The fixed run is 32 seeds of 1,000 events, repeated exactly. All 13 operation classes must execute,
+along with these six overlaps:
+
+- Cancellation with pending I/O.
+- Stale completion after reuse.
+- Failed publication.
+- Replacement with a pinned reader.
+- Metadata exhaustion.
+- Failed write after a partial write.
+
+Every semantic counter must be nonzero across the fixed seeds.
+
+Healthy-window publications have their own counter. A publication in a fault-only interval must not
+advance it, and the seeded test checks a fault-only interval that really publishes. That counter is
+internal, outside replay JSON. Negative controls cover a same-length wrong value and a Core reader
+without a model pin.
+
+Progress assumes I/O completes, cleanup retries continue, readers eventually release and enabled
+operations get selected. Permanent faults or pins can prevent admission. These are bounded
+histories, not an exhaustive state search or a claim that every request eventually completes. Native
+tests supply the rename, reader-lifetime and cleanup observations that modeled I/O can't provide.
 
 ## Linux client and benchmark qualification
 
-### Run and read the result
+Use a fresh owned Linux x86-64 checkout with:
 
-Use a fresh owned Linux x86-64 checkout with rustup, a C linker, Python 3.10+, Git, curl, tar, unzip
-and SHA-256 tools. From the Kuna root, choose a new or empty artifact directory:
+- [rustup](https://rustup.rs/) and a C linker.
+- [Python 3.10+](https://www.python.org/downloads/).
+- Git, curl, tar, unzip and SHA-256 tools.
+
+Choose a new or empty artifact directory:
 
 ```sh
 KUNA_ARTIFACT_DIR="$PWD/.build/linux-results" bash tests/linux.sh
 ```
 
-Every lane provisions pinned tools, runs `ci`/`native` and checks exact-binary replay twice:
+Each lane provisions the tools, runs `ci` and `native`, and replays the same history twice with the
+retained executable.
 
-| Argument to `tests/linux.sh` | Released client       | Benchmark |
-| ---------------------------- | --------------------- | --------- |
-| Omitted / `all`              | Yes                   | Yes       |
-| `client`                     | Yes                   | No        |
-| `bench`                      | No                    | Yes       |
-| `history`                    | Trace + build history | No        |
-| `fast`                       | No                    | No        |
+Choose the extra work with an argument:
 
-For faster feedback use `bash tests/linux.sh fast` with the same artifact-directory setup. That lane
-does not establish client or benchmark qualification.
+- Omitted or `all`: released client and benchmark.
+- `client`: released client only.
+- `bench`: benchmark only.
+- `history`: trace client and build history.
+- `fast`: no client or benchmark.
 
-| Evidence                                | Read for                                                                                   |
-| --------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `summary.json`                          | Lane, source-manifest/binary digests, phase status, elapsed seconds and log paths          |
-| Phase logs                              | Failure detail. Progress also appears on stdout. Replay captures are separate from stderr. |
-| `client-completed.json`                 | All trace/fault checks passed                                                              |
-| `direct/repeat-N/client-completed.json` | That direct repetition passed                                                              |
-| `benchmark-completed.json`              | All benchmark repetitions/windows passed                                                   |
-| `history/history-completed.json`        | All build-history controls and matched runs passed                                         |
-| `KUNA_RUN_ID`, `KUNA_SOURCE_ID`         | Optional caller labels, recorded without verification                                      |
+`bash tests/linux.sh fast` uses the same artifact-directory setup for shorter feedback. It doesn't
+satisfy a request to run the client or benchmark.
 
-**Completion requires a `passed` summary, successful command exit and the selected client/benchmark
-completion checks.** A killed runner can leave `running` evidence. The directory retains the tested
-executable, identities and results. `tests/test_linux.py` uses fake commands in CI, not Linux or
-application qualification.
+Read `summary.json` for the lane, source-manifest/binary digests, phase results, elapsed times and
+log paths. Phase logs contain failure detail, and progress also appears on stdout. Replay captures
+are separate from stderr. `client-completed.json`, `direct/repeat-N/client-completed.json`,
+`benchmark-completed.json` and `history/history-completed.json` record completion of their checks.
+
+A lane passes when its command exits successfully, the summary says `passed`, and the selected
+completion checks pass. A killed runner can leave `running` in the summary. The directory retains
+the tested executable and identities. `KUNA_RUN_ID` and `KUNA_SOURCE_ID` are optional caller labels,
+recorded without verification. Offline `tests/test_linux.py` checks orchestration using fake
+commands.
 
 ### Verify retained evidence
-
-Check a completed lane's directory against the tested source contents:
 
 ```sh
 python3 tests/verify_evidence.py /path/to/linux-results --lane all
 ```
 
-The required `--lane` prevents a smaller lane from satisfying a larger request. The verifier is
-read-only. It never executes the retained binary, invokes the queue, downloads tools or reruns a
-client. Exit zero means the retained evidence is internally consistent with the selected source. It
-does **not** establish successful queue or command exit. Verify that outcome separately. JSON output
-states `evidence: consistent` and `queue_outcome: not_verified`.
+Choose the lane you expected. Requiring `--lane` prevents a successful `fast` run from satisfying an
+`all` request. The verifier reads saved files without executing the retained binary, invoking the
+queue, downloading tools or rerunning clients. It checks consistency with the selected source. The
+original command or queue outcome needs separate confirmation. The JSON distinguishes
+`evidence: consistent` from `queue_outcome: not_verified`.
 
 The verifier checks:
 
-- The exact selected phase inventory, passed phase records and regular phase-log files.
-- The complete source-path inventory and actual SHA-256 of each local input, not Git HEAD equality.
-- The retained executable against both recorded digests, and equal successful bounded replays.
-  Replay checks require the supported bookmark/result schemas, the selected product-source identity,
-  matching event prefixes and the reviewed fixed-history semantic expectation.
-- Selected client completion markers, measurement identities/configuration digests, uncached output
-  controls, warm hits, invalid compilation and recorded interruption/repair/fallback controls.
-- Benchmark repetition/window inventories, workload controls, outcome accounting, healthy progress,
-  page advice and the matched inspection pair.
-- History completion, uncached controls, matched step inputs/workloads/outputs, recorded store
-  bounds and enough distinct offered keys to exercise metadata pressure. Each output must match its
-  own input's control, not merely one of the retained control hashes.
+- **Run and inputs:** the exact phase inventory and logs, complete source-path inventory and SHA-256
+  of local inputs.
+- **Executable and replay:** the retained executable against both digests, successful equal bounded
+  replays and supported schemas/bookmarks.
+- **Client:** measurement/configuration identities, uncached output controls, warm hits, invalid
+  compilation and recorded interruption/repair/fallback.
+- **Benchmark:** repetition/window inventories, workload controls, outcomes, healthy progress, page
+  advice and the inspection pair.
+- **History:** each step's inputs, workload and output, store bounds and enough distinct offered
+  keys for metadata pressure. Each output must match its own input's control.
 
-These are consistency checks on saved observations, not authentication or a second client harness.
-The verifier cannot reconstruct unretained compiler executables, replay historical HTTP responses,
-prove the producer was honest or turn a missing platform lane into qualification. Pressure-window
-errors remain distinct from successful operations and do not invalidate healthy progress by
-themselves. Saved windows omit response bodies, so a 507 error/rejection split can be checked only
-for consistency, not independent rejection proof.
+Replay source identity includes every product package's source, manifest/build script, workspace
+manifest/lockfile, Cargo configuration and pinned tool configuration. Linux evidence also includes
+maintained fixtures and xtask, including the local exec-plugin descriptor. Paths are
+workspace-relative and independent of checkout or Cargo target directory.
 
-`--source-root /path/to/tested-checkout` selects a different trusted source checkout. Use this for
-older evidence after local code changes. Added, missing or changed qualification inputs are errors.
-A different Git HEAD with identical input contents is acceptable. `--run-id` and `--source-id` can
-check expected caller labels, but those labels do not supply content or execution proof.
+Pressure errors remain separate from successes. Saved windows omit bodies, so the verifier can check
+a recorded 507 error/rejection split but cannot independently establish that a request was rejected
+before admission. Internally consistent files also don't establish an honest producer, reconstruct
+missing compilers or replay historical responses. They cannot replace a missing run.
 
-Use stationary, completed evidence and a trusted stationary source checkout. Paths are relative to
-these selected roots. Reads reject traversal, symlinks, hard links and nonregular files using
-component-relative descriptors. Detected size/timestamp changes fail verification, but this is not
-an atomic snapshot or support for hostile concurrent writers. Each root has a 4,000-file and 512-MiB
-cumulative read budget. JSON and source files are limited to 4 MiB each, the executable to 128 MiB,
-and phase logs to the remaining budget without parsing their contents. Filesystem calls have no hard
-wall-clock deadline. Malformed, missing, mismatched or incomplete evidence exits nonzero without
-changing the directory. `tests/test_evidence.py` supplies offline negative controls in
-`cargo xtask ci`.
+For older evidence, use `--source-root /path/to/tested-checkout`. Input contents must match,
+including added/missing paths. A different Git HEAD with identical inputs is acceptable. `--run-id`
+and `--source-id` check labels, not content or execution success.
+
+Use stationary completed evidence and a trusted stationary source root. Component-relative
+descriptor reads reject traversal, symlinks, hard links and nonregular files. Detected
+size/timestamp changes fail the check. This is not an atomic snapshot or support for hostile
+concurrent writers.
+
+Each selected root has a budget of 4,000 files and 512 MiB of cumulative reads. Individual
+JSON/source files are limited to 4 MiB, and the executable to 128 MiB. Phase logs use the remaining
+root budget without parsing their contents.
+
+Filesystem calls have no hard wall-clock deadline. Invalid or incomplete evidence exits nonzero
+without modifying the directory. `tests/test_evidence.py` supplies offline negative controls in
+`ci`.
 
 ### Released-client modes
 
-| Component       | Identity / isolation                                                                                                                        |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Source          | ripgrep 15.2.0, `e89fff89ac9af12e8d4ce9d5fd07beb408ca730f`, checked lockfile                                                                |
-| Checkout        | Disposable `.build/client-fixture`; preexisting path refused                                                                                |
-| Client/compiler | Checksum-pinned sccache 0.18.0 and Rust 1.98.0                                                                                              |
-| Setup           | `tests/setup-client.sh` downloads the client and fetches dependencies before offline builds                                                 |
-| Isolation       | Own Cargo workspace, no changes to Kuna's Cargo files, no host package/service installation, temporary loopback listeners and owned storage |
+The fixture builds
+[ripgrep 15.2.0](https://github.com/BurntSushi/ripgrep/tree/e89fff89ac9af12e8d4ce9d5fd07beb408ca730f)
+with its checked lockfile, checksum-pinned
+[sccache 0.18.0](https://github.com/mozilla/sccache/releases/tag/v0.18.0) and Rust 1.98.0. It owns
+`.build/client-fixture` and refuses a preexisting checkout there. `tests/setup-client.sh` downloads
+the client and fetches dependencies before offline builds. The fixture has its own Cargo workspace
+and temporary cache, targets and loopback listeners. It doesn't change Kuna's Cargo files or install
+a service.
 
-```text
-Trace:   sccache ──> buffering/hash/log proxy ──> Kuna
-Direct:  sccache ──────────────────────────────> Kuna
-```
+Trace mode puts a buffering/hash/log proxy between sccache and Kuna. Direct mode removes that proxy
+and HTTP instrumentation. Both run uncached clean, population, warm, retained restart and empty
+restart in order. Warm and retained restart require 33 eligible hits. Clean executables must have
+equal hashes and pass an independent search-output check.
 
-| Mode                  | Checks                                                                                       | Extra HTTP-path cost                 |
-| --------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------ |
-| Trace/fault (default) | Five build phases plus invalid compilation, interruption/repair and outage checks            | Proxy buffering, hashing and logging |
-| Direct                | Same build phases, hit expectations, executable hashes and search output; no fault schedules | No proxy or HTTP instrumentation     |
+Trace mode also checks:
 
-The build phases are uncached clean, population, warm, retained restart and empty restart. Warm and
-retained restart require 33 compiler hits. Clean-build executables must have equal hashes and
-independent search output. Trace conformance also requires:
+- Invalid compilation reports E0425 and produces no artifact.
+- An interrupted upload stays invisible, then permits repair and a later hit.
+- Backend absence produces the expected runtime fallback and startup rejection.
 
-- Invalid compilation with E0425 and no output artifact.
-- Interrupted-upload invisibility, repair and a subsequent hit.
-- Runtime fallback and rejected startup against an unavailable backend.
+Direct runs keep the build/output checks without those fault schedules. By default setup runs trace
+mode, then three matched direct repetitions, each with a fresh cache.
 
-By default, `setup-client.sh` runs trace conformance, then three matched direct repetitions under
-`direct/`, each with a fresh owned cache. Direct mode does not replace trace conformance.
-
-To rerun inside the prepared ripgrep checkout, keep `SCCACHE_BINARY` and `KUNA_BINARY` set. Point
-`KUNA_ARTIFACT_DIR` to a new child of the Linux evidence directory, with `source-sha256.txt` in its
-parent. Replace the Kuna checkout path below:
+To rerun in the prepared ripgrep checkout, retain `SCCACHE_BINARY` and `KUNA_BINARY`. Give
+`KUNA_ARTIFACT_DIR` a new child of the Linux evidence directory, with `source-sha256.txt` in its
+parent:
 
 ```sh
 python3 /path/to/kuna/tests/client.py --mode direct --repetitions 3
@@ -398,139 +359,105 @@ python3 /path/to/kuna/tests/client.py --mode direct --repetitions 3
 
 ### Build-history experiment
 
-Run `bash tests/linux.sh history` with a new `KUNA_ARTIFACT_DIR` as above. It runs the ordinary
-gates and trace conformance, then reuses `ClientSuite` through `tests/client_history.py`:
+Use `bash tests/linux.sh history` with a new `KUNA_ARTIFACT_DIR`. It runs the gates and trace
+conformance, then `tests/client_history.py` reuses `ClientSuite` to build pinned ripgrep 15.0.0,
+15.1.0 and 15.2.0 and revisit the oldest revision. Eight unused compiler-cfg variants separately
+force key churn. Old/new inputs are revisited and the newest build repeated to observe warm reuse.
 
-- Build pinned ripgrep 15.0.0, 15.1.0 and 15.2.0, then revisit the oldest revision.
-- Separately force key churn with eight unused compiler-cfg variants. This is synthetic pressure,
-  not an estimate of normal team activity.
-- Revisit old/new inputs and repeat the newest build to observe whether warm hits return.
+An untimed trace captures offered keys and sizes. Uncached builds supply each input's independent
+executable hash and search-output check. Direct runs repeat the sequence twice at 1 GiB and 16 MiB,
+reversing quota order in the second repetition. The server keeps its default 256 entries.
 
-An untimed trace records offered keys and upload sizes. Uncached builds supply independent
-executable hashes and search-output checks. Direct runs repeat the same sequence twice at 1 GiB and
-16 MiB quotas, reversing quota order on the second repetition. Product defaults, including 256
-metadata entries, remain unchanged.
+`history.json` records first-seen/reused keys, requested resident keys, namespace losses, retained
+bytes, hits, write failures and build time. Store observations come from files, outside timing. They
+read bodies and warm pages between steps. Offered keys include unsuccessful probes. Metadata counts
+include the startup probe. Before/after namespace losses don't count every eviction during a build.
+Synthetic churn doesn't estimate ordinary team activity.
 
-Each run's `history.json` records first-seen/reused keys, resident keys requested, namespace losses,
-retained bytes, client hits/write failures and build time. Per-step store files record external file
-observations, not candidate counters. Offered keys include unsuccessful client probes, so they are
-not counts of stored objects. Metadata counts include the stored startup probe. Namespace losses are
-before/after differences, not every eviction within a build. Envelope checks alone do not establish
-correct compiler output: each build must also match its uncached control. File scans happen outside
-timing but read the bodies, warming uncontrolled filesystem caches between builds.
-
-The top-level `history/history-completed.json` appears only after all controls and matched runs
-pass. Use the observations to distinguish retention loss from failed writes, not to infer production
-tails or arbitrary fresh-worker reuse.
+Each build must match its own uncached control. Envelope validity alone doesn't establish a correct
+compiler result. `history/history-completed.json` appears after all controls and runs pass. The
+experiment separates retention loss from failed writes for that history, without estimating
+arbitrary fresh-worker hit rates or production latency tails.
 
 ### Benchmark workloads and outcomes
 
-`tests/benchmark.py` uses bounded, closed-loop worker batches, not an offered-rate capacity test.
-Each key has its own expected value. The matched scenario sequence repeats three times with fresh
-owned stores. `KUNA_BENCH_REPETITIONS` accepts 1–5.
+`tests/benchmark.py` submits closed-loop batches with at most one request per worker. The next batch
+waits for all of the previous one, so a slow request also lowers the offered rate. Each key has an
+independent expected value. The sequence repeats three times in fresh stores.
+`KUNA_BENCH_REPETITIONS` accepts values from 1 through 5.
 
-| Window           | Workload                                                                                         |
-| ---------------- | ------------------------------------------------------------------------------------------------ |
-| Transfer         | 4 KiB, 1 MiB and 8 MiB objects at concurrency 1 and 8, for PUT and GET                           |
-| Hot set          | 128 operations over 16 keys, for repeated PUTs and GETs                                          |
-| Cold-page advice | GET after syncing owned files and requesting `POSIX_FADV_DONTNEED`                               |
-| Pressure         | 64 KiB objects exceeding the server's 16 MiB quota and metadata capacity                         |
-| Inspection pair  | Same empty-store pressure workload in two fresh servers, with/without inspection after every PUT |
+- **Transfer:** PUT/GET of 4 KiB, 1 MiB and 8 MiB objects at concurrency 1 and 8.
+- **Hot set:** 128 operations over 16 keys, with repeated PUT/GET.
+- **Cold-page advice:** GET after syncing owned files and requesting `POSIX_FADV_DONTNEED`.
+- **Pressure:** 64 KiB objects beyond the 16 MiB quota and metadata capacity.
+- **Inspection pair:** matched empty-store pressure in fresh servers, with and without inspection
+  after every PUT.
 
-Transfer windows within a repetition share a store: first offered does not mean newly stored.
-Results record cardinality, size distribution, unique payload bytes and offered reuse/replacement
-counts.
+Transfer windows share a store within a repetition. First offered doesn't necessarily mean newly
+stored. Results retain cardinality, size distribution, unique payload bytes and offered reuse/
+replacement counts.
 
-| Outcome             | Rule                                                 |
-| ------------------- | ---------------------------------------------------- |
-| Successful PUT      | HTTP 201                                             |
-| Successful GET      | HTTP 200, exact length and expected digest           |
-| Miss                | GET 404, separate from success                       |
-| Rejection           | Explicit rejection, not successful service           |
-| Error / timeout     | Separate latency groups, never successful throughput |
-| Empty latency group | Null percentiles                                     |
-| Healthy window      | Every offered operation must succeed                 |
+A successful PUT returns HTTP 201. A successful GET returns HTTP 200 with the expected length and
+digest. GET 404 misses and explicit rejections stay separate from successes. Errors and timeouts
+have their own latency groups. Empty groups report null percentiles.
 
-Each method reports offered work, verified successes and outcome-specific latency. Admission is a
-**confirmed lower bound**: successes prove admission, explicit rejection proves rejection, other
-outcomes remain unknown. HTTP 507 also covers later storage failures. Only the exact
-`upload rejected` body proves pre-admission rejection. Candidate counters do not supply these
-expectations.
+Every offered operation in a healthy window must succeed. Report offered, admitted and successful
+work separately. Quick rejection isn't successful throughput.
 
-Socket-free `tests/test_benchmark.py` checks the response policy directly with a finite status
-inventory, bounded length variations and a wrong same-length digest. `response_outcome` cannot
-return GET success before validating both length and value. Workload tests retain per-key
-swapped-value controls, streaming/hash checks and outcome accounting. They run in `ci`, not a second
-harness. Status-and-length-only runs do not establish correct-value qualification.
+Confirmed admission is a lower bound. Success establishes admission, explicit rejection establishes
+rejection, and other responses can leave it unknown. A 507 can also be a later storage failure. Only
+the exact `upload rejected` body establishes pre-admission rejection. Classify from responses, not
+server counters. Offline `tests/test_benchmark.py` checks the status inventory, lengths, wrong
+same-length bodies, swapped keys, streaming, hashing and outcome accounting in `ci`.
 
-### What measurements include
+### Reading measurements
 
-| Timing          | Included / excluded                                                                                                     |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| Client build    | Cargo/compiler work after sccache startup. Excludes target removal, executable checks, stats settlement and shutdown.   |
-| Transfer        | Connection setup, HTTP, response streaming, client-side SHA-256, response validation and Python threading               |
-| Preparation     | Payloads, expected digests and GET population before timing. Record preparation time and retained payload/digest bytes. |
-| Inspection pair | Extra client work and HTTP round trips, not just serialization                                                          |
+Client build timing includes Cargo/compiler work after sccache starts. It excludes target removal,
+output checks, stats settlement and shutdown.
 
-| Observation             | Scope                                                                                                                        |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Server/client resources | CPU, RSS and process-lifetime high-water memory. Reaped compiler-child CPU is separate from sccache CPU.                     |
-| Client process tree     | 50 ms samples of command/sccache trees: peak summed RSS and process count. Sampling adds cost even in direct mode.           |
-| Saturation              | Client CPU cores used and benchmark worker occupancy. Neither alone identifies a server bottleneck.                          |
-| Trace workload          | Object sizes, cardinality, repeated PUTs and GET misses, independent of server counters. No per-object trace in direct mode. |
-| Allocations             | Compare captures before/after each allocation window. Rust counters exclude libc, stacks, kernel buffers and page cache.     |
+Transfer timing includes connection setup, HTTP, streaming, client hashing/validation and Python
+threads. Payload/digest preparation and GET population happen before timing. Record preparation time
+and retained bytes separately. The inspection pair measures extra client work and HTTP round trips,
+not just serialization.
 
-Interpretation limits:
+Resources include process CPU, RSS and lifetime high-water memory. Reaped compiler-child CPU is
+separate from sccache CPU. Command/sccache process trees are sampled every 50 ms, even in direct
+mode. Summed RSS can double-count shared pages, and sampling misses short peaks. `/proc` CPU uses
+clock ticks, which can distort short windows. Client CPU and worker occupancy help interpret load,
+but neither alone identifies a server bottleneck. Per-object traces exist only in trace mode.
 
-- Process-tree RSS can count shared pages twice, and sampling can miss short peaks.
-- `/proc` CPU is quantized to clock ticks. Short windows can report zero or distorted ratios.
-- Low throughput alone does not identify a server bottleneck. Short samples are not production-tail
-  estimates.
+Rust allocation deltas exclude libc, stacks, kernel buffers and page cache. Populated GETs are
+likely warm. `DONTNEED` requests eviction without verifying it. There is no global page flush, and
+restarting a server doesn't make pages cold. Short samples aren't production-tail measurements.
 
-Populated GET windows are likely warm. `DONTNEED` is cold-page advice, not verified eviction. There
-is no global flush, and restart does not establish cold filesystem pages.
-
-Both fixtures bind configuration/executable digests to the runner's source manifest, covering every
-product package. They record CPU affinity/governor, mounts, page-cache limits and explicit build job
-counts/fresh-target state. These observations qualify direct loopback, not future deployed
-boundaries.
-
-## Measurement discipline
-
-Before comparing results:
-
-- Separate direct timing from trace/fault conformance. Match workloads and repeat runs.
-- Separate offered, admitted and successful work and their outcomes. Fast rejection is not useful
-  throughput.
-- Keep source/artifact/configuration and host/cache conditions with the results. Observe client
-  CPU/memory and saturation alongside server, worker and proxy costs, not just the candidate
-  process.
+Keep configuration/executable digests with source identity and observations of CPU
+affinity/governor, mounts, cache conditions, build jobs and target freshness. Compare repeated
+matched workloads. Use direct mode for timing and trace mode for protocol/fault checks, accounting
+for observation cost. Otherwise the client or proxy can become the bottleneck being measured.
+Current loopback results apply to those conditions. The remote deployment needs its own run.
 
 ## Exact-artifact checks
 
-Already have a binary? Test it rather than rebuilding a different artifact:
+Given an existing binary, test it directly:
 
 ```sh
 python3 tests/test_server.py --binary /absolute/path/to/kuna
 ```
 
-Record SHA-256, source identity, compiler, OS and result. The Linux lane retains one exact binary
-for native, client and benchmark observations. This is protocol qualification, not installation or
-release evidence. Installed artifacts need a separately authorized disposable service/artifact lane.
-No service installer or published release exists.
+Record its SHA-256, source identity, compiler, OS and result. The Linux lane retains one executable
+for native, client and benchmark checks. Installed artifacts need a separately authorized disposable
+environment and must use that package rather than rebuild it during installation.
 
 ## Unqualified boundaries
 
-- **Remote access:** TLS, method authorization, Unix-socket permissions and protected inspection.
-- **Coordinator/workers:** asynchronous outcome application, worker failure and shutdown. A blocked
-  syscall can stall the current synchronous adapter.
-- **Kernel-induced faults in the ordinary executable:** enumeration, private-unlink and
-  initial-envelope failures. Native adapter tests cover injected outcomes/real ownership in the Rust
-  test binary. Failed eviction unlink and post-verification transmission EOF do have
-  exact-executable fixtures.
-- **Storage/client scope:** power loss, network filesystems, hostile local writers and general
-  WebDAV clients.
-- **Deployment scope:** multihost networking, WAN effects, packaged releases and arbitrary
-  fresh-worker hit rates.
+The current implementation has no protected remote deployment or service installer. TLS, method
+authorization, Unix-socket/storage permissions, protected inspection/readiness and the assembled
+installed journey remain to be tested. Coordinator outcome application, real workers, failure and
+shutdown are also ahead of the synchronous adapter.
 
-Keep these limits attached to claims. Missing required evidence means incomplete, not probably fine.
+The native adapter tests inject enumeration, initial-envelope and private-unlink faults. They
+haven't been induced by the kernel in the ordinary executable. Failed eviction unlink and
+post-verification transmission EOF do have executable fixtures. Power loss, network filesystems,
+hostile local writers, general WebDAV clients, multihost/WAN effects and arbitrary fresh-worker
+reuse remain outside the current evidence. Report the relevant limits with a result. A required lane
+that hasn't run is still incomplete.

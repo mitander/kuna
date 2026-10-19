@@ -1,55 +1,46 @@
-# Kuna style
+# Writing Kuna code
 
-These rules cover naming, control flow, ownership and contributor tooling. [Design](docs/DESIGN.md)
-explains the architecture. [Testing](docs/TESTING.md) explains how to challenge its guarantees.
-`cargo xtask ci` enforces mechanical checks, not readability or sound ownership.
+Use the names and control flow to explain the ordinary path. Spend comments on the parts someone
+could plausibly get wrong: which owner still has a file, what a counter counts, or why one action
+has to precede another. The [design](docs/DESIGN.md) explains the system those parts belong to.
 
-## Principles
+A value is complete or unavailable. Files, buffers, pins and reservations need identifiable owners.
+Resource limits apply before admission. Expected operating failures need outcomes the caller can act
+on. Tests have to challenge those rules independently, and optimizations need measurements. These
+are the reasons behind the conventions below.
 
-1. Return complete values or a miss, never partial success.
-2. Give every resource an identifiable owner.
-3. Bound resource use and work before admission.
-4. Make transitions and failures understandable.
-5. Challenge guarantees with independent, invariant-driven tests.
-6. Optimize from measurements, not anticipated sophistication.
-
-Prefer fewer concepts and one owner per invariant, not fewer lines. Do not generalize different
-failure modes into a uniform API for appearance alone.
-
-## Names and flow
+## Names and control flow
 
 Use `snake_case` for functions, variables and files, `PascalCase` for types and
-`SCREAMING_SNAKE_CASE` for constants. Preserve required external spellings, such as Python's
-`setUp`, at the adapter boundary. Use the [design vocabulary](docs/DESIGN.md#vocabulary). Put units
-last: `body_bytes`, `deadline_ms`, `reader_count`, `disk_bytes_max`. A slot is reusable storage, a
-handle includes its generation, and an identity is not an array index.
+`SCREAMING_SNAKE_CASE` for constants. Keep required external spellings, such as Python's `setUp`, at
+the adapter boundary. Use the [design vocabulary](docs/DESIGN.md#vocabulary) consistently.
 
-Prefer descriptive words that name a value's role and actual contents. A buffer containing a head
-and body prefix is not just a header. Short indices are fine in small local loops. Boolean names
-should read as predicates, such as `has_pending_verification` or `was_write_accepted`. Use named
-outcomes when a boolean would hide an action or lifecycle decision.
+Put units last: `body_bytes`, `deadline_ms`, `reader_count`, `disk_bytes_max`. A slot is reusable
+storage. A handle includes its generation. A request-prefix buffer can contain both the HTTP head
+and part of its body, so calling it a header buffer would hide what it holds. Short indices are fine
+in small local loops. Name booleans as predicates, such as `has_pending_verification` and
+`was_write_accepted`.
 
-Use `Option` for absence, concrete enums for states and alternative outcomes, and typed errors for
-operating failures. Keep external descriptor sentinels inside dependencies. Name configuration facts
-instead of embedding unexplained capacities. Do not replace every literal with a constant.
+Use `Option` for absence, enums for states or outcomes that need different actions, and concrete
+typed errors for operating failures. Keep dependency-specific descriptor sentinels inside the
+adapter. Name configuration facts, but don't turn every literal into a constant.
 
-### Group by responsibility
+Keep validation, state changes, I/O and settlement visible in the control flow. A helper earns its
+place when it gives a rule or mechanism an interface callers can use. Extracting three statements
+just to make the caller shorter often makes the sequence harder to follow. Branch-heavy iterator
+chains have the same problem.
 
-Keep code compact. Add a blank line when responsibility changes, not for each guard, mutation or
-return. A small read-modify-write operation normally stays together. Struct declarations,
-initializers and homogeneous tables need no internal blank lines.
+A local name should explain a fact or separate a calculation from mutation and decision. Don't
+extract an expression merely because it contains `&&` or `||`. In particular, naming a calculation
+must not move it before the bounds check that makes it valid, or make fallible work eager.
 
-Keep validation, state changes, I/O and settlement visible. Prefer direct control flow over
-branch-heavy iterator chains. Helpers own coherent rules or mechanisms, not a line-count reduction.
-There is no function-length or assertion-count target.
+### Grouping a function
 
-Introduce a local when its name explains a meaningful fact or separates calculation, mutation and
-decision. Do not extract expressions just because they contain `&&` or `||`. Preserve evaluation
-order: naming a subexpression must not move arithmetic before its bounds check or make fallible work
-eager.
+Use a blank line when responsibility changes. Validation can stay together. So can a small
+read-modify-write operation, or the mutations that make one transition. Structs, initializers and
+homogeneous tables usually need no internal blank lines.
 
-For example, `Core::published` validates the upload, replaces visibility, then settles the
-reservation:
+This part of `Core::published` validates the upload, replaces visibility, then settles its charge:
 
 ```rust
 self.advance();
@@ -71,130 +62,114 @@ self.uploads[handle.slot].state = UploadState::Free;
 Ok(())
 ```
 
-Keep a check with the values it validates and a state change with its accounting. Separate a new
-responsibility, such as verification from publication. Do not split coherent transitions into tiny
-helpers or separate the final return just to add space. After formatting, read complete changed
-functions and judge whether their paragraphs help the flow.
+The return belongs with the settlement. There's no reason to detach it with another blank line.
+After formatting a change, read the whole function. Grouping should make its sequence apparent, not
+satisfy a spacing or function-length quota.
 
-### Use the canonical formatter
+### Module boundaries
 
-Run `cargo xtask fmt`. Dprint selects files and invokes native Rust/Python formatters through its
-exec plugin. The Rust configuration is:
+Around 500 production lines, look at what the module owns. Above 800, make an explicit keep-or-split
+judgment in the review. Count inline tests separately. These numbers are prompts to inspect
+cohesion, not limits to meet by compressing code or moving tests away.
 
-- `nightly-2026-07-03`, selected in `dprint.json` and provisioned by `xtask/src/tools.rs`.
-- `rustfmt-nightly.toml`: 100 columns, `Default` small-item heuristics, `Crate` import granularity
-  and `StdExternalCrate` groups.
+An extracted module should own a contract that can change without repeatedly reaching into its
+former neighbors. Keep a state machine or ordered fault schedule together when splitting it would
+hide the relationships. To check an interface, imagine removing it. If callers would have to repeat
+its policy or mechanism, it probably earns its place. If removal only eliminates a forwarding hop,
+fold it back.
 
-Compilation and Clippy use the stable pin in `rust-toolchain.toml`. Stable `rustfmt.toml` keeps
-ordinary `cargo fmt` usable, but xtask owns canonical import formatting. Dprint invokes rustfmt
-directly, so ambient `RUSTFMT` does not affect it. Setup explicitly provisions the dated toolchain,
-checksum-pinned Ruff/dprint and local exec-plugin archive. Checks never install tools.
+## Ownership and failure
 
-## Module size and cohesion
+Core owns private startup-sized pools. Its transitions do no I/O, allocation, clock reads or random
+generation. Supply external facts explicitly. The real adapter and simulator use the same Core. The
+expected-value model stores semantic values rather than copies of pools or eviction state.
 
-Around 500 production lines, review the module's responsibilities. Above 800, make an explicit
-keep-or-split judgment in the change review. Count inline tests separately. These are review
-signals, not limits or reasons to compress code, remove docs or move tests away from their owner.
+Keep entry, upload, reader and request identities distinct. A copied generation-checked handle
+doesn't retain its resource or make later validation unnecessary. Expose bounded descriptions
+instead of pool records, and give disk operations immutable value facts rather than whole entries.
 
-Split when a part owns a distinct contract, hides its mechanism behind a small interface and can
-change without reaching repeatedly into its former neighbors. Keep cohesive state machines and
-ordered fault schedules together when splitting would obscure an invariant. File length alone does
-not justify another module, forwarding layer or crate. No line-count checker owns this decision.
+Across suspension or detached disk work, move owned `File` and `Box<[u8]>` resources and checked
+identities. Don't borrow reusable request records into the job. A late completion may belong to an
+obsolete request and still need settlement. RAII closes the file. Successful unlink, namespace
+ordering and release of a logical charge still need verification.
 
-**Deletion test:** keep an interface when removing it spreads policy or mechanism across callers.
-Fold it back when removing it only eliminates a forwarding hop.
+Keep transitions synchronous and explicit. `cancel_upload` and `publication_failed` require
+different knowledge of the physical operation, so they stay separate calls. A boolean selecting
+between them would conceal that obligation. Represent request and operation phases by the resources
+they own instead of a collection of unrelated optional fields.
 
-## Ownership and boundaries
+Exhaustion, oversized input, disconnect, disk-full and I/O failure are operating conditions. Return
+an observable outcome or apply the documented cache-loss policy. Assertions check internal
+relationships after input validation and handled failures. An unexpected invariant failure must not
+be converted into ordinary capacity rejection. Tests must observe these relationships without
+relying on the implementation's assertions.
 
-### Share facts, not expected results
+Keep selection, encoding and resource settlement separate. The response handler chooses an outcome,
+the encoder writes its bytes, and the resource owner applies the I/O result. A diagnostic label
+doesn't become a second state machine.
 
-Give each production fact one semantic owner. Consumers share that declaration or derive dependent
-dimensions from it. Simulation fixtures can reuse their declared input configuration. Equal numbers
-with different meanings are not a reason to couple them.
+Core, Engine and server have the dependency direction in DESIGN. Add Engine with its first working
+owned-write coordinator, not an empty scaffold. Async runtimes, more packages, traits, shared
+mutable state, batching and specialized indexes need a concrete ownership or measured access-pattern
+benefit. An interface for real and simulated disk work has to preserve failure, publication, reader
+lifetime and cleanup. It doesn't need options for a hypothetical remote backend.
 
-Oracle expectations stay independent of the candidate they check. For example, storage encoding uses
-`kuna_core::ENVELOPE_BYTES`, but the semantic model's expected envelope charge remains an
-independent format fact. Literal wire fixtures and expected operation coverage must not shrink to
-match a changed implementation. Document intentional independence once at its owner.
+Keep fields and helpers private. Use `pub(super)` for parent-facing internals, `pub(crate)` for
+necessary wider crate access and `pub` for deliberate external interfaces.
 
-### Policy and identities
-
-One owner mutates metadata. `Core` owns private, startup-sized pools. Transitions perform no I/O,
-allocation, clock reads or random generation. Inject external facts. The real adapter and simulator
-call the same Core. The independent model stores semantic values, not copies of pools or eviction
-state.
-
-Use distinct entry, upload, reader and request identity types. A generation identifies an
-incarnation, not ownership or permission to skip revalidation. Keep pool records private. Expose
-only necessary bounded descriptions. Disk operations receive immutable value facts, not whole
-metadata entries.
-
-### Resources and failures
-
-Use owned `File` and `Box<[u8]>` resources at suspension boundaries. Do not borrow reusable request
-records into detached work. Pass generation-checked identities. Late messages cannot authorize new
-work, but obsolete operations still need settlement. RAII closes resources. It does not prove
-successful unlink, namespace ordering or release of a logical charge.
-
-Keep transitions synchronous and explicit. Name the lifecycle fact: `cancel_upload` and
-`publication_failed` have different preconditions. A boolean must not hide which physical outcome
-permits settlement. Represent request phases by their owned resources, not unrelated optional
-fields. The [upload/publication contract](docs/DESIGN.md#upload-and-publication) owns cancellation
-and settlement.
-
-Pool exhaustion, oversize input, disconnects, disk-full and I/O errors are operating conditions.
-Return an observable failure or apply a documented cache-loss policy. Assertions protect internal
-relationships after validated inputs and handled failures. Independent checks must test those
-relationships, not rely on assertions inside the implementation.
-
-### Interfaces and mechanisms
-
-Plain records remain the default. Use records and named constants for fixed declarations that need
-no matching behavior. Use enums for states and outcomes whose alternatives matter to callers.
-Handlers select domain outcomes, encoders own wire syntax, and resource owners apply and settle
-physical outcomes. Do not hide unexpected invariant failures behind ordinary rejection responses.
-
-The workspace separates `kuna-core` policy from `kuna-server` adapters. Selected `kuna-engine`
-starts with the first working owned-write coordinator, not an empty scaffold. Async runtimes,
-further crates, traits, shared mutable state, batching and specialized indexes need a concrete
-ownership or measured access-pattern benefit.
-
-A replacement must preserve failure, publication, reader-lifetime and cleanup semantics, not just
-method names. Real and simulated disk execution justify a small private interface. A hypothetical
-remote backend does not.
-
-Keep fields/helpers private. Choose shared visibility by its actual callers:
-
-| Visibility   | Use                            |
-| ------------ | ------------------------------ |
-| `pub(super)` | Parent-facing internals        |
-| `pub(crate)` | Necessary wider crate access   |
-| `pub`        | Deliberate external interfaces |
-
-Product crates are unpublished, not a supported public SDK. Core exposes constructors, transitions
-and bounded immutable observations, not pool records or identity fields. Do not widen visibility for
+The application packages are unpublished and do not promise a public SDK. Don't widen them for
 integration tests.
 
 Application code denies unsafe Rust. The sole exception is `crates/kuna-server/src/allocation.rs`, a
-measurement-only System allocator forwarder. It must preserve allocator contracts and cannot be a
-correctness premise. Use maintained dependencies for OS calls, HTTP syntax, cryptographic hashes and
-serialization. Keep domain policy in the Core, protocol and filesystem owners. Do not build a
-general style-rule framework.
+measurement-only System allocator forwarder. It must preserve the allocator contract and cannot be a
+correctness premise. Use maintained dependencies for OS calls, HTTP syntax, hashes and
+serialization. Keep Kuna policy in its own owners.
+
+<a id="share-facts-not-expected-results"></a>
+
+### Shared facts and independent expectations
+
+Declare a production fact once. Its consumers use that declaration or derive dependent values from
+it. Equal numbers with different meanings remain separate facts. Simulation fixtures may reuse their
+input configuration.
+
+Expected results are different. Storage encoding uses `kuna_core::ENVELOPE_BYTES`, while the model
+states its expected charge independently. Otherwise an accidental format change would alter both the
+result and the expected answer. Literal wire fixtures and expected operation coverage have the same
+requirement. Explain intentional duplication where that expectation is declared.
+
+## Formatting and checks
+
+<a id="use-the-canonical-formatter"></a>
+
+Run `cargo xtask fmt`. [dprint](https://dprint.dev/) selects files and invokes native Rust/Python
+formatters through its exec plugin. [rustfmt](https://github.com/rust-lang/rustfmt) uses
+`nightly-2026-07-03`, selected by [dprint.json](dprint.json) and provisioned by
+[xtask/src/tools.rs](xtask/src/tools.rs). [rustfmt-nightly.toml](rustfmt-nightly.toml) sets a
+100-column width, `Default` small-item heuristics, `Crate` import granularity and `StdExternalCrate`
+import groups.
+
+Compilation and Clippy use the stable pin in `rust-toolchain.toml`. The stable `rustfmt.toml` keeps
+ordinary `cargo fmt` usable. xtask owns canonical import formatting. Dprint runs rustfmt directly,
+so an ambient `RUSTFMT` doesn't select a different formatter. Setup provisions the dated toolchain,
+checksum-pinned [Ruff](https://docs.astral.sh/ruff/)/dprint and local exec-plugin archive. Checks
+never install them.
+
+`Cargo.toml` uses [Clippy](https://doc.rust-lang.org/clippy/)'s default `all` group with selected
+checks for debug/unfinished code, redundant clones and wildcard imports. CI denies warnings. Add a
+lint for a demonstrated problem, not a copied pedantic/nursery catalog. There is no general
+source-style framework to extend. [TESTING](docs/TESTING.md) owns commands and lane selection.
 
 ## Documentation and checks
 
-### Write the caller's contract
+Give each substantive module `//!` documentation explaining its responsibility and boundaries.
+Explicitly shared functions, inherent methods, types, aliases, constants and statics need
+caller-facing rustdoc, including restricted visibility such as `pub(super)` and `pub(in ...)`.
+Shared trait members need caller contracts. Trait implementations inherit those contracts.
+Re-exports refer to the original documentation rather than duplicating it.
 
-| Item                                                                              | Documentation requirement                                                            |
-| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| Substantive module                                                                | `//!` responsibility and important boundaries                                        |
-| Explicitly shared function, inherent method, type, type alias, constant or static | Caller-facing rustdoc, including `pub`, `pub(crate)`, `pub(super)` and `pub(in ...)` |
-| Shared trait member                                                               | Caller contract                                                                      |
-| Trait implementation                                                              | Inherits the trait contract                                                          |
-| Re-export                                                                         | Refer to the original item's docs, do not duplicate them                             |
-
-Restricted visibility limits callers, not documentation obligations. A short accessor can have one
-useful sentence about its domain meaning, not Rust syntax:
+Say what a caller needs to know. This accessor distinguishes acknowledged progress from pending
+work:
 
 ```rust
 /// Counts acknowledged sequential body bytes, excluding pending or failed writes.
@@ -203,70 +178,46 @@ pub(super) fn written_bytes(self) -> u64 {
 }
 ```
 
-Document bounds, ownership, side effects, failure and cancellation when they affect correct use.
-Separate caller obligations from validation. Use `# Errors`, `# Panics` and examples when useful,
-not as mandatory headings. Prefer removing caller-reachable panics. Explain internal ordering even
-where compiler lints do not reach.
+Document bounds, ownership, side effects, failure and cancellation where they affect use. Separate
+what a caller must arrange from what the function validates. Use `# Errors`, `# Panics` and examples
+when they help, without empty mandatory headings. Prefer removing caller-reachable panics. An
+internal ordering obligation can need explanation even where compiler lints don't reach.
 
-Private helpers, fields and variants need no comments by default. First clarify names, types and
-control flow. Name progress counters so callers can distinguish file reads from socket delivery. Do
-not repeat shared contracts as field comments or add empty headings to increase coverage.
+Private helpers, fields and variants need no comments by default. Clarify names and flow first.
+Comments are useful for an invariant, ownership transfer, ordering, units or a tradeoff that remains
+unclear. They aren't a line-by-line narration or a history of previous edits. Name counters so a
+reader can tell file reads from socket delivery. Record a decision at its owner and link to it.
 
-Comments explain invariants, ownership transfer, ordering, units or consequential tradeoffs that
-code cannot express. First try a better name, type or flow. Do not narrate statements or keep edit
-diaries. Record a decision once at its owner. Proposed capabilities are not implemented behavior,
-and simulation is not native filesystem evidence.
+`cargo xtask docs-check` combines a Syn declaration check with warning-denying rustdoc and private
+item rendering. Syn sees cfg-disabled branches and test seams before cfg evaluation, but doesn't
+expand macros. It rejects absent or empty literal docs. `#[doc(hidden)]` and ordinary comments don't
+supply a caller contract. Included/generated docs still need compiler validation and review.
 
-Useful examples, not templates:
+This fills a gap: `missing_docs` follows externally reachable APIs, while Clippy's crate-item mode
+misses some nested parent-facing interfaces and reports some root-private helpers. Keep the check on
+parsed declarations. Don't widen visibility or add private boilerplate just to satisfy a lint. A
+nonempty comment and a working rustdoc link don't establish that the explanation is useful.
 
-- `Core::published` in `crates/kuna-core/src/lib.rs`: validation, visibility and accounting.
-- `Message` in `crates/kuna-server/src/server/response.rs` and `Request::respond` in
-  `crates/kuna-server/src/server/connection.rs`: declared data and bounded encoding stay separate
-  from resource ownership. Diagnostic tags do not define runtime phases.
-- `sim_active_reader_pins_replaced_value_and_limits_admission` in
-  `crates/kuna-server/src/simulation.rs`: independent value lifetime and charge checks, not pool
-  layout.
+<a id="keep-facts-with-their-owner"></a>
 
-### Know what checks establish
+### Keeping the design stable
 
-`cargo xtask docs-check`, included in `ci`, combines a Syn declaration check with warning-denying
-rustdoc using private-item rendering. The declaration check includes cfg-disabled branches and test
-seams. It rejects absent/empty literal docs. `#[doc(hidden)]` and ordinary comments are not
-contracts. Included/generated docs still need compiler validation and review. The parser neither
-expands macros nor evaluates cfg.
+README owns purpose, current support and the quick start. DESIGN owns the chosen architecture,
+state/ownership rules, equations and reasons for decisions. TESTING owns observers, commands and
+what each execution boundary establishes. This file owns contributor conventions. AGENTS is the
+short entry point. Code and rustdoc own local mechanics.
 
-This fills a specific gap: `missing_docs` follows externally reachable APIs. Clippy's crate-item
-mode misses nested parent-facing interfaces and reports some root-private helpers. Do not widen
-visibility or add private boilerplate to satisfy lints. Syn owns parsing, not regex or a growing
-custom style-rule framework.
+Implement toward the design. A refactor, completed issue or extra regression test doesn't require a
+general documentation pass. Update the owning page when its meaning, procedure or links change. A
+deliberate design change needs the reason, changed obligations and affected checks. If code and
+design disagree, resolve the disagreement instead of quietly making both say the same thing. Keep
+unimplemented design labelled.
 
-Mechanical checks use rustfmt, compiler/rustdoc, strict all-target Clippy, Ruff and dprint.
-`Cargo.toml` owns Clippy policy: default `all` plus debug/unfinished code, redundant clones and
-wildcard imports. CI denies warnings. Add lints for demonstrated signal, not blanket
-pedantic/nursery groups or a copied catalog. Invariant assertions remain valid. Missing-docs checks
-do not demand blanket private prose. Review still owns useful docs and readable flow.
-
-### Keep facts with their owner
-
-- `README.md`: purpose, current support and quick start.
-- `docs/DESIGN.md`: state, ownership, equations, decisions and deployment boundary.
-- `docs/TESTING.md`: guarantees, oracles, commands and evidence limits.
-- `STYLE.md`: contributor style contract.
-- `AGENTS.md`: short contributor entry, not duplicate architecture or backlog.
-- `tests/`: native/client fixtures, Linux qualification and bounded benchmarks.
-
-Use the [test-selection rules](docs/TESTING.md#choose-the-smallest-proof-owner). Prefer properties
-or independent invariant checkers when they replace examples without hiding a failure mechanism.
-Keep distinct ordering/crash schedules that exploration cannot reliably reach. Semantic snapshots
-preserve meaningful observations, not incidental private layout.
-
-Before editing, name the invariant and proof owner. Inspect the finished diff and run its lane.
-Review intentional contract changes, including negative cases and migration consequences. Update the
-owning contract in the same change. Never rewrite an oracle/snapshot just to make code pass.
-
-For prose, compare names, units, actors, preconditions, failure effects and current-versus-selected
-status with implementation and direct callers. For code, check understandable ownership and failure
-behavior. Formatting, presence and link checks cannot establish these facts.
+Before changing behavior, identify the invariant and the test that can detect its violation. Keep
+fixed ordering and crash schedules that exploration can't reliably reach. Snapshots preserve
+semantic observations, not private layout. A failing oracle isn't a reason to regenerate its
+expectations. Inspect the finished diff and run the owning lane. For prose, check actors, units,
+preconditions, outcomes and current-versus-selected status as carefully as code.
 
 ## References
 
@@ -275,6 +226,7 @@ TigerBeetle's
 [architecture](https://github.com/tigerbeetle/tigerbeetle/blob/0450c32b2c3c3ab6114f3402cc601341cc8192aa/docs/ARCHITECTURE.md)
 and
 [simulation](https://github.com/tigerbeetle/tigerbeetle/blob/0450c32b2c3c3ab6114f3402cc601341cc8192aa/docs/internals/vopr.md)
-inform explicit ownership, bounded costs and production-code simulation. Kuna does not inherit
-consensus, a custom storage engine, direct I/O, dependency bans, assertion/function-length quotas or
-acknowledged power-loss durability. Damaged cache values can become misses and be recomputed.
+are references for explicit ownership, bounded costs and production-code simulation. Kuna hasn't
+adopted consensus, a custom storage engine, direct I/O, dependency bans or assertion/function-length
+quotas. Damaged values can become misses and be recomputed. There is no acknowledged power-loss
+durability guarantee.
