@@ -47,10 +47,12 @@ class Daemon:
         disk_bytes_max: int = 1024 * 1024 * 1024,
         *,
         entries_max: int | None = None,
+        startup_attempts: int = 100,
     ):
         self.root = root
         self.disk_bytes_max = disk_bytes_max
         self.entries_max = entries_max
+        self.startup_attempts = startup_attempts
         self.port = unused_port()
         self.process = None
         self.log = None
@@ -61,7 +63,7 @@ class Daemon:
         if self.entries_max is not None:
             arguments.extend(("--entries-max", str(self.entries_max)))
         self.process = subprocess.Popen(arguments, stdout=self.log, stderr=subprocess.STDOUT)
-        for _ in range(100):
+        for _ in range(self.startup_attempts):
             if self.process.poll() is not None:
                 self.log.seek(0)
                 raise RuntimeError(self.log.read().decode(errors="replace"))

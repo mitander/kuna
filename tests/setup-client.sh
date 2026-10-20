@@ -9,6 +9,8 @@ fixture_tools=$(cd -- "$(dirname -- "$0")" && pwd)
 : "${KUNA_ARTIFACT_DIR:?set an artifact directory}"
 export KUNA_ARTIFACT_DIR
 mkdir -p "$KUNA_ARTIFACT_DIR" .cache-client-tools
+identity_name=client
+case "${1:-client}" in comparison-*) identity_name=comparison-client ;; esac
 
 curl --fail --location --silent --show-error --max-time 120 \
   https://github.com/mozilla/sccache/releases/download/v0.18.0/sccache-v0.18.0-x86_64-unknown-linux-musl.tar.gz \
@@ -27,15 +29,19 @@ export SCCACHE_BINARY="$PWD/.cache-client-tools/sccache-v0.18.0-x86_64-unknown-l
   python3 --version
   uname -srvmo
   getconf _NPROCESSORS_ONLN
-} > "$KUNA_ARTIFACT_DIR/client-versions.txt"
-cargo fetch --locked > "$KUNA_ARTIFACT_DIR/client-fetch.log" 2>&1
-python3 "$fixture_tools/client.py" --mode trace
+} > "$KUNA_ARTIFACT_DIR/$identity_name-versions.txt"
+cargo fetch --locked > "$KUNA_ARTIFACT_DIR/$identity_name-fetch.log" 2>&1
 case "${1:-client}" in
+  comparison-baseline|comparison-all)
+    bash "$fixture_tools/setup-comparison.sh" --phase "${1#comparison-}"
+    ;;
   client)
+    python3 "$fixture_tools/client.py" --mode trace
     KUNA_ARTIFACT_DIR="$KUNA_ARTIFACT_DIR/direct" \
       python3 "$fixture_tools/client.py" --mode direct --repetitions 3
     ;;
   history)
+    python3 "$fixture_tools/client.py" --mode trace
     KUNA_ARTIFACT_DIR="$KUNA_ARTIFACT_DIR/history" \
       python3 "$fixture_tools/client_history.py" --repetitions 2
     ;;

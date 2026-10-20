@@ -33,10 +33,12 @@ class ExpectedValue(NamedTuple):
     body_sha256: bytes
 
 
-def request(port: int, method: str, path: str, body: bytes | None) -> ResponseObservation:
+def request(
+    port: int, method: str, path: str, body: bytes | None, *, headers: dict | None = None
+) -> ResponseObservation:
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     try:
-        connection.request(method, path, body)
+        connection.request(method, path, body, headers=headers or {})
         response = connection.getresponse()
         received_bytes = 0
         digest = hashlib.sha256()
@@ -60,6 +62,7 @@ def workload(
     include_inspection: bool = False,
     key_count: int | None = None,
     cold_pages_root: Path | None = None,
+    headers: dict | None = None,
 ) -> dict:
     if method not in SUCCESS_STATUS:
         raise KeyError(method)
@@ -78,7 +81,7 @@ def workload(
     }
     if method == "GET":
         for path, payload in payloads.items():
-            response = request(port, "PUT", path, payload)
+            response = request(port, "PUT", path, payload, headers=headers)
             if response.status != SUCCESS_STATUS["PUT"]:
                 raise RuntimeError("benchmark preparation failed")
 
@@ -101,7 +104,9 @@ def workload(
     def operation(path: str) -> tuple[float, int | None, str, float | None]:
         request_started_at = time.monotonic()
         try:
-            response = request(port, method, path, payloads[path] if method == "PUT" else None)
+            response = request(
+                port, method, path, payloads[path] if method == "PUT" else None, headers=headers
+            )
         except TimeoutError:
             status, outcome = None, "timeout"
         except (OSError, http.client.HTTPException):

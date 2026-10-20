@@ -256,6 +256,7 @@ Choose the extra work with an argument:
 - `client`: released client only.
 - `bench`: benchmark only.
 - `history`: trace client and build history.
+- `comparison-baseline` / `comparison-all`: backend comparison without / with Kuna.
 - `fast`: no client or benchmark.
 
 `bash tests/linux.sh fast` uses the same artifact-directory setup for shorter feedback. It doesn't
@@ -409,6 +410,92 @@ rejection, and other responses can leave it unknown. A 507 can also be a later s
 the exact `upload rejected` body establishes pre-admission rejection. Classify from responses, not
 server counters. Offline `tests/test_benchmark.py` checks the status inventory, lengths, wrong
 same-length bodies, swapped keys, streaming, hashing and outcome accounting in `ci`.
+
+### Backend comparison
+
+<a id="early-competitive-comparison"></a>
+
+These fixtures compare successful service, latency under pressure, retention, recovery and resource
+costs. Use the results to identify bottlenecks and assess changes against the declared workload and
+resource budgets.
+
+Run the baseline lane before selecting numerical objectives or opening candidate comparison results.
+Like the other Linux lanes, it runs CI, native checks and exact-binary replay, then prepares the
+pinned ripgrep checkout, compiler, dependencies and released sccache:
+
+```sh
+KUNA_ARTIFACT_DIR="$PWD/.build/comparison-baseline" bash tests/linux.sh comparison-baseline
+```
+
+For the matched candidate run, use a fresh owned checkout and artifact directory, replacing
+`comparison-baseline` with `comparison-all`. Setup downloads tools locally, builds Redis with the
+host C compiler and `make`, and never installs a service. The comparison requires local ext4
+storage. Its temporary stores live in the prepared checkout, not `/tmp`, which can be tmpfs. Only
+the sccache socket uses a short temporary runtime path to stay within Linux's Unix-socket name
+limit. All listeners bind loopback. Dufs and Redis use generated temporary credentials that are
+excluded from retained configuration and traces.
+
+`tests/comparison.py` reuses `ClientSuite`, the transfer observer and independent compiler output
+controls. Its fixed references are released Dufs 0.47.0, Redis 8.10.2 with `maxmemory 64mb`,
+`allkeys-lru`, the libc allocator and persistence disabled, worker-local sccache with a 1-GiB
+budget, and no cache. The setup script pins archive digests and retains executable digests and
+binaries. Stock nginx DAV is not this client's substitute: it lacks PROPFIND. A DAV extension would
+need its own qualification. Rclone remains historical evidence, not a current matched result.
+
+Before direct timing, the Dufs trace checks Basic authentication, probe/fanout paths, collection
+requests, complete GET values against observed uploads, 33 warm compiler hits, restart, invalid
+source and one-probe runtime fallback/startup absence. Separate interrupted uploads and stored-byte
+corruption expose the baseline's integrity contract. These are not a whole-build outage bound.
+
+The direct comparison uses two allowed CPUs and three repetitions, reversing backend build order in
+the second repetition. Each repetition shares a single worker/target path across the uncached
+control and population/warm builds. Every cached executable must match its own uncached hash and
+search-output check. Redis configuration paths with whitespace, quotes, escapes and Unicode are
+checked against the running server before timing. There is no trace proxy in direct timing.
+
+HTTP exploration includes:
+
+- 1,024 and 16,384 resident 4-KiB objects, with explicit Kuna entry capacity and a 1-GiB logical
+  budget. These are exploratory counts, not a supported team-capacity claim.
+- GET/PUT of 4 KiB, 1 MiB and 8 MiB at concurrency 1/8, plus owned-file DONTNEED advice. All offered
+  healthy transfer operations must succeed with complete expected GET values.
+- A 240-object, 64-KiB initial set followed by 128 new PUTs interleaved with 128 GETs in batches of
+  eight. Kuna has a 16-MiB logical budget and 512 entry slots, so bytes rather than tiny metadata
+  capacity cause pressure. Post-window GETs measure retention independently of server counters.
+- Populated process RSS/high-water memory, server/client CPU, store bodies and allocated blocks, and
+  killed-process restart time. Restart includes process stop/start and a verified retained GET, not
+  cold pages. Scale/recovery observations allow 3,000 readiness polls, about 30 seconds plus I/O
+  waits. This observer bound does not change the server deadline or a selected performance target.
+  Completed windows are retained even if restart fails.
+
+Dufs has no integrated quota or eviction. Its churn run can grow beyond 16 MiB and retain more data.
+Do not call that equal-budget efficiency or silently supply a free cleanup process. Redis's memory
+budget is not a file-cache disk budget, and its selected no-persistence profile loses data on
+restart. Dufs serves files without Kuna's verification-before-200 pass. These differences stay with
+any timing comparison. Future deployed costs include all required proxy and cleanup processes.
+
+Under `comparison/`, read `identity.json`, `dufs-qualification/qualification.json`,
+`build-N/*/results.json`, `dufs/repeat-N/resident-COUNT.json`, `dufs/repeat-N/churn.json` and the
+corresponding Kuna paths. HTTP windows keep success, miss, rejection, error and timeout latency
+separate. The completion record is `comparison/comparison-completed.json`, with the selected phase
+and repetition count. Require command success as well as completion and a passed lane summary.
+Passing the lane establishes completed measurements and value checks, not a comparative win. No
+overall resource or speed advantage over existing backends has been demonstrated. The
+retained-evidence verifier supports the original lanes, not these comparison records.
+
+Fix the workload, resource budgets, numerical objectives and regression limits from baseline
+observations before candidate judgment. Choose criteria for successful work, read/write tail
+latency, useful retention, recovery and resource use. RSS excludes page cache and the client. The
+identity records cgroup and mount conditions, not a per-server RAM cap. Closed-loop
+Python/hash/thread overhead, only two allowed CPUs and short windows limit throughput and tail
+interpretation. Neither HTTP hits nor a same-root compiler hit count establishes fresh-worker reuse
+or seconds saved. Revisit material workload changes before reusing a scorecard.
+
+The initial adoption target is first verified compiler reuse within five minutes on a prepared
+machine. Start the clock before server download/configuration and client wiring. Include population,
+then require a clean rebuild hit and independently correct output. Record existing
+compiler/dependency provisioning and authorization waits separately. This source-built loopback
+experiment does not time or qualify the exact installed first-run journey.
 
 ### Reading measurements
 

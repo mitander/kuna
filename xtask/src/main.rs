@@ -142,6 +142,7 @@ fn format(mode: FormatMode) -> Result<(), String> {
             run(Command::new(&tools.ruff).args(["check", "tests"]))?;
             run(Command::new("bash").args(["-n", "tests/linux.sh"]))?;
             run(Command::new("bash").args(["-n", "tests/setup-client.sh"]))?;
+            run(Command::new("bash").args(["-n", "tests/setup-comparison.sh"]))?;
             tools.dprint("check")
         }
         FormatMode::Write => {
