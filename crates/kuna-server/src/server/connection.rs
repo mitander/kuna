@@ -1,8 +1,8 @@
-//! Startup-owned transport buffers and phase-specific request resources.
+//! Transport buffers allocated at startup and resources owned by each request phase.
 //!
-//! A response can still own an upload or reader after an error. Moving into response state never
-//! settles that ownership. The server closes descriptors and applies the matching core transition
-//! when the connection closes. Diagnostic phases are projections, not executable request state.
+//! An error response can still own an upload or reader. Changing to response state doesn't release
+//! those resources. When the connection closes, the server closes files and applies the matching
+//! Core transition. Diagnostic phase tags report state but do not drive the request.
 
 use std::{fs::File, mem, net::TcpStream};
 
@@ -24,17 +24,17 @@ pub(super) struct Connection {
     pub(super) buffer: Box<[u8]>,
 }
 
-/// One accepted socket and its resource-owning phase. Its absolute server-relative deadline is never
-/// renewed by input or phase changes. Dropping the request alone cannot settle core pins.
+/// An accepted socket and the phase that owns its resources. The deadline is measured from server
+/// startup and never renewed by input or phase changes. Dropping the request doesn't release Core pins.
 pub(super) struct Request {
     pub(super) socket: TcpStream,
     pub(super) deadline_ms: u64,
     pub(super) phase: Phase,
 }
 
-/// Request lifecycle payloads, independent of diagnostic tag spelling.
-/// Setup phases must settle before returning to the poll loop, even when the syscall fails.
-/// Prefix occupancy includes any body bytes buffered with the head.
+/// State and resources for each request phase, separate from diagnostic tags.
+/// Setup must finish and its outcome be applied before returning to the poll loop, even on failure.
+/// The used prefix bytes include any body bytes buffered with the head.
 pub(super) enum Phase {
     Headers { used_bytes: usize },
     CreatingUpload(UploadId),
@@ -45,8 +45,8 @@ pub(super) enum Phase {
     Response(Response),
 }
 
-/// Private descriptor, reservation identity and acknowledged write progress.
-/// After a failed write, the file can contain an unacknowledged prefix. Cancellation retains its full charge.
+/// Private file, reservation identity and acknowledged write progress.
+/// A failed write can leave bytes that Core hasn't acknowledged. Cancellation keeps the full charge.
 pub(super) struct Upload {
     pub(super) id: UploadId,
     pub(super) entry: EntryId,
@@ -56,8 +56,8 @@ pub(super) struct Upload {
     pub(super) hasher: Sha256,
 }
 
-/// Open value descriptor paired with the core pin that retains its entry incarnation.
-/// Close the descriptor before releasing the pin. Dropping this record does not notify the core.
+/// An open value file and the Core pin that keeps its entry charged.
+/// Close the file before releasing the pin. Dropping this record does not notify Core.
 pub(super) struct PinnedFile {
     pub(super) reader: ReaderId,
     pub(super) file: File,
@@ -79,14 +79,15 @@ pub(super) struct Download {
     pub(super) output: Output,
 }
 
-/// Complete buffered response whose pending output can outlive unsettled resource ownership.
+/// A buffered response that can still own resources while waiting to send its output.
 pub(super) struct Response {
     pub(super) output: Output,
     pub(super) retained: Owner,
     pub(super) transferred_bytes: u64,
 }
 
-/// Resources still requiring core settlement. A pending open/create owns a record without a file.
+/// Resources that still need a Core transition to release them.
+/// A pending open or create owns a record but has no file yet.
 pub(super) enum Owner {
     None,
     Reservation(UploadId),
@@ -112,14 +113,16 @@ impl Connection {
         }
     }
 
-    /// Copies a redacted phase/owner observation, or `None` when the supplied slot is vacant.
+    /// Copies the phase and resource identities without sensitive data.
+    /// Returns `None` for an empty slot.
     pub(super) fn view(&self, slot: usize) -> Option<ConnectionView> {
         self.request.as_ref().map(|request| request.view(slot))
     }
 }
 
 impl Request {
-    /// Takes an already nonblocking socket and an absolute server-relative deadline into header state.
+    /// Starts reading headers on an already nonblocking socket.
+    /// The deadline is measured from server startup.
     pub(super) fn new(socket: TcpStream, deadline_ms: u64) -> Self {
         Self {
             socket,
@@ -128,8 +131,9 @@ impl Request {
         }
     }
 
-    /// Encodes before moving ownership, retaining any upload or reader through response transmission.
-    /// Encoding failure leaves the old phase available for close, but invalidates partial buffer bytes.
+    /// Encodes the response before moving resources.
+    /// Keeps any upload or reader until the connection closes.
+    /// If encoding fails, the old phase still owns its resources for cleanup. Discard partial bytes.
     /// The message borrows its body only during encoding, not while the response is sent.
     pub(super) fn respond(
         &mut self,
@@ -139,16 +143,16 @@ impl Request {
         let mut response = Response::encode(buffer, message)?;
         response.transferred_bytes = self.phase.transferred_bytes();
 
-        // An early return during this transfer would drop resources without settling core ownership.
+        // Don't return while moving these resources. Dropping them would leave Core records active.
         let previous = mem::replace(&mut self.phase, Phase::Headers { used_bytes: 0 });
         response.retained = previous.into_owner();
         self.phase = Phase::Response(response);
         Ok(())
     }
 
-    /// Moves the private file into the synchronous publication scope. The caller must apply its
-    /// physical result before polling, inspection or another namespace operation, even on failure.
-    /// Rejects other phases without changing them. Success leaves empty header state during this scope.
+    /// Takes the private file for synchronous publication. Apply its physical result before polling,
+    /// inspection or another namespace operation, even on failure.
+    /// Other phases are rejected unchanged. Success leaves empty header state until publication finishes.
     pub(super) fn take_upload(&mut self) -> Result<Upload, Error> {
         match mem::replace(&mut self.phase, Phase::Headers { used_bytes: 0 }) {
             Phase::Upload(upload) => Ok(upload),
@@ -159,8 +163,8 @@ impl Request {
         }
     }
 
-    /// Transfers the descriptor and pin to response streaming after the caller has verified the body.
-    /// Checks the phase, not the digest or length. Wrong-phase failure preserves existing ownership.
+    /// Moves the file and pin into response streaming. The caller must have verified the body first.
+    /// Checks only the phase, not the digest or length. A wrong phase leaves resource ownership unchanged.
     pub(super) fn start_send(&mut self, output: Output) -> Result<(), Error> {
         match mem::replace(&mut self.phase, Phase::Headers { used_bytes: 0 }) {
             Phase::Verify(verification) => {
@@ -214,8 +218,8 @@ impl Request {
 }
 
 impl Phase {
-    /// Moves outstanding resources out of a consumed phase without closing or settling them.
-    /// The server must close any descriptors before applying cancellation or pin release.
+    /// Takes resources out of a phase without closing files or applying Core transitions.
+    /// The server must close any files before cancelling the upload or releasing the pin.
     pub(super) fn into_owner(self) -> Owner {
         match self {
             Self::Headers { .. } => Owner::None,
@@ -240,9 +244,9 @@ impl Phase {
 }
 
 impl Response {
-    /// Encodes a declared message into caller-owned storage without acquiring request resources.
-    /// Returns a resource-free response on success. Too-small output invalidates all partial bytes.
-    /// [`Request::respond`] attaches existing ownership only after encoding succeeds.
+    /// Encodes a message into the caller's buffer without taking any request resources.
+    /// The returned response owns no upload or reader. Discard partial bytes if the buffer is too small.
+    /// [`Request::respond`] moves existing resources into the response only after encoding succeeds.
     pub(super) fn encode(buffer: &mut [u8], message: response::Message<'_>) -> Result<Self, Error> {
         let used_bytes = message.encode(buffer)?;
         Ok(Self {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check retained Linux lane evidence without running binaries or proving queue success."""
+"""Check saved Linux results without running binaries. Queue success needs separate confirmation."""
 
 import argparse
 import hashlib
@@ -40,7 +40,7 @@ def count(value: object) -> int:
 
 
 class EvidenceFiles:
-    """Bound reads under a caller-selected, stationary root without following artifact links."""
+    """Limit reads under a root that the caller keeps unchanged, without following artifact links."""
 
     def __init__(self, root: Path):
         self.root = root
@@ -199,7 +199,8 @@ def verify_debug_page(page: dict) -> None:
         and page["transfers_truncated"] is False,
         "fixed-history page bounds differ",
     )
-    # Neither captured stop owns an active transfer. Core's own tests check pool relationships.
+
+    # Neither stop has an active transfer. Core's own tests check relationships between pools.
     for field in ("uploads", "readers"):
         require(page[field] == [None] * 16, "fixed-history transfers differ")
     entries = page["entries"]
@@ -236,6 +237,7 @@ def replay_source_sha256(source: EvidenceFiles) -> str:
         "ruff.toml",
     }
     identity = hashlib.sha256()
+
     # Rust Path ordering compares components: files/faults.rs sorts before files.rs.
     for relative in sorted(source_paths(source.root), key=lambda path: Path(path).parts):
         if relative.startswith("crates/") or relative in configuration:
@@ -343,7 +345,8 @@ def verify_replay(files: EvidenceFiles, source: EvidenceFiles) -> None:
     replay_integer(debug["reused"]["generation"], 64)
     for stop in ("cancelled", "final"):
         verify_debug_page(debug[stop])
-    # Reuse the reviewed semantic expectation, not a second implementation of the debug flow.
+
+    # Use the reviewed expected result instead of reimplementing the debug flow.
     expected = source.json("crates/kuna-server/src/snapshots/cancel_reuse.json")
     observed = dict(
         schema_version=debug["schema_version"],
@@ -443,7 +446,7 @@ def verify_client(files: EvidenceFiles, prefix: str, mode: str) -> None:
 
 
 def benchmark_windows() -> list[tuple]:
-    # Expected saved workload inventory, independent of benchmark()'s emitted results.
+    # List expected workloads here instead of deriving them from benchmark() results.
     windows = [
         (method, size, concurrency, operations, False, False)
         for size, operations in [(4096, 64), (1048576, 32), (8388608, 16)]
@@ -489,8 +492,9 @@ def verify_benchmark_outcomes(window: dict) -> None:
 
     misses = statuses.get("404", 0) if window["method"] == "GET" else 0
     known_rejections = sum(statuses.get(status, 0) for status in ("409", "413", "503"))
+
     # Saved windows omit response bodies. A 507 can be an error or a rejection.
-    # Check only consistency of its recorded split, not body-based rejection proof.
+    # Check that the recorded split is consistent. Without the body, it can't prove rejection.
     rejected_507 = outcomes["rejection"] - known_rejections
     require(
         0 <= rejected_507 <= statuses.get("507", 0)
@@ -709,7 +713,8 @@ def verify(artifacts: Path, source_root: Path, lane: str, run_id=None, source_id
             require(
                 phase.get("output") == phase["name"] + ".json", "replay output identity differs"
             )
-        # Observe the file rather than trusting its path in the summary. Large logs need no parse.
+
+        # Read the file rather than trusting the summary's path. Large logs don't need parsing.
         with files.file(phase["log"], TOTAL_BYTES_MAX):
             pass
     source = EvidenceFiles(source_root)

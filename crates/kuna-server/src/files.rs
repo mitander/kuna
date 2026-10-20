@@ -1,8 +1,8 @@
-//! Owned local-directory adapter. File RAII closes descriptors, but does not prove unlink or publish.
+//! Storage in an owned local directory. Dropping a file closes it, but doesn't unlink or publish it.
 //!
-//! The caller owns the namespace boundary through the filesystem result and its core transition.
-//! Files use the KUNA0001 envelope. There is no fsync or power-loss persistence promise.
-//! External writers to the protected directory are unsupported.
+//! The caller must keep conflicting namespace operations apart until both the filesystem result
+//! and its Core transition are applied. Files use the KUNA0001 envelope. There is no fsync policy
+//! or promise to retain data after power loss. External writers to this directory are unsupported.
 
 #[cfg(test)]
 pub(super) mod faults;
@@ -37,7 +37,7 @@ const READ_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NONBLOCK);
 
-/// Local storage or recovery failure, redacted so formatted errors cannot expose private paths.
+/// A storage or recovery failure. Formatted errors leave out private paths.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Error {
     Io,
@@ -77,15 +77,15 @@ impl From<Failure> for Error {
 }
 
 /// Declared body length and checksum from a structurally valid KUNA0001 file.
-/// Reading this record does not establish that the body matches its checksum.
+/// The body still needs to be checked against the checksum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Envelope {
     pub(super) body_bytes: u64,
     pub(super) digest: Digest,
 }
 
-/// Encodes the storage envelope without validating body length or hashing payload bytes.
-/// Publication supplies sealed value facts. Private initialization uses a zero-length placeholder.
+/// Encodes an envelope without checking the body length or hashing the body.
+/// Publication supplies the sealed length and digest. New private files use a zero-length placeholder.
 pub(super) fn encode_envelope(body_bytes: u64, digest: Digest) -> [u8; ENVELOPE_BYTES as usize] {
     let mut bytes = [0; ENVELOPE_BYTES as usize];
     bytes[..BODY_LENGTH_OFFSET].copy_from_slice(MAGIC);
@@ -94,8 +94,8 @@ pub(super) fn encode_envelope(body_bytes: u64, digest: Digest) -> [u8; ENVELOPE_
     bytes
 }
 
-/// Writes only the private placeholder envelope. The caller must already own the file and its
-/// cleanup obligation because a failed write can leave an empty or partially initialized inode.
+/// Writes the private file's placeholder envelope. The caller must already own the file and be
+/// responsible for cleanup. A failed write can leave an empty or partly initialized file.
 pub(super) fn write_initial_envelope(file: &mut File) -> Result<(), Error> {
     let bytes = encode_envelope(0, [0; 32]);
 
@@ -166,8 +166,8 @@ fn private_name(
     CStr::from_bytes_with_nul(&buffer[..used_bytes]).map_err(|_| Error::Io)
 }
 
-// A reserved prefix alone does not establish ownership. Only names this adapter can generate
-// authorize recovery deletion. Unknown names must survive a failed startup unchanged.
+// The prefix alone doesn't make a file ours. Recovery may delete only names this adapter can
+// generate. Unknown names must survive a failed startup unchanged.
 fn private_name_parts(name: &[u8]) -> Option<(u32, u64)> {
     let suffix = std::str::from_utf8(name.strip_prefix(PRIVATE_NAME_PREFIX.as_bytes())?).ok()?;
     let (slot, generation) = suffix.split_once('-')?;
@@ -188,15 +188,16 @@ fn private_name_parts(name: &[u8]) -> Option<(u32, u64)> {
     Some((slot, generation))
 }
 
-/// Owns a protected directory descriptor and its exclusive process lock until drop.
-/// Methods do not serialize callers or apply core outcomes. The metadata owner supplies that ordering.
+/// Keeps the protected directory open and exclusively locked until dropped.
+/// These methods don't serialize callers or apply Core transitions. The metadata owner does that.
 pub(super) struct Files {
     root: File,
 }
 
 impl Files {
-    /// Opens only an existing directory, without following its final symlink. Holds an exclusive
-    /// lock until drop. A new marker may be created only after a successful empty enumeration.
+    /// Opens an existing directory without following a symlink at the final path component.
+    /// Holds an exclusive lock until dropped. Creates a marker only after successfully enumerating
+    /// the directory and finding it empty.
     pub(super) fn open(path: &Path) -> Result<Self, Error> {
         let root = File::from(fs::open(
             path,
@@ -236,9 +237,9 @@ impl Files {
         Ok(Self { root })
     }
 
-    /// Creates the private pathname for a currently admitted entry and returns its owned descriptor.
-    /// The caller retains the reservation and cleanup obligation on failure, even if no pathname
-    /// was created. Record descriptor ownership before the first envelope write can fail.
+    /// Creates a private file for an admitted entry and returns ownership of the open file.
+    /// On failure, the caller still owns the reservation and cleanup, even if no file was created.
+    /// Record file ownership before the first envelope write, which can fail.
     pub(super) fn create(&self, entry: EntryId) -> Result<File, Error> {
         let mut name = [0; PRIVATE_NAME_BYTES_MAX];
         let file = fs::openat(
@@ -250,9 +251,9 @@ impl Files {
         Ok(File::from(file))
     }
 
-    /// Treats successful unlink or confirmed absence as completed physical cleanup.
-    /// On error, the caller must retain the core charge and slot for retry. Success does not apply
-    /// `reaped`: first settle outstanding I/O and close all private descriptors.
+    /// Removes the private name. An already absent file also counts as success.
+    /// On error, keep the Core charge and slot for retry. Success does not call `reaped`.
+    /// Settle outstanding I/O and close all private descriptors before calling `reaped`.
     pub(super) fn remove_private(&self, entry: EntryId) -> Result<(), Error> {
         #[cfg(test)]
         if faults::should_fail_private_unlink() {
@@ -270,10 +271,10 @@ impl Files {
         }
     }
 
-    /// Writes the final envelope, then atomically replaces the name. The caller must supply the
-    /// private file and sealed value for this entry, while holding the namespace boundary.
-    /// A failed result must settle as garbage. Successful return must be applied to metadata before
-    /// another namespace operation. These immutable inputs do not retain an entry or authorize reuse.
+    /// Writes the final envelope, then atomically replaces the name. Supply this entry's private
+    /// file and sealed value while holding the namespace boundary.
+    /// Settle a failure as garbage. Apply success to metadata before another namespace operation.
+    /// The copied entry and value do not keep the entry alive or permit using a reused slot.
     pub(super) fn publish(
         &self,
         file: &mut File,
@@ -320,10 +321,10 @@ impl Files {
         Ok(())
     }
 
-    /// Bounded restart. Enumeration and I/O errors stop startup, not masquerade as an empty store.
-    /// Private files and recognized corrupt/excess values may be discarded. Unknown names stop it.
-    /// Start with fresh metadata. Failure can leave partial metadata and completed cleanup, so discard
-    /// that core before retrying recovery. Startup must not begin serving on a partial result.
+    /// Rebuilds metadata within the directory-record limit. Enumeration and I/O errors stop startup.
+    /// Private files and recognized corrupt or excess values may be discarded. Unknown names stop startup.
+    /// Start with a fresh Core. Failure can leave partial metadata and completed cleanup.
+    /// Discard that Core before retrying, and never start serving from a partial result.
     pub(super) fn recover(&self, core: &mut Core) -> Result<(), Error> {
         let config = core.config();
         let records_max =
@@ -381,8 +382,8 @@ impl Files {
     }
 }
 
-// Startup verification reads the complete bounded body. Corruption permits eviction, but an I/O
-// failure or unexpected EOF must still stop recovery rather than masquerade as a cache miss.
+// Startup verification reads the whole body within the object limit. Corrupt values can be
+// evicted, but an I/O failure or unexpected EOF must stop recovery, not become a cache miss.
 fn verify_stored_value(file: &File, buffer: &mut [u8; TRANSFER_BYTES]) -> Result<Envelope, Error> {
     let envelope = read_envelope(file)?;
     let mut hasher = Sha256::new();
@@ -425,7 +426,7 @@ fn directory_records(
 }
 
 /// Performs one positional read, retrying interruption without moving the descriptor's cursor.
-/// Short reads and EOF are ordinary results. The caller decides whether they satisfy its body bound.
+/// Returns short reads and EOF as normal results. The caller checks whether enough body bytes were read.
 pub(super) fn read_at(file: &File, buffer: &mut [u8], offset_bytes: u64) -> io::Result<usize> {
     loop {
         match file.read_at(buffer, offset_bytes) {

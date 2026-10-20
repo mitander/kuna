@@ -120,6 +120,7 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
                     if response.getheader(name) is not None
                 },
             )
+
             # Retain collection XML, not binary cache payloads.
             if self.command == "PROPFIND":
                 event["response_xml"] = response_body.decode("utf-8", errors="replace")

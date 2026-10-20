@@ -1,9 +1,9 @@
-//! Transport-independent, versioned observations. These records contain no paths, keys or payloads.
+//! Versioned inspection records without paths, keys or payloads, independent of transport.
 //!
-//! The metadata owner gathers one coherent capture without intervening transitions. A later page
-//! is a separate observation. Adapters transport these records through the bounded diagnostic
-//! encoder. Neither a capture nor a copied identity authorizes mutation or restores process state.
-//! Core owns its page records and bounds. This module adds only connection and process facts.
+//! The metadata owner captures state without applying transitions in between. A later page is a
+//! separate observation. Adapters send these records through the bounded diagnostic encoder.
+//! A capture or copied identity cannot authorize changes or restore process state.
+//! Core owns its page records and limits. This module adds connection and process facts.
 
 use kuna_core::{ReaderId, UploadId, inspection::CoreSnapshot};
 use serde::Serialize;
@@ -14,7 +14,7 @@ pub(super) const CONNECTION_COUNT: usize = 16;
 /// Largest serialized HTTP capture, excluding response headers.
 pub(super) const CAPTURE_BYTES_MAX: usize = 16 * 1024;
 
-/// Stable observation tags. Runtime request phases project into these without sharing their state.
+/// Stable tags for reporting request phases. They do not carry the runtime phase's state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum ConnectionPhase {
@@ -25,8 +25,8 @@ pub(super) enum ConnectionPhase {
     Response,
 }
 
-/// Redacted request phase and logical owners projected from one active connection.
-/// Byte progress means upload acknowledgments, verified bytes or file reads, not socket delivery.
+/// One active connection's phase and resource identities, with sensitive data removed.
+/// Byte progress counts acknowledged upload bytes, verified bytes or file reads, not bytes sent.
 /// Responses retain the prior phase's progress. Deadlines are absolute milliseconds since startup.
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct ConnectionView {
@@ -38,9 +38,9 @@ pub(super) struct ConnectionView {
     pub(super) deadline_ms: u64,
 }
 
-/// Complete schema version 1. The caller supplies process/counter facts and an applied-state page.
-/// Failure tags must be static classifications, never formatted OS errors or user input.
-/// Allocation counters are cumulative Rust requests, not live heap or resident-memory measurements.
+/// Complete schema version 1. The caller supplies process facts, counters and a Core page captured
+/// after an applied transition. Failure tags must be static, never formatted OS errors or user input.
+/// Allocation counters total Rust allocation requests. They don't measure live heap or resident memory.
 #[derive(Serialize)]
 pub(super) struct Capture<'a> {
     pub(super) schema_version: u32,

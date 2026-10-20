@@ -1,8 +1,8 @@
-//! Presence checks for explicitly shared Rust interfaces, including nested `pub(super)` items.
+//! Checks that shared Rust interfaces have documentation, including nested `pub(super)` items.
 //!
-//! Syn parses maintained source before cfg evaluation and macro expansion. Private helpers are
-//! exempt. Fields, variants and module prose remain review judgments. Re-exports and trait
-//! implementations reuse their original contracts. Rustdoc checks links and compiler-visible APIs.
+//! Syn parses source before cfg evaluation and macro expansion. Private helpers are exempt.
+//! Fields, variants and module prose need human review. Re-exports and trait implementations reuse
+//! their original contracts. Rustdoc checks links and APIs visible to the compiler.
 
 use std::{fs, path::Path};
 
@@ -18,8 +18,8 @@ struct SharedDocumentation {
     is_shared_trait: bool,
 }
 
-/// Checks product, build-script and xtask declarations for source rustdoc, without expanding it.
-/// Returns source-qualified failures for absent/empty literal docs or unreadable/unparseable source.
+/// Checks product, build-script and xtask declarations for rustdoc without expanding macros.
+/// Reports source locations for missing or empty literal docs and source that can't be read or parsed.
 pub(super) fn check(root: &Path) -> Result<(), String> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(root.join("crates")).map_err(|error| error.to_string())? {
@@ -92,8 +92,7 @@ fn has_documentation(attributes: &[Attribute]) -> bool {
             Expr::Lit(expression) => {
                 matches!(&expression.lit, Lit::Str(text) if !text.value().trim().is_empty())
             }
-            // The compiler resolves include_str!/concat! rustdoc. This check does not expand macros.
-            Expr::Macro(_) => true,
+            Expr::Macro(_) => true, // leave rustdoc macro expansion to the compiler
             _ => false,
         }
     })

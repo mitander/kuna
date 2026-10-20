@@ -1,4 +1,4 @@
-//! Thin contributor lanes. Cargo owns compilation and caching. Only `setup` downloads tools.
+//! Contributor commands. Cargo handles compilation and caching. Only `setup` downloads tools.
 
 mod documentation;
 mod tools;

@@ -1,8 +1,8 @@
-//! Deterministic scheduler over the real core, with independent values and physical-operation owners.
+//! Deterministic simulation of the real Core, with independent values and owners for pending I/O.
 //!
-//! The model stores complete values by key and pins versions, not a copy of the core's pool or
-//! eviction algorithm. Atomic rename and eventual I/O completion are modeled assumptions. Native
-//! filesystem and client lanes qualify different boundaries. Replay binds source and scheduler.
+//! The model stores complete values by key and pins their versions. It doesn't copy Core's pools or
+//! eviction algorithm. It assumes atomic rename and eventual I/O completion. Native filesystem and
+//! client tests check what the model cannot. Replay records the source and scheduler identities.
 
 use kuna_core::{
     Config, Core, Digest, EntryId, EntryState, Failure, Key, ReaderId, UploadId,
@@ -13,10 +13,10 @@ use serde::Serialize;
 const KEY_COUNT: usize = 8;
 const PINNED_READS_MAX: usize = MODEL_CONFIG.readers_max;
 
-// Physical owners can outlive cancellation and reuse of their Core upload slots.
+// Pending I/O still needs an owner after cancellation and reuse of its Core upload slot.
 const PENDING_UPLOADS_MAX: usize = 4;
 
-// These workload facts and the RNG draw order define scheduler version 3.
+// These workload settings and the RNG draw order define scheduler version 3.
 const INITIAL_VALUE_COUNT: usize = 2;
 const INITIAL_BODY_BYTES: u64 = 32;
 const HOT_KEY_COUNT: usize = 2;
@@ -29,10 +29,10 @@ const EVICTION_SCAN_MAX: usize = 3;
 const SIGNATURE_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const SIGNATURE_PRIME: u64 = 0x100000001b3;
 
-// Keep this charge fact independent of Core's accounting helpers and constants.
+// Keep this expected charge independent of Core's accounting helpers and constants.
 const EXPECTED_ENVELOPE_BYTES: u64 = 48;
 
-/// Small production-core bounds that force metadata overlap in the source-bound replay history.
+/// Small Core limits that force overlapping metadata use in replay histories tied to this source.
 pub(super) const MODEL_CONFIG: Config = Config {
     disk_bytes_max: 512,
     entries_max: 4,
@@ -40,16 +40,16 @@ pub(super) const MODEL_CONFIG: Config = Config {
     readers_max: 2,
 };
 
-/// Names the source-bound initial value fixture recorded in replay bookmarks.
+/// Name of the initial value fixture recorded in replay bookmarks.
 pub(super) const INITIAL_STATE_ID: &str = "two_complete_values_v1";
 
-/// Identity of operation selection and RNG draw order, recorded alongside source and seed.
+/// Version of operation selection and RNG draw order, recorded with the source and seed.
 pub(super) const SCHEDULER_VERSION: u32 = 3;
 
 /// Largest event prefix accepted by both exploration and its CLI adapter.
 pub(super) const EVENT_COUNT_MAX: u32 = 1_000_000;
 
-/// Unexpected core rejection or an independently checked semantic invariant failure.
+/// An unexpected Core rejection or a failed independent check of values, ownership or accounting.
 #[derive(Debug)]
 pub(super) enum Error {
     Core(Failure),
@@ -89,7 +89,7 @@ fn digest_for(value: u8) -> Digest {
     [value; 32]
 }
 
-// Derive charges and ownership from records, without using accounting helpers as expectations.
+// Calculate expected charges and owners from records, not Core's accounting helpers.
 fn audit_core_records(state: &Core) -> Result<(), Error> {
     let mut reserved_bytes = 0;
     let mut stored_bytes = 0;
@@ -187,8 +187,8 @@ impl DebugStage {
     }
 }
 
-/// Bounded observations at the selected fixed-history stop, including the cancellation charge.
-/// Captures are diagnostic records, not state that can restore a live core or its physical I/O.
+/// Bounded state observed at a fixed-history stop, including the cancelled upload's charge.
+/// These records are for diagnostics. They cannot restore a live Core or its pending I/O.
 #[derive(Debug, Eq, PartialEq, Serialize)]
 pub(super) struct DebugResult {
     schema_version: u32,
@@ -200,7 +200,7 @@ pub(super) struct DebugResult {
     finished: CoreSnapshot,
 }
 
-/// One reviewed cancellation history. The garbage charge outlives request-slot reuse and late I/O.
+/// Runs the fixed cancellation history. Garbage stays charged through slot reuse and late I/O.
 pub(super) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
     let mut state = Core::new(Config {
         disk_bytes_max: 1024,
@@ -266,8 +266,7 @@ pub(super) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
         return Ok(result);
     }
 
-    // The modeled private I/O fence has now settled. Only successful cleanup permits reaping.
-    state.reaped(garbage)?;
+    state.reaped(garbage)?; // modeled I/O settled and cleanup succeeded
     state.wrote(reused, 0, 20)?;
     state.seal(reused, digest_for(1))?;
     state.start_publish(reused)?;
@@ -357,7 +356,7 @@ struct PinnedValue {
     value: Value,
 }
 
-/// Counts consequential interleavings observed in one prefix, not an exhaustive safety proof.
+/// Counts important operation overlaps in one event prefix. This is not an exhaustive safety proof.
 #[derive(Debug, Default, Eq, PartialEq, Serialize)]
 pub(super) struct SemanticCoverage {
     cancel_with_pending_io: u32,
@@ -368,8 +367,8 @@ pub(super) struct SemanticCoverage {
     failed_write_after_partial: u32,
 }
 
-/// Semantic signature, operation coverage and progress observations for one seeded prefix.
-/// The caller pairs this with source/configuration identity before using it as replay evidence.
+/// Semantic signature, operation coverage and progress for one seeded event prefix.
+/// Pair this with the source and configuration identities before using it as replay evidence.
 #[derive(Debug, Eq, PartialEq, Serialize)]
 pub(super) struct RunResult {
     signature: u64,
@@ -378,9 +377,8 @@ pub(super) struct RunResult {
     published_count: u32,
     semantic_coverage: SemanticCoverage,
 
-    // Internal schedule observation, excluded from the versioned replay payload.
     #[serde(skip)]
-    healthy_published_count: u32,
+    healthy_published_count: u32, // not included in the versioned replay output
 }
 
 fn value_digest(value: Value) -> Digest {
@@ -408,8 +406,9 @@ impl Random {
     }
 }
 
-/// Runs a bounded prefix from two specified complete values. Every event compares independent
-/// value/ownership observations against the real core. Permanent I/O stalls are not modeled liveness.
+/// Runs a bounded event prefix starting from two specified complete values. After every event,
+/// compares independent value and ownership observations with the real Core. This does not check
+/// progress under permanently stalled I/O.
 pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
     require(event_count <= EVENT_COUNT_MAX, "event prefix exceeds bound")?;
 
@@ -508,8 +507,8 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                                 }
                             }
 
-                            // Filesystem rename and metadata application are one owner boundary.
-                            // The separate crash schedule splits their observable stages.
+                            // Apply rename and metadata together here. The separate crash tests
+                            // stop between these steps.
                             disk[request.key_index as usize] = Some(request.value);
                             state.published(request.upload)?;
                             pending[transfer_index] = None;
@@ -712,8 +711,8 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
     })
 }
 
-// The oracle knows complete semantic values and outstanding physical owners. It deliberately
-// does not reproduce pool allocation, generation issuance or the production eviction choice.
+// The oracle tracks complete values and owners of pending I/O. It doesn't copy pool allocation,
+// generation assignment or Core's eviction choice.
 fn check_model(
     state: &Core,
     disk: &[Option<Value>; KEY_COUNT],
@@ -969,7 +968,8 @@ mod tests {
             semantic.iter().all(|&count| count != 0),
             "missing semantic coverage: {semantic:?}"
         );
-        // The literal protects scheduler version 3, even if the candidate operation list changes.
+
+        // Keep the expected version 3 coverage independent of the operation list under test.
         assert_eq!(coverage, 0x1fff);
         assert!(
             healthy_published_count > 0,

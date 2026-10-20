@@ -1,7 +1,7 @@
 //! Server startup arguments and the Core-pool allocation ceiling.
 //!
-//! Validation is pure and precedes pool allocation, storage recovery and listener creation.
-//! The pool ceiling covers nominal Core record payloads, not total process or device memory.
+//! Arguments are checked without side effects, before allocating pools, recovering storage or
+//! opening a listener. The pool ceiling covers Core records, not total process or device memory.
 
 use std::{fmt, path::PathBuf};
 
@@ -11,8 +11,8 @@ const DISK_BYTES_DEFAULT: u64 = 1024 * 1024 * 1024;
 const CORE_POOL_BYTES_DEFAULT: usize = 64 * 1024 * 1024;
 const USAGE: &str = "expected STORAGE_DIRECTORY PORT [DISK_BYTES_MAX] [--disk-bytes-max N] [--entries-max N] [--core-pool-bytes-max N]";
 
-/// Validated startup settings. Core capacities fit the platform and the selected pool budget.
-/// Defaults retain 256 entries, 16 uploads/readers and a 1 GiB logical storage budget.
+/// Validated startup settings. Core capacities fit the platform and the chosen pool budget.
+/// Defaults are 256 entries, 16 uploads, 16 readers and a 1 GiB logical storage budget.
 #[derive(Debug)]
 pub(super) struct ServerConfig {
     pub(super) storage_directory: PathBuf,
@@ -22,7 +22,7 @@ pub(super) struct ServerConfig {
     pub(super) core_pool_bytes_max: usize,
 }
 
-/// Static argument failures or a bounded numerical explanation of a rejected pool budget.
+/// Argument errors reported as static messages or the required and allowed pool sizes.
 /// Diagnostics never include storage paths or unvalidated argument text.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Error {

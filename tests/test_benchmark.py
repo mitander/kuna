@@ -1,4 +1,4 @@
-"""Challenge the real benchmark observer without opening sockets or reading /proc."""
+"""Test the benchmark's measurements and checks without opening sockets or reading /proc."""
 
 import hashlib
 import io

@@ -1,8 +1,8 @@
-//! Synchronous, loopback-only OS driver. One owner applies every core and namespace transition.
+//! Synchronous, loopback-only server. One owner applies every Core and namespace transition.
 //!
-//! Polling bounds socket turns, not disk latency. Each turn transfers at most 64 KiB. A filesystem
-//! syscall can stall every connection. This adapter does not implement the selected worker design.
-//! Connection phases own resources, including pins retained while sending an error response.
+//! Each socket turn transfers at most 64 KiB, but disk calls have no time bound and can stall every
+//! connection. The planned disk workers are not implemented here. Request phases own their
+//! resources, including pins kept while sending an error response.
 
 mod connection;
 mod response;
@@ -60,8 +60,8 @@ struct Server {
     last_io_failure: Option<&'static str>,
 }
 
-/// Recovers owned storage before opening a loopback listener. One turn bounds socket work, not
-/// syscall latency. A broken metadata relationship stops execution rather than authorizing new I/O.
+/// Recovers owned storage, then opens a loopback listener. Socket work is bounded per turn, but
+/// syscall time is not. Broken metadata relationships stop the server instead of allowing more I/O.
 pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let config = configuration::parse(arguments)?;
 
@@ -155,7 +155,7 @@ pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
             };
             let has_expired = server.now_ms() >= request.deadline_ms;
 
-            // Capturing earlier could mix connection observations with a later core transition.
+            // Capture here so connection state and Core state describe the same point in the loop.
             let connection_views = if matches!(request.phase, Phase::Headers { .. }) {
                 std::array::from_fn(|slot| connections[slot].view(slot))
             } else {
@@ -171,7 +171,7 @@ pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
                 match server.step_connection(connection, events, &connection_views) {
                     Ok(action) => action,
 
-                    // These failures invalidate metadata authority, not merely the socket.
+                    // Metadata can no longer be trusted. Closing this socket isn't enough.
                     Err(Error::Core(failure)) => return Err(failure.into()),
                     Err(Error::State) => return Err(Error::State.into()),
                     Err(failure) => {
@@ -255,7 +255,7 @@ impl Server {
             Err(failure) => return Err(failure.into()),
         }
 
-        // A partial scan could hide an eligible victim when the pool is sparsely occupied.
+        // Scan the whole pool so we don't miss the only entry that can be evicted.
         if let Some(victim) = self.core.eviction_candidate(self.core.config().entries_max) {
             let value = self.core.entry(victim).ok_or(Error::State)?.value();
             if let Err(failure) = self.storage.evict(value.key()) {
@@ -328,7 +328,8 @@ impl Server {
                 if body_bytes as usize > HEADER_BYTES_MAX - head_bytes {
                     return request.respond(buffer, response::HEAD_TOO_LARGE);
                 }
-                // The body can arrive later. Keep collecting in the header phase until complete.
+
+                // The body may arrive after the headers. Keep reading until it is complete.
                 if received_bytes.len() - head_bytes < body_bytes as usize {
                     return Ok(());
                 }
@@ -506,7 +507,7 @@ impl Server {
         let publication_result = self.storage.publish(&mut upload.file, upload.entry, value);
         drop(upload.file);
 
-        // Nothing else may open, evict or publish a name between rename and metadata application.
+        // Apply the rename result before another file open, eviction or publication.
         let mut response = match publication_result {
             Ok(()) => {
                 self.core.published(upload.id)?;
@@ -653,7 +654,7 @@ impl Server {
                 return send(&request.socket, buffer, &mut response.output);
             }
 
-            // Setup has no suspension point. Reaching the poll loop here loses an applied outcome.
+            // Setup is synchronous. Returning to the poll loop before applying its result is a bug.
             Phase::CreatingUpload(_) | Phase::OpeningRead(_) => return Err(Error::State),
         }
         Ok(ConnectionAction::KeepOpen)

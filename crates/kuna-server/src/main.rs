@@ -1,7 +1,7 @@
-//! Entrypoint for the loopback cache server and deterministic replay command.
+//! Entry point for the loopback cache server and deterministic replay command.
 //!
-//! Dispatches CLI modes and installs allocation measurement. Policy, storage and serving stay with
-//! their owning modules. The executable exposes no supported Rust SDK.
+//! Selects the CLI mode and installs allocation measurement. Policy, storage and serving stay in
+//! their own modules. The executable does not provide a supported Rust SDK.
 
 #![deny(unsafe_code)]
 

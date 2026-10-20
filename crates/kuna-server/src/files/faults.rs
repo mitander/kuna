@@ -1,13 +1,13 @@
-//! Test-only syscall failures, scoped to the native test thread. No production control exists.
+//! Injected syscall failures for the current native test thread, with no production controls.
 //!
-//! Only three local-storage boundaries are injectable. Real directory iteration and file ownership
-//! remain in the adapter. A guard restores the previous settings even if an assertion unwinds.
+//! Tests can inject failures at three storage boundaries. The adapter still owns real files and
+//! iterates the real directory. A guard restores previous settings even if an assertion panics.
 
 use std::cell::Cell;
 
 use kuna_core::ENVELOPE_BYTES;
 
-/// Test-thread fault settings. Empty settings forward every ordinary syscall outcome.
+/// Fault settings for this test thread. Default settings leave syscall results unchanged.
 /// The enumeration countdown includes dot and marker records.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Faults {
@@ -27,7 +27,7 @@ thread_local! {
 /// Restores previous thread-local fault settings on drop, including during unwinding.
 pub(crate) struct FaultGuard(Faults);
 
-/// Installs scoped test outcomes without changing other threads or production execution.
+/// Injects failures until the returned guard is dropped, without affecting other threads or production.
 /// Panics if the failed initial write would leave a complete envelope instead of a partial prefix.
 pub(crate) fn install(faults: Faults) -> FaultGuard {
     if let Some(prefix_bytes) = faults.initial_envelope_prefix_bytes {
@@ -39,7 +39,7 @@ pub(crate) fn install(faults: Faults) -> FaultGuard {
     FaultGuard(ACTIVE.replace(faults))
 }
 
-/// Consumes an iterator-attempt credit, returning true once when the configured countdown expires.
+/// Counts one directory iteration attempt and returns true once when the countdown reaches zero.
 pub(crate) fn should_fail_enumeration() -> bool {
     let mut faults = ACTIVE.get();
     let should_fail = faults.enumeration_calls_before_failure == Some(0);
@@ -50,7 +50,7 @@ pub(crate) fn should_fail_enumeration() -> bool {
     should_fail
 }
 
-/// Consumes the one-shot incomplete-write prefix, or leaves ordinary initialization enabled.
+/// Takes the injected partial-write length once. `None` leaves initialization unchanged.
 pub(crate) fn take_initial_envelope_prefix() -> Option<usize> {
     let mut faults = ACTIVE.get();
     let prefix = faults.initial_envelope_prefix_bytes.take();
@@ -58,7 +58,7 @@ pub(crate) fn take_initial_envelope_prefix() -> Option<usize> {
     prefix
 }
 
-/// Keeps cleanup failing for as long as the current test scope retains that fault setting.
+/// Returns whether private-file cleanup should keep failing in this test scope.
 pub(crate) fn should_fail_private_unlink() -> bool {
     ACTIVE.get().should_fail_private_unlink
 }

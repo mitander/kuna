@@ -1,15 +1,15 @@
-//! Allocation measurement only. These counters are observations, never resource-safety premises.
+//! Allocation measurements only. Resource safety must not depend on these counters.
 //!
 //! This is the only application-owned unsafe code. It forwards each operation unchanged to System.
 //! Counts include Rust runtime/library allocation, but exclude libc, stacks, kernel and page cache.
-//! Optimizations may eliminate allocations. The counters do not establish a language-wide guarantee.
+//! Optimizations can remove allocations. These counters describe this run, not every possible build.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-/// System allocator forwarding with saturating observations of calls and requested bytes.
+/// Forwards to the System allocator and counts calls and requested bytes. Both counters saturate.
 pub(super) struct Meter;
 
 static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -35,12 +35,14 @@ fn record(size: usize) {
 unsafe impl GlobalAlloc for Meter {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record(layout.size());
+
         // SAFETY: The caller supplies the GlobalAlloc layout, forwarded unchanged.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         record(layout.size());
+
         // SAFETY: Same forwarding obligation as alloc. System initializes the bytes.
         unsafe { System.alloc_zeroed(layout) }
     }
@@ -52,6 +54,7 @@ unsafe impl GlobalAlloc for Meter {
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         record(new_size);
+
         // SAFETY: GlobalAlloc's caller owns a valid allocation and compatible new size.
         unsafe { System.realloc(pointer, layout, new_size) }
     }

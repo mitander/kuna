@@ -1,4 +1,4 @@
-//! Checksum-pinned repository-local formatters. Checks use local plugins and cannot fetch them.
+//! Repository-local formatters pinned by checksum. Checks use local plugins and never download them.
 
 use std::{
     env, fs,
@@ -71,14 +71,14 @@ const PLUGINS: [(&str, &str); 3] = [
     ),
 ];
 
-/// Repository-local tool paths. Constructing them does not establish installation or identity.
+/// Paths to this checkout's tools. The paths alone don't mean the tools are installed or verified.
 pub(super) struct Tools {
     root: PathBuf,
     pub(super) ruff: PathBuf,
 }
 
 impl Tools {
-    /// Selects this checkout's `.dev-tools` paths without I/O or provisioning.
+    /// Returns this checkout's `.dev-tools` paths without I/O or installing anything.
     pub(super) fn local() -> Self {
         Self::at(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.dev-tools"))
     }
@@ -90,8 +90,8 @@ impl Tools {
         }
     }
 
-    /// Runs installed version probes and verifies plugin checksums without installing anything.
-    /// Version and checksum mismatches include a setup instruction. Missing tools are not installed.
+    /// Checks installed tool versions and plugin checksums without installing anything.
+    /// Missing tools and version or checksum mismatches report how to run setup.
     pub(super) fn check(&self) -> Result<(), String> {
         for (path, expected) in [
             (
@@ -129,8 +129,8 @@ impl Tools {
             .join(format!("exec-{EXEC_VERSION}-{target}.zip"))
     }
 
-    /// Runs a fixed xtask-selected dprint operation with this checkout's config, plugins and cache.
-    /// The caller checks tool readiness first. The operation is trusted contributor code, not input.
+    /// Runs a dprint operation with this checkout's config, plugins and cache.
+    /// Check tool readiness first. The operation must be chosen by xtask, not untrusted input.
     pub(super) fn dprint(&self, operation: &str) -> Result<(), String> {
         run(Command::new(self.root.join("bin/dprint"))
             .args([operation, "--config", "dprint.json"])
@@ -140,6 +140,7 @@ impl Tools {
 
 fn rustup_without_auto_install() -> Command {
     let mut command = Command::new("rustup");
+
     // Rustup 1.29 defaults to installing missing toolchains, even during `which`.
     command.env("RUSTUP_AUTO_INSTALL", "0");
     command
@@ -152,9 +153,9 @@ fn host_tools(architecture: &str, operating_system: &str) -> Result<&'static Hos
         .ok_or_else(|| format!("no pinned tools for {architecture}-{operating_system}"))
 }
 
-/// Provisions Rust components and checksum-pinned local formatters using network access.
-/// May leave completed provisioning on failure. Does not fetch Cargo dependencies, alter shell
-/// configuration or change the default toolchain. Only the explicit setup lane calls this function.
+/// Downloads and installs Rust components and checksum-pinned local formatters.
+/// A failure can leave tools already installed. Does not fetch Cargo dependencies, change shell
+/// configuration or change the default toolchain. Only the explicit setup command calls this.
 pub(super) fn setup() -> Result<(), String> {
     let host = host_tools(env::consts::ARCH, env::consts::OS)?;
     let target = host.target;
@@ -286,8 +287,8 @@ mod tests {
             vec![("RUSTUP_AUTO_INSTALL".as_ref(), Some("0".as_ref()))]
         );
 
-        // Stable cargo fmt keeps the same layout settings. Only the canonical formatter adds
-        // nightly import grouping. A second width or density policy would make commands disagree.
+        // Stable cargo fmt uses the same layout. Only the canonical formatter adds nightly import
+        // grouping, so switching commands doesn't change width or density.
         let stable = include_str!("../../rustfmt.toml");
         let nightly = include_str!("../../rustfmt-nightly.toml");
         for line in stable.lines().filter(|line| !line.is_empty()) {

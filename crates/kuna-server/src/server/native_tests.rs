@@ -1,8 +1,8 @@
-//! Native fault schedules over the real server and local-storage adapter, without a second cache.
+//! Fixed fault scenarios using the real server and storage adapter, not a second cache implementation.
 //!
-//! These tests own temporary files and loopback sockets. They are ignored by the deterministic gate
-//! and run explicitly in `cargo xtask native`. Only syscall outcomes are injected, not core policy,
-//! recovery or request sequencing. External HTTP/client behavior stays in the Python fixture.
+//! These tests own temporary files and loopback sockets. The deterministic gate skips them.
+//! Run them with `cargo xtask native`. Tests inject only syscall outcomes, not Core policy, recovery
+//! or request order. The Python fixture checks external HTTP and client behavior.
 
 use std::{
     fs,
@@ -34,7 +34,8 @@ impl OwnedDirectory {
         let sequence = DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("kuna-native-{}-{sequence}", std::process::id()));
-        // Refuse an existing path. Cleanup must never adopt another invocation's files.
+
+        // Refuse an existing path so cleanup cannot remove another test run's files.
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -156,7 +157,8 @@ fn native_connection_actions_keep_waiting_and_sending_open_until_close() {
             .unwrap(),
         ConnectionAction::KeepOpen,
     );
-    // A successful write still keeps the connection open. The following turn observes completion.
+
+    // Sending the last bytes leaves the connection open. The next turn notices it is done.
     assert_eq!(
         fixture
             .server
@@ -200,6 +202,7 @@ fn native_enumeration_errors_never_claim_empty_or_finish_recovery() {
     }
 
     let storage = Files::open(&directory.0).unwrap();
+
     // Independent KUNA0001 bytes for "abc", including its literal SHA-256 digest.
     let mut retained = b"KUNA0001".to_vec();
     retained.extend_from_slice(&3_u64.to_le_bytes());
@@ -411,7 +414,7 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
         assert!(view.reader.is_some());
         assert_eq!(fixture.server.core.entry(old).unwrap().reader_count(), 1);
 
-        // Failed encoding must retain the previous response's pin for ordinary close settlement.
+        // Failed encoding must keep the previous response's pin until normal connection cleanup.
         let result = connection
             .request
             .as_mut()

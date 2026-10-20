@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Called by setup-client.sh in its owned pinned ripgrep checkout. No host installation.
+# Run by setup-client.sh inside the test-owned pinned ripgrep checkout. Installs nothing on the host.
 set -euo pipefail
 fixture_tools=$(cd -- "$(dirname -- "$0")" && pwd)
 : "${KUNA_ARTIFACT_DIR:?set the parent Linux evidence directory}"
@@ -16,7 +16,7 @@ curl --fail --location --silent --show-error --max-time 120 \
 printf '%s  %s\n' b9ffee226b5eecdba98a679260dad764b2a4ebd90dce4ad5ac9e9f3eef9c02b3 \
   .cache-client-tools/redis.tar.gz | sha256sum --check
 tar -xzf .cache-client-tools/redis.tar.gz -C .cache-client-tools
-# One src make graph owns both targets. Top-level parallel goals recurse independently.
+# Build both targets in one src make invocation. Parallel top-level goals would start separate builds.
 GIT_CEILING_DIRECTORIES="$PWD/.cache-client-tools" \
   make -C .cache-client-tools/redis-8.10.2/src -j 4 MALLOC=libc BUILD_TLS=no OPTIMIZATION=-O2 \
   redis-server redis-cli > "$KUNA_ARTIFACT_DIR/comparison-tools.log" 2>&1

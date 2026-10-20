@@ -1,7 +1,7 @@
-"""Bounded same-root comparison using ClientSuite and the HTTP benchmark observer.
+"""Compare backends from the same build root using ClientSuite and the HTTP benchmark.
 
-Dufs is the lean HTTP reference, Redis the memory-bounded cache reference. These
-owned loopback processes are not installed services or a generic backend platform.
+Dufs provides a small HTTP reference, Redis a memory-limited cache reference.
+The test owns these loopback processes. It does not install services or provide a backend platform.
 """
 
 import argparse
@@ -76,7 +76,8 @@ class Baseline:
         config = Path(arguments[-1])
         config.touch(mode=0o600)
         config.write_text(configuration)
-        # Retain the reproducible configuration, never this run's temporary credential.
+
+        # Save enough configuration to repeat the run, but leave out the temporary credential.
         redacted = configuration.replace(self.password, "<ephemeral-password>")
         (self.evidence / f"{self.kind}-config.txt").write_text(redacted)
         self.log = (self.evidence / f"{self.kind}-server.log").open("ab")
@@ -128,7 +129,8 @@ class ComparisonSuite(ClientSuite):
         self.kind = kind
         self.backend_password = None
         super().__init__(work, evidence, mode=mode)
-        # Linux Unix-socket names cannot accommodate the deep queue checkout path.
+
+        # The queue checkout path is too long for a Linux Unix-socket name.
         self.environment["SCCACHE_SERVER_UDS"] = str(socket_root / "sccache.sock")
 
     def start_backend(self, root_name: str, *, capacity_bytes: int = 1024 * 1048576) -> None:
@@ -175,7 +177,7 @@ def file_store(root: Path, kind: str) -> dict:
             "body_bytes": sum(value["body_bytes"] for value in objects.values()),
         }
 
-    # The same OS observation includes envelopes, probes, ownership files and fanout directories.
+    # Count filesystem space the same way for each backend, including metadata and directories.
     file_bytes = 0
     directory_bytes = root.stat().st_blocks * 512
     for path in root.rglob("*"):
@@ -320,7 +322,7 @@ def direct_builds(
     work: Path, evidence: Path, kinds: list[str], repetitions: int, socket_root: Path
 ) -> None:
     for repetition in range(repetitions):
-        # One worker root and target path per repetition, shared by every matched backend/control.
+        # Give every backend and control the same worker root and target path within each repetition.
         output = evidence / f"build-{repetition}"
         output.mkdir()
         control_suite = ComparisonSuite(work, output, "local", socket_root)
@@ -333,7 +335,7 @@ def direct_builds(
             try:
                 root_name = f"{kind}-{repetition}"
                 if kind == "redis":
-                    # Challenge config parsing without changing the shared compiler/target paths.
+                    # Exercise config parsing without changing the shared compiler and target paths.
                     root_name += ' cache "å"\\files\n# literal directory'
                 suite.start_backend(root_name)
                 if kind == "redis":
@@ -368,7 +370,8 @@ def direct_builds(
                     (results / "redis-info.txt").write_bytes(suite.daemon.redis("INFO"))
             finally:
                 suite.close()
-        # Local sccache is deliberately fresh in each repetition, like every remote store.
+
+        # Start local sccache fresh in each repetition, just like the remote stores.
         shutil.rmtree(work / "disk-cache", ignore_errors=True)
 
 
@@ -499,7 +502,8 @@ def http_experiment(kind: str, work: Path, evidence: Path, repetitions: int) -> 
                 }
                 if len(observation["store"]["objects"]) != count:
                     raise RuntimeError("resident count differs from offered population")
-                # Expected bytes are generated from fixture inputs, never from the stored bodies.
+
+                # Generate expected bytes from fixture inputs, never from the bodies under test.
                 for index in (0, count // 2, count - 1):
                     path, body = independent_value(index, 4096)
                     response = request(daemon.port, "GET", path, None, headers=headers)

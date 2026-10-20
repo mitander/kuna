@@ -1,4 +1,4 @@
-"""Bounded real-socket checks of an exact Kuna binary, using owned temporary storage."""
+"""Check the supplied Kuna binary over real sockets, using test-owned temporary storage."""
 
 import argparse
 import hashlib
@@ -141,7 +141,7 @@ class NativeServerTests(unittest.TestCase):
         self.assertEqual(self.daemon.request("GET", self.path)[0], 404)
 
         # A small receive window holds the verified reader before it can finish.
-        # Mutate only this owned fixture inode to inject a post-header read EOF.
+        # Change only this test-owned file to force a read EOF after the response headers.
         payload_bytes = 8 * 1024 * 1024
         self.assertEqual(self.daemon.request("PUT", self.path, b"x" * payload_bytes)[0], 201)
         with socket.create_connection(("127.0.0.1", self.daemon.port), timeout=15) as client:
@@ -337,8 +337,8 @@ class NativeServerTests(unittest.TestCase):
                 (["--entries-max", "4", "--entries-max", "8"], b"repeated"),
             ]:
                 with self.subTest(owned=owned, options=options):
-                    # This port is already bound. Invalid settings must fail before that boundary,
-                    # before marker creation and before recovery can unlink the owned private file.
+                    # The port is already bound. Invalid settings must fail before binding,
+                    # creating a marker or letting recovery unlink the test-owned private file.
                     rejected = subprocess.run(
                         [str(binary_path()), str(root), str(self.daemon.port), *options],
                         capture_output=True,
@@ -365,7 +365,7 @@ class NativeServerTests(unittest.TestCase):
         self.assertLessEqual(sum(path.stat().st_size for path in self.root.iterdir()), 1024)
 
         # A directory at the victim name makes unlink fail even for a privileged
-        # test process. The core must retain its charge and expose the I/O failure.
+        # test process. Core must keep the storage charge and report the I/O failure.
         victim = self.root / key
         preserved = self.root / "preserved-fixture"
         victim.rename(preserved)

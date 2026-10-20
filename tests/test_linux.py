@@ -1,4 +1,4 @@
-"""Runner evidence tests. Fake commands do not qualify Linux or the application."""
+"""Test the runner's saved results. Fake commands don't test Linux or the application itself."""
 
 import hashlib
 import io

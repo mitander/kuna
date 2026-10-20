@@ -1,4 +1,4 @@
-"""Independent saved-evidence fixtures, not Linux/client/benchmark execution."""
+"""Test evidence verification with independent saved files, without running Linux lanes or clients."""
 
 import hashlib
 import io
@@ -58,7 +58,8 @@ class EvidenceTests(unittest.TestCase):
         ).encode()
         self.source_sha256 = sha256(manifest)
         replay_identity = hashlib.sha256()
-        # Explicit bookmark-schema order, including a directory/file prefix collision.
+
+        # Use the bookmark's path order, including a file and directory with the same name prefix.
         for name in [
             ".cargo/config.toml",
             "Cargo.lock",
@@ -225,7 +226,8 @@ class EvidenceTests(unittest.TestCase):
     def benchmark(self):
         self.identity("benchmark-identity.json", dict(repetitions=1, response_hashing=True))
         self.json("benchmark-completed.json", dict(completed=True, repetitions=1))
-        # Literal fixture workload inventory must not come from the verifier under test.
+
+        # List fixture workloads here, not through the verifier under test.
         specs = [
             (method, size, concurrency, operations, False, False)
             for size, operations in [(4096, 64), (1048576, 32), (8388608, 16)]
@@ -587,7 +589,8 @@ class EvidenceTests(unittest.TestCase):
         self.lane("bench")
         name = "bench-repeat-0/benchmark.json"
         original = self.read_json(name)
-        # The pressure lane requires progress, not zero errors. HTTP 507's body is not retained.
+
+        # Some requests must succeed under pressure, but errors are allowed. Saved 507s omit bodies.
         for status, outcome, accepted in [
             ("500", "rejection", False),
             ("500", "error", True),

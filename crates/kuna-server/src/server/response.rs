@@ -1,4 +1,4 @@
-//! Named response declarations, bounded HTTP encoding and collection discovery XML.
+//! Response definitions, bounded HTTP encoding and collection discovery XML.
 //!
 //! Handlers select responses without assembling wire fields. This module owns status, body text,
 //! content types and CRLF framing, not socket progress or request resources. Collection targets must
@@ -12,11 +12,11 @@ use std::{
 use super::Error;
 use crate::protocol::HTTP_LINE_TERMINATOR;
 
-/// Bounds the encoded collection document, including template whitespace and the routed target.
+/// Maximum encoded collection size, including template whitespace and the routed target.
 pub(super) const COLLECTION_BYTES_MAX: usize = 1024;
 
-/// A complete buffered response value without socket state or resource ownership.
-/// Fields are private so wire metadata comes from this module's named declarations and constructors.
+/// A complete buffered response without socket state or request resources.
+/// Private fields keep status, body and content type defined by this module.
 #[derive(Clone, Copy)]
 pub(super) struct Message<'a> {
     status: u16,
@@ -98,9 +98,9 @@ impl<'a> Message<'a> {
         }
     }
 
-    /// Encodes the complete head and body, returning the initialized byte length.
-    /// Insufficient capacity returns `ResponseTooLarge` and invalidates partial output bytes.
-    /// Success transfers no request resources. The caller still owns phase changes and settlement.
+    /// Encodes the complete head and body and returns the number of bytes written.
+    /// If the buffer is too small, returns `ResponseTooLarge`. Discard any partial output.
+    /// Does not move request resources. The caller still manages phases and releases resources.
     pub(super) fn encode(self, buffer: &mut [u8]) -> Result<usize, Error> {
         let head_bytes = Head {
             status: self.status,
@@ -128,9 +128,9 @@ pub(super) fn inspection(body: &[u8]) -> Message<'_> {
     }
 }
 
-/// Encodes collection discovery XML and returns a response borrowing its initialized body bytes.
-/// The target must be a protocol-approved collection path, not arbitrary text needing XML escaping.
-/// Insufficient capacity returns `ResponseTooLarge` and invalidates partial output bytes.
+/// Encodes collection discovery XML and returns a response borrowing the encoded body.
+/// The target must have passed collection routing. Arbitrary text would need XML escaping.
+/// If the buffer is too small, returns `ResponseTooLarge`. Discard any partial output.
 pub(super) fn collection<'a>(buffer: &'a mut [u8], target: &str) -> Result<Message<'a>, Error> {
     let mut output = Cursor::new(&mut *buffer);
     write!(
@@ -147,8 +147,8 @@ pub(super) fn collection<'a>(buffer: &'a mut [u8], target: &str) -> Result<Messa
     })
 }
 
-/// Encodes the successful GET head with the full streamed body length, returning its byte length.
-/// Insufficient capacity leaves request ownership unchanged but invalidates partial output bytes.
+/// Encodes a successful GET head with the full body length and returns the head's byte length.
+/// A too-small buffer leaves request ownership unchanged. Discard any partial output.
 pub(super) fn encode_download_head(buffer: &mut [u8], body_bytes: u64) -> Result<usize, Error> {
     Head {
         status: 200,

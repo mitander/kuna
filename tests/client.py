@@ -1,4 +1,4 @@
-"""Released sccache conformance against Kuna in a disposable Linux fixture.
+"""Check released sccache against Kuna in a disposable Linux fixture.
 
 Run setup-client.sh inside the pinned ripgrep checkout. Every cache, target
 directory and loopback socket belongs to this run.

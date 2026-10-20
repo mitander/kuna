@@ -1,8 +1,9 @@
-//! I/O-free cache policy, owned by one metadata thread.
+//! Cache policy without I/O, owned by one metadata thread.
 //!
-//! Pools allocate at startup. Transitions neither allocate nor consult the OS, a clock or an RNG.
-//! Handles identify record incarnations, not resources. Adapters must settle physical operations
-//! before releasing their logical charge. In particular, cancellation is not reclamation.
+//! Pools allocate at startup. Transitions don't allocate, call the OS, read a clock or draw random
+//! numbers. A handle identifies one use of a record, but doesn't keep its resources alive. Adapters
+//! must settle physical operations before releasing their storage charges. Cancelling a request
+//! doesn't reclaim its storage.
 
 #![deny(unsafe_code)]
 
@@ -16,21 +17,21 @@ pub const ENVELOPE_BYTES: u64 = 48;
 /// Largest admitted body, excluding its envelope charge.
 pub const OBJECT_BYTES_MAX: u64 = 64 * 1024 * 1024;
 
-/// SHA-256 of stored body bytes, independent of client identity and compilation correctness.
+/// SHA-256 of the stored body, not the client key or proof of a correct compilation result.
 pub type Digest = [u8; 32];
 
-/// Separates the fixed startup probe from validated, client-selected object identities.
+/// Either the fixed startup probe or a validated object key chosen by the client.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Key {
     /// Fixed startup probe, separate from client object identities.
     Probe,
-    /// Validated client-selected object identity.
+    /// Validated object key chosen by the client.
     Object(ObjectKey),
 }
 
 impl Key {
     /// Parses exactly 64 lowercase hexadecimal bytes, returning `None` for every other spelling.
-    /// Does not decode aliases or treat the client identity as a payload digest.
+    /// Does not decode aliases or treat the client key as a body digest.
     pub fn object(bytes: &[u8]) -> Option<Self> {
         let bytes: [u8; 64] = bytes.try_into().ok()?;
         bytes
@@ -40,7 +41,7 @@ impl Key {
     }
 }
 
-/// A lowercase hexadecimal client identity. Only validated object keys can reach storage.
+/// A lowercase hexadecimal client key. Only validated object keys can reach storage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ObjectKey([u8; 64]);
 
@@ -56,7 +57,7 @@ fn is_lower_hex(byte: u8) -> bool {
     byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
 
-/// An entry incarnation. Only the core issues active identities. Copies do not retain storage.
+/// Identifies one use of an entry slot. Only Core issues active identities. Copies don't retain storage.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct EntryId {
     slot: usize,
@@ -64,18 +65,18 @@ pub struct EntryId {
 }
 
 impl EntryId {
-    /// Selects reusable entry storage for bounded scans and private-file naming, not stable identity.
+    /// Returns the reusable slot for bounded scans and private-file names, not a stable identity.
     pub fn slot(self) -> usize {
         self.slot
     }
 
-    /// Distinguishes this entry incarnation from later reuse of the same slot.
+    /// Distinguishes this entry from later uses of the same slot.
     pub fn generation(self) -> u64 {
         self.generation
     }
 }
 
-/// An upload incarnation, distinct from its entry and from a pinned reader.
+/// Identifies one use of an upload slot, separate from its entry and any pinned reader.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct UploadId {
     slot: usize,
@@ -83,18 +84,18 @@ pub struct UploadId {
 }
 
 impl UploadId {
-    /// Selects reusable upload storage for diagnostics and stale-completion checks.
+    /// Returns the reusable upload slot for diagnostics and stale-completion checks.
     pub fn slot(self) -> usize {
         self.slot
     }
 
-    /// Distinguishes this upload from a successor admitted into the same slot.
+    /// Distinguishes this upload from later uploads in the same slot.
     pub fn generation(self) -> u64 {
         self.generation
     }
 }
 
-/// A pinned-reader incarnation. Releasing it requires closing its file first.
+/// Identifies one pinned read. Close its file before releasing the pin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct ReaderId {
     slot: usize,
@@ -106,7 +107,7 @@ pub struct ReaderId {
 #[serde(transparent)]
 pub struct RequestId(u64);
 
-/// Immutable value facts for storage and verification, without pool state or reader counts.
+/// Key, body length and digest for storage and verification, without pool state or reader counts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Value {
     key: Key,
@@ -115,7 +116,7 @@ pub struct Value {
 }
 
 impl Value {
-    /// Identifies the client-selected pathname independently of the body digest.
+    /// Returns the filename key chosen by the client, separate from the body digest.
     pub fn key(self) -> Key {
         self.key
     }
@@ -125,14 +126,14 @@ impl Value {
         self.body_bytes
     }
 
-    /// Supplies the expected body checksum for publication and read verification.
+    /// Returns the expected body checksum for publication and read verification.
     pub fn digest(self) -> Digest {
         self.digest
     }
 }
 
-/// A copied observation, not authority to issue I/O after another metadata transition.
-/// This is deliberately not serializable: public inspection must omit keys and digests.
+/// A copy of an entry's state. Revalidate it before issuing I/O after another metadata transition.
+/// It cannot be serialized because public inspection must omit keys and digests.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EntryDescription {
     id: EntryId,
@@ -142,28 +143,28 @@ pub struct EntryDescription {
 }
 
 impl EntryDescription {
-    /// Identifies the observed incarnation, including free slots returned by pool scans.
+    /// Returns the observed slot and generation, including for free slots returned by pool scans.
     pub fn id(self) -> EntryId {
         self.id
     }
 
-    /// Classifies visibility and charge ownership at the observation boundary.
+    /// Returns the entry's visibility and storage-charge state when it was observed.
     pub fn state(self) -> EntryState {
         self.state
     }
 
-    /// Copies storage facts. Free slots can retain obsolete facts that do not authorize I/O.
+    /// Returns copied storage facts. A free slot's leftover values must not be used for I/O.
     pub fn value(self) -> Value {
         self.value
     }
 
-    /// Counts core pins keeping this incarnation charged after replacement.
+    /// Counts Core pins that keep this entry charged, including after replacement.
     pub fn reader_count(self) -> u32 {
         self.reader_count
     }
 }
 
-/// A generation-checked copy of one active upload's relationship and progress.
+/// A generation-checked copy of an active upload's identity, entry and progress.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UploadDescription {
     id: UploadId,
@@ -173,7 +174,7 @@ pub struct UploadDescription {
 }
 
 impl UploadDescription {
-    /// Identifies the upload incarnation for progress and settlement notifications.
+    /// Identifies the upload for progress and settlement notifications.
     pub fn id(self) -> UploadId {
         self.id
     }
@@ -189,7 +190,7 @@ impl UploadDescription {
     }
 }
 
-/// A copied pin relationship. It does not itself keep a file or entry alive.
+/// A copy of a reader's pin and entry identities. It doesn't keep a file or entry alive.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReaderDescription {
     id: ReaderId,
@@ -202,7 +203,7 @@ impl ReaderDescription {
         self.id
     }
 
-    /// Identifies the retained entry incarnation, even after its pathname has been replaced.
+    /// Identifies the pinned entry, even after another value replaces its pathname.
     pub fn entry(self) -> EntryId {
         self.entry
     }
@@ -242,8 +243,8 @@ pub enum UploadState {
     Publishing,
 }
 
-/// Rejected configuration, admission or transition, using static diagnostic classifications.
-/// Busy means a same-key upload conflict. Capacity means logical bytes, distinct from pool exhaustion.
+/// Why configuration, admission or a transition was rejected. Tags are safe for diagnostics.
+/// `Busy` means another upload owns the key. `Capacity` means insufficient logical bytes, not a full pool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum Failure {
     /// Startup capacities or byte budget are invalid.
@@ -254,21 +255,21 @@ pub enum Failure {
     Busy,
     /// Full logical byte charge cannot fit.
     Capacity,
-    /// No reusable entry incarnation is available.
+    /// No entry slot can be reused.
     MetadataFull,
-    /// No reusable upload incarnation is available.
+    /// No upload slot can be reused.
     UploadsFull,
-    /// No reusable reader incarnation is available.
+    /// No reader slot can be reused.
     ReadersFull,
     /// Declared body exceeds the object limit.
     Oversize,
-    /// Identity no longer names an applicable record.
+    /// The identity no longer refers to a record this operation can use.
     Stale,
     /// Acknowledged bytes do not match the declared length.
     Length,
     /// Transition does not apply in the current phase.
     State,
-    /// Per-process request identity sequence cannot advance.
+    /// The process has run out of request identities.
     Exhausted,
 }
 
@@ -390,9 +391,9 @@ impl Config {
         }
     }
 
-    /// Validates bounds and calculates the nominal payload bytes of all three startup pools.
-    /// Performs no allocation or I/O. Excludes allocator overhead, transport buffers, stacks and
-    /// filesystem cache. Applications can compare this value with a startup budget before allocating.
+    /// Validates bounds and calculates the space needed for records in all three startup pools.
+    /// Does no allocation or I/O. The total excludes allocator overhead, transport buffers, stacks
+    /// and filesystem cache. Compare it with the startup budget before allocating.
     pub fn pool_bytes(self) -> Result<usize, Failure> {
         let capacities = [self.entries_max, self.uploads_max, self.readers_max];
         if self.disk_bytes_max < ENVELOPE_BYTES
@@ -419,8 +420,9 @@ fn array_bytes<T>(capacity: usize) -> Result<usize, Failure> {
         .map_err(|_| Failure::InvalidConfig)
 }
 
-/// Owns authoritative pool records, transition order and logical storage charges.
-/// Adapters own physical resources and must apply their outcomes through the matching transitions.
+/// Owns pool records, transition order and logical storage charges.
+/// Adapters own files and other physical resources. They must apply each I/O result through the
+/// matching transition.
 #[derive(Debug, Eq, PartialEq)]
 #[cfg_attr(test, derive(Clone))]
 pub struct Core {
@@ -459,7 +461,7 @@ impl Core {
         })
     }
 
-    /// Startup bounds, not current occupancy. Recovery must bound enumeration independently.
+    /// Returns startup limits, not current use. Recovery must also limit directory enumeration.
     pub fn config(&self) -> Config {
         Config {
             disk_bytes_max: self.disk_bytes_max,
@@ -469,7 +471,7 @@ impl Core {
         }
     }
 
-    /// At most `entries_max` copied observations, including free slots. No pool borrow escapes.
+    /// Returns at most `entries_max` entry copies, including free slots, without exposing pool records.
     pub fn entries(&self) -> impl ExactSizeIterator<Item = EntryDescription> + '_ {
         self.entries
             .iter()
@@ -477,18 +479,18 @@ impl Core {
             .map(|(slot, entry)| entry.describe(slot))
     }
 
-    /// One slot observation for bounded maintenance scans. A free slot is not an active identity.
+    /// Returns one slot's state for bounded maintenance scans. A free slot has no active identity.
     pub fn entry_at(&self, slot: usize) -> Option<EntryDescription> {
         self.entries.get(slot).map(|entry| entry.describe(slot))
     }
 
-    /// Revalidate an entry incarnation before using its immutable value facts.
+    /// Revalidates the entry identity before returning its storage facts.
     pub fn entry(&self, id: EntryId) -> Option<EntryDescription> {
         self.entry_at(id.slot)
             .filter(|entry| entry.id == id && entry.state != EntryState::Free)
     }
 
-    /// At most `uploads_max` observations. Free records never appear as operation owners.
+    /// Returns at most `uploads_max` active upload descriptions, excluding free records.
     pub fn uploads(&self) -> impl Iterator<Item = UploadDescription> + '_ {
         self.uploads
             .iter()
@@ -497,7 +499,7 @@ impl Core {
             .map(|(slot, upload)| upload.describe(slot))
     }
 
-    /// At most `readers_max` active pin observations, independent of their reusable pool slots.
+    /// Returns at most `readers_max` active pin descriptions. Each includes its reader identity.
     pub fn readers(&self) -> impl Iterator<Item = ReaderDescription> + '_ {
         self.readers
             .iter()
@@ -506,7 +508,7 @@ impl Core {
             .map(|(slot, reader)| reader.describe(slot))
     }
 
-    /// Revalidate a pinned reader before observing the entry it retains.
+    /// Revalidates the reader identity before returning its pinned entry.
     pub fn reader(&self, id: ReaderId) -> Option<ReaderDescription> {
         self.readers
             .get(id.slot)
@@ -514,7 +516,7 @@ impl Core {
             .map(|reader| reader.describe(id.slot))
     }
 
-    /// Observes the visible incarnation. It does not pin the value or authorize a later file open.
+    /// Returns the visible entry's identity. This does not pin the value or make a later file open safe.
     pub fn lookup(&self, key: Key) -> Option<EntryId> {
         self.entries.iter().enumerate().find_map(|(slot, entry)| {
             (entry.state == EntryState::Live && entry.key == key).then_some(EntryId {
@@ -590,7 +592,7 @@ impl Core {
         })
     }
 
-    /// Returns a copy. It must not authorize work after a later owner transition without revalidation.
+    /// Returns a copy of the active upload. Revalidate it before using it after another owner transition.
     pub fn upload(&self, handle: UploadId) -> Option<UploadDescription> {
         self.uploads
             .get(handle.slot)
@@ -600,8 +602,8 @@ impl Core {
             .map(|upload| upload.describe(handle.slot))
     }
 
-    /// The offset identifies one sequential completion. Stale and duplicate notifications do not
-    /// advance a new upload. A caller still owns settlement of the obsolete physical operation.
+    /// Records one sequential write completion at the given offset. Stale and duplicate notifications
+    /// don't advance a new upload. The caller must still settle the obsolete physical operation.
     pub fn wrote(
         &mut self,
         handle: UploadId,
@@ -708,8 +710,8 @@ impl Core {
         Ok(self.discard_upload(upload))
     }
 
-    /// Only call after all I/O has settled, descriptors have closed, and unlink succeeded or
-    /// confirmed absence. RAII alone cannot establish any of those filesystem outcomes.
+    /// Releases a garbage entry's charge. Call only after all I/O has settled, all descriptors are
+    /// closed, and unlink has succeeded or confirmed absence. Dropping a file alone is not enough.
     pub fn reaped(&mut self, handle: EntryId) -> Result<(), Failure> {
         self.advance();
         let entry = self.entries.get(handle.slot).ok_or(Failure::Stale)?;

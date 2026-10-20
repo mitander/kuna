@@ -1,7 +1,7 @@
-//! Bounded, redacted Core observations, independent of connection capture and transport encoding.
+//! Bounded Core inspection pages, separate from connection capture and transport encoding.
 //!
-//! Pages observe one applied transition boundary. They neither authorize mutation nor restore state.
-//! Records are copied values, never references to authoritative pools.
+//! Each page shows state after one applied transition and leaves out sensitive data. Records are
+//! copies, not references to Core's pools. A page cannot authorize changes or restore state.
 
 use serde::Serialize;
 
@@ -10,29 +10,29 @@ use crate::{Core, EntryId, EntryState, Failure, RequestId, UploadState};
 /// Maximum entry, upload or reader records of each kind on one inspection page.
 pub const PAGE_RECORDS: usize = 16;
 
-/// Redacted entry-slot observation, including free slots whose obsolete length is not a charge.
+/// Entry-slot state with sensitive data removed. A free slot's leftover length is not a storage charge.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct EntryView {
     /// Reusable pool position, not a stable identity.
     pub slot: usize,
-    /// Incarnation at the observation boundary.
+    /// Generation when the slot was observed.
     pub generation: u64,
     /// Visibility and charge classification.
     pub state: EntryState,
     /// Declared payload length, excluding the envelope.
     pub body_bytes: u64,
-    /// Pins retaining this incarnation.
+    /// Pins keeping this entry charged.
     pub reader_count: u32,
 }
 
-/// Active upload observation placed at its original pool position in the page's transfer array.
+/// Active upload state, kept at its pool position in the page's transfer array.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct UploadView {
-    /// Upload incarnation at this pool position.
+    /// Upload generation at this pool position.
     pub generation: u64,
     /// Acknowledged upload phase, not an outstanding I/O outcome.
     pub state: UploadState,
-    /// Admission identity, distinct from the pool incarnation.
+    /// Request identity issued at admission, separate from the pool slot and generation.
     pub request_id: RequestId,
     /// Private entry retaining the upload's reservation.
     pub entry: EntryId,
@@ -40,28 +40,28 @@ pub struct UploadView {
     pub written_bytes: u64,
 }
 
-/// Active core pin, not proof of an open descriptor or completed response transmission.
-/// The redundant `active` field remains true for schema compatibility.
+/// An active Core pin. It doesn't prove that a file is open or that a response finished sending.
+/// The `active` field stays true for schema compatibility.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct ReaderView {
-    /// Reader incarnation at this pool position.
+    /// Reader generation at this pool position.
     pub generation: u64,
     /// Always true for a present reader observation.
     pub active: bool,
-    /// Admission identity, distinct from the pool incarnation.
+    /// Request identity issued at admission, separate from the pool slot and generation.
     pub request_id: RequestId,
     /// Entry kept charged by this pin, including after replacement.
     pub entry: EntryId,
 }
 
-/// One bounded, redacted core page. Transfer arrays preserve pool slots, including vacant records.
-/// Compare entry pages only at the same event position. `transfers_truncated` reports pool capacity
-/// beyond the page bound, not the number of omitted active transfers.
+/// One bounded Core page with sensitive data removed. Transfer arrays keep pool positions,
+/// including empty slots. Compare entry pages only when their event positions match.
+/// `transfers_truncated` means a pool exceeds the page limit. It doesn't count omitted active transfers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct CoreSnapshot {
     /// Version of the redacted Core schema.
     pub schema_version: u32,
-    /// Saturating in-process transition position, not a durable order.
+    /// In-process transition counter. It saturates and does not survive a restart.
     pub event_position: u64,
     /// Full body-plus-envelope reservations for private uploads.
     pub reserved_bytes: u64,
@@ -69,15 +69,15 @@ pub struct CoreSnapshot {
     pub stored_bytes: u64,
     /// Validated logical byte budget, not physical device space.
     pub disk_bytes_max: u64,
-    /// Saturating rejected admission attempts, including retries.
+    /// Rejected admission attempts, including retries. The counter saturates.
     pub admission_rejection_count: u64,
-    /// Saturating rejected stale write notifications.
+    /// Rejected stale write notifications. The counter saturates.
     pub stale_count: u64,
-    /// Last rejected admission's static classification.
+    /// Static reason for the last admission rejection.
     pub last_admission_failure: Option<Failure>,
-    /// Active uploads in the first bounded pool positions.
+    /// Active uploads in the first `PAGE_RECORDS` pool slots.
     pub uploads: [Option<UploadView>; PAGE_RECORDS],
-    /// Active readers in the first bounded pool positions.
+    /// Active readers in the first `PAGE_RECORDS` pool slots.
     pub readers: [Option<ReaderView>; PAGE_RECORDS],
     /// Entry slots starting at the requested page position, including free slots.
     pub entries: [Option<EntryView>; PAGE_RECORDS],
@@ -88,8 +88,9 @@ pub struct CoreSnapshot {
 }
 
 impl Core {
-    /// A redacted, nonmutating page, examining at most [`PAGE_RECORDS`] of each record kind.
-    /// It is not a whole-store snapshot or a restorable checkpoint.
+    /// Captures a page without changing Core or exposing sensitive data.
+    /// Examines at most [`PAGE_RECORDS`] of each record kind. The page is not a whole-store snapshot
+    /// and cannot restore state.
     pub fn inspect(&self, start_slot: usize) -> CoreSnapshot {
         let mut snapshot = CoreSnapshot {
             schema_version: 1,

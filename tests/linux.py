@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Project-owned Linux qualification with incremental phase evidence."""
+"""Run Linux qualification and save results as each phase finishes."""
 
 import argparse
 import hashlib
@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def source_paths(root: Path) -> list[str]:
-    """Select qualification inputs, independent of checkout location and Git HEAD."""
+    """List qualification inputs without relying on the checkout location or Git HEAD."""
     paths = [
         "Cargo.toml",
         "Cargo.lock",

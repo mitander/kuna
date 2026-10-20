@@ -31,8 +31,8 @@ broken_intra_doc_links = "deny"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
-# Keep unfinished/debug code out of maintained paths and unnecessary ownership copies visible.
-# CI denies warnings. Add individual lints for useful signal, not blanket pedantic/nursery groups.
+# Catch unfinished code, debug leftovers and unnecessary clones in maintained code.
+# CI denies warnings. Add lints for concrete problems, not entire pedantic/nursery groups.
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"

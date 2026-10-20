@@ -1,4 +1,4 @@
-"""Bounded Linux HTTP workloads over the exact Kuna binary, with owned storage."""
+"""Run bounded HTTP workloads on Linux against the supplied Kuna binary and test-owned storage."""
 
 import concurrent.futures
 import hashlib
@@ -18,7 +18,7 @@ READ_CHUNK_BYTES = 64 * 1024
 TRANSFER_QUOTA_BYTES = 1024 * 1048576
 PRESSURE_QUOTA_BYTES = 16 * 1048576
 
-# The observer owns this literal rejection expectation, independently of server declarations.
+# Keep the expected rejection bytes independent of the server's response definitions.
 EXPECTED_UPLOAD_REJECTION_SHA256 = hashlib.sha256(b"upload rejected\n").digest()
 
 
@@ -126,7 +126,8 @@ def workload(
         return elapsed_ms, status, outcome, inspection_latency_ms
 
     paths = list(payloads)
-    # Submit only one batch per worker. Do not retain an unbounded executor queue.
+
+    # Keep one batch at a time so the executor queue cannot grow without a bound.
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
         for offset in range(0, operation_count, concurrency):
             batch = [
@@ -217,8 +218,9 @@ def response_outcome(method: str, response: ResponseObservation, expected: Expec
         raise RuntimeError(f"benchmark response violated its admission profile: {status}")
     if method == "GET" and status == 404:
         return "miss"
-    # 507 also reports create/publication failures. Only the exact rejection body
-    # proves pre-admission rejection, independently of candidate inspection counters.
+
+    # 507 can also mean file creation or publication failed. Only the exact rejection body
+    # proves rejection before admission, without trusting the server's inspection counters.
     if status in {409, 413, 503} or (
         status == 507 and response.body_sha256 == EXPECTED_UPLOAD_REJECTION_SHA256
     ):
@@ -283,7 +285,6 @@ def benchmark(evidence: Path) -> None:
                     ):
                         raise RuntimeError("benchmark did not make expected healthy progress")
                     results.append(result)
-                # Repeated reads and replacements over a bounded hot set.
                 if not pressure:
                     for method in ("PUT", "GET"):
                         result = workload(
@@ -305,7 +306,7 @@ def benchmark(evidence: Path) -> None:
             finally:
                 daemon.stop()
 
-        # Match empty stores and offered uploads. This includes added HTTP round trips.
+        # Start with matching empty stores and uploads. Timing includes the extra HTTP round trips.
         for enabled in (False, True):
             root = Path(directory) / f"inspection-{enabled}"
             root.mkdir()

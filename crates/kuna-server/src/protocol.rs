@@ -1,7 +1,7 @@
-//! Narrow released-client HTTP/WebDAV profile. Parsing does not grant cache admission.
+//! HTTP/WebDAV requests used by the released client. Parsing a request does not admit it to the cache.
 //!
-//! Targets are exact ASCII paths, not decoded filesystem names. Framing is a strict subset of
-//! httparse's accepted syntax. Every response closes the connection, with no pipelining semantics.
+//! Targets must match exact ASCII paths. They are not decoded into filesystem names. Framing is
+//! stricter than httparse's accepted syntax. Every response closes the connection. There is no pipelining.
 
 use kuna_core::Key;
 
@@ -15,7 +15,7 @@ const HTTP_HEAD_TERMINATOR: &[u8] = b"\r\n\r\n";
 
 const PREFIX: &str = "/rust-ci/v1/";
 
-/// Validated target classification, not admission or filesystem authority.
+/// A validated target. It does not reserve cache space or permit opening files.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Route {
     Object(Key),
@@ -23,7 +23,7 @@ pub(super) enum Route {
     Inspection(usize),
 }
 
-/// Rejected target, syntax or framing profile. HTTP status mapping belongs to the server.
+/// Why a target, request syntax or framing was rejected. The server chooses the HTTP status.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Error {
     InvalidPath,
@@ -82,8 +82,8 @@ pub(super) fn route(path: &str) -> Result<Route, Error> {
     Ok(Route::Object(key))
 }
 
-/// Case-sensitive method classification. Recognition alone does not authorize a route.
-/// Unknown spellings remain `Unsupported`. MKCOL is recognized but the server rejects creation.
+/// A case-sensitive method name. Recognizing it does not mean a route allows it.
+/// Unknown spellings are `Unsupported`. MKCOL is recognized, but the server rejects creation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Method {
     Get,
@@ -93,8 +93,8 @@ pub(super) enum Method {
     Unsupported,
 }
 
-/// Validated request framing borrowing the caller's complete head buffer.
-/// `target` is still unrouted. Absent Content-Length remains distinct from an explicit zero.
+/// Validated request framing borrowed from the caller's complete head buffer.
+/// The target still needs routing. A missing Content-Length is distinct from an explicit zero.
 #[derive(Debug)]
 pub(super) struct Head<'a> {
     pub(super) method: Method,
@@ -103,7 +103,7 @@ pub(super) struct Head<'a> {
 }
 
 /// Returns the first complete head's byte length, including its terminator, or `None` if incomplete.
-/// Bytes after the head are ignored. This detects a boundary, not valid syntax or accepted framing.
+/// Ignores bytes after the head. Finding the end doesn't validate syntax or framing.
 pub(super) fn complete_head_bytes(received_bytes: &[u8]) -> Option<usize> {
     received_bytes
         .windows(HTTP_HEAD_TERMINATOR.len())
@@ -113,7 +113,7 @@ pub(super) fn complete_head_bytes(received_bytes: &[u8]) -> Option<usize> {
 
 /// Parses only a complete head, at most 8192 bytes and 128 fields. Rejects duplicate lengths,
 /// transfer encoding, nonidentity content encoding, expectations, and nonzero discovery depth.
-/// PROPFIND requires exactly one `Depth: 0`. Unsupported methods remain classified, not rejected here.
+/// PROPFIND requires exactly one `Depth: 0`. Marks unsupported methods without rejecting them here.
 pub(super) fn parse(bytes: &[u8]) -> Result<Head<'_>, Error> {
     if bytes.len() > HEADER_BYTES_MAX
         || !bytes.ends_with(HTTP_HEAD_TERMINATOR)

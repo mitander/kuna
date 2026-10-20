@@ -1,7 +1,7 @@
-"""Bounded release-history and forced-churn experiment using the existing client fixture.
+"""Compare release history and forced key churn using the existing client fixture.
 
-Trace runs observe keys and payload sizes. Direct runs measure matched byte quotas,
-with uncached compiler outputs as independent expectations. No product limits change.
+Trace runs record keys and payload sizes. Direct runs compare the same workloads at
+matched byte quotas, checking outputs against uncached builds. Product limits stay unchanged.
 """
 
 import argparse
@@ -59,7 +59,7 @@ class BuildInput:
 
     @property
     def rustflags(self) -> str:
-        # These unused cfg flags force cache-key churn, not representative source changes.
+        # Unused cfg flags force new cache keys. They don't represent ordinary source changes.
         return f"--cfg=kuna_history_{self.variant}" if self.variant else ""
 
 
@@ -78,7 +78,7 @@ def select_input(suite: ClientSuite, build: BuildInput) -> None:
 
 
 def prepare_revisions(evidence: Path) -> None:
-    # The Linux runner owns this fresh fixture. Refuse tracked edits rather than forcing checkout.
+    # The Linux runner owns this fresh fixture. Refuse tracked edits instead of overwriting them.
     subprocess.run(["git", "diff", "--exit-code"], check=True)
     subprocess.run(["git", "diff", "--cached", "--exit-code"], check=True)
     for revision in REVISIONS:
@@ -211,8 +211,9 @@ def measure_history(
             if mode == "trace":
                 if stats["cache_write_errors"]:
                     raise RuntimeError("reference trace could not populate cache objects")
-                # The proxy records after forwarding the response. Wait for all successful PUT
-                # records, using the external client's settled write count, not candidate counters.
+
+                # The proxy records after forwarding the response. Wait for all successful PUTs
+                # using the client's settled write count, not the server's own counters.
                 for _ in range(100):
                     with suite.proxy.lock:
                         records = [
