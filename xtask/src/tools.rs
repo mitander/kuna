@@ -1,4 +1,4 @@
-//! Repository-local formatters pinned by checksum. Checks use local plugins and never download them.
+//! Checksum-pinned contributor tools. Checks use local installs and never download them.
 
 use std::{
     env, fs,
@@ -12,6 +12,8 @@ const FORMAT_TOOLCHAIN: &str = "nightly-2026-07-03";
 const DPRINT_VERSION: &str = "0.60.1";
 const RUFF_VERSION: &str = "0.16.6";
 const EXEC_VERSION: &str = "0.8.0";
+const PYRIGHT_VERSION: &str = "1.1.411";
+const PYRIGHT_SHA256: &str = "bd5c488fc20fa237a944279bf32cae2f986cf10d5d5d9e8705819859daeb2f4a";
 
 struct HostTools {
     architecture: &'static str,
@@ -108,6 +110,16 @@ impl Tools {
                 ));
             }
         }
+        check_node()?;
+        let observed = capture_stdout(self.pyright_command().arg("--version"))
+            .map_err(|error| format!("{error}\nInstall Node.js and run cargo xtask setup."))?;
+        if observed != format!("pyright {PYRIGHT_VERSION}") {
+            return Err(format!(
+                "expected pyright {PYRIGHT_VERSION}, found {observed}. Run cargo xtask setup."
+            ));
+        }
+        verify_checksum(&self.root.join("pyright.tgz"), PYRIGHT_SHA256)?;
+
         for (name, digest) in PLUGINS {
             verify_checksum(&self.root.join("plugins").join(name), digest)?;
         }
@@ -121,6 +133,20 @@ impl Tools {
         ]))
         .map_err(|error| format!("{error}\nRun cargo xtask setup."))?;
         Ok(())
+    }
+
+    fn pyright_command(&self) -> Command {
+        let mut command = Command::new("node");
+        command.arg(self.root.join("pyright/index.js"));
+        command
+    }
+
+    /// Checks all maintained Python with the repository's strict configuration.
+    /// Requires the local tools to have passed `check`. Does not install tools or open sockets.
+    pub(super) fn check_python_types(&self) -> Result<(), String> {
+        run(self
+            .pyright_command()
+            .args(["--project", "pyrightconfig.json", "--warnings"]))
     }
 
     fn exec_archive(&self, target: &str) -> PathBuf {
@@ -138,6 +164,20 @@ impl Tools {
     }
 }
 
+fn check_node() -> Result<(), String> {
+    let version = capture_stdout(Command::new("node").arg("--version")).map_err(|error| {
+        format!("{error}\nInstall Node.js 22+ before running contributor checks.")
+    })?;
+    let major = version
+        .strip_prefix('v')
+        .and_then(|value| value.split('.').next())
+        .and_then(|value| value.parse::<u32>().ok());
+    if major.is_none_or(|major| major < 22) {
+        return Err(format!("Node.js 22+ required, found {version}."));
+    }
+    Ok(())
+}
+
 fn rustup_without_auto_install() -> Command {
     let mut command = Command::new("rustup");
 
@@ -153,10 +193,11 @@ fn host_tools(architecture: &str, operating_system: &str) -> Result<&'static Hos
         .ok_or_else(|| format!("no pinned tools for {architecture}-{operating_system}"))
 }
 
-/// Downloads and installs Rust components and checksum-pinned local formatters.
+/// Downloads and installs Rust components and checksum-pinned contributor tools.
 /// A failure can leave tools already installed. Does not fetch Cargo dependencies, change shell
 /// configuration or change the default toolchain. Only the explicit setup command calls this.
 pub(super) fn setup() -> Result<(), String> {
+    check_node()?;
     let host = host_tools(env::consts::ARCH, env::consts::OS)?;
     let target = host.target;
     let tools = Tools::local();
@@ -176,6 +217,20 @@ pub(super) fn setup() -> Result<(), String> {
         "--component",
         "rustfmt",
     ]))?;
+
+    let pyright_archive = tools.root.join("pyright.tgz");
+    download_verified(
+        &format!("https://registry.npmjs.org/pyright/-/pyright-{PYRIGHT_VERSION}.tgz"),
+        &pyright_archive,
+        PYRIGHT_SHA256,
+    )?;
+    fs::create_dir_all(tools.root.join("pyright")).map_err(|error| error.to_string())?;
+    run(Command::new("tar")
+        .arg("-xzf")
+        .arg(&pyright_archive)
+        .arg("-C")
+        .arg(tools.root.join("pyright"))
+        .arg("--strip-components=1"))?;
 
     let dprint_archive = tools.root.join("dprint.zip");
     download_verified(
@@ -299,6 +354,25 @@ mod tests {
     }
 
     #[test]
+    fn unit_python_check_uses_local_checker_and_strict_scope() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../pyrightconfig.json")).unwrap();
+        assert_eq!(config["include"], serde_json::json!(["tests"]));
+        assert_eq!(config["extraPaths"], serde_json::json!(["tests"]));
+        assert_eq!(config["typeCheckingMode"], "strict");
+        assert_eq!(config["pythonVersion"], "3.10");
+        assert_eq!(config["pythonPlatform"], "All");
+
+        let tools = Tools::at(Path::new(".dev-tools"));
+        let command = tools.pyright_command();
+        assert_eq!(command.get_program(), "node");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![Path::new(".dev-tools/pyright/index.js").as_os_str()]
+        );
+    }
+
+    #[test]
     fn unit_missing_tools_do_not_install() {
         let missing = env::temp_dir().join(format!("kuna-absent-tools-{}", std::process::id()));
         assert!(!missing.exists());
@@ -346,7 +420,10 @@ mod tests {
         let host_digests = HOST_TOOLS
             .iter()
             .flat_map(|host| [host.dprint_sha256, host.ruff_sha256, host.exec_sha256]);
-        for digest in host_digests.chain(PLUGINS.map(|(_, digest)| digest)) {
+        for digest in host_digests
+            .chain(PLUGINS.map(|(_, digest)| digest))
+            .chain([PYRIGHT_SHA256])
+        {
             assert_eq!(digest.len(), 64);
             assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
         }

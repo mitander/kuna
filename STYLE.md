@@ -143,6 +143,38 @@ states its expected charge independently. Otherwise an accidental format change 
 result and the expected answer. Literal wire fixtures and expected operation coverage have the same
 requirement. Explain intentional duplication where that expectation is declared.
 
+## Python tooling
+
+Fixtures, observers and orchestration are maintained code. An incorrect observer can accept a broken
+cache or reject a correct one. Apply the same naming, ownership and independent-expectation rules as
+in Rust.
+
+Use descriptive `snake_case` names. Put the domain or subject first and units last, such as
+`request_latency_ms`, `body_bytes` and `window_cpu_seconds`. Use `window_started_at_seconds` for a
+monotonic time point and `window_elapsed_seconds` for a duration. Preserve names in retained records
+and external interfaces unless their contract changes intentionally.
+
+Group preparation, execution, observation and cleanup with blank lines when responsibility changes.
+Keep homogeneous record construction together. Prefer direct branches and loops to dense
+expressions. Extract a helper when it owns a rule, not merely to shorten a function.
+
+Annotate cross-module boundaries and meaningful records. Use `TypedDict` for serialized records,
+small dataclasses for owned values and narrow protocols for genuinely shared lifecycle interfaces.
+Represent unavailable resources explicitly and check them before use. Keep subprocess, socket, file
+and thread cleanup visible. Standard-library types do not need local wrapper frameworks.
+
+Treat decoded JSON and subprocess output as external data. Validate consumed fields before narrowing
+their types. Keep independent evidence acceptance separate from producer schemas. Do not make a
+checker pass with blanket suppressions, mass `Any` or unchecked casts. A narrow exception needs a
+specific technical reason at its owner.
+
+Ruff checks syntax and name errors, import order, bug patterns, Python-version compatibility,
+redundant collection construction and selected suspicious constructs. `ruff.toml` owns the exact
+selection. Pyright checks every maintained Python file in strict mode, using Python 3.10 semantics.
+`pyrightconfig.json` owns its scope and mode. Lint findings and type-check warnings fail the gate.
+Neither check proves runtime behavior or useful phase grouping. Keep independent tests and the
+execution-boundary checks in TESTING.
+
 ## Formatting and checks
 
 <a id="use-the-canonical-formatter"></a>
@@ -157,8 +189,9 @@ import groups.
 Compilation and Clippy use the stable pin in `rust-toolchain.toml`. The stable `rustfmt.toml` keeps
 ordinary `cargo fmt` usable. xtask owns canonical import formatting. Dprint runs rustfmt directly,
 so an ambient `RUSTFMT` doesn't select a different formatter. Setup provisions the dated toolchain,
-checksum-pinned [Ruff](https://docs.astral.sh/ruff/)/dprint and local exec-plugin archive. Checks
-never install them.
+checksum-pinned [Ruff](https://docs.astral.sh/ruff/), dprint,
+[Pyright](https://github.com/microsoft/pyright) and the local exec-plugin archive. Pyright uses an
+existing Node.js runtime. Checks never install tools or dependencies.
 
 `Cargo.toml` uses [Clippy](https://doc.rust-lang.org/clippy/)'s default `all` group with selected
 checks for debug/unfinished code, redundant clones and wildcard imports. CI denies warnings. Add a

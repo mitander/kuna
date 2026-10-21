@@ -46,6 +46,7 @@
     "rustfmt.toml",
     "rustfmt-nightly.toml",
     "ruff.toml",
+    "pyrightconfig.json",
     ".cargo/config.toml",
     "dprint.json"
   ],

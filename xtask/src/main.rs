@@ -48,8 +48,15 @@ fn execute() -> Result<(), String> {
         "fmt" => format(FormatMode::Write),
         "fmt-check" => format(FormatMode::Check),
         "docs-check" => check_documentation(),
+        "python-check" => {
+            let tools = tools::Tools::local();
+            tools.check()?;
+            run(Command::new(&tools.ruff).args(["check", "tests"]))?;
+            tools.check_python_types()
+        }
         "ci" => {
             format(FormatMode::Check)?;
+            tools::Tools::local().check_python_types()?;
             cargo(&[
                 "clippy",
                 "--offline",
@@ -140,7 +147,7 @@ fn execute() -> Result<(), String> {
             .env("PYTHONDONTWRITEBYTECODE", "1")),
         "help" => {
             eprintln!(
-                "cargo xtask <setup|fmt|fmt-check|docs-check|ci|unit|sim|native|explore [OPTIONS]|qualify [client reuse] --output DIR|experiment SUITE --output DIR|verify DIR --expect [SUITES] [--source-root ROOT]>"
+                "cargo xtask <setup|fmt|fmt-check|python-check|docs-check|ci|unit|sim|native|explore [OPTIONS]|qualify [client reuse] --output DIR|experiment SUITE --output DIR|verify DIR --expect [SUITES] [--source-root ROOT]>"
             );
             Ok(())
         }

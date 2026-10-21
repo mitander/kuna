@@ -1,0 +1,7 @@
+{
+  "include": ["tests"],
+  "extraPaths": ["tests"],
+  "pythonVersion": "3.10",
+  "pythonPlatform": "All",
+  "typeCheckingMode": "strict"
+}

@@ -17,15 +17,18 @@ def run_selected(parser: argparse.ArgumentParser, suites: list[str], output: Pat
         parser.error("select each suite once")
     if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
         parser.error("Linux x86-64 required")
+
     artifacts = output.resolve()
     artifacts.mkdir(parents=True, exist_ok=True)
     if any(artifacts.iterdir()):
         parser.error("artifact directory must be empty")
+
     (ROOT / ".build").mkdir(exist_ok=True)
     run = QualificationRun(ROOT, artifacts, suites)
     run.environment["PATH"] = str(Path.home() / ".cargo/bin") + os.pathsep + os.environ["PATH"]
     run.save()
-    started = time.monotonic()
+
+    run_started_at_seconds = time.monotonic()
     try:
         run.execute()
     except (
@@ -44,8 +47,9 @@ def run_selected(parser: argparse.ArgumentParser, suites: list[str], output: Pat
         print(f"FAILED: {error}. See {artifacts / 'summary.json'}", file=sys.stderr)
         return 1
     finally:
-        run.summary["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        run.summary["elapsed_seconds"] = round(time.monotonic() - run_started_at_seconds, 3)
         run.save()
+
     print(f"PASSED: {', '.join(suites) or 'common checks'}. See {artifacts / 'summary.json'}")
     return 0
 
@@ -70,8 +74,12 @@ def main(arguments: list[str] | None = None) -> int:
     )
     experiment.add_argument("--output", required=True, type=Path)
     commands.add_parser("verify", help="verify retained evidence without executing it")
+
     args = parser.parse_args(arguments)
-    suites = args.suites if args.operation == "qualify" else [args.suite]
-    if args.operation == "qualify" and any(suite not in ("client", "reuse") for suite in suites):
+    selected_suites: list[str] = args.suites if args.operation == "qualify" else [args.suite]
+    if args.operation == "qualify" and any(
+        suite not in ("client", "reuse") for suite in selected_suites
+    ):
         parser.error("qualification suites are client and reuse. Use experiment for measurements")
-    return run_selected(parser, suites, args.output)
+
+    return run_selected(parser, selected_suites, args.output)

@@ -8,9 +8,10 @@ import os
 import tempfile
 import time
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, TypedDict, TypeGuard
 
 from kuna_tooling.client import measurement_identity, process_usage, write_json
+from kuna_tooling.client_records import ProcessUsage
 from kuna_tooling.server import Daemon, object_path
 
 SUCCESS_STATUS = {"GET": 200, "PUT": 201}
@@ -33,19 +34,99 @@ class ExpectedValue(NamedTuple):
     body_sha256: bytes
 
 
+class LatencySummary(TypedDict):
+    count: int
+    p50: float | None
+    p99: float | None
+
+
+class AdmissionCounts(TypedDict):
+    confirmed: int
+    unknown: int
+
+
+class SizeCount(TypedDict):
+    body_bytes: int
+    objects: int
+
+
+class WorkloadDescription(TypedDict):
+    unique_keys: int
+    size_distribution: list[SizeCount]
+    unique_body_bytes: int
+    retained_payload_bytes: int
+    expected_digest_bytes: int
+    preparation_seconds: float
+    reused_operations: int
+    first_offered_put_keys: int
+    repeated_put_attempts: int
+    store_history: str
+    page_cache: str
+    page_advice_files: int
+
+
+class ClientWindowUsage(ProcessUsage):
+    window_cpu_seconds: float
+    cpu_cores_used: float
+    worker_occupancy: float
+    load_model: str
+
+
+class WorkloadResult(TypedDict):
+    offered: int
+    admitted: AdmissionCounts
+    successful: int
+    rejected: int
+    latency_ms: dict[str, LatencySummary]
+    client: ClientWindowUsage
+    workload: WorkloadDescription
+    size_bytes: int
+    concurrency: int
+    operations: int
+    method: str
+    pressure: bool
+    inspection: bool
+    seconds: float
+    successful_mib_per_second: float
+    cpu_seconds: float
+    statuses: dict[str, int]
+    process: ProcessUsage
+    inspection_p99_ms: float | None
+
+
+class InspectionPairResult(WorkloadResult):
+    comparison: str
+    initial_store: str
+
+
+class AllocationCapture(TypedDict):
+    application_allocations: int
+    application_allocated_bytes: int
+
+
+def _is_allocation_capture(value: object) -> TypeGuard[AllocationCapture]:
+    return isinstance(value, dict) and all(
+        field in value and isinstance(value[field], int) and not isinstance(value[field], bool)
+        for field in ("application_allocations", "application_allocated_bytes")
+    )
+
+
 def request(
-    port: int, method: str, path: str, body: bytes | None, *, headers: dict | None = None
+    port: int, method: str, path: str, body: bytes | None, *, headers: dict[str, str] | None = None
 ) -> ResponseObservation:
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     try:
         connection.request(method, path, body, headers=headers or {})
         response = connection.getresponse()
-        received_bytes = 0
-        digest = hashlib.sha256()
-        while block := response.read(READ_CHUNK_BYTES):
-            received_bytes += len(block)
-            digest.update(block)
-        return ResponseObservation(response.status, received_bytes, digest.digest())
+
+        response_body_bytes = 0
+        response_body_digest = hashlib.sha256()
+        while body_chunk := response.read(READ_CHUNK_BYTES):
+            response_body_bytes += len(body_chunk)
+            response_body_digest.update(body_chunk)
+        return ResponseObservation(
+            response.status, response_body_bytes, response_body_digest.digest()
+        )
     finally:
         connection.close()
 
@@ -62,15 +143,16 @@ def workload(
     include_inspection: bool = False,
     key_count: int | None = None,
     cold_pages_root: Path | None = None,
-    headers: dict | None = None,
-) -> dict:
+    headers: dict[str, str] | None = None,
+) -> WorkloadResult:
     if method not in SUCCESS_STATUS:
         raise KeyError(method)
     key_count = operation_count if key_count is None else key_count
     if not 0 < key_count <= operation_count or concurrency < 1:
         raise ValueError("workload requires positive bounded keys, operations and concurrency")
-    preparation_started_at = time.monotonic()
-    payloads = {}
+
+    preparation_started_at_seconds = time.monotonic()
+    payloads: dict[str, bytes] = {}
     for index in range(key_count):
         identity = f"{size_bytes}-{index}".encode()
         path = object_path(hashlib.sha256(identity).hexdigest())
@@ -79,30 +161,34 @@ def workload(
         path: ExpectedValue(size_bytes, hashlib.sha256(payload).digest())
         for path, payload in payloads.items()
     }
+
     if method == "GET":
         for path, payload in payloads.items():
             response = request(port, "PUT", path, payload, headers=headers)
             if response.status != SUCCESS_STATUS["PUT"]:
                 raise RuntimeError("benchmark preparation failed")
 
-    page_advice_files = 0
+    page_advice_file_count = 0
     if cold_pages_root is not None:
         for path in cold_pages_root.rglob("*"):
             if path.is_file():
                 with path.open("rb") as source:
                     os.fsync(source.fileno())
                     os.posix_fadvise(source.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-                page_advice_files += 1
-    preparation_seconds = time.monotonic() - preparation_started_at
-    latency_groups = {name: [] for name in ("success", "miss", "rejection", "error", "timeout")}
-    inspection_latencies_ms = []
-    status_counts = {}
+                page_advice_file_count += 1
+    preparation_elapsed_seconds = time.monotonic() - preparation_started_at_seconds
+
+    outcome_latencies_ms: dict[str, list[float]] = {
+        name: [] for name in ("success", "miss", "rejection", "error", "timeout")
+    }
+    inspection_latencies_ms: list[float] = []
+    status_counts: dict[str, int] = {}
     server_usage_before = process_usage(pid)
     client_usage_before = process_usage(os.getpid())
-    window_started_at = time.monotonic()
+    window_started_at_seconds = time.monotonic()
 
     def operation(path: str) -> tuple[float, int | None, str, float | None]:
-        request_started_at = time.monotonic()
+        request_started_at_seconds = time.monotonic()
         try:
             response = request(
                 port, method, path, payloads[path] if method == "PUT" else None, headers=headers
@@ -114,39 +200,44 @@ def workload(
         else:
             status = response.status
             outcome = response_outcome(method, response, expected_values[path])
-        elapsed_ms = (time.monotonic() - request_started_at) * 1000
+
+        request_elapsed_ms = (time.monotonic() - request_started_at_seconds) * 1000
+
         inspection_latency_ms = None
         if include_inspection:
-            inspection_started_at = time.monotonic()
+            inspection_started_at_seconds = time.monotonic()
             inspection_response = request(port, "GET", "/_inspect", None)
             if inspection_response.status != 200:
                 raise RuntimeError("inspection failed under pressure")
-            inspection_latency_ms = (time.monotonic() - inspection_started_at) * 1000
+            inspection_latency_ms = (time.monotonic() - inspection_started_at_seconds) * 1000
 
-        return elapsed_ms, status, outcome, inspection_latency_ms
+        return request_elapsed_ms, status, outcome, inspection_latency_ms
 
     paths = list(payloads)
 
     # Keep one batch at a time so the executor queue cannot grow without a bound.
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
         for offset in range(0, operation_count, concurrency):
-            batch = [
+            batch_paths = [
                 paths[index % key_count]
                 for index in range(offset, min(offset + concurrency, operation_count))
             ]
-            for latency_ms, status, outcome, inspection_latency_ms in pool.map(operation, batch):
-                latency_groups[outcome].append(latency_ms)
+            for latency_ms, status, outcome, inspection_latency_ms in pool.map(
+                operation, batch_paths
+            ):
+                outcome_latencies_ms[outcome].append(latency_ms)
                 status_counts[str(status)] = status_counts.get(str(status), 0) + 1
                 if inspection_latency_ms is not None:
                     inspection_latencies_ms.append(inspection_latency_ms)
-    elapsed_seconds = time.monotonic() - window_started_at
+
+    elapsed_seconds = time.monotonic() - window_started_at_seconds
     server_usage_after = process_usage(pid)
     client_usage_after = process_usage(os.getpid())
 
-    successful_count = len(latency_groups["success"])
-    rejected_count = len(latency_groups["rejection"])
+    successful_count = len(outcome_latencies_ms["success"])
+    rejected_count = len(outcome_latencies_ms["rejection"])
     client_cpu_seconds = client_usage_after["cpu_seconds"] - client_usage_before["cpu_seconds"]
-    service_seconds = sum(sum(values) for values in latency_groups.values()) / 1000
+    worker_service_seconds = sum(sum(values) for values in outcome_latencies_ms.values()) / 1000
     return {
         "offered": operation_count,
         "admitted": {
@@ -155,12 +246,14 @@ def workload(
         },
         "successful": successful_count,
         "rejected": rejected_count,
-        "latency_ms": {name: latency_summary(values) for name, values in latency_groups.items()},
+        "latency_ms": {
+            name: latency_summary(values) for name, values in outcome_latencies_ms.items()
+        },
         "client": {
             **client_usage_after,
             "window_cpu_seconds": client_cpu_seconds,
             "cpu_cores_used": client_cpu_seconds / elapsed_seconds,
-            "worker_occupancy": service_seconds / (elapsed_seconds * concurrency),
+            "worker_occupancy": worker_service_seconds / (elapsed_seconds * concurrency),
             "load_model": "closed loop, bounded batches; no offered-rate capacity claim",
         },
         "workload": {
@@ -169,7 +262,7 @@ def workload(
             "unique_body_bytes": key_count * size_bytes,
             "retained_payload_bytes": sum(map(len, payloads.values())),
             "expected_digest_bytes": key_count * 32,
-            "preparation_seconds": preparation_seconds,
+            "preparation_seconds": preparation_elapsed_seconds,
             "reused_operations": operation_count - key_count,
             "first_offered_put_keys": key_count if method == "PUT" else 0,
             "repeated_put_attempts": operation_count - key_count if method == "PUT" else 0,
@@ -179,7 +272,7 @@ def workload(
                 if cold_pages_root is not None
                 else "GET prepopulated, likely warm; PUT cache uncontrolled"
             ),
-            "page_advice_files": page_advice_files,
+            "page_advice_files": page_advice_file_count,
         },
         "size_bytes": size_bytes,
         "concurrency": concurrency,
@@ -196,7 +289,7 @@ def workload(
     }
 
 
-def latency_summary(values: list[float]) -> dict:
+def latency_summary(values: list[float]) -> LatencySummary:
     ordered = sorted(values)
     return {
         "count": len(ordered),
@@ -228,28 +321,34 @@ def response_outcome(method: str, response: ResponseObservation, expected: Expec
     return "error"
 
 
-def capture(port: int) -> dict:
+def capture(port: int) -> AllocationCapture:
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
         connection.request("GET", "/_inspect")
         response = connection.getresponse()
         if response.status != 200:
             raise RuntimeError("inspection failed")
-        return json.loads(response.read())
+
+        observation: object = json.loads(response.read())
+        if not _is_allocation_capture(observation):
+            raise RuntimeError("inspection has invalid allocation counters")
+        return observation
     finally:
         connection.close()
 
 
-def require_stable_allocations(initial: dict, final: dict) -> None:
+def require_stable_allocations(
+    initial_capture: AllocationCapture, final_capture: AllocationCapture
+) -> None:
     for field in ("application_allocations", "application_allocated_bytes"):
-        if initial[field] != final[field]:
+        if initial_capture[field] != final_capture[field]:
             raise RuntimeError(
-                f"steady allocator growth: {field}: {initial[field]} -> {final[field]}"
+                f"steady allocator growth: {field}: {initial_capture[field]} -> {final_capture[field]}"
             )
 
 
 def benchmark(evidence: Path) -> None:
-    results = []
+    results: list[WorkloadResult | InspectionPairResult] = []
     with tempfile.TemporaryDirectory(prefix="kuna-bench-") as directory:
         for pressure in (False, True):
             root = Path(directory) / f"transfer-{pressure}"
@@ -264,12 +363,17 @@ def benchmark(evidence: Path) -> None:
                     for method in ("PUT", "GET")
                 ]
             )
-            capacity_bytes = PRESSURE_QUOTA_BYTES if pressure else TRANSFER_QUOTA_BYTES
-            daemon = Daemon(root, disk_bytes_max=capacity_bytes)
+            disk_capacity_bytes = PRESSURE_QUOTA_BYTES if pressure else TRANSFER_QUOTA_BYTES
+
+            daemon = Daemon(root, disk_bytes_max=disk_capacity_bytes)
             try:
                 daemon.start()
-                initial = capture(daemon.port)
-                write_json(evidence / f"bench-initial-capture-{pressure}.json", initial)
+                if daemon.process is None:
+                    raise RuntimeError("benchmark daemon did not start")
+
+                initial_capture = capture(daemon.port)
+                write_json(evidence / f"bench-initial-capture-{pressure}.json", initial_capture)
+
                 for size_bytes, concurrency, operation_count, method in scenarios:
                     result = workload(
                         daemon.port,
@@ -285,6 +389,7 @@ def benchmark(evidence: Path) -> None:
                     ):
                         raise RuntimeError("benchmark did not make expected healthy progress")
                     results.append(result)
+
                 if not pressure:
                     for method in ("PUT", "GET"):
                         result = workload(
@@ -293,28 +398,37 @@ def benchmark(evidence: Path) -> None:
                         if result["successful"] != 128:
                             raise RuntimeError("reuse benchmark did not make healthy progress")
                         results.append(result)
+
                     result = workload(
                         daemon.port, daemon.process.pid, 1048576, 1, 16, "GET", cold_pages_root=root
                     )
                     if result["successful"] != 16:
                         raise RuntimeError("cold-advised benchmark did not make healthy progress")
                     results.append(result)
-                final = capture(daemon.port)
-                require_stable_allocations(initial, final)
-                write_json(evidence / f"bench-capture-{pressure}.json", final)
+
+                final_capture = capture(daemon.port)
+                require_stable_allocations(initial_capture, final_capture)
+                write_json(evidence / f"bench-capture-{pressure}.json", final_capture)
                 write_json(evidence / "benchmark.json", results)
             finally:
                 daemon.stop()
 
         # Start with matching empty stores and uploads. Timing includes the extra HTTP round trips.
-        for enabled in (False, True):
-            root = Path(directory) / f"inspection-{enabled}"
+        for is_inspection_enabled in (False, True):
+            root = Path(directory) / f"inspection-{is_inspection_enabled}"
             root.mkdir()
             daemon = Daemon(root, disk_bytes_max=PRESSURE_QUOTA_BYTES)
             try:
                 daemon.start()
-                initial = capture(daemon.port)
-                write_json(evidence / f"inspection-initial-{enabled}-capture.json", initial)
+                if daemon.process is None:
+                    raise RuntimeError("benchmark daemon did not start")
+
+                initial_capture = capture(daemon.port)
+                write_json(
+                    evidence / f"inspection-initial-{is_inspection_enabled}-capture.json",
+                    initial_capture,
+                )
+
                 result = workload(
                     daemon.port,
                     daemon.process.pid,
@@ -323,16 +437,19 @@ def benchmark(evidence: Path) -> None:
                     384,
                     "PUT",
                     pressure=True,
-                    include_inspection=enabled,
+                    include_inspection=is_inspection_enabled,
                 )
                 if result["successful"] == 0:
                     raise RuntimeError("inspection workload did not make healthy progress")
                 results.append(
                     {"comparison": "inspection_pair", "initial_store": "empty", **result}
                 )
-                final = capture(daemon.port)
-                require_stable_allocations(initial, final)
-                write_json(evidence / f"inspection-{enabled}-capture.json", final)
+
+                final_capture = capture(daemon.port)
+                require_stable_allocations(initial_capture, final_capture)
+                write_json(
+                    evidence / f"inspection-{is_inspection_enabled}-capture.json", final_capture
+                )
                 write_json(evidence / "benchmark.json", results)
             finally:
                 daemon.stop()
@@ -341,27 +458,30 @@ def benchmark(evidence: Path) -> None:
 def main() -> None:
     evidence = Path(os.environ["KUNA_ARTIFACT_DIR"]).resolve()
     evidence.mkdir(parents=True, exist_ok=True)
-    repetitions = int(os.environ.get("KUNA_BENCH_REPETITIONS", "3"))
-    if not 1 <= repetitions <= 5:
+    repetition_count = int(os.environ.get("KUNA_BENCH_REPETITIONS", "3"))
+    if not 1 <= repetition_count <= 5:
         raise ValueError("KUNA_BENCH_REPETITIONS must be between 1 and 5")
+
     write_json(
         evidence / "benchmark-identity.json",
         measurement_identity(
             evidence,
             {
-                "repetitions": repetitions,
+                "repetitions": repetition_count,
                 "transfer_quota_bytes": TRANSFER_QUOTA_BYTES,
                 "pressure_quota_bytes": PRESSURE_QUOTA_BYTES,
                 "response_hashing": True,
             },
         ),
     )
-    for repetition in range(repetitions):
-        output = evidence / f"bench-repeat-{repetition}"
-        output.mkdir(exist_ok=True)
-        benchmark(output)
+
+    for repetition in range(repetition_count):
+        repetition_evidence = evidence / f"bench-repeat-{repetition}"
+        repetition_evidence.mkdir(exist_ok=True)
+        benchmark(repetition_evidence)
+
     write_json(
-        evidence / "benchmark-completed.json", {"completed": True, "repetitions": repetitions}
+        evidence / "benchmark-completed.json", {"completed": True, "repetitions": repetition_count}
     )
 
 

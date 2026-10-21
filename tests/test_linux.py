@@ -8,33 +8,38 @@ import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import BinaryIO
 from unittest.mock import patch
 
 from kuna_tooling.cli import main
-from kuna_tooling.run import QualificationRun
+from kuna_tooling.run import QualificationRun, RunSummary
 
 
 class QualificationRunTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         cleanup = ExitStack()
         self.addCleanup(cleanup.close)
         cleanup.enter_context(redirect_stdout(io.StringIO()))
+
         self.root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
         self.artifacts = self.root / "artifacts"
         self.artifacts.mkdir()
         (self.root / ".build").mkdir()
-        binary = self.root / "exact-binary"
-        binary.write_bytes(b"tested executable")
-        binary.chmod(0o755)
-        (self.root / ".build/binary-path").write_text(str(binary))
 
-    def fake_command(self, arguments, **options):
-        options["stdout"].write(b"fixture output\n")
+        fixture_binary_path = self.root / "exact-binary"
+        fixture_binary_path.write_bytes(b"tested executable")
+        fixture_binary_path.chmod(0o755)
+        (self.root / ".build/binary-path").write_text(str(fixture_binary_path))
+
+    def fake_command(
+        self, arguments: list[str], *, stdout: BinaryIO, **options: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        stdout.write(b"fixture output\n")
         return subprocess.CompletedProcess(arguments, 0)
 
     def test_selected_suites_prepare_once_and_keep_full_workloads(self):
         # Expected inventories are independent of the runner's dispatch declarations.
-        cases = [
+        cases: list[tuple[list[str], list[str]]] = [
             ([], []),
             (["client"], ["client-trace", "client-direct"]),
             (["reuse"], ["reuse-workers", "reuse-direct"]),
@@ -56,9 +61,14 @@ class QualificationRunTests(unittest.TestCase):
                 artifacts = self.artifacts / str(index)
                 artifacts.mkdir()
                 run = QualificationRun(self.root, artifacts, suites)
-                observations = []
+                observations: list[str] = []
 
-                def verify(artifacts, source, summary, observations=observations):
+                def verify(
+                    artifacts: Path,
+                    source: Path,
+                    summary: RunSummary,
+                    observations: list[str] = observations,
+                ) -> dict[str, str]:
                     observations.append(summary["status"])
                     self.assertTrue(all(p["status"] == "passed" for p in summary["phases"]))
                     return {"evidence": "consistent"}
@@ -71,6 +81,7 @@ class QualificationRunTests(unittest.TestCase):
                     patch("kuna_tooling.verify_evidence.verify_assembled_data", side_effect=verify),
                 ):
                     run.execute()
+
                 summary = json.loads((artifacts / "summary.json").read_text())
                 expected = [
                     "bootstrap",
@@ -83,6 +94,7 @@ class QualificationRunTests(unittest.TestCase):
                 ]
                 if any(suite != "bench" for suite in suites):
                     expected += ["client-clone", "client-identity", "client-prepare"]
+
                 self.assertEqual([p["name"] for p in summary["phases"]], expected + selected_phases)
                 self.assertEqual(summary["status"], "passed")
                 self.assertEqual(summary["verification"]["status"], "passed")
@@ -151,9 +163,11 @@ class QualificationRunTests(unittest.TestCase):
     def test_source_manifest_includes_imported_tooling(self):
         root = Path(__file__).resolve().parent.parent
         run = QualificationRun(root, self.artifacts, [])
+
         run.identify_source()
+
         manifest = (self.artifacts / "source-sha256.txt").read_text()
-        paths = {line.split("  ", 1)[1] for line in manifest.splitlines()}
+        source_input_paths = {line.split("  ", 1)[1] for line in manifest.splitlines()}
         self.assertTrue(
             {
                 "Cargo.toml",
@@ -161,6 +175,8 @@ class QualificationRunTests(unittest.TestCase):
                 ".cargo/config.toml",
                 "rust-toolchain.toml",
                 "dprint.json",
+                "ruff.toml",
+                "pyrightconfig.json",
                 "crates/kuna-core/Cargo.toml",
                 "crates/kuna-core/src/lib.rs",
                 "crates/kuna-core/src/inspection.rs",
@@ -182,14 +198,17 @@ class QualificationRunTests(unittest.TestCase):
                 "tests/kuna_tooling/server.py",
                 "tests/kuna_tooling/client_history.py",
                 "tests/kuna_tooling/verify_evidence.py",
-            }.issubset(paths)
+            }.issubset(source_input_paths)
         )
-        self.assertNotIn("build.rs", paths)
+        self.assertNotIn("build.rs", source_input_paths)
+
         for line in manifest.splitlines():
-            observed, relative = line.split("  ", 1)
-            self.assertEqual(observed, hashlib.sha256((root / relative).read_bytes()).hexdigest())
+            observed_sha256, relative = line.split("  ", 1)
+            self.assertEqual(
+                observed_sha256, hashlib.sha256((root / relative).read_bytes()).hexdigest()
+            )
         self.assertEqual(
-            run.summary["source_manifest_sha256"], hashlib.sha256(manifest.encode()).hexdigest()
+            run.summary.get("source_manifest_sha256"), hashlib.sha256(manifest.encode()).hexdigest()
         )
 
     def test_failure_stops_run_and_retains_evidence(self):
@@ -205,11 +224,19 @@ class QualificationRunTests(unittest.TestCase):
                 artifacts.mkdir()
                 run = QualificationRun(self.root, artifacts, ["client", "reuse"])
 
-                def command(arguments, *, run=run, failing_phase=failing_phase, **options):
+                def command(
+                    arguments: list[str],
+                    *,
+                    stdout: BinaryIO,
+                    stderr: BinaryIO,
+                    run: QualificationRun = run,
+                    failing_phase: str = failing_phase,
+                    **options: object,
+                ) -> subprocess.CompletedProcess[bytes]:
                     if run.summary["phases"][-1]["name"] == failing_phase:
-                        options["stderr"].write(b"independent failure marker\n")
+                        stderr.write(b"independent failure marker\n")
                         raise subprocess.CalledProcessError(17, arguments)
-                    return self.fake_command(arguments, **options)
+                    return self.fake_command(arguments, stdout=stdout, **options)
 
                 with (
                     patch("kuna_tooling.cli.ROOT", self.root),
@@ -231,6 +258,7 @@ class QualificationRunTests(unittest.TestCase):
                     self.assertEqual(
                         main(["qualify", "client", "reuse", "--output", str(artifacts)]), 1
                     )
+
                 summary = json.loads((artifacts / "summary.json").read_text())
                 self.assertEqual(summary["status"], "failed")
                 if failing_phase.startswith("verify"):
@@ -249,9 +277,11 @@ class QualificationRunTests(unittest.TestCase):
         run = QualificationRun(self.root, self.artifacts, [])
         captures = iter([b"first observation\n", b"different observation\n"])
 
-        def command(arguments, **options):
+        def command(
+            arguments: list[str], *, stdout: BinaryIO, **options: object
+        ) -> subprocess.CompletedProcess[bytes]:
             if "explore" in arguments:
-                options["stdout"].write(next(captures))
+                stdout.write(next(captures))
             return subprocess.CompletedProcess(arguments, 0)
 
         with (
@@ -260,6 +290,7 @@ class QualificationRunTests(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "exact-binary replay differs"),
         ):
             run.execute()
+
         self.assertEqual(run.summary["status"], "running")
         self.assertNotIn("versions", [p["name"] for p in run.summary["phases"]])
         self.assertEqual((self.artifacts / "replay.json").read_bytes(), b"first observation\n")
@@ -276,6 +307,7 @@ class QualificationRunTests(unittest.TestCase):
             with patch("kuna_tooling.cli.run_selected", return_value=0) as selected:
                 self.assertEqual(main(arguments), 0)
                 self.assertEqual(selected.call_args.args[1:], (expected, Path("out")))
+
         for arguments in (
             ["qualify", "history", "--output", "out"],
             ["qualify", "client", "client", "--output", "out"],
@@ -287,6 +319,7 @@ class QualificationRunTests(unittest.TestCase):
     def test_nonempty_artifacts_and_existing_fixture_are_preserved(self):
         marker = self.artifacts / "summary.json"
         marker.write_text("retained evidence")
+
         with (
             patch("kuna_tooling.cli.platform.system", return_value="Linux"),
             patch("kuna_tooling.cli.platform.machine", return_value="x86_64"),
@@ -294,18 +327,22 @@ class QualificationRunTests(unittest.TestCase):
             self.assertRaises(SystemExit) as error,
         ):
             main(["qualify", "--output", str(self.artifacts)])
+
         self.assertEqual(error.exception.code, 2)
         self.assertEqual(marker.read_text(), "retained evidence")
+
         fixture = self.root / ".build/client-fixture"
         fixture.mkdir()
         (fixture / "marker").write_text("owned elsewhere")
         run = QualificationRun(self.root, self.artifacts, ["reuse"])
+
         with (
             patch.object(run, "identify_source"),
             patch("kuna_tooling.run.subprocess.run", side_effect=self.fake_command),
             self.assertRaisesRegex(RuntimeError, "client fixture already exists"),
         ):
             run.prepare()
+
         self.assertEqual((fixture / "marker").read_text(), "owned elsewhere")
 
 

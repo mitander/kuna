@@ -8,11 +8,11 @@ import time
 import unittest
 from pathlib import Path
 
-from kuna_tooling.trace_proxy import TraceProxy
+from kuna_tooling.trace_proxy import TraceEvent, TraceProxy
 
 
 class RecordingBackend(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *_args) -> None:
+    def log_message(self, format: str, *args: object) -> None:
         pass
 
     def do_GET(self) -> None:
@@ -24,32 +24,69 @@ class RecordingBackend(http.server.BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:
         declared_body_bytes = int(self.headers["Content-Length"])
-        self.server.received = self.rfile.read(declared_body_bytes)
-        self.server.finished.set()
-        if len(self.server.received) < declared_body_bytes:
+        server = self.server
+        if not isinstance(server, RecordingServer):
+            raise RuntimeError("recording handler requires its owning server")
+
+        server.received = self.rfile.read(declared_body_bytes)
+        server.finished.set()
+        if len(server.received) < declared_body_bytes:
             return
+
         self.send_response(201)
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+
+class RecordingServer(http.server.ThreadingHTTPServer):
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), RecordingBackend)
+        self.finished = threading.Event()
+        self.received: bytes | None = None
+
+
+class ProxyFaultScheduleTests(unittest.TestCase):
+    def test_fault_waits_for_its_method_and_skips_the_startup_probe(self) -> None:
+        # Fault selection itself owns no sockets; the native cases below exercise transport.
+        for fault, method in (
+            ("interrupted-get", "GET"),
+            ("interrupted-put", "PUT"),
+            ("lost-put-reply", "PUT"),
+        ):
+            with self.subTest(fault=fault):
+                proxy = TraceProxy.__new__(TraceProxy)
+                proxy.lock = threading.Lock()
+                proxy.fault = fault
+                proxy.fault_seen = threading.Event()
+
+                self.assertIsNone(proxy.take_fault(method, "/rust-ci/v1/.sccache_check"))
+                self.assertIsNone(proxy.take_fault("HEAD", "/rust-ci/v1/a/b/c/key"))
+                self.assertEqual(proxy.fault, fault)
+                self.assertFalse(proxy.fault_seen.is_set())
+
+                self.assertEqual(proxy.take_fault(method, "/rust-ci/v1/a/b/c/key"), fault)
+                self.assertIsNone(proxy.fault)
+                self.assertTrue(proxy.fault_seen.is_set())
+                self.assertIsNone(proxy.take_fault(method, "/rust-ci/v1/a/b/c/key"))
 
 
 class TraceProxyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
-        self.backend = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RecordingBackend)
+
+        self.backend = RecordingServer()
         self.addCleanup(self.backend.server_close)
-        self.backend.finished = threading.Event()
-        self.backend.received = None
         self.proxy = TraceProxy(self.backend.server_port, Path(self.directory.name) / "http.jsonl")
         self.addCleanup(self.proxy.server_close)
+
         for server in (self.backend, self.proxy):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             self.addCleanup(thread.join, timeout=5)
             self.addCleanup(server.shutdown)
 
-    def recorded_event(self) -> dict:
+    def recorded_event(self) -> TraceEvent:
         for _ in range(100):
             with self.proxy.lock:
                 if self.proxy.records:
@@ -72,8 +109,10 @@ class TraceProxyTests(unittest.TestCase):
             response.read()
         finally:
             connection.close()
+
         self.assertTrue(self.backend.finished.wait(5))
         self.assertEqual(self.backend.received, b"complete bundle")
+
         event = self.recorded_event()
         self.assertEqual(event["request_bytes"], 15)
         self.assertEqual(event["request_sha256"], hashlib.sha256(b"complete bundle").hexdigest())
@@ -89,9 +128,12 @@ class TraceProxyTests(unittest.TestCase):
                 connection.getresponse()
         finally:
             connection.close()
+
         self.assertTrue(self.backend.finished.wait(5))
         self.assertEqual(self.backend.received, b"complete publication")
+
         event = self.recorded_event()
+        assert "status" in event and "downstream_status" in event
         self.assertEqual(event["status"], 201)
         self.assertIsNone(event["downstream_status"])
         self.assertTrue(self.proxy.fault_seen.is_set())
@@ -108,12 +150,16 @@ class TraceProxyTests(unittest.TestCase):
                 response.read()
         finally:
             connection.close()
-        expected = b"independent complete backend value" * 4
-        self.assertEqual(interrupted.exception.partial, expected[: len(expected) // 2])
+
+        expected_body = b"independent complete backend value" * 4
+        self.assertEqual(interrupted.exception.partial, expected_body[: len(expected_body) // 2])
+
         event = self.recorded_event()
-        self.assertEqual(event["response_sha256"], hashlib.sha256(expected).hexdigest())
-        self.assertEqual(event["response_bytes"], len(expected))
-        self.assertEqual(event["forwarded_response_bytes"], len(expected) // 2)
+        assert "response_sha256" in event and "response_bytes" in event
+        assert "forwarded_response_bytes" in event
+        self.assertEqual(event["response_sha256"], hashlib.sha256(expected_body).hexdigest())
+        self.assertEqual(event["response_bytes"], len(expected_body))
+        self.assertEqual(event["forwarded_response_bytes"], len(expected_body) // 2)
 
     def test_interrupt_reaches_backend_as_partial_declared_body(self) -> None:
         self.proxy.should_interrupt_next_put = True
@@ -124,11 +170,14 @@ class TraceProxyTests(unittest.TestCase):
                 connection.getresponse()
         finally:
             connection.close()
+
         self.assertTrue(self.backend.finished.wait(5))
         self.assertEqual(self.backend.received, b"x" * 64)
         self.assertFalse(self.proxy.should_interrupt_next_put)
+
         event = self.recorded_event()
         self.assertEqual(event["request_bytes"], 128)
+        assert "forwarded_bytes" in event and "status" in event
         self.assertEqual(event["forwarded_bytes"], 64)
         self.assertIsNone(event["status"])
 

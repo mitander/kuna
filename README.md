@@ -139,8 +139,9 @@ shrinking-store behavior.
 
 ## Development
 
-Contributor checks and fixtures need [Python 3.10+](https://www.python.org/downloads/). The Python
-fixtures use the standard library.
+Contributor checks need [Python 3.10+](https://www.python.org/downloads/) and
+[Node.js 22+](https://nodejs.org/) for the pinned Python type checker. The Python fixtures use the
+standard library. Neither tool is a client or server runtime dependency.
 
 Bootstrap a fresh checkout from the repository root:
 
@@ -153,15 +154,16 @@ Setup fetches locked dependencies and provisions the pinned tools. It leaves she
 services alone. Checks run offline and report missing tools rather than downloading them. Stock
 Cargo commands retain their usual meanings.
 
-| Command                                         | Purpose                                                          |
-| ----------------------------------------------- | ---------------------------------------------------------------- |
-| `cargo xtask fmt`                               | Format Rust, Python and documentation                            |
-| `cargo xtask ci`                                | Check formatting, lints, docs, tests and release compilation     |
-| `cargo xtask native`                            | Test real storage and loopback sockets with the built executable |
-| `cargo xtask qualify client reuse --output DIR` | Run selected Linux client suites with shared preparation         |
-| `cargo xtask experiment history --output DIR`   | Run the complete Linux build-history experiment                  |
-| `cargo xtask verify DIR --expect client reuse`  | Check saved observations without rerunning workloads             |
-| `cargo test --locked -p kuna-core`              | Work on policy without compiling the server                      |
+| Command                                         | Purpose                                                             |
+| ----------------------------------------------- | ------------------------------------------------------------------- |
+| `cargo xtask fmt`                               | Format Rust, Python and documentation                               |
+| `cargo xtask python-check`                      | Check selected Python lints and strict types                        |
+| `cargo xtask ci`                                | Check formatting, lints, types, docs, tests and release compilation |
+| `cargo xtask native`                            | Test real storage and loopback sockets with the built executable    |
+| `cargo xtask qualify client reuse --output DIR` | Run selected Linux client suites with shared preparation            |
+| `cargo xtask experiment history --output DIR`   | Run the complete Linux build-history experiment                     |
+| `cargo xtask verify DIR --expect client reuse`  | Check saved observations without rerunning workloads                |
+| `cargo test --locked -p kuna-core`              | Work on policy without compiling the server                         |
 
 The simulator exercises the same Engine private-write coordination and Core as the server, checking
 values and resource ownership against an independent model. Publication/read/eviction coordination

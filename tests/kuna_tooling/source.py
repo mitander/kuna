@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def source_paths(root: Path) -> list[str]:
     """List qualification inputs without relying on the checkout location or Git HEAD."""
-    paths = [
+    input_paths = [
         "Cargo.toml",
         "Cargo.lock",
         "rust-toolchain.toml",
@@ -15,19 +15,22 @@ def source_paths(root: Path) -> list[str]:
         "rustfmt-nightly.toml",
         "dprint.json",
         "ruff.toml",
+        "pyrightconfig.json",
         ".cargo/config.toml",
         "xtask/Cargo.toml",
         "xtask/dprint-exec.json",
     ]
-    for package in (root / "crates").iterdir():
-        paths.append(str((package / "Cargo.toml").relative_to(root)))
-        if (package / "build.rs").is_file():
-            paths.append(str((package / "build.rs").relative_to(root)))
-    directories = [*root.glob("crates/*/src"), root / "xtask/src", root / "tests"]
-    for directory in directories:
-        paths.extend(
+
+    for package_root in (root / "crates").iterdir():
+        input_paths.append(str((package_root / "Cargo.toml").relative_to(root)))
+        if (package_root / "build.rs").is_file():
+            input_paths.append(str((package_root / "build.rs").relative_to(root)))
+
+    source_roots = [*root.glob("crates/*/src"), root / "xtask/src", root / "tests"]
+    for source_root in source_roots:
+        input_paths.extend(
             str(path.relative_to(root))
-            for path in directory.rglob("*")
+            for path in source_root.rglob("*")
             if path.is_file() and "__pycache__" not in path.parts
         )
-    return sorted(paths)
+    return sorted(input_paths)

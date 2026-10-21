@@ -8,18 +8,51 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from typing import BinaryIO, Protocol, TypedDict, TypeGuard
+
+
+class CoreSnapshot(TypedDict):
+    reserved_bytes: int
+    stored_bytes: int
+    disk_bytes_max: int
+
+
+def _is_core_snapshot(value: object) -> TypeGuard[CoreSnapshot]:
+    return isinstance(value, dict) and all(
+        field in value and isinstance(value[field], int) and not isinstance(value[field], bool)
+        for field in ("reserved_bytes", "stored_bytes", "disk_bytes_max")
+    )
+
+
+class _CoreInspection(TypedDict):
+    core: object
+
+
+def _is_core_inspection(value: object) -> TypeGuard[_CoreInspection]:
+    return isinstance(value, dict) and "core" in value
+
+
+class Backend(Protocol):
+    """Process lifecycle shared by the Kuna and comparison fixtures."""
+
+    root: Path
+    process: subprocess.Popen[bytes] | None
+
+    def start(self) -> None: ...
+
+    def stop(self, *, crash: bool = False) -> None: ...
 
 
 def binary_path() -> Path:
     if explicit := os.environ.get("KUNA_BINARY"):
         return Path(explicit).resolve()
 
-    root = Path(__file__).resolve().parents[2]
-    artifact = root / ".build/binary-path"
-    if not artifact.is_file():
+    repository_root = Path(__file__).resolve().parents[2]
+    binary_path_record = repository_root / ".build/binary-path"
+    if not binary_path_record.is_file():
         raise RuntimeError("run cargo xtask ci first, or supply --binary /absolute/path/to/kuna")
-    path = Path(artifact.read_text().strip())
-    return (root / path).resolve()
+    executable_path = Path(binary_path_record.read_text().strip())
+    return (repository_root / executable_path).resolve()
 
 
 def object_path(key: str) -> str:
@@ -45,16 +78,19 @@ class Daemon:
         self.disk_bytes_max = disk_bytes_max
         self.entries_max = entries_max
         self.startup_attempts = startup_attempts
+
         self.port = unused_port()
-        self.process = None
-        self.log = None
+        self.process: subprocess.Popen[bytes] | None = None
+        self.log: BinaryIO | None = None
 
     def start(self) -> None:
         self.log = tempfile.TemporaryFile()
         arguments = [str(binary_path()), str(self.root), str(self.port), str(self.disk_bytes_max)]
         if self.entries_max is not None:
             arguments.extend(("--entries-max", str(self.entries_max)))
+
         self.process = subprocess.Popen(arguments, stdout=self.log, stderr=subprocess.STDOUT)
+
         for _ in range(self.startup_attempts):
             if self.process.poll() is not None:
                 self.log.seek(0)
@@ -74,12 +110,17 @@ class Daemon:
                 self.process.terminate()
             self.process.wait(timeout=10)
             self.process = None
+
         if self.log is not None:
             self.log.close()
             self.log = None
 
     def request(
-        self, method: str, path: str, body: bytes | None = None, headers: dict | None = None
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
     ) -> tuple[int, bytes]:
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
         try:
@@ -99,8 +140,16 @@ class Daemon:
             finally:
                 response.close()
 
-    def snapshot(self) -> dict:
+    def snapshot(self) -> CoreSnapshot:
         status, body = self.request("GET", "/_inspect")
         if status != 200:
             raise RuntimeError(f"inspection returned {status}")
-        return json.loads(body)["core"]
+
+        inspection_record: object = json.loads(body)
+        if not _is_core_inspection(inspection_record):
+            raise RuntimeError("inspection is missing its core snapshot")
+
+        core_snapshot: object = inspection_record["core"]
+        if not _is_core_snapshot(core_snapshot):
+            raise RuntimeError("inspection core has invalid byte counters")
+        return core_snapshot

@@ -76,6 +76,9 @@ match a new private layout or accommodate a failing implementation.
 <a id="ordinary-completion-and-targeted-lanes"></a>
 <a id="setup-and-commands"></a>
 
+Contributor checks need Python 3.10+ and Node.js 22+ already available on `PATH`. Node runs the
+checksum-pinned local Pyright package. Setup does not require npm or install a Python package.
+
 On a fresh checkout:
 
 ```sh
@@ -100,20 +103,22 @@ access or hostile-input changes also need independent read-only review.
 During iteration, use the focused owner:
 
 - `cargo xtask fmt-check`: canonical formatting, Python lints and shell syntax.
+- `cargo xtask python-check`: selected Ruff rules and strict Pyright across maintained Python.
 - `cargo xtask docs-check`: shared Rust declarations and rustdoc.
 - `cargo xtask unit`: the workspace's `unit_` tests.
 - `cargo xtask sim`: the server's `sim_` tests.
 - `cargo test --locked -p kuna-core`: Core tests without compiling the server.
 - `cargo tree --locked -p kuna-core`: Core's dependency direction.
 
-The first four already run in `ci`, so there's no need to repeat them all immediately before it.
-Check that a test filter actually ran tests. `cargo test --workspace` runs units, simulation and
-tooling, leaving the ignored native adapter tests for `native`.
+These checks already run in `ci`, so there's no need to repeat them all immediately before it. Check
+that a test filter actually ran tests. `cargo test --workspace` runs units, simulation and tooling,
+leaving the ignored native adapter tests for `native`.
 
-`ci` checks formatting, strict all-target workspace Clippy, shared-interface documentation,
-warning-denying private-item rustdoc, units, offline fixture-observer regressions, bounded
-simulation and release compilation. It opens no sockets and does not execute a client or benchmark.
-`docs-check` checks Rust declarations and rustdoc links. Prose still needs review against the code.
+`ci` checks formatting, selected Python lints, strict Python types, strict all-target workspace
+Clippy, shared-interface documentation, warning-denying private-item rustdoc, units, offline
+fixture-observer regressions, bounded simulation and release compilation. It opens no sockets and
+does not execute a client or benchmark. `docs-check` checks Rust declarations and rustdoc links.
+Prose still needs review against the code.
 
 `native` uses the built release executable, real files and loopback sockets, ignored adapter tests
 in an optimized Rust test binary, and proxy checks for partial transfers, lost replies and
@@ -276,6 +281,7 @@ Use a fresh owned Linux x86-64 checkout with:
 
 - [rustup](https://rustup.rs/) and a C linker.
 - [Python 3.10+](https://www.python.org/downloads/).
+- [Node.js 22+](https://nodejs.org/) for the local Python type checker.
 - Git, curl, tar, unzip and SHA-256 tools.
 
 Choose a new or empty output directory and select conformance suites explicitly:
@@ -374,9 +380,10 @@ The verifier checks:
   keys for metadata pressure. Each output must match its own input's control.
 
 Replay source identity includes every product package's source, manifest/build script, workspace
-manifest/lockfile, Cargo configuration and pinned tool configuration. Linux evidence also includes
-maintained fixtures and xtask, including the local exec-plugin descriptor. Paths are
-workspace-relative and independent of checkout or Cargo target directory.
+manifest/lockfile, Cargo configuration and the formatter/lint configuration hashed by the server
+build script. Linux evidence also includes maintained fixtures, xtask, the local exec-plugin
+descriptor and Python type-check configuration. Paths are workspace-relative and independent of
+checkout or Cargo target directory.
 
 Pressure errors remain separate from successes. Saved windows omit bodies, so the verifier can check
 a recorded 507 error/rejection split but cannot independently establish that a request was rejected
