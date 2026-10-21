@@ -133,23 +133,45 @@ that file. They don't assume `target/release/kuna`.
 ## Hosted CI
 
 The [Checks workflow](../.github/workflows/check.yml) starts on pushes and pull requests. A local
-commit alone does not start a pipeline.
+commit alone does not start a pipeline. Every run checks `ci` and `native` on Ubuntu and macOS.
 
-It runs `ci` and `native` on Ubuntu and macOS first. After both platforms pass, four independent
-Ubuntu jobs run the complete client/reuse, history, benchmark and backend-comparison lanes in
-parallel. Each gets a fresh checkout and uses the maintained `qualify` or `experiment` command,
-followed by explicit retained-evidence verification. The lane commands still own preparation and
-common checks for their retained executable. CI does not substitute a different job's binary or
-cache a previous pass.
+Full Linux qualification is opt-in. Request it with a tip commit whose subject starts with the
+reserved `qualify:` prefix:
 
-Use the local checks for development feedback, then let hosted CI complete the long qualification. A
-commit may precede those results. Merge and qualification claims require the `Required checks` job
-to pass for the revision being merged. That job rejects failed, cancelled or skipped dependencies.
-Configure repository branch rules to require it. The workflow alone does not install branch rules.
+```text
+engine: clarify worker names
+qualify: change engine write ordering
+```
 
-Each Linux job retains its results and failure logs as `linux-qualification-SUITE-ATTEMPT` for seven
-days. A failure before result creation still has its workflow log. New runs on the same ref cancel
-superseded pipelines. There are no path filters or reduced workload selections.
+The first example runs the ordinary checks. The second also requests all four Linux qualification
+lanes. This prefix is an explicit exception to component-oriented commit subjects. It selects tests,
+not a release or breaking-change declaration. The match is case-sensitive and checks only the tip
+subject, not commit bodies or earlier commits in a push. Tags use the tagged commit's subject.
+
+For pull requests, selection reads the PR head commit's subject rather than the synthetic merge
+subject. Execution keeps GitHub's normal PR merge checkout, so results cover the proposed combined
+source. A manual **Run workflow** dispatch always requests full qualification for the selected ref,
+without requiring another commit or a particular subject.
+
+When requested, four independent Ubuntu jobs run the complete client/reuse, history, benchmark and
+backend-comparison lanes in parallel after both ordinary-check jobs pass. Each gets a fresh checkout
+and uses the maintained `qualify` or `experiment` command, followed by explicit retained-evidence
+verification. The lane commands still own preparation and common checks for their retained
+executable. CI does not substitute a different job's binary or cache a previous pass.
+
+`Required checks` rejects failed ordinary checks, failed selection and missing or unsuccessful
+requested qualification. It accepts an intentionally unrequested qualification skip. Consequently,
+an ordinary green pipeline is not a qualification result. When lane selection requires Linux
+evidence, request and complete it for the source being accepted before merging or claiming
+qualification. Later source changes need another request. A local commit may precede those results.
+
+Repository branch rules can require `Required checks`, but that check alone does not enforce opting
+in. The workflow does not install branch rules or waive the lane requirements above.
+
+Each requested Linux job retains its results and failure logs as `linux-qualification-SUITE-ATTEMPT`
+for seven days. A failure before result creation still has its workflow log. New runs on the same
+ref cancel superseded pipelines. Opt-in selects whether the full lanes run, not reduced workloads
+within them.
 
 ## What the tests observe
 

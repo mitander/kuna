@@ -154,9 +154,10 @@ Setup fetches locked dependencies and provisions the pinned tools. It leaves she
 services alone. Checks run offline and report missing tools rather than downloading them. Stock
 Cargo commands retain their usual meanings.
 
-Pushes and pull requests run the local gates on Linux/macOS, then the long Linux qualification lanes
-in parallel. Commits do not need to wait for those lanes locally. See
-[hosted CI](docs/TESTING.md#hosted-ci) for completion requirements and retained results.
+Every push and pull request runs CI and native tests on Linux/macOS. A tip subject starting with
+`qualify:` also requests the four long Linux qualification lanes in parallel. Manual workflow runs
+always request full qualification. Ordinary green CI is not a qualification result. See
+[hosted CI](docs/TESTING.md#hosted-ci) for selection, completion requirements and retained results.
 
 | Command                                         | Purpose                                                             |
 | ----------------------------------------------- | ------------------------------------------------------------------- |

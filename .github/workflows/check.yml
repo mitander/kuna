@@ -3,6 +3,7 @@ name: Checks
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,6 +13,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  selection:
+    name: Select qualification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      requested: ${{ steps.select.outputs.requested }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Read the tip commit subject
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          commit_subject=$(git log -1 --format=%s)
+          if [[ "$EVENT_NAME" == workflow_dispatch || "$commit_subject" == qualify:* ]]; then
+            echo "requested=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "requested=false" >> "$GITHUB_OUTPUT"
+          fi
+
   check:
     timeout-minutes: 30
     strategy:
@@ -31,7 +54,8 @@ jobs:
 
   qualification:
     name: Linux qualification (${{ matrix.suite }})
-    needs: check
+    if: needs.selection.outputs.requested == 'true'
+    needs: [check, selection]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -78,13 +102,21 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [check, qualification]
+    needs: [check, selection, qualification]
     runs-on: ubuntu-24.04
     steps:
-      - name: Require every check and qualification job to pass
+      - name: Require fast checks and any requested qualification to pass
         env:
           CHECK_RESULT: ${{ needs.check.result }}
+          SELECTION_RESULT: ${{ needs.selection.result }}
+          QUALIFICATION_REQUESTED: ${{ needs.selection.outputs.requested }}
           QUALIFICATION_RESULT: ${{ needs.qualification.result }}
         run: |
           test "$CHECK_RESULT" = success
-          test "$QUALIFICATION_RESULT" = success
+          test "$SELECTION_RESULT" = success
+          if [[ "$QUALIFICATION_REQUESTED" == true ]]; then
+            test "$QUALIFICATION_RESULT" = success
+          else
+            test "$QUALIFICATION_REQUESTED" = false
+            test "$QUALIFICATION_RESULT" = skipped
+          fi

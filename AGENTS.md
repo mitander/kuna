@@ -15,6 +15,13 @@ The deterministic gate runs offline without installing tools or opening sockets.
 [TESTING](docs/TESTING.md#ordinary-completion-and-targeted-lanes) owns lane selection, Linux client
 runs and exact-artifact checks.
 
+Use the reserved `qualify:` commit-subject prefix to request full hosted Linux qualification. Other
+subjects run ordinary CI/native checks only. A manual workflow run also requests full qualification.
+This is an explicit exception to component-oriented subjects, not a breaking-change marker. Do not
+wait for long lanes before an authorized local commit, but do not report qualification from ordinary
+green CI. Required Linux evidence must still complete for the source being accepted. See
+[hosted CI](docs/TESTING.md#hosted-ci) for exact tip/PR selection and result semantics.
+
 Before changing behavior, identify the invariant and the observation that could expose its failure.
 Keep expected values and semantic snapshots independent of the implementation. Read each changed
 function in full after formatting, inspect the finished diff and run the owning checks.
