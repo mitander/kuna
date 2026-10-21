@@ -335,10 +335,11 @@ class EvidenceTests(unittest.TestCase):
                             stats={
                                 "stats": {
                                     "cache_hits": {"counts": {"Rust": 33}},
+                                    "cache_misses": {"counts": {"Rust": 0}},
                                     "cache_write_errors": 0,
                                 }
                             },
-                            history=dict(cache_misses=0),
+                            history=dict(cache_hits=33, cache_misses=0, cache_write_errors=0),
                         ),
                         workload=dict(offered_keys=[f"{n:064x}" for n in range(257)]),
                     )
@@ -626,9 +627,63 @@ class EvidenceTests(unittest.TestCase):
         name = "history/reference/history.json"
         steps = self.read_json(name)
         steps[0]["result"]["stats"]["stats"]["cache_write_errors"] = 1
+        steps[0]["result"]["history"]["cache_write_errors"] = 1
         self.json(name, steps)
         with self.assertRaisesRegex(ValueError, "reference has write errors"):
             self.verify("history")
+
+    def test_history_summaries_must_match_raw_counters_at_each_step(self):
+        self.lane("history")
+        for run in ["reference", "repeat-0-quota-1073741824", "repeat-0-quota-16777216"]:
+            name = f"history/{run}/history.json"
+            original = self.read_json(name)
+            for index in (0, len(original) - 1):
+                for counter in ("cache_hits", "cache_misses", "cache_write_errors"):
+                    for owner in ("raw", "summary"):
+                        steps = json.loads(json.dumps(original))
+                        result = steps[index]["result"]
+                        if owner == "summary":
+                            result["history"][counter] += 1
+                        elif counter == "cache_write_errors":
+                            result["stats"]["stats"][counter] += 1
+                        else:
+                            result["stats"]["stats"][counter]["counts"]["Rust"] += 1
+                        self.json(name, steps)
+                        with (
+                            self.subTest(run=run, index=index, counter=counter, owner=owner),
+                            self.assertRaisesRegex(ValueError, "history summary counters differ"),
+                        ):
+                            self.verify("history")
+            self.json(name, original)
+        self.assertEqual(self.verify("history")["evidence"], "consistent")
+
+    def test_history_warm_acceptance_requires_raw_hits_without_misses(self):
+        self.lane("history")
+        for run in ["reference", "repeat-0-quota-1073741824"]:
+            name = f"history/{run}/history.json"
+            original = self.read_json(name)
+            for counter, value in [("cache_misses", 33), ("cache_hits", 0)]:
+                steps = json.loads(json.dumps(original))
+                result = steps[-1]["result"]
+                result["stats"]["stats"][counter]["counts"]["Rust"] = value
+                result["history"][counter] = value
+                self.json(name, steps)
+                with (
+                    self.subTest(run=run, counter=counter),
+                    self.assertRaisesRegex(ValueError, "history did not regain warm hits"),
+                ):
+                    self.verify("history")
+            self.json(name, original)
+
+        name = "history/repeat-0-quota-16777216/history.json"
+        steps = self.read_json(name)
+        result = steps[-1]["result"]
+        result["stats"]["stats"]["cache_misses"]["counts"]["Rust"] = 33
+        result["history"]["cache_misses"] = 33
+        result["stats"]["stats"]["cache_write_errors"] = 1
+        result["history"]["cache_write_errors"] = 1
+        self.json(name, steps)
+        self.assertEqual(self.verify("history")["evidence"], "consistent")
 
     def test_benchmark_marker_cannot_hide_empty_or_corrupt_windows(self):
         self.lane("bench")

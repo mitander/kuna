@@ -639,9 +639,24 @@ def verify_history(files: EvidenceFiles, configuration: dict) -> int:
                 and digest(result["binary_sha256"]) == controls[key],
                 "history output differs from uncached control",
             )
+            stats = result["stats"]["stats"]
+            miss_counts = stats["cache_misses"]["counts"]
+            require(type(miss_counts) is dict, "invalid history miss counts")
+            raw_counters = {
+                "cache_hits": hits(result),
+                "cache_misses": sum(count(value) for value in miss_counts.values()),
+                "cache_write_errors": count(stats["cache_write_errors"]),
+            }
+            require(
+                all(
+                    count(result["history"][counter]) == value
+                    for counter, value in raw_counters.items()
+                ),
+                "history summary counters differ from raw statistics",
+            )
             if mode == "trace":
                 require(
-                    count(result["stats"]["stats"]["cache_write_errors"]) == 0,
+                    raw_counters["cache_write_errors"] == 0,
                     "history reference has write errors",
                 )
             require(
@@ -674,12 +689,11 @@ def verify_history(files: EvidenceFiles, configuration: dict) -> int:
                 and count(store["charged_bytes"]) == body_bytes + 48 * len(values) <= quota,
                 "history independent storage bounds differ",
             )
-        if mode == "trace" or quota == QUOTAS_BYTES[0]:
-            require(
-                hits(steps[-1]["result"]) > 0
-                and steps[-1]["result"]["history"]["cache_misses"] == 0,
-                "history did not regain warm hits",
-            )
+            if index == len(inputs) - 1 and (mode == "trace" or quota == QUOTAS_BYTES[0]):
+                require(
+                    raw_counters["cache_hits"] > 0 and raw_counters["cache_misses"] == 0,
+                    "history did not regain warm hits",
+                )
     keys = {key for step in reference for key in step["workload"]["offered_keys"]}
     require(
         all(digest(key) for key in keys)
