@@ -1,0 +1,154 @@
+# Client qualification
+
+Which released-client behaviors are checked, and which outage guarantees remain unresolved? This
+reference describes the pinned client fixture, worker-root reuse and the outstanding outage trials.
+
+Choose checks with the [testing guide](../TESTING.md#required-checks-for-a-change), then follow its
+[Linux preparation](../TESTING.md#run-linux-qualification) in a fresh owned Linux x86-64 checkout.
+Run xtask commands from the Kuna repository root. The prepared-fixture rerun below uses the ripgrep
+checkout.
+
+<a id="released-client-modes"></a>
+<a id="exercise-the-released-client"></a>
+
+## Released client and fixture
+
+The fixture builds
+[ripgrep 15.2.0](https://github.com/BurntSushi/ripgrep/tree/e89fff89ac9af12e8d4ce9d5fd07beb408ca730f)
+with its checked lockfile, checksum-pinned
+[sccache 0.18.0](https://github.com/mozilla/sccache/releases/tag/v0.18.0) and Rust 1.98.0. It owns
+`.build/client-fixture` and refuses to reuse a checkout already there. `tests/setup-client.sh`
+downloads the client and fetches dependencies once, before offline builds start.
+
+The fixture uses its own Cargo workspace, temporary cache, targets and loopback listeners. It
+neither changes Kuna's Cargo files nor installs a service. This is source-built, loopback
+qualification, not qualification of an installed remote service.
+
+<a id="choose-trace-or-direct-mode"></a>
+
+### Trace and direct modes
+
+Trace mode puts a buffering, hashing and logging proxy between sccache and Kuna. Direct mode removes
+that proxy and its HTTP instrumentation. Both run the same sequence: uncached clean, population,
+warm, retained restart and empty restart. Warm and retained restart require 33 eligible hits. Clean
+executables must have equal hashes and pass an independent search-output check.
+
+Trace mode also exercises failures that direct timing leaves out:
+
+- Invalid compilation must report E0425, without cache hits or compiled outputs. Rustc may still
+  emit dep-info.
+- An interrupted upload must stay invisible, then permit repair and a later hit.
+- An absent backend must produce the expected runtime fallback and startup rejection.
+
+Trace, Dufs comparison and reuse share `ClientSuite`'s small compiler-probe procedure. Successful
+probe outputs, including dep-info, must match a worker-local uncached reference. Each caller keeps
+its own backend-specific fault schedule.
+
+Direct runs retain the build/output checks but omit those fault schedules. The `client` suite runs
+trace mode first, then three matched direct repetitions, each with a fresh cache. Passing these
+checks does not establish the whole-build outage allowance described below.
+
+### Rerun in a prepared checkout
+
+In a prepared ripgrep checkout, keep `SCCACHE_BINARY` and `KUNA_BINARY` from the original run and
+give `KUNA_ARTIFACT_DIR` a new directory. If the original `source-sha256.txt` is not in that
+directory or its parent, set `KUNA_SOURCE_MANIFEST` to its absolute path:
+
+```sh
+PYTHONPATH=/path/to/kuna/tests python3 -m kuna_tooling.client --mode direct --repetitions 3
+```
+
+The rerun must pass the same build and independent-output checks as the original direct mode.
+
+<a id="client-reuse-qualification"></a>
+<a id="check-reuse-across-two-worker-roots"></a>
+
+## Worker-root reuse
+
+To exercise two independent worker roots, choose a new artifact directory and run:
+
+```sh
+cargo xtask qualify reuse --output .build/client-reuse
+```
+
+`kuna_tooling.client_reuse` uses `ClientSuite` to prepare `a/ripgrep` and `b/ripgrep` under
+`.build/client-workers`. Each root has separate targets, client configuration, sockets, statistics
+and an uncached reference. A populates the shared cache before B attempts reuse. Both roots must
+retain 33 same-root warm hits.
+
+<a id="compare-each-worker-with-its-own-reference"></a>
+
+### Worker-local artifact controls
+
+Each cached rlib, metadata and dependency-info file must match that worker's uncached artifact.
+Every executable also needs an independent search-output check. Valid population and warm probe
+controls run before invalid-source rejection.
+
+Only this suite collects and compares full Cargo artifact inventories. Client, history and
+comparison runs keep executable hashes and search-output controls without those inventories.
+
+<a id="do-not-infer-portable-keys-from-identical-sources"></a>
+
+### Cross-root key limits
+
+The no-remapping profile records cross-root misses without imposing a hit-rate threshold. sccache
+0.18.0 hashes the compilation working directory and relevant Cargo path inputs. Identical source at
+different absolute roots therefore proves neither reusable keys nor equal executable bytes. General
+path-normalization settings are not evidence of portable Rust keys.
+
+<a id="find-the-reuse-records"></a>
+
+### Reuse records and completion
+
+Under the suite's `reuse/` directory, start with `reuse/identity.json`, derived `reuse/summary.json`
+and each worker's `results.json` and `http.jsonl`. Result records own statistics. Traces retain
+simultaneous startup probes without duplicating them elsewhere.
+
+Require `reuse/completed.json`, a passed run summary, `direct/client-completed.json`, a passing
+retained-evidence check and actual command success. Offline `test_client.py` checks worker selection
+and artifact observers. Same-key conflicts and publication belong to native executable tests, not
+ripgrep builds.
+
+<a id="whole-build-outage-qualification-gap"></a>
+<a id="understand-the-whole-build-outage-limit"></a>
+
+## Whole-build outage qualification
+
+Direct sccache has not met the
+[five-second additional whole-build outage allowance](../DESIGN.md#provisional-operating-contract).
+A relay-assisted experiment cannot establish acceptance for ordinary builds. Kuna doesn't provide a
+client companion to turn that experiment into the supported path.
+
+<a id="know-what-the-client-timeouts-actually-bound"></a>
+
+### Client timeout boundaries
+
+sccache 0.18.0 has several controls, but they don't add up to a whole-build budget:
+
+- [Compiler cache lookup](https://github.com/mozilla/sccache/blob/v0.18.0/src/compiler/compiler.rs#L603-L610)
+  has a fixed 60-second timeout.
+- [WebDAV configuration](https://github.com/mozilla/sccache/blob/v0.18.0/src/config.rs#L452-L463)
+  offers neither a request-timeout setting nor a whole-build budget.
+- `SCCACHE_SKIP_CACHE_CHECK` skips the startup probe, not subsequent remote lookups.
+- `server_startup_timeout_ms` bounds local daemon startup, not the build.
+- `SCCACHE_IGNORE_SERVER_IO_ERROR` handles selected local-daemon response errors. It doesn't handle
+  remote cache waits or startup rejection.
+
+The [released configuration](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Configuration.md)
+and [command handling](https://github.com/mozilla/sccache/blob/v0.18.0/src/commands.rs#L314-L350)
+show those boundaries.
+
+<a id="complete-the-missing-direct-client-trials"></a>
+
+### Outstanding direct-client trials
+
+Qualification still needs direct-client trials for startup absence and stall, runtime absence and
+stall, interrupted GET and PUT, overload, and lost PUT reply. Keep these as separate trials against
+matched uncached references.
+
+For each trial, count startup, remote attempts, retries, local compilation and client retirement. A
+per-request timeout that starts again on every attempt, or a proxy deadline, is not a whole-build
+allowance. Supported client configuration or an upstream change remains unresolved.
+
+Do not kill an in-flight compiler and retry it against the same outputs. Do not classify a missing
+PUT reply as publication failure. Neither action resolves the unknown outcome.

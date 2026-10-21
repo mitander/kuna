@@ -1,0 +1,129 @@
+# Retained evidence
+
+What can a saved results directory establish, and which source does it describe? This reference
+covers verification, source identity and the limits of reading saved observations. Use the
+[testing guide](../TESTING.md#required-checks-for-a-change) to choose checks, and its
+[run and suite definitions](../TESTING.md#runs-suites-and-ci-lanes) when interpreting a summary.
+
+<a id="verify-retained-evidence"></a>
+
+## Check saved results
+
+Use the verifier with completed results and the source inputs that produced them. It reads saved
+files only. It doesn't execute the retained binary, rerun clients, invoke the queue or download
+tools. Run this command from the repository root after [setup](../TESTING.md#setup-and-commands):
+
+```sh
+cargo xtask verify /path/to/linux-results --expect client reuse
+```
+
+<a id="choose-which-suites-to-check"></a>
+
+### Expected suites
+
+Name the exact ordered suites you expect. Otherwise a shorter run could satisfy a larger request.
+With no names, `--expect` checks common work only.
+
+For standalone reuse results, use `--expect reuse`. It requires both workers' artifact controls,
+warm-hit checks and invalid-source checks, plus simultaneous startup probes and the separate
+direct-client completion. Passing reuse does not satisfy whole-build outage acceptance.
+
+<a id="understand-what-a-pass-means"></a>
+
+### What verification establishes
+
+A pass means the saved evidence is consistent with the selected source. It does not prove the
+original job ran or succeeded. Confirm the command or queue outcome separately. The JSON makes the
+distinction explicit with `evidence: consistent` and `queue_outcome: not_verified`.
+
+The verifier checks these parts of the saved run:
+
+- **Run and inputs:** the exact phase inventory and logs, complete source-path inventory and SHA-256
+  of local inputs.
+- **Executable and replay:** the executable against both retained digests, successful equal bounded
+  replays, and supported schemas and bookmarks.
+- **Client:** measurement/configuration identities, uncached output controls, warm hits, invalid
+  compilation and recorded interruption, repair and fallback.
+- **Benchmark:** repetition/window inventories, workload controls, outcomes, healthy progress, page
+  advice and the inspection pair.
+- **History:** each step's inputs, workload and output, store bounds and enough distinct offered
+  keys to create metadata pressure. Each output must match its own input's control.
+
+For backend comparisons, verification checks completion and source/binary identity only. It reports
+`completion_and_identity_only`, not verification of the retained measurement records. See the
+[comparison methodology](measurements.md#comparison-results) before interpreting those results.
+
+<a id="match-the-tested-source-inputs"></a>
+
+### Source identity and older formats
+
+For an older run, point `--source-root /path/to/tested-checkout` at matching inputs. Their contents
+must match, including which paths exist. A different Git HEAD is acceptable if those inputs are
+identical. Qualification remains specific to the tested inputs, not automatically to later commits.
+
+Replay identity covers every product package's source, manifest/build script, the workspace
+manifest/lockfile, Cargo configuration and formatter/lint configuration hashed by the server build
+script. Linux evidence also includes maintained fixtures, xtask, the local exec-plugin descriptor
+and Python type-check configuration. Paths are workspace-relative, independent of checkout and Cargo
+target directories.
+
+To read the original lane format, use `cargo xtask verify DIR --lane LANE`. `--lane` reads retained
+formats. It neither runs a CI lane nor replaces `--expect` for assembled runs. `--run-id` and
+`--source-id` check labels, not content or execution success.
+
+<a id="know-what-the-saved-records-cannot-prove"></a>
+
+### Limits of saved observations
+
+Pressure errors must remain separate from successes. Saved windows omit response bodies, so the
+verifier can check a recorded 507 error/rejection split but cannot independently prove rejection
+before admission.
+
+Consistent files don't establish an honest producer. They cannot reconstruct missing compilers,
+replay historical responses or replace a run that never happened.
+
+<a id="read-limits-and-safety"></a>
+
+### Verifier inputs and read limits
+
+Read completed evidence that is no longer changing, with a trusted source root that is also
+stationary. Component-relative descriptor reads reject traversal, symlinks, hard links and
+nonregular files. Detected size or timestamp changes fail the check. This is not an atomic snapshot
+and does not support hostile concurrent writers.
+
+The reader enforces these budgets:
+
+| Read scope            | Limit                                           |
+| --------------------- | ----------------------------------------------- |
+| Each selected root    | 4,000 files and 512 MiB of cumulative reads     |
+| Each JSON/source file | 4 MiB                                           |
+| Executable            | 128 MiB                                         |
+| Phase logs            | Remaining root budget, without parsing contents |
+
+Filesystem calls have no hard wall-clock deadline. Invalid or incomplete evidence exits nonzero,
+without modifying the directory. Offline negative controls in `tests/test_evidence.py` run in `ci`.
+
+<a id="verifier-only-completion"></a>
+<a id="validate-a-verifier-only-change"></a>
+
+## Verifier-only changes
+
+A change confined to the retained-evidence verifier, its offline tests and their documentation
+doesn't need fresh compiler builds. Run `cargo xtask ci`, including independent corruption
+regressions. Then run the changed verifier on completed results for every affected qualification or
+experiment run:
+
+```sh
+cargo xtask verify /path/to/completed-results --expect history \
+  --source-root /path/to/original-producer-checkout
+```
+
+Choose results that exercise the changed check. The producer checkout must exactly match the
+retained source manifest. Leave the source checks, saved files and independently observed run
+outcome unchanged. A pass establishes consistency for that old run. It does not qualify a new binary
+or producer. Evidence-boundary changes still require independent read-only review.
+
+Run the full applicable Linux qualification or experiment when producer code, workloads, client
+procedures, source identity rules or saved formats change. Do the same if matching source or
+suitable completed evidence is unavailable. Do not edit old evidence or its source manifest to make
+the verifier pass.
