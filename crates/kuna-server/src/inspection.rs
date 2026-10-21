@@ -6,6 +6,7 @@
 //! Core owns its page records and limits. This module adds connection and process facts.
 
 use kuna_core::{ReaderId, UploadId, inspection::CoreSnapshot};
+use kuna_engine::inspection::EngineSnapshot;
 use serde::Serialize;
 
 /// Fixed connection slots shared by the synchronous adapter and its observation array.
@@ -38,7 +39,7 @@ pub(super) struct ConnectionView {
     pub(super) deadline_ms: u64,
 }
 
-/// Complete schema version 1. The caller supplies process facts, counters and a Core page captured
+/// Complete schema version 2, adding bounded Engine ownership facts. The caller supplies process facts, counters and a Core page captured
 /// after an applied transition. Failure tags must be static, never formatted OS errors or user input.
 /// Allocation counters total Rust allocation requests. They don't measure live heap or resident memory.
 #[derive(Serialize)]
@@ -47,6 +48,7 @@ pub(super) struct Capture<'a> {
     pub(super) process_id: u32,
     pub(super) adapter_event_position: u64,
     pub(super) core: CoreSnapshot,
+    pub(super) engine: EngineSnapshot,
     pub(super) connections: &'a [Option<ConnectionView>; CONNECTION_COUNT],
     pub(super) file_io_queue_depth: u32,
     pub(super) io_failure_count: u64,
@@ -106,10 +108,22 @@ mod tests {
             deadline_ms: 43,
         });
         let capture = Capture {
-            schema_version: 1,
+            schema_version: 2,
             process_id: 17,
             adapter_event_position: 18,
             core: state.inspect(0),
+            engine: EngineSnapshot {
+                schema_version: 1,
+                operations_max: 8,
+                available: 8,
+                preparing: 0,
+                queued: 0,
+                executing: 0,
+                awaiting_application: 0,
+                buffers_max: 8,
+                buffers_available: 8,
+                operations: [None; 16],
+            },
             connections: &connections,
             file_io_queue_depth: 0,
             io_failure_count: 1,
@@ -121,7 +135,7 @@ mod tests {
 
         // Literal bytes also catch accidentally exposed keys, digests or new record fields.
         let expected = concat!(
-            r#"{"schema_version":1,"process_id":17,"adapter_event_position":18,"#,
+            r#"{"schema_version":2,"process_id":17,"adapter_event_position":18,"#,
             r#""core":{"schema_version":1,"event_position":10,"#,
             r#""reserved_bytes":50,"stored_bytes":51,"disk_bytes_max":1024,"#,
             r#""admission_rejection_count":1,"stale_count":1,"last_admission_failure":"Busy","#,
@@ -137,6 +151,8 @@ mod tests {
             r#"{"slot":2,"generation":0,"state":"free","body_bytes":0,"reader_count":0},"#,
             "null,null,null,null,null,null,null,null,null,null,null,null,null],",
             r#""next_slot":null,"transfers_truncated":false},"#,
+            r#""engine":{"schema_version":1,"operations_max":8,"available":8,"preparing":0,"queued":0,"executing":0,"awaiting_application":0,"buffers_max":8,"buffers_available":8,"operations":["#,
+            "null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]},",
             r#""connections":[{"slot":0,"phase":"upload","upload":{"slot":0,"generation":2},"#,
             r#""reader":null,"transferred_bytes":1,"deadline_ms":42},"#,
             r#"{"slot":1,"phase":"send","upload":null,"reader":{"slot":0,"generation":1},"#,

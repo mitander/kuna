@@ -92,11 +92,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kuna-engine"
+version = "0.1.0"
+dependencies = [
+ "kuna-core",
+ "serde",
+ "sha2",
+]
+
+[[package]]
 name = "kuna-server"
 version = "0.1.0"
 dependencies = [
  "httparse",
  "kuna-core",
+ "kuna-engine",
  "rustix",
  "serde",
  "serde_json",

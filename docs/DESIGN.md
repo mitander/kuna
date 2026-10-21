@@ -8,9 +8,10 @@ disk work starts. Uploads stay private until complete, and readers can retain an
 replacement. The selected coordinator separates disk execution from metadata processing while
 retaining ownership of work that outlives a request.
 
-This is the design being built. The current server is synchronous and loopback-only. Engine, disk
-workers and protected remote access are still to be implemented. The [README](../README.md) covers
-running the current code.
+This is the design being built. The current server is synchronous and loopback-only. Engine owns
+Core and the private-body-write lifecycle. Disk workers, coordinated namespace/read lifecycles and
+protected remote access remain unimplemented. The [README](../README.md) covers running the current
+code.
 
 - [Uploads and cleanup](#upload-and-publication)
 - [Readers, replacement and eviction](#reads-replacement-and-eviction)
@@ -141,11 +142,18 @@ fences and settlement. The server owns HTTP, local files, real workers, process 
 diagnostic transport. The package direction is server -> engine -> core. Server also uses Core's
 identities and immutable facts, but has no mutable-metadata bypass around Engine.
 
-Simulation must exercise production Engine coordination and settlement as well as Core. The
-simulation runner supplies scheduling and modeled execution, not a second coordinator. Engine is not
-implemented yet. The synchronous server and current simulator call Core directly. This is a coverage
-gap, not the selected simulation boundary. Engine starts with a working owned-write coordinator, not
-an empty package scaffold.
+Simulation exercises production Engine coordination and settlement as well as Core for private
+writes. Engine privately owns the single Core in both serving and simulation. Jobs move a private
+descriptor, hash state and a fixed buffer through preparation, submission, execution and
+application. Known partial/error outcomes return those resources and the actual successful prefix.
+Cancellation suppresses delivery to the old upload but does not release its operation or storage
+ownership.
+
+The real executor remains synchronous. The simulator supplies scheduling and modeled execution, not
+a second coordinator. Upload setup/publication, read/verification and eviction still use narrow
+transitional Engine methods with synchronous namespace obligations. Their physical coordination,
+namespace fences and real worker delivery/failure/shutdown remain to be implemented. The
+private-write cut does not qualify those future lifecycles.
 
 ```text
 HTTP / simulator --calls--> coordinator --calls--> Core
@@ -212,9 +220,17 @@ occupancy would miss both executing jobs and unapplied completions. The starting
 | Transfer buffers  | 8 × 64 KiB | Buffers owned by operations, separately from credits           |
 | Disk workers      |          4 | Concurrent disk execution                                      |
 
-Shutdown stops admission, drains and applies outcomes, then joins the workers. This relies on issued
-filesystem calls returning. Safe Rust and `join` cannot cancel a permanently blocked syscall. Worker
-startup, panic, disconnect, completion delivery and shutdown need actual worker tests.
+The current Engine validates `0 < buffers_max <= operations_max <= 16` before allocation or
+admission. The serving profile uses eight credits and eight fixed buffers. Rejected submission
+returns the job in Preparing state. Explicit rollback returns its buffer and credit without applying
+bytes. Receiving a completion alone releases neither. Cleanup cannot reap an entry while any write
+for that entry remains pending, including an unapplied or missing outcome. The adapter must still
+close the returned descriptor and observe unlink before releasing its charge.
+
+The selected worker shutdown stops admission, drains and applies outcomes, then joins the workers.
+This relies on issued filesystem calls returning. Safe Rust and `join` cannot cancel a permanently
+blocked syscall. Worker startup, panic, disconnect, completion delivery and shutdown need actual
+worker tests.
 
 <a id="vocabulary"></a>
 
@@ -347,26 +363,29 @@ charge = declared_body_bytes + 48
 This counts logical body and envelope bytes. Filesystem block rounding, directories, inodes and the
 journal need headroom or a qualified device quota. The kernel page cache is outside this bound.
 
-The current synchronous server has three Core pool allocations and two buffer allocations per
-connection. For capacities E/U/R/C:
+The synchronous server retains three Core pools and two buffers per connection. Engine additionally
+preallocates operation records, buffer-slot descriptors and separately bounded transfer buffers. For
+entry/upload/read/connection capacities E/U/R/C, Q credits and T operation buffers:
 
 ```text
 M_heap_pools = E * sizeof(Entry) + U * sizeof(Upload) + R * sizeof(Read)
             + C * (header_bytes + transfer_bytes)
+            + Q * sizeof(OperationRecord) + T * (sizeof(BufferSlot) + transfer_bytes)
 ```
 
 - **Core pools:** `Config::pool_bytes` checks counts, layouts and arithmetic before allocating and
   rejects results above the ceiling. Upload/read capacities remain 16.
 - **Connection storage:** `Server` and the fixed connection array, including hash state, are
   stack-owned. Each connection retains its request-prefix and transfer buffers.
-- **Transfer path:** the prefix can include body bytes received with the head. Those bytes are
-  copied once into the transfer buffer. PUT hashes and writes each byte, while GET hashes one pass
-  and sends a second.
+- **Transfer path:** the prefix can include body bytes received with the head. Those bytes first
+  enter the connection transfer buffer. A PUT chunk is copied into an operation-owned buffer before
+  disk execution, so no job borrows reusable connection storage. This cut retains both buffer sets.
+  PUT hashes and writes each byte, while GET hashes one pass and sends a second.
 - **Loop progress:** at most 64 KiB is transferred per turn. A synchronous call has settled when it
   returns, but a stuck call stalls the whole server.
 
-The worker design adds operation records and stacks. With C data connections, T buffers, Q credits
-and W workers:
+The selected worker layout moves transfer storage into its bounded operation buffers and adds worker
+stacks. With C data connections, T buffers, Q credits and W workers:
 
 ```text
 M = core pools + C * (Connection + header_bytes)
@@ -401,12 +420,19 @@ versions, process/adapter/Core event positions, connection phases, reservations,
 owners, entry states, queue depth and rejection/failure counters. Failure names are static tags.
 Keys, headers, credentials, paths and payloads stay out, including from error messages.
 
-Core owns its page records and bounds in `crates/kuna-core/src/inspection.rs`. Application records
-and capture belong to `crates/kuna-server/src/inspection.rs`, and bounded JSON encoding to
-`diagnostic.rs`. HTTP supplies observations and transports the response. It doesn't define the
-schema. Pool records aren't serializable.
+Core owns its page records and bounds in `crates/kuna-core/src/inspection.rs`. Engine owns bounded
+operation/credit records in `crates/kuna-engine/src/inspection.rs`. Application records and capture
+belong to `crates/kuna-server/src/inspection.rs`, and bounded JSON encoding to `diagnostic.rs`. HTTP
+supplies observations and transports the response. It doesn't define the schema. Pool records aren't
+serializable.
 
-Schema version 1 fixes field names/tags and represents pool identities as `{slot, generation}`.
+Aggregate schema version 2 adds the `engine` observation. Its operation/credit records use version
+1, and Core's nested schema remains version 1. Pool identity spelling stays `{slot, generation}`.
+Operation identities are separate from request and pool identities. Available credits exclude
+preparing, queued, executing and awaiting-application work. These are applied-state facts, not a
+claim about an executor's instantaneous scheduling. The synchronous adapter applies writes before
+returning to HTTP dispatch, so ordinary HTTP captures observe settled write operations.
+
 Incompatible changes require a version change and consumer handling. `?slot=N` advances the entry
 page. Pages are independent observations, so discard a multipage view if event positions differ. The
 event position is in-process ordering, not a durable log. Admission counters count attempts,
@@ -428,10 +454,13 @@ owners, charges and pending operations after each event and must catch defects w
 those assertions. Fixed important schedules and semantic snapshots remain alongside generated
 histories. They describe behavior, not private pool layouts.
 
-The current Core-only simulator can schedule partial writes, failed rename, cancellation and late
-completions. It does not yet cover Engine coordination or settlement and cannot supply kernel
-behavior. If native defects repeatedly fall outside the model, revisit that boundary rather than
-just adding seeds. [TESTING](TESTING.md) has the actual histories, observers and commands.
+The current simulator schedules private writes through production Engine, including cancellation,
+late/duplicate notifications and partial/error completion. Independent resource owners check credits
+and buffers at the coordination boundaries. Publication/read/eviction namespace effects remain
+modeled through the transitional synchronous boundary, not their future owned operation lifecycles.
+Simulation cannot supply kernel behavior. If native defects repeatedly fall outside the model,
+revisit that boundary rather than just adding seeds. [TESTING](TESTING.md) has the actual histories,
+observers and commands.
 
 ## Transport and access
 

@@ -21,8 +21,9 @@ function in full after formatting, inspect the finished diff and run the owning 
 
 Keep one metadata owner and one writer per checkout. Preserve unrelated edits and user data. Keep
 units beside their implementation, simulation integration in its runner and E2E checks at the
-OS/client boundary. Don't expose internals as a testing SDK or add another cache/client harness. The
-selected Engine package starts with a working owned-write coordinator, not an empty scaffold.
+OS/client boundary. Don't expose internals as a testing SDK or add another cache/client harness.
+Engine owns Core and the private-write lifecycle shared by serving and simulation. Preserve that
+path while migrating the remaining synchronous namespace/read operations and adding real workers.
 
 [DESIGN](docs/DESIGN.md) requires no Kuna client companion and simulation through production Engine
 coordination/settlement as well as Core. Python fixtures and `xtask` remain optional developer

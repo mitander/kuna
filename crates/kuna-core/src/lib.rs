@@ -168,6 +168,7 @@ impl EntryDescription {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UploadDescription {
     id: UploadId,
+    request_id: RequestId,
     state: UploadState,
     entry: EntryId,
     written_bytes: u64,
@@ -177,6 +178,16 @@ impl UploadDescription {
     /// Identifies the upload for progress and settlement notifications.
     pub fn id(self) -> UploadId {
         self.id
+    }
+
+    /// Identifies the admitted request separately from its reusable upload slot.
+    pub fn request_id(self) -> RequestId {
+        self.request_id
+    }
+
+    /// Returns the upload phase that determines whether another write may be issued.
+    pub fn state(self) -> UploadState {
+        self.state
     }
 
     /// Identifies the private entry whose full reservation backs this upload.
@@ -338,6 +349,7 @@ impl Upload {
                 slot,
                 generation: self.generation,
             },
+            request_id: self.request_id,
             state: self.state,
             entry: self.entry,
             written_bytes: self.written_bytes,

@@ -1,6 +1,6 @@
 //! Injected syscall failures for the current native test thread, with no production controls.
 //!
-//! Tests can inject failures at three storage boundaries. The adapter still owns real files and
+//! Tests can inject enumeration, envelope/body-write and cleanup failures. The adapter still owns real files and
 //! iterates the real directory. A guard restores previous settings even if an assertion panics.
 
 use std::cell::Cell;
@@ -13,6 +13,7 @@ use kuna_core::ENVELOPE_BYTES;
 pub(crate) struct Faults {
     pub(crate) enumeration_calls_before_failure: Option<usize>,
     pub(crate) initial_envelope_prefix_bytes: Option<usize>,
+    pub(crate) private_write_bytes_before_failure: Option<usize>,
     pub(crate) should_fail_private_unlink: bool,
 }
 
@@ -20,6 +21,7 @@ thread_local! {
     static ACTIVE: Cell<Faults> = const { Cell::new(Faults {
         enumeration_calls_before_failure: None,
         initial_envelope_prefix_bytes: None,
+        private_write_bytes_before_failure: None,
         should_fail_private_unlink: false,
     }) };
 }
@@ -56,6 +58,20 @@ pub(crate) fn take_initial_envelope_prefix() -> Option<usize> {
     let prefix = faults.initial_envelope_prefix_bytes.take();
     ACTIVE.set(faults);
     prefix
+}
+
+/// Returns the remaining successful private-body prefix, or None for unchanged writes.
+pub(crate) fn private_write_remaining() -> Option<usize> {
+    ACTIVE.get().private_write_bytes_before_failure
+}
+
+/// Counts actual successful bytes toward this test thread's injected body-write failure.
+pub(crate) fn private_write_completed(written_bytes: usize) {
+    let mut faults = ACTIVE.get();
+    if let Some(remaining) = &mut faults.private_write_bytes_before_failure {
+        *remaining -= written_bytes;
+    }
+    ACTIVE.set(faults);
 }
 
 /// Returns whether private-file cleanup should keep failing in this test scope.

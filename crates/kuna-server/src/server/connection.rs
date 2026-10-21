@@ -7,6 +7,7 @@
 use std::{fs::File, mem, net::TcpStream};
 
 use kuna_core::{Digest, EntryId, ReaderId, UploadId};
+use kuna_engine::PrivateFile;
 use sha2::Sha256;
 
 use super::{Error, response};
@@ -50,10 +51,9 @@ pub(super) enum Phase {
 pub(super) struct Upload {
     pub(super) id: UploadId,
     pub(super) entry: EntryId,
-    pub(super) file: File,
+    pub(super) file: PrivateFile<File>,
     pub(super) body_bytes: u64,
     pub(super) written_bytes: u64,
-    pub(super) hasher: Sha256,
 }
 
 /// An open value file and the Core pin that keeps its entry charged.

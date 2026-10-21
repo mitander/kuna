@@ -163,9 +163,9 @@ Cargo commands retain their usual meanings.
 | `cargo xtask verify DIR --expect client reuse`  | Check saved observations without rerunning workloads             |
 | `cargo test --locked -p kuna-core`              | Work on policy without compiling the server                      |
 
-The current simulator runs the same Core as the server and checks it against an independent model.
-The selected design also requires simulation through production Engine coordination and settlement,
-which are not yet implemented:
+The simulator exercises the same Engine private-write coordination and Core as the server, checking
+values and resource ownership against an independent model. Publication/read/eviction coordination
+and real disk workers remain unimplemented:
 
 ```sh
 cargo xtask explore -- --seed 7 --events 1000

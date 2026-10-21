@@ -15,12 +15,13 @@ use std::{
     path::Path,
 };
 
-use kuna_core::{Core, Digest, ENVELOPE_BYTES, EntryId, Failure, Key, OBJECT_BYTES_MAX, Value};
+use kuna_core::{Digest, ENVELOPE_BYTES, EntryId, Failure, Key, OBJECT_BYTES_MAX, Value};
+use kuna_engine::Engine;
 use rustix::fs::{self, AtFlags, Dir, FlockOperation, Mode, OFlags};
 use sha2::{Digest as _, Sha256};
 
 /// Fixed transfer-buffer capacity shared by serving and startup body verification.
-pub(super) const TRANSFER_BYTES: usize = 64 * 1024;
+pub(super) const TRANSFER_BYTES: usize = kuna_engine::TRANSFER_BYTES;
 
 const MAGIC: &[u8; 8] = b"KUNA0001";
 const BODY_LENGTH_OFFSET: usize = MAGIC.len();
@@ -107,6 +108,25 @@ pub(super) fn write_initial_envelope(file: &mut File) -> Result<(), Error> {
 
     file.write_all(&bytes)?;
     Ok(())
+}
+
+/// Performs one private-body write on a job-owned descriptor, returning its actual successful prefix.
+/// The executor retries interruption and carries partial progress, failure and the descriptor back.
+pub(super) fn write_private(file: &mut File, bytes: &[u8]) -> io::Result<usize> {
+    #[cfg(test)]
+    let bytes = if let Some(remaining) = faults::private_write_remaining() {
+        if remaining == 0 {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        &bytes[..remaining.min(bytes.len())]
+    } else {
+        bytes
+    };
+
+    let written_bytes = file.write(bytes)?;
+    #[cfg(test)]
+    faults::private_write_completed(written_bytes);
+    Ok(written_bytes)
 }
 
 /// Validates the envelope and regular-file length without moving the descriptor's cursor.
@@ -323,10 +343,10 @@ impl Files {
 
     /// Rebuilds metadata within the directory-record limit. Enumeration and I/O errors stop startup.
     /// Private files and recognized corrupt or excess values may be discarded. Unknown names stop startup.
-    /// Start with a fresh Core. Failure can leave partial metadata and completed cleanup.
-    /// Discard that Core before retrying, and never start serving from a partial result.
-    pub(super) fn recover(&self, core: &mut Core) -> Result<(), Error> {
-        let config = core.config();
+    /// Start with a fresh Engine. Failure can leave partial metadata and completed cleanup.
+    /// Discard that Engine before retrying, and never start serving from a partial result.
+    pub(super) fn recover(&self, engine: &mut Engine) -> Result<(), Error> {
+        let config = engine.config();
         let records_max =
             config.entries_max * 2 + config.uploads_max + DIRECTORY_METADATA_RECORD_COUNT;
         let mut record_count = 0;
@@ -365,18 +385,14 @@ impl Files {
                 Err(error) => return Err(error),
             };
 
-            let upload = match core.begin_upload(key, envelope.body_bytes) {
-                Ok(upload) => upload,
+            match engine.recover_value(key, envelope.body_bytes, envelope.digest) {
+                Ok(()) => {}
                 Err(Failure::Capacity | Failure::MetadataFull) => {
                     self.evict(key)?;
                     continue;
                 }
                 Err(failure) => return Err(failure.into()),
-            };
-            core.wrote(upload, 0, envelope.body_bytes)?;
-            core.seal(upload, envelope.digest)?;
-            core.start_publish(upload)?;
-            core.published(upload)?;
+            }
         }
         Ok(())
     }

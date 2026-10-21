@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/kuna-core", "crates/kuna-server", "xtask"]
+members = ["crates/kuna-core", "crates/kuna-engine", "crates/kuna-server", "xtask"]
 default-members = ["crates/kuna-server"]
 resolver = "3"
 

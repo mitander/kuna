@@ -51,17 +51,20 @@ impl Fixture {
     fn new(disk_bytes_max: u64) -> Self {
         let directory = OwnedDirectory::new();
         let storage = Files::open(&directory.0).unwrap();
-        let core = Core::new(Config {
-            disk_bytes_max,
-            entries_max: 4,
-            uploads_max: 2,
-            readers_max: 2,
-        })
+        let engine = Engine::new(
+            Config {
+                disk_bytes_max,
+                entries_max: 4,
+                uploads_max: 2,
+                readers_max: 2,
+            },
+            Limits::default(),
+        )
         .unwrap();
 
         Self {
             server: Server {
-                core,
+                engine,
                 storage,
                 started: Instant::now(),
                 cleanup_cursor: 0,
@@ -85,7 +88,7 @@ impl Fixture {
             )
             .unwrap();
         assert!(connection.buffer.starts_with(b"HTTP/1.1 201 "));
-        let entry = self.server.core.lookup(key()).unwrap();
+        let entry = self.server.engine.lookup(key()).unwrap();
         self.server.close_connection(&mut connection).unwrap();
         entry
     }
@@ -214,7 +217,7 @@ fn native_enumeration_errors_never_claim_empty_or_finish_recovery() {
     retained.extend_from_slice(b"abc");
     let path = directory.0.join("a".repeat(64));
     fs::write(&path, &retained).unwrap();
-    let mut state = Core::new(Config::standard(1024)).unwrap();
+    let mut state = Engine::new(Config::standard(1024), Limits::default()).unwrap();
     {
         let _fault = faults::install(Faults {
             enumeration_calls_before_failure: Some(1),
@@ -226,7 +229,7 @@ fn native_enumeration_errors_never_claim_empty_or_finish_recovery() {
 
     // Recovery starts with fresh metadata after failure, but keeps the same owned store.
     assert_eq!(fs::read(&path).unwrap(), retained);
-    let mut restarted = Core::new(Config::standard(1024)).unwrap();
+    let mut restarted = Engine::new(Config::standard(1024), Limits::default()).unwrap();
     storage.recover(&mut restarted).unwrap();
     assert_eq!(restarted.inspect(0).stored_bytes, 51);
     assert!(restarted.lookup(key()).is_some());
@@ -273,10 +276,10 @@ fn native_initial_envelope_failure_keeps_file_and_charge_until_cleanup() {
             connection.request.as_ref().unwrap().phase,
             Phase::Upload(_)
         ));
-        assert_eq!(fixture.server.core.inspect(0).reserved_bytes, 148);
+        assert_eq!(fixture.server.engine.inspect(0).reserved_bytes, 148);
 
         fixture.server.close_connection(&mut connection).unwrap();
-        let cancelled = fixture.server.core.inspect(0);
+        let cancelled = fixture.server.engine.inspect(0);
         assert_eq!((cancelled.reserved_bytes, cancelled.stored_bytes), (0, 148));
         assert!(private[0].exists());
         assert_eq!(connection.request_prefix.as_ptr(), request_prefix_pointer);
@@ -284,13 +287,147 @@ fn native_initial_envelope_failure_keeps_file_and_charge_until_cleanup() {
 
         fixture.server.cleanup_step().unwrap();
         assert!(!private[0].exists());
-        assert_eq!(fixture.server.core.inspect(0).stored_bytes, 0);
+        assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 0);
         fixture.put(b"new");
         assert_eq!(
             fs::read(fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
             *b"new"
         );
     }
+}
+
+#[test]
+#[ignore = "real filesystem and sockets: cargo xtask native"]
+fn native_private_body_partial_error_applies_progress_before_cancel_and_cleanup() {
+    for prefix_bytes in [0, 3] {
+        let mut fixture = Fixture::new(1024);
+        let (mut connection, _peer) = connected_pair();
+        {
+            let _fault = faults::install(Faults {
+                private_write_bytes_before_failure: Some(prefix_bytes),
+                ..Faults::default()
+            });
+            let result = fixture.server.begin_upload(
+                connection.request.as_mut().unwrap(),
+                &mut connection.buffer,
+                key(),
+                8,
+                b"abcdefgh",
+            );
+            assert!(matches!(result, Err(Error::Io)));
+            let Phase::Upload(upload) = &connection.request.as_ref().unwrap().phase else {
+                panic!("the request must own its returned descriptor after write failure");
+            };
+            assert_eq!(upload.written_bytes, prefix_bytes as u64);
+            assert_eq!(
+                fixture
+                    .server
+                    .engine
+                    .upload(upload.id)
+                    .unwrap()
+                    .written_bytes(),
+                prefix_bytes as u64
+            );
+            assert_eq!(
+                upload.file.file().metadata().unwrap().len(),
+                48 + prefix_bytes as u64
+            );
+            let private = fixture.directory.0.join(format!(
+                ".upload-{}-{}",
+                upload.entry.slot(),
+                upload.entry.generation()
+            ));
+            assert_eq!(
+                &fs::read(private).unwrap()[48..],
+                &b"abcdefgh"[..prefix_bytes]
+            );
+            assert_eq!(fixture.server.engine.inspect(0).reserved_bytes, 56);
+            assert_eq!(fixture.server.engine.operations().available, 8);
+            fixture.server.close_connection(&mut connection).unwrap();
+            assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 56);
+        }
+        fixture.server.cleanup_step().unwrap();
+        assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 0);
+        fixture.put(b"healthy");
+        assert_eq!(
+            &fs::read(fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
+            b"healthy"
+        );
+    }
+}
+
+#[test]
+#[ignore = "real filesystem and sockets: cargo xtask native"]
+fn native_cancelled_owned_write_settles_before_cleanup_after_slot_reuse() {
+    let mut fixture = Fixture::new(4096);
+    let old = fixture.server.engine.begin_upload(key(), 4).unwrap();
+    let entry = fixture.server.engine.upload(old).unwrap().entry();
+    let mut file = fixture.server.storage.create(entry).unwrap();
+    files::write_initial_envelope(&mut file).unwrap();
+    let job = fixture
+        .server
+        .engine
+        .prepare_write(old, PrivateFile::new(file), b"body")
+        .unwrap();
+    let mut queued = None;
+    let operation = fixture
+        .server
+        .engine
+        .submit(job, |job| {
+            queued = Some(job);
+            Submission::Accepted
+        })
+        .unwrap();
+    fixture.server.engine.executing(operation).unwrap();
+    fixture.server.engine.cancel_upload(old).unwrap();
+    let replacement = fixture.server.engine.begin_upload(Key::Probe, 4).unwrap();
+    assert_eq!(old.slot(), replacement.slot());
+    assert_ne!(old.generation(), replacement.generation());
+    let path = fixture
+        .directory
+        .0
+        .join(format!(".upload-{}-{}", entry.slot(), entry.generation()));
+    fixture.server.cleanup_step().unwrap();
+    assert!(path.is_file());
+    assert_eq!(fixture.server.engine.reaped(entry), Err(Failure::Busy));
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 52);
+
+    let completion = queued.unwrap().execute(files::write_private);
+    let receipt = completion.receipt();
+    assert!(fixture.server.engine.finished(receipt).unwrap());
+    fixture.server.cleanup_step().unwrap();
+    assert!(path.is_file());
+    assert_eq!(fixture.server.engine.operations().awaiting_application, 1);
+    let (file, outcome, delivered) = fixture
+        .server
+        .engine
+        .apply(completion)
+        .unwrap()
+        .into_parts();
+    assert!(!delivered);
+    assert_eq!(outcome.written_bytes(), 4);
+    assert_eq!(outcome.failure(), None);
+    assert_eq!(&fs::read(&path).unwrap()[48..], b"body");
+    assert_eq!(
+        fixture
+            .server
+            .engine
+            .upload(replacement)
+            .unwrap()
+            .written_bytes(),
+        0
+    );
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 52);
+    assert!(!fixture.server.engine.finished(receipt).unwrap());
+    drop(file);
+    fixture.server.cleanup_step().unwrap();
+    assert!(!path.exists());
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 0);
+    assert_eq!(fixture.server.engine.inspect(0).reserved_bytes, 52);
+    assert_eq!(fixture.server.engine.operations().available, 8);
+    fixture.server.engine.cancel_upload(replacement).unwrap();
+    fixture.server.cleanup_step().unwrap();
+    fixture.put(b"healthy");
 }
 
 #[test]
@@ -316,7 +453,7 @@ fn native_failed_private_unlink_retains_charge_and_blocks_admission_until_retry(
             ..Faults::default()
         });
         fixture.server.cleanup_step().unwrap();
-        let cancelled = fixture.server.core.inspect(0);
+        let cancelled = fixture.server.engine.inspect(0);
         assert_eq!((cancelled.reserved_bytes, cancelled.stored_bytes), (0, 148));
         assert_eq!(fixture.server.io_failure_count, 1);
         assert_eq!(fixture.server.last_io_failure, Some("Io"));
@@ -334,15 +471,15 @@ fn native_failed_private_unlink_retains_charge_and_blocks_admission_until_retry(
             )
             .unwrap();
         assert!(rejected.buffer.starts_with(b"HTTP/1.1 507 "));
-        assert_eq!(fixture.server.core.inspect(0).stored_bytes, 148);
+        assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 148);
         fixture.server.close_connection(&mut rejected).unwrap();
     }
 
     fixture.server.cleanup_step().unwrap();
-    assert_eq!(fixture.server.core.inspect(0).stored_bytes, 0);
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 0);
     assert_eq!(fs::read_dir(&fixture.directory.0).unwrap().count(), 1);
     fixture.put(b"new");
-    assert_eq!(fixture.server.core.inspect(0).stored_bytes, 51);
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 51);
 }
 
 #[test]
@@ -412,7 +549,7 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
         let view = connection.view(0).unwrap();
         assert_eq!(view.phase, ConnectionPhase::Response);
         assert!(view.reader.is_some());
-        assert_eq!(fixture.server.core.entry(old).unwrap().reader_count(), 1);
+        assert_eq!(fixture.server.engine.entry(old).unwrap().reader_count(), 1);
 
         // Failed encoding must keep the previous response's pin until normal connection cleanup.
         let result = connection
@@ -442,14 +579,14 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
             }
             _ => panic!("the response lost its descriptor or pin: {damage:?}"),
         }
-        assert_eq!(fixture.server.core.inspect(0).stored_bytes, 104);
+        assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 104);
         assert_eq!(
-            fixture.server.core.entry(old).unwrap().state(),
+            fixture.server.engine.entry(old).unwrap().state(),
             EntryState::Retired
         );
         fixture.server.close_connection(&mut connection).unwrap();
-        assert!(fixture.server.core.entry(old).is_none());
-        assert_eq!(fixture.server.core.inspect(0).stored_bytes, 53);
+        assert!(fixture.server.engine.entry(old).is_none());
+        assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 53);
         assert_eq!(fs::read(path).unwrap()[48..], *b"newer");
     }
 }

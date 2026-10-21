@@ -10,9 +10,10 @@ client and measurements.
 
 ## A cancellation history you can stop
 
-The cancellation test starts a ten-byte upload, acknowledges three bytes, then cancels it. The
-reservation drops to zero. There are still 58 bytes charged to storage: the ten-byte body and its
-48-byte envelope. That charge stays until cleanup succeeds.
+The cancellation test starts a ten-byte upload, acknowledges three bytes, then issues the remaining
+seven through Engine before cancelling it. The reservation drops to zero. There are still 58 bytes
+charged to storage: the ten-byte body and its 48-byte envelope. That charge stays until cleanup
+succeeds.
 
 Next it starts a twenty-byte upload. There's only one upload slot, so it has to reuse the old one.
 Then it delivers the remaining seven bytes from the cancelled upload. The slot number matches, but
@@ -134,10 +135,10 @@ visibility to make an integration-test SDK.
 
 - Inline `unit_` tests check parsing, arithmetic, capacity/generation edges, literal encodings and
   buffer limits.
-- Rust simulation histories must run production Engine coordination/settlement and Core transitions
-  with modeled execution and independent values/resources. The current `sim_` tests in
-  [simulation.rs](../crates/kuna-server/src/simulation.rs) call only Core. Engine coverage remains
-  unimplemented.
+- Rust simulation histories in [simulation.rs](../crates/kuna-server/src/simulation.rs) run
+  production Engine private-write coordination/settlement and Core transitions with independently
+  modeled values/resources. Publication/read/eviction operation coordination and actual workers
+  remain unimplemented.
 - [native_tests.rs](../crates/kuna-server/src/server/native_tests.rs) runs ignored `native_` tests
   with actual files/resources and controlled syscall outcomes.
 - [test_server.py](../tests/test_server.py) checks the executable, socket, wire responses and owned
@@ -164,6 +165,13 @@ partially claim records. Identity tests check distinct Rust types and stale reje
 entry/upload/reader reuse. Core inspection checks page/transfer bounds and nonmutation of the full
 state.
 
+**Owned private writes.** Engine bounds operation credits and buffers separately. Simulation follows
+owned jobs and completions through submission rejection, rollback, execution and application. Actual
+partial progress survives errors, while cancelled or obsolete requests cannot advance a new upload.
+A negative control conserves the reported totals while falsely treating an unapplied completion as
+available. The independent owner check must reject it. Native cases use real private files to check
+partial failure and delayed completion after request-slot reuse.
+
 **Wire and inspection.** Protocol tables check probe/prefix/fanout paths and rejected heads,
 including count and length bounds. Application capture checks literal JSON schema, identity
 spelling, redaction and the fixed HTTP budget. The diagnostic encoder tries every caller-buffer
@@ -185,10 +193,10 @@ rejected settings before recovery or binding. Supported entry/byte changes are c
 retention and restart.
 
 **Injected faults.** Native adapter cases cover directory enumeration before claim and during
-recovery, initial-envelope writes after file creation, and private unlink. Thread-local `cfg(test)`
-guards scope these outcomes to the adapter test. Observe real files, retained charges, rejection and
-healthy retry. This injection runs in the Rust test binary. The ordinary executable has no fault
-controls.
+recovery, initial-envelope writes after file creation, partial private-body writes followed by
+storage exhaustion, and private unlink. Thread-local `cfg(test)` guards scope these outcomes to the
+adapter test. Observe real files, retained charges, rejection and healthy retry. This injection runs
+in the Rust test binary. The ordinary executable has no fault controls.
 
 **Collection discovery.** E2E parses XML independently and checks namespace, target, properties and
 status. Before/after Core captures check that PROPFIND and rejected MKCOL don't mutate metadata.
@@ -209,10 +217,15 @@ operation lifecycle, credit accounting or namespace fences. The oracle stores co
 versioned pins and expected resource owners, charges and pending operations. It does not copy
 production pool layout or eviction decisions.
 
-The current runner calls only Core. The histories below establish Core behavior with modeled I/O,
-not the unimplemented Engine boundary. Adding a working Engine coordinator must bring these
-histories through its production paths, including cancellation, late completion, replacement,
-admission and settlement.
+Private writes now use production Engine jobs, owned resources and completions. The driver checks
+Preparing, Queued, Executing and AwaitingApplication credit/buffer ownership against independently
+held model jobs and completions. Receiving a completion does not establish availability. The fixed
+cancellation history retains the reviewed Core semantic snapshot through this path.
+
+Namespace and pinned-value expectations remain in the independent semantic model. Setup/publication,
+read/verification and eviction still reach Core through transitional Engine methods with synchronous
+namespace obligations. Their future owned operation lifecycles and real worker scheduling, failure,
+delivery and shutdown are not covered by the private-write tests.
 
 After each event, it derives:
 
@@ -684,10 +697,10 @@ environment and must use that package rather than rebuild it during installation
 
 The current implementation has no protected remote deployment or service installer. TLS, method
 authorization, Unix-socket/storage permissions, protected inspection/readiness and the assembled
-installed journey remain to be tested. Coordinator outcome application, real workers, failure and
-shutdown are also ahead of the synchronous adapter. Simulation currently covers Core, not production
-Engine coordination/settlement. Direct sccache has not met the unchanged five-second additional
-whole-build outage allowance.
+installed journey remain to be tested. Private-write coordination/settlement is implemented and
+shared by serving and simulation. Owned setup/publication/read/eviction lifecycles, namespace
+fences, real worker delivery/failure and shutdown remain ahead of the synchronous adapter. Direct
+sccache has not met the unchanged five-second additional whole-build outage allowance.
 
 The native adapter tests inject enumeration, initial-envelope and private-unlink faults. They
 haven't been induced by the kernel in the ordinary executable. Failed eviction unlink and

@@ -1,0 +1,15 @@
+[package]
+name = "kuna-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+kuna-core = { path = "../kuna-core" }
+serde.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

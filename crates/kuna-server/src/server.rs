@@ -1,8 +1,9 @@
-//! Synchronous, loopback-only server. One owner applies every Core and namespace transition.
+//! Synchronous, loopback-only server. One owner applies Engine and namespace transitions.
 //!
 //! Each socket turn transfers at most 64 KiB, but disk calls have no time bound and can stall every
 //! connection. The planned disk workers are not implemented here. Request phases own their
-//! resources, including pins kept while sending an error response.
+//! resources, including pins kept while sending an error response. Private body writes move through
+//! owned Engine jobs and completions before returning to polling.
 
 mod connection;
 mod response;
@@ -13,7 +14,8 @@ use std::{
     time::Instant,
 };
 
-use kuna_core::{Core, Digest, ENVELOPE_BYTES, EntryState, Failure, Key, UploadId};
+use kuna_core::{Digest, ENVELOPE_BYTES, EntryState, Failure, Key, UploadId};
+use kuna_engine::{Engine, Limits, PrivateFile, Submission};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use sha2::{Digest as _, Sha256};
 
@@ -51,7 +53,7 @@ enum ConnectionAction {
 }
 
 struct Server {
-    core: Core,
+    engine: Engine,
     storage: Files,
     started: Instant,
     cleanup_cursor: usize,
@@ -65,14 +67,14 @@ struct Server {
 pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let config = configuration::parse(arguments)?;
 
-    let mut core = Core::new(config.core)?;
+    let mut engine = Engine::new(config.core, Limits::default())?;
     let storage = Files::open(&config.storage_directory)?;
-    storage.recover(&mut core)?;
+    storage.recover(&mut engine)?;
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, config.port))?;
     listener.set_nonblocking(true)?;
     let mut server = Server {
-        core,
+        engine,
         storage,
         started: Instant::now(),
         cleanup_cursor: 0,
@@ -210,16 +212,16 @@ impl Server {
         match request.phase.into_owner() {
             Owner::None => {}
             Owner::Reservation(upload) => {
-                self.core.cancel_upload(upload)?;
+                self.engine.cancel_upload(upload)?;
             }
             Owner::Upload(upload) => {
                 drop(upload.file);
-                self.core.cancel_upload(upload.id)?;
+                self.engine.cancel_upload(upload.id)?;
             }
-            Owner::Reader(reader) => self.core.end_read(reader)?,
+            Owner::Reader(reader) => self.engine.end_read(reader)?,
             Owner::Read(read) => {
                 drop(read.file);
-                self.core.end_read(read.reader)?;
+                self.engine.end_read(read.reader)?;
             }
         }
 
@@ -227,12 +229,12 @@ impl Server {
     }
 
     fn cleanup_step(&mut self) -> Result<(), Error> {
-        let entries_max = self.core.config().entries_max;
+        let entries_max = self.engine.config().entries_max;
         for _ in 0..CLEANUP_SCAN_MAX.min(entries_max) {
             let slot = self.cleanup_cursor;
             self.cleanup_cursor = (slot + 1) % entries_max;
-            let entry = self.core.entry_at(slot).ok_or(Error::State)?;
-            if entry.state() != EntryState::Garbage {
+            let entry = self.engine.entry_at(slot).ok_or(Error::State)?;
+            if entry.state() != EntryState::Garbage || !self.engine.can_cleanup(entry.id()) {
                 continue;
             }
 
@@ -242,30 +244,33 @@ impl Server {
                 return Ok(());
             }
 
-            self.core.reaped(entry_id)?;
+            self.engine.reaped(entry_id)?;
             return Ok(());
         }
         Ok(())
     }
 
     fn admit_upload(&mut self, key: Key, body_bytes: u64) -> Result<UploadId, Error> {
-        match self.core.begin_upload(key, body_bytes) {
+        match self.engine.begin_upload(key, body_bytes) {
             Ok(upload) => return Ok(upload),
             Err(Failure::Capacity | Failure::MetadataFull) => {}
             Err(failure) => return Err(failure.into()),
         }
 
         // Scan the whole pool so we don't miss the only entry that can be evicted.
-        if let Some(victim) = self.core.eviction_candidate(self.core.config().entries_max) {
-            let value = self.core.entry(victim).ok_or(Error::State)?.value();
+        if let Some(victim) = self
+            .engine
+            .eviction_candidate(self.engine.config().entries_max)
+        {
+            let value = self.engine.entry(victim).ok_or(Error::State)?.value();
             if let Err(failure) = self.storage.evict(value.key()) {
                 self.record_io_failure(failure.into());
                 return Err(failure.into());
             }
-            self.core.evicted(victim)?;
+            self.engine.evicted(victim)?;
         }
 
-        Ok(self.core.begin_upload(key, body_bytes)?)
+        Ok(self.engine.begin_upload(key, body_bytes)?)
     }
 
     fn respond_inspection(
@@ -277,10 +282,11 @@ impl Server {
     ) -> Result<(), Error> {
         let (allocation_count, allocated_bytes) = crate::allocation::counts();
         let capture = Capture {
-            schema_version: 1,
+            schema_version: 2,
             process_id: std::process::id(),
             adapter_event_position: self.event_position,
-            core: self.core.inspect(slot),
+            core: self.engine.inspect(slot),
+            engine: self.engine.operations(),
             connections: connection_views,
             file_io_queue_depth: 0,
             io_failure_count: self.io_failure_count,
@@ -381,13 +387,13 @@ impl Server {
             }
         };
         request.phase = Phase::CreatingUpload(upload_id);
-        let entry_id = self.core.upload(upload_id).ok_or(Error::State)?.entry();
+        let entry_id = self.engine.upload(upload_id).ok_or(Error::State)?.entry();
 
         let file = match self.storage.create(entry_id) {
             Ok(file) => file,
             Err(failure) => {
                 self.record_io_failure(failure.into());
-                self.core.cancel_upload(upload_id)?;
+                self.engine.cancel_upload(upload_id)?;
                 request.phase = Phase::Headers { used_bytes: 0 };
                 return request.respond(buffer, response::FILE_CREATION_FAILED);
             }
@@ -395,16 +401,15 @@ impl Server {
         request.phase = Phase::Upload(Upload {
             id: upload_id,
             entry: entry_id,
-            file,
+            file: PrivateFile::new(file),
             body_bytes,
             written_bytes: 0,
-            hasher: Sha256::new(),
         });
 
         let Phase::Upload(upload) = &mut request.phase else {
             return Err(Error::State);
         };
-        files::write_initial_envelope(&mut upload.file)?;
+        files::write_initial_envelope(upload.file.file_mut())?;
 
         buffer[..initial_body.len()].copy_from_slice(initial_body);
         self.write_upload_chunk(request, buffer, initial_body.len())
@@ -416,7 +421,7 @@ impl Server {
         buffer: &mut [u8],
         key: Key,
     ) -> Result<(), Error> {
-        let reader_id = match self.core.begin_read(key) {
+        let reader_id = match self.engine.begin_read(key) {
             Ok(Some(reader_id)) => reader_id,
             Ok(None) => return request.respond(buffer, response::OBJECT_NOT_FOUND),
 
@@ -435,8 +440,8 @@ impl Server {
             }
         };
 
-        let entry_id = self.core.reader(reader_id).ok_or(Error::State)?.entry();
-        let value = self.core.entry(entry_id).ok_or(Error::State)?.value();
+        let entry_id = self.engine.reader(reader_id).ok_or(Error::State)?.entry();
+        let value = self.engine.entry(entry_id).ok_or(Error::State)?.value();
         let envelope_result = files::read_envelope(&file);
 
         // Transfer the file and pin before handling failure so an error response retains both.
@@ -471,26 +476,63 @@ impl Server {
         buffer: &mut [u8],
         count_bytes: usize,
     ) -> Result<(), Error> {
-        let Phase::Upload(upload) = &mut request.phase else {
-            return Err(Error::State);
+        let mut upload = request.take_upload()?;
+        let job = match self
+            .engine
+            .prepare_write(upload.id, upload.file, &buffer[..count_bytes])
+        {
+            Ok(job) => job,
+            Err(rejected) => {
+                let (error, file) = rejected.into_parts();
+                upload.file = file;
+                request.phase = Phase::Upload(upload);
+                return Err(match error {
+                    kuna_engine::WriteError::Core(failure) => failure.into(),
+                    kuna_engine::WriteError::OperationsFull
+                    | kuna_engine::WriteError::BuffersFull => Error::Io,
+                    _ => Error::State,
+                });
+            }
         };
 
-        let bytes = &buffer[..count_bytes];
-        upload.file.write_all(bytes)?;
-        upload.hasher.update(bytes);
-
-        let did_acknowledge_write =
-            self.core
-                .wrote(upload.id, upload.written_bytes, count_bytes as u64)?;
-        if !did_acknowledge_write {
+        // This executor is synchronous, but owns the same queued job and completion as simulation.
+        // A coordination rejection here is an invariant failure: stop, retaining pending charges.
+        let mut queued = None;
+        let operation = self
+            .engine
+            .submit(job, |job| {
+                queued = Some(job);
+                Submission::Accepted
+            })
+            .map_err(|_| Error::State)?;
+        self.engine.executing(operation).map_err(|_| Error::State)?;
+        let completion = queued.ok_or(Error::State)?.execute(files::write_private);
+        if !self
+            .engine
+            .finished(completion.receipt())
+            .map_err(|_| Error::State)?
+        {
             return Err(Error::State);
         }
-        upload.written_bytes += count_bytes as u64;
-        if upload.written_bytes != upload.body_bytes {
-            return Ok(());
+        let (file, outcome, delivered) = self
+            .engine
+            .apply(completion)
+            .map_err(|_| Error::State)?
+            .into_parts();
+        upload.file = file;
+        upload.written_bytes += outcome.written_bytes() as u64;
+        let is_complete = upload.written_bytes == upload.body_bytes;
+        request.phase = Phase::Upload(upload);
+        if !delivered {
+            return Err(Error::State);
         }
-
-        self.publish_upload(request, buffer)
+        if outcome.failure().is_some() {
+            return Err(Error::Io);
+        }
+        if is_complete {
+            self.publish_upload(request, buffer)?;
+        }
+        Ok(())
     }
 
     fn publish_upload(&mut self, request: &mut Request, buffer: &mut [u8]) -> Result<(), Error> {
@@ -498,24 +540,26 @@ impl Server {
             return Err(Error::State);
         };
 
-        let digest: Digest = upload.hasher.clone().finalize().into();
-        self.core.seal(upload.id, digest)?;
-        self.core.start_publish(upload.id)?;
-        let value = self.core.entry(upload.entry).ok_or(Error::State)?.value();
+        let digest = upload.file.digest();
+        self.engine.seal(upload.id, digest)?;
+        self.engine.start_publish(upload.id)?;
+        let value = self.engine.entry(upload.entry).ok_or(Error::State)?.value();
 
         let mut upload = request.take_upload()?;
-        let publication_result = self.storage.publish(&mut upload.file, upload.entry, value);
+        let publication_result = self
+            .storage
+            .publish(upload.file.file_mut(), upload.entry, value);
         drop(upload.file);
 
         // Apply the rename result before another file open, eviction or publication.
         let mut response = match publication_result {
             Ok(()) => {
-                self.core.published(upload.id)?;
+                self.engine.published(upload.id)?;
                 Response::encode(buffer, response::UPLOAD_CREATED)?
             }
             Err(failure) => {
                 self.record_io_failure(failure.into());
-                self.core.publication_failed(upload.id)?;
+                self.engine.publication_failed(upload.id)?;
                 Response::encode(buffer, response::PUBLICATION_FAILED)?
             }
         };
