@@ -81,8 +81,10 @@ fold it back.
 ## Ownership and failure
 
 Core owns private startup-sized pools. Its transitions do no I/O, allocation, clock reads or random
-generation. Supply external facts explicitly. The real adapter and simulator use the same Core. The
-expected-value model stores semantic values rather than copies of pools or eviction state.
+generation. Supply external facts explicitly. The selected real adapter and simulator use the same
+production Engine coordination/settlement and Core transitions, as defined in DESIGN. The
+expected-value model stores semantic values, owners, charges and pending operations rather than
+copies of pools or eviction state.
 
 Keep entry, upload, reader and request identities distinct. A copied generation-checked handle
 doesn't retain its resource or make later validation unnecessary. Expose bounded descriptions
@@ -117,8 +119,11 @@ lifetime and cleanup. It doesn't need options for a hypothetical remote backend.
 Keep fields and helpers private. Use `pub(super)` for parent-facing internals, `pub(crate)` for
 necessary wider crate access and `pub` for deliberate external interfaces.
 
-The application packages are unpublished and do not promise a public SDK. Don't widen them for
-integration tests.
+The three product crates are unpublished and do not promise a public SDK. Cross-crate Rust
+interfaces are private implementation contracts. Don't widen visibility or expose mutable pools for
+tests. HTTP, configuration, diagnostics and installation behavior are the external interfaces.
+Python fixtures and `xtask` are optional developer tooling, not client runtime components. DESIGN
+owns the client-companion boundary.
 
 Application code denies unsafe Rust. The sole exception is `crates/kuna-server/src/allocation.rs`, a
 measurement-only System allocator forwarder. It must preserve the allocator contract and cannot be a

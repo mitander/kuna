@@ -90,6 +90,11 @@ Stop the local sccache daemon when finished:
 sccache --stop-server
 ```
 
+Kuna requires no client companion beyond sccache. The configuration above does not bound whole-build
+outage cost. The
+[five-second additional whole-build outage allowance](docs/DESIGN.md#provisional-operating-contract)
+remains unqualified with direct sccache.
+
 ### Inspect the cache
 
 With [curl](https://curl.se/) installed:
@@ -155,7 +160,9 @@ Cargo commands retain their usual meanings.
 | `cargo xtask native`               | Test real storage and loopback sockets with the built executable |
 | `cargo test --locked -p kuna-core` | Work on policy without compiling the server                      |
 
-The simulator runs the same Core as the server and checks it against an independent model:
+The current simulator runs the same Core as the server and checks it against an independent model.
+The selected design also requires simulation through production Engine coordination and settlement,
+which are not yet implemented:
 
 ```sh
 cargo xtask explore -- --seed 7 --events 1000

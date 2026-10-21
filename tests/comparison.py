@@ -21,7 +21,13 @@ import time
 from pathlib import Path
 
 from benchmark import ExpectedValue, latency_summary, request, response_outcome, workload
-from client import ClientSuite, measurement_identity, process_usage, write_json
+from client import (
+    ClientSuite,
+    measurement_identity,
+    process_usage,
+    require_probe_output,
+    write_json,
+)
 from client_history import require_output, store_snapshot
 from test_server import Daemon, object_path, unused_port
 
@@ -271,30 +277,17 @@ def qualify_dufs(work: Path, evidence: Path, socket_root: Path) -> None:
         suite.stop_backend()
         suite.start_backend("dufs-trace")
         require_output(suite.build("retained-restart", expected_hits=33), control)
-        source = work / "probe.rs"
-        source.write_text("pub fn cached_value() -> u32 { 42 }\n")
+        reference = suite.probe_reference()
         interrupted = suite.probe("interrupted", interrupt=True)
         repaired = suite.probe("repaired")
         warm = suite.probe("probe-warm")
-        if not (
-            interrupted["artifact_sha256"] == repaired["artifact_sha256"] == warm["artifact_sha256"]
-        ):
-            raise RuntimeError("Dufs interruption changed compiler output")
-        source.write_text("pub fn cached_value() -> u32 { not_valid_rust }\n")
-        invalid = suite.probe("invalid-source", expect_success=False)
-        if (
-            invalid["exit_code"] == 0
-            or invalid["artifact_sha256"] is not None
-            or sum(invalid["stats"]["stats"]["cache_hits"]["counts"].values()) != 0
-            or "E0425" not in (evidence / "invalid-source.log").read_text()
-        ):
-            raise RuntimeError("Dufs invalid source was not an independent compiler failure")
-        source.write_text("pub fn cached_value() -> u32 { 42 }\n")
+        for result in (interrupted, repaired, warm):
+            require_probe_output(result, reference)
+        suite.qualify_invalid_source()
         storage_failures = dufs_storage_failures(suite.daemon)
         trace = require_trace_values(suite.proxy.records)
         unavailable = suite.probe("unavailable-runtime", stop_backend=True)
-        if unavailable["artifact_sha256"] != warm["artifact_sha256"]:
-            raise RuntimeError("Dufs runtime fallback output differs")
+        require_probe_output(unavailable, reference)
         startup = suite.command(
             [suite.sccache, "--start-server"],
             "unavailable-startup",

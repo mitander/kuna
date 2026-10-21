@@ -24,8 +24,26 @@ class TraceProxy(http.server.ThreadingHTTPServer):
         self.trace_path = trace_path
         self.phase = "setup"
         self.should_interrupt_next_put = False
+        self.fault = None
+        self.fault_seen = threading.Event()
         self.lock = threading.Lock()
         self.records: list[dict] = []
+
+    def take_fault(self, method: str, path: str) -> str | None:
+        with self.lock:
+            fault = self.fault
+            is_probe = path.endswith(".sccache_check")
+            matches = not is_probe and (
+                fault == "interrupted-get"
+                and method == "GET"
+                or fault in {"interrupted-put", "lost-put-reply"}
+                and method == "PUT"
+            )
+            if not matches:
+                return None
+            self.fault = None
+            self.fault_seen.set()
+            return fault
 
     def record(self, event: dict) -> None:
         with self.lock:
@@ -86,8 +104,11 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
             if should_interrupt:
                 proxy.should_interrupt_next_put = False
 
+        fault = proxy.take_fault(self.command, self.path)
+        if fault is not None:
+            event["fault"] = fault
         try:
-            if should_interrupt:
+            if should_interrupt or fault == "interrupted-put":
                 upstream.putrequest(self.command, self.path)
                 for key, value in headers.items():
                     upstream.putheader(key, value)
@@ -121,6 +142,12 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
                 },
             )
 
+            if fault == "lost-put-reply":
+                event.update(downstream_status=None, response_bytes=0)
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)
+                return
+
             # Retain collection XML, not binary cache payloads.
             if self.command == "PROPFIND":
                 event["response_xml"] = response_body.decode("utf-8", errors="replace")
@@ -132,7 +159,14 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             if self.command != "HEAD":
-                self.wfile.write(response_body)
+                if fault == "interrupted-get":
+                    partial = response_body[: max(1, len(response_body) // 2)]
+                    self.wfile.write(partial)
+                    self.wfile.flush()
+                    event["forwarded_response_bytes"] = len(partial)
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                else:
+                    self.wfile.write(response_body)
             self.close_connection = True
         except (OSError, http.client.HTTPException) as error:
             event.update(status=502, error=type(error).__name__, response_bytes=0)

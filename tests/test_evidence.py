@@ -186,6 +186,12 @@ class EvidenceTests(unittest.TestCase):
                 "unavailable-startup",
             ]
         )
+        probe_artifacts = {"libcache_probe.rlib": "b" * 64, "cache_probe.d": "c" * 64}
+        if mode == "trace":
+            self.json(
+                prefix + "probe-reference.json",
+                dict(exit_code=0, artifact_sha256="b" * 64, artifact_manifest=probe_artifacts),
+            )
         records = []
         for name in names:
             hit_count = {"warm": 33, "crash-restart": 33, "probe-warm": 1}.get(name, 0)
@@ -196,6 +202,9 @@ class EvidenceTests(unittest.TestCase):
                     mode=mode,
                     binary_sha256="a" * 64,
                     artifact_sha256=None if name == "invalid-source" else "b" * 64,
+                    artifact_manifest=(
+                        {"cache_probe.d": "c" * 64} if name == "invalid-source" else probe_artifacts
+                    ),
                     stats={
                         "stats": {
                             "cache_hits": {"counts": {"Rust": hit_count}},
@@ -350,6 +359,122 @@ class EvidenceTests(unittest.TestCase):
                 )
             self.json(prefix + "history.json", steps)
 
+    def reuse(self):
+        configuration = dict(
+            build=["cargo", "build", "--locked", "--offline", "-j", "4", "--bin", "rg"],
+            incremental=False,
+            rustflags=None,
+            cargo_encoded_rustflags=None,
+            normalization="none",
+            key_prefix="rust-ci/v1",
+            workers=[
+                dict(
+                    source_root=f"/job/{worker}/ripgrep",
+                    source_commit="e89fff89ac9af12e8d4ce9d5fd07beb408ca730f",
+                    lockfile_sha256="7a7d39cda8a03930e578f1dbb724e055771901842eca239e03b01e19da946a64",
+                    environment={
+                        "RUSTFLAGS": None,
+                        "CARGO_ENCODED_RUSTFLAGS": None,
+                        "CARGO_INCREMENTAL": "0",
+                        "RUSTUP_TOOLCHAIN": "1.98.0",
+                    },
+                    target=f"/job/{worker}/target",
+                    client_socket=f"/run/{worker}.sock",
+                    client_configuration=f"/job/{worker}/config",
+                )
+                for worker in ("a", "b")
+            ],
+        )
+        self.identity("reuse/identity.json", configuration)
+        manifests = {
+            worker: {
+                f"debug/deps/{name}": worker * 64
+                for name in (
+                    *[f"libcrate{index}.rlib" for index in range(33)],
+                    *[f"libcrate{index}.rmeta" for index in range(33)],
+                    *[f"crate{index}.d" for index in range(34)],
+                )
+            }
+            for worker in ("a", "b")
+        }
+
+        def stats(hits=0, misses=33):
+            return {
+                "stats": {
+                    "cache_hits": {"counts": {"Rust": hits}},
+                    "cache_misses": {"counts": {"Rust": misses}},
+                    "cache_write_errors": 0,
+                }
+            }
+
+        for worker, initial in (
+            ("a", "populate"),
+            ("b", "cross-root"),
+        ):
+            records = [
+                dict(
+                    name=name,
+                    exit_code=0,
+                    seconds=10.0,
+                    binary_sha256=worker * 64,
+                    artifact_manifest=manifests[worker],
+                )
+                for name in ("uncached-reference", initial, "same-root-warm")
+            ]
+            records[1]["stats"] = stats()
+            records[2]["stats"] = stats(33, 0)
+            probe = {"libcache_probe.rlib": "c" * 64, "cache_probe.d": "d" * 64}
+            self.json(
+                f"reuse/{worker}/probe-reference.json",
+                dict(exit_code=0, artifact_sha256="c" * 64, artifact_manifest=probe),
+            )
+            for name in ("valid-probe", "warm-probe", "invalid-source"):
+                invalid = name == "invalid-source"
+                probe_stats = stats(
+                    1 if name == "warm-probe" else 0, 1 if name == "valid-probe" else 0
+                )
+                probe_stats["stats"]["cache_writes"] = 1 if name == "valid-probe" else 0
+                records.append(
+                    dict(
+                        name=name,
+                        exit_code=1 if invalid else 0,
+                        artifact_sha256=None if invalid else "c" * 64,
+                        artifact_manifest={} if invalid else probe,
+                        stats=probe_stats,
+                    )
+                )
+            self.json(f"reuse/{worker}/results.json", records)
+            self.write(f"reuse/{worker}/invalid-source.log", b"compiler error E0425\n")
+            self.write(
+                f"reuse/{worker}/http.jsonl",
+                b"".join(
+                    (
+                        json.dumps(
+                            dict(
+                                phase="simultaneous-probe-startup",
+                                method=method,
+                                path="/rust-ci/v1/.sccache_check",
+                                status=200 if method == "GET" else 201,
+                            )
+                        )
+                        + "\n"
+                    ).encode()
+                    for method in ("GET", "PUT")
+                ),
+            )
+        self.json(
+            "reuse/summary.json",
+            {
+                name: dict(
+                    hits=33 if name != "cross_root" else 0,
+                    misses=0 if name != "cross_root" else 33,
+                    hit_fraction=1.0 if name != "cross_root" else 0.0,
+                )
+                for name in ("same_root", "cross_root", "worker_b_warm")
+            },
+        )
+        self.json("reuse/completed.json", dict(completed=True, phase="reuse", workers=2))
+
     def lane(self, lane):
         names = ["bootstrap", "setup", "ci", "native", "replay", "replay-again", "versions"]
         if lane in ("all", "client", "history"):
@@ -362,6 +487,11 @@ class EvidenceTests(unittest.TestCase):
                 self.identity("direct/client-identity.json", dict(mode="direct", repetitions=3))
                 for repetition in range(3):
                     self.client(f"direct/repeat-{repetition}/", "direct")
+        if lane == "reuse":
+            names += ["client-clone", "client-identity", "client"]
+            self.reuse()
+            self.identity("direct/client-identity.json", dict(mode="direct", repetitions=1))
+            self.client("direct/", "direct")
         if lane in ("all", "bench"):
             names += ["benchmark"]
             self.benchmark()
@@ -385,7 +515,7 @@ class EvidenceTests(unittest.TestCase):
         return verify(self.artifacts, self.source, lane)
 
     def test_every_lane_checks_contents_without_claiming_queue_success(self):
-        for lane in ["fast", "client", "bench", "history", "all"]:
+        for lane in ["fast", "client", "bench", "history", "all", "reuse"]:
             with self.subTest(lane=lane):
                 self.lane(lane)
                 result = self.verify(lane)
@@ -395,6 +525,68 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(result["queue_outcome"], "not_verified")
                 self.assertEqual(result["benchmark_windows"], 18 if lane in ("all", "bench") else 0)
                 self.assertEqual(result["history_steps"], 45 if lane == "history" else 0)
+                self.assertEqual(result["reuse_workers"], 2 if lane == "reuse" else 0)
+
+    def test_reuse_requires_warm_hits_and_each_workers_own_artifacts(self):
+        self.lane("reuse")
+        records = self.read_json("reuse/b/results.json")
+        warm = next(record for record in records if record["name"] == "warm-probe")
+        warm["stats"]["stats"]["cache_hits"]["counts"]["Rust"] = 0
+        self.json("reuse/b/results.json", records)
+        with self.assertRaisesRegex(ValueError, "probe.*warm"):
+            self.verify("reuse")
+        self.reuse()
+        records = self.read_json("reuse/b/results.json")
+        cross_root = next(record for record in records if record["name"] == "cross-root")
+        cross_root["artifact_manifest"]["debug/deps/libcrate0.rlib"] = "a" * 64
+        self.json("reuse/b/results.json", records)
+        with self.assertRaisesRegex(ValueError, "this worker"):
+            self.verify("reuse")
+
+    def test_reuse_requires_output_observations_for_every_build(self):
+        self.lane("reuse")
+        for worker, name in (("a", "populate"), ("b", "cross-root"), ("b", "same-root-warm")):
+            with self.subTest(worker=worker, name=name):
+                self.reuse()
+                path = f"reuse/{worker}/results.json"
+                records = self.read_json(path)
+                result = next(record for record in records if record["name"] == name)
+                del result["binary_sha256"]
+                result["artifact_manifest"] = {}
+                result["exit_code"] = 1
+                self.json(path, records)
+                with self.assertRaisesRegex(ValueError, "missing client build observations"):
+                    self.verify("reuse")
+
+    def test_reuse_rejects_a_summary_without_matching_raw_stats(self):
+        self.lane("reuse")
+        summary = self.read_json("reuse/summary.json")
+        summary["cross_root"]["hits"] = 33
+        self.json("reuse/summary.json", summary)
+        with self.assertRaisesRegex(ValueError, "reuse observations"):
+            self.verify("reuse")
+
+    def test_reuse_completion_cannot_hide_missing_probes_or_invalid_source(self):
+        self.lane("reuse")
+        self.write("reuse/b/http.jsonl", b"")
+        with self.assertRaisesRegex(ValueError, "simultaneous"):
+            self.verify("reuse")
+        self.reuse()
+        records = self.read_json("reuse/b/results.json")
+        next(record for record in records if record["name"] == "invalid-source")[
+            "artifact_sha256"
+        ] = "c" * 64
+        self.json("reuse/b/results.json", records)
+        with self.assertRaisesRegex(ValueError, "invalid-compilation"):
+            self.verify("reuse")
+
+    def test_relay_experiment_cannot_satisfy_reuse_completion(self):
+        self.lane("reuse")
+        self.json(
+            "reuse/completed.json", dict(completed=True, phase="all", workers=2, outage_trials=8)
+        )
+        with self.assertRaisesRegex(ValueError, "incomplete client reuse"):
+            self.verify("reuse")
 
     def test_missing_failed_or_wrong_lane_cannot_complete(self):
         self.lane("fast")
@@ -523,6 +715,56 @@ class EvidenceTests(unittest.TestCase):
         self.write("invalid-source.log", b"no independent compiler failure")
         with self.assertRaisesRegex(ValueError, "invalid source control"):
             self.verify("client")
+
+    def test_trace_probes_require_their_uncached_reference_not_only_mutual_agreement(self):
+        self.lane("client")
+        original = self.read_json("results.json")
+        for field, value in [
+            ("artifact_sha256", "d" * 64),
+            ("artifact_manifest", {"libcache_probe.rlib": "d" * 64}),
+        ]:
+            records = json.loads(json.dumps(original))
+            for record in records:
+                if record["name"] in (
+                    "interrupted",
+                    "repaired",
+                    "probe-warm",
+                    "unavailable-runtime",
+                ):
+                    record[field] = value
+            self.json("results.json", records)
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(ValueError, "independent output"),
+            ):
+                self.verify("client")
+        self.json("results.json", original)
+        self.assertEqual(self.verify("client")["evidence"], "consistent")
+
+    def test_probe_reference_digest_must_agree_with_its_artifact_inventory(self):
+        for lane, prefix in [("client", ""), ("reuse", "reuse/a/")]:
+            self.lane(lane)
+            name = prefix + "probe-reference.json"
+            reference = self.read_json(name)
+            reference["artifact_manifest"]["libcache_probe.rlib"] = "f" * 64
+            self.json(name, reference)
+            records = self.read_json(prefix + "results.json")
+            for record in records:
+                if record["name"] in (
+                    "interrupted",
+                    "repaired",
+                    "probe-warm",
+                    "unavailable-runtime",
+                    "valid-probe",
+                    "warm-probe",
+                ):
+                    record["artifact_manifest"] = reference["artifact_manifest"]
+            self.json(prefix + "results.json", records)
+            with (
+                self.subTest(lane=lane),
+                self.assertRaisesRegex(ValueError, "uncached probe reference"),
+            ):
+                self.verify(lane)
 
     def test_population_and_empty_restart_require_zero_hits_and_write_errors(self):
         self.lane("client")

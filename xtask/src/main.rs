@@ -56,7 +56,12 @@ fn execute() -> Result<(), String> {
                 "warnings",
             ])?;
             check_documentation()?;
-            for pattern in ["test_linux.py", "test_benchmark.py", "test_evidence.py"] {
+            for pattern in [
+                "test_linux.py",
+                "test_benchmark.py",
+                "test_evidence.py",
+                "test_client.py",
+            ] {
                 run(Command::new("python3")
                     .args(["-m", "unittest", "discover", "-s", "tests", "-p", pattern])
                     .env("PYTHONDONTWRITEBYTECODE", "1"))?;

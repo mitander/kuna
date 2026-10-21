@@ -22,10 +22,51 @@ from trace_proxy import TraceProxy
 BUILD_JOBS = 4
 BACKEND_CAPACITY_BYTES = 1024 * 1048576
 PROCESS_SAMPLE_INTERVAL_SECONDS = 0.05
+PROBE_SOURCE = "pub fn cached_value() -> u32 { 42 }\n"
 
 
 def write_json(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
+def artifact_manifest(target: Path) -> dict[str, str]:
+    """Hash the rlib, metadata and dep-info outputs eligible for Rust cache restoration."""
+    return {
+        str(path.relative_to(target)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted((target / "debug/deps").iterdir())
+        if path.suffix in {".rlib", ".rmeta", ".d"}
+    }
+
+
+def require_artifacts(observed: dict, expected: dict) -> None:
+    different = [
+        name
+        for name in sorted(observed.keys() | expected.keys())
+        if observed.get(name) != expected.get(name)
+    ]
+    if different:
+        raise RuntimeError(
+            f"cached artifacts differ from this worker's uncached control: {different}"
+        )
+
+
+def require_probe_output(result: dict, reference: dict) -> None:
+    if result["artifact_sha256"] != reference["artifact_sha256"]:
+        raise RuntimeError("cached probe differs from its uncached reference")
+    require_artifacts(result["artifact_manifest"], reference["artifact_manifest"])
+
+
+def client_processes(socket_path: str) -> list[int]:
+    """Observe live client processes by their fixture-owned Unix-socket environment."""
+    marker = f"SCCACHE_SERVER_UDS={socket_path}".encode()
+    processes = []
+    for path in Path("/proc").glob("[0-9]*/environ"):
+        try:
+            if marker in path.read_bytes().split(b"\0"):
+                processes.append(int(path.parent.name))
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
+    return sorted(processes)
 
 
 def process_usage(pid: int) -> dict:
@@ -86,7 +127,10 @@ def measurement_identity(evidence: Path, configuration: dict) -> dict:
 
 
 class ClientSuite:
-    def __init__(self, work: Path, evidence: Path, *, mode: str = "trace"):
+    def __init__(
+        self, work: Path, evidence: Path, *, mode: str = "trace", source_root: Path | None = None
+    ):
+        self.source_root = (source_root or Path.cwd()).resolve()
         self.mode = mode
         self.sccache_pid = None
         self.work = work
@@ -150,7 +194,11 @@ class ClientSuite:
         with (
             log_path.open("wb") as log,
             subprocess.Popen(
-                arguments, env=environment or self.environment, stdout=log, stderr=subprocess.STDOUT
+                arguments,
+                cwd=self.source_root,
+                env=environment or self.environment,
+                stdout=log,
+                stderr=subprocess.STDOUT,
             ) as process,
         ):
             while True:
@@ -246,14 +294,8 @@ class ClientSuite:
         self.is_cache_active = True
         if self.proxy:
             self.proxy.phase = phase
-        marker = f"SCCACHE_SERVER_UDS={self.environment['SCCACHE_SERVER_UDS']}".encode()
-        for path in Path("/proc").glob("[0-9]*/environ"):
-            try:
-                if marker in path.read_bytes().split(b"\0"):
-                    self.sccache_pid = int(path.parent.name)
-                    break
-            except (FileNotFoundError, PermissionError, ProcessLookupError):
-                continue
+        processes = client_processes(self.environment["SCCACHE_SERVER_UDS"])
+        self.sccache_pid = processes[0] if processes else None
         if self.sccache_pid is None:
             raise RuntimeError("cannot observe this fixture's sccache process")
         return environment
@@ -281,7 +323,6 @@ class ClientSuite:
             if not successful_compilation:
                 settled_count += stats["compile_fails"]
             if settled_count >= miss_count:
-                write_json(self.evidence / f"{name}-stats.json", value)
                 return value
             time.sleep(0.1)
         raise RuntimeError(f"{name}: cache writes did not settle")
@@ -324,7 +365,14 @@ class ClientSuite:
             raise RuntimeError(f"{name}: wrong executable output: {result.stdout!r}")
         return hashlib.sha256(executable.read_bytes()).hexdigest()
 
-    def build(self, name: str, *, cached: bool = True, expected_hits: int | None = 0) -> dict:
+    def build(
+        self,
+        name: str,
+        *,
+        cached: bool = True,
+        expected_hits: int | None = 0,
+        collect_artifacts: bool = False,
+    ) -> dict:
         target = self.work / "target"
         if target.exists():
             shutil.rmtree(target)
@@ -340,6 +388,8 @@ class ClientSuite:
             environment=environment,
         )
         result["binary_sha256"] = self.verify_binary(name)
+        if collect_artifacts:
+            result["artifact_manifest"] = artifact_manifest(target)
         result["build_jobs"] = BUILD_JOBS
         result["target_state"] = "fresh"
         result["page_cache"] = "uncontrolled, not flushed"
@@ -364,10 +414,29 @@ class ClientSuite:
         self.save_result(name, result)
         return result
 
+    def probe_reference(self) -> dict:
+        (self.work / "probe.rs").write_text(PROBE_SOURCE)
+        return self.probe("probe-uncached-reference", cached=False)
+
+    def qualify_invalid_source(self) -> None:
+        source = self.work / "probe.rs"
+        source.write_text("pub fn cached_value() -> u32 { not_valid_rust }\n")
+        invalid = self.probe("invalid-source", expect_success=False)
+        if (
+            invalid["exit_code"] == 0
+            or invalid["artifact_sha256"] is not None
+            or any(name.endswith((".rlib", ".rmeta")) for name in invalid["artifact_manifest"])
+            or sum(invalid["stats"]["stats"]["cache_hits"]["counts"].values()) != 0
+            or "E0425" not in (self.evidence / "invalid-source.log").read_text()
+        ):
+            raise RuntimeError("invalid source did not produce an independent compiler failure")
+        source.write_text(PROBE_SOURCE)
+
     def probe(
         self,
         name: str,
         *,
+        cached: bool = True,
         interrupt: bool = False,
         stop_backend: bool = False,
         expect_success: bool = True,
@@ -376,35 +445,44 @@ class ClientSuite:
         if output.exists():
             shutil.rmtree(output)
         output.mkdir()
-        environment = self.start_cache(name)
-        self.proxy.should_interrupt_next_put = interrupt
+        environment = self.start_cache(name) if cached else self.environment
+        if self.proxy:
+            self.proxy.should_interrupt_next_put = interrupt
         if stop_backend:
             self.stop_backend()
+        arguments = [
+            "rustc",
+            "--crate-name",
+            "cache_probe",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "link,dep-info",
+            str(self.work / "probe.rs"),
+            "--out-dir",
+            str(output),
+        ]
+        if cached:
+            arguments.insert(0, self.sccache)
         result = self.command(
-            [
-                self.sccache,
-                "rustc",
-                "--crate-name",
-                "cache_probe",
-                "--crate-type",
-                "lib",
-                "--emit",
-                "link,dep-info",
-                str(self.work / "probe.rs"),
-                "--out-dir",
-                str(output),
-            ],
-            name,
-            environment=environment,
-            expect_success=expect_success,
+            arguments, name, environment=environment, expect_success=expect_success
         )
-        result["stats"] = self.stats(name, environment)
+        if cached:
+            result["stats"] = self.stats(name, environment)
         artifact = output / "libcache_probe.rlib"
         result["artifact_sha256"] = (
             hashlib.sha256(artifact.read_bytes()).hexdigest() if artifact.exists() else None
         )
-        self.stop_cache(name)
-        self.save_result(name, result)
+        result["artifact_manifest"] = {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(output.iterdir())
+            if path.is_file()
+        }
+        if cached:
+            self.stop_cache(name)
+            self.save_result(name, result)
+        else:
+            write_json(self.evidence / "probe-reference.json", result)
         return result
 
     def capture(self, name: str) -> None:
@@ -435,8 +513,7 @@ class ClientSuite:
             )
             return
 
-        source = self.work / "probe.rs"
-        source.write_text("pub fn cached_value() -> u32 { 42 }\n")
+        reference = self.probe_reference()
         interrupted = self.probe("interrupted", interrupt=True)
         if interrupted["stats"]["stats"]["cache_write_errors"] != 1:
             raise RuntimeError("interruption did not produce the expected client write failure")
@@ -450,29 +527,14 @@ class ClientSuite:
         self.capture("interrupted")
         repaired = self.probe("repaired")
         warm = self.probe("probe-warm")
-        if not (
-            interrupted["artifact_sha256"] == repaired["artifact_sha256"] == warm["artifact_sha256"]
-        ):
-            raise RuntimeError("compiler output changed after interrupted upload")
+        for result in (interrupted, repaired, warm):
+            require_probe_output(result, reference)
         if sum(warm["stats"]["stats"]["cache_hits"]["counts"].values()) != 1:
             raise RuntimeError("repaired probe did not hit")
 
-        source.write_text("pub fn cached_value() -> u32 { not_valid_rust }\n")
-        invalid = self.probe("invalid-source", expect_success=False)
-        invalid_log = (self.evidence / "invalid-source.log").read_text()
-        invalid_hits = sum(invalid["stats"]["stats"]["cache_hits"]["counts"].values())
-        if (
-            invalid["exit_code"] == 0
-            or invalid["artifact_sha256"] is not None
-            or invalid_hits != 0
-            or "E0425" not in invalid_log
-        ):
-            raise RuntimeError("invalid source did not produce an independent compiler failure")
-
-        source.write_text("pub fn cached_value() -> u32 { 42 }\n")
+        self.qualify_invalid_source()
         unavailable = self.probe("unavailable-runtime", stop_backend=True)
-        if unavailable["artifact_sha256"] != warm["artifact_sha256"]:
-            raise RuntimeError("runtime fallback output differs")
+        require_probe_output(unavailable, reference)
         startup = self.command(
             [self.sccache, "--start-server"],
             "unavailable-startup",

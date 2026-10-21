@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -423,11 +424,19 @@ def verify_client(files: EvidenceFiles, prefix: str, mode: str) -> None:
             "trace interruption completion differs",
         )
         probes = {record["name"]: record for record in records[5:]}
-        probe_digest = digest(probes["interrupted"]["artifact_sha256"])
+        reference = files.json(prefix + "probe-reference.json")
+        require(
+            reference["exit_code"] == 0
+            and digest(reference["artifact_manifest"]["libcache_probe.rlib"])
+            == digest(reference["artifact_sha256"]),
+            "missing uncached probe reference",
+        )
+        probe_digest = digest(reference["artifact_sha256"])
         require(
             all(
                 digest(probes[name]["artifact_sha256"]) == probe_digest
-                for name in ("repaired", "probe-warm", "unavailable-runtime")
+                and probes[name]["artifact_manifest"] == reference["artifact_manifest"]
+                for name in ("interrupted", "repaired", "probe-warm", "unavailable-runtime")
             ),
             "probe repair/fallback differs from independent output",
         )
@@ -439,6 +448,7 @@ def verify_client(files: EvidenceFiles, prefix: str, mode: str) -> None:
         invalid = probes["invalid-source"]
         require(
             invalid["artifact_sha256"] is None
+            and not any(name.endswith((".rlib", ".rmeta")) for name in invalid["artifact_manifest"])
             and hits(invalid) == 0
             and b"E0425" in files.read(prefix + "invalid-source.log"),
             "invalid source control differs",
@@ -704,6 +714,169 @@ def verify_history(files: EvidenceFiles, configuration: dict) -> int:
     return len(runs) * len(inputs)
 
 
+def verify_reuse(files: EvidenceFiles, configuration: dict) -> int:
+    prefix = "reuse/"
+    marker = files.completed(prefix + "completed.json")
+    require(
+        marker.get("phase") == "reuse" and marker.get("workers") == 2,
+        "incomplete client reuse qualification",
+    )
+    require(
+        configuration["build"]
+        == ["cargo", "build", "--locked", "--offline", "-j", "4", "--bin", "rg"]
+        and configuration["incremental"] is False
+        and configuration["rustflags"] is None
+        and configuration["cargo_encoded_rustflags"] is None
+        and configuration["normalization"] == "none"
+        and configuration["key_prefix"] == "rust-ci/v1",
+        "qualification workload controls differ",
+    )
+    layouts = configuration["workers"]
+    require(
+        len(layouts) == 2
+        and all(
+            len({layout[field] for layout in layouts}) == 2
+            for field in ("source_root", "target", "client_socket", "client_configuration")
+        ),
+        "qualification workers do not have independent paths",
+    )
+    for layout in layouts:
+        require(
+            layout["source_commit"] == "e89fff89ac9af12e8d4ce9d5fd07beb408ca730f"
+            and layout["lockfile_sha256"]
+            == "7a7d39cda8a03930e578f1dbb724e055771901842eca239e03b01e19da946a64"
+            and layout["environment"]["RUSTFLAGS"] is None
+            and layout["environment"]["CARGO_ENCODED_RUSTFLAGS"] is None
+            and layout["environment"]["CARGO_INCREMENTAL"] == "0"
+            and layout["environment"]["RUSTUP_TOOLCHAIN"] == "1.98.0",
+            "qualification worker source or compiler environment differs",
+        )
+    workers = {}
+    for worker in ("a", "b"):
+        records = files.json(prefix + worker + "/results.json", list)
+        names = [
+            "uncached-reference",
+            *(["populate"] if worker == "a" else ["cross-root"]),
+            "same-root-warm",
+            "valid-probe",
+            "warm-probe",
+            "invalid-source",
+        ]
+        require(
+            [record["name"] for record in records] == names, "qualification build inventory differs"
+        )
+        indexed = {record["name"]: record for record in records}
+        workers[worker] = indexed
+        baseline = records[0]
+        expected_artifacts = baseline["artifact_manifest"]
+        require(
+            type(expected_artifacts) is dict
+            and all(
+                sum(name.endswith(suffix) for name in expected_artifacts) == expected
+                for suffix, expected in ((".rlib", 33), (".rmeta", 33), (".d", 34))
+            ),
+            "qualification artifact inventory differs",
+        )
+        for value in expected_artifacts.values():
+            digest(value)
+        for record in records[:3]:
+            require(
+                all(
+                    field in record
+                    for field in ("exit_code", "binary_sha256", "artifact_manifest", "seconds")
+                ),
+                "missing client build observations",
+            )
+            require(
+                record["exit_code"] == 0
+                and digest(record["binary_sha256"]) == digest(baseline["binary_sha256"])
+                and record["artifact_manifest"] == expected_artifacts,
+                "qualification output differs from this worker's uncached control",
+            )
+            require(
+                type(record["seconds"]) in (int, float)
+                and math.isfinite(record["seconds"])
+                and record["seconds"] >= 0,
+                "invalid qualification elapsed time",
+            )
+        require(
+            hits(indexed["same-root-warm"]) == 33
+            and indexed["same-root-warm"]["stats"]["stats"]["cache_write_errors"] == 0,
+            "qualification lost same-root warm hits",
+        )
+        probe = files.json(prefix + worker + "/probe-reference.json")
+        require(
+            probe["exit_code"] == 0
+            and digest(probe["artifact_manifest"]["libcache_probe.rlib"])
+            == digest(probe["artifact_sha256"]),
+            "missing uncached probe reference",
+        )
+        for name in ("valid-probe", "warm-probe"):
+            require(
+                indexed[name]["exit_code"] == 0
+                and digest(indexed[name]["artifact_sha256"]) == digest(probe["artifact_sha256"])
+                and indexed[name]["artifact_manifest"] == probe["artifact_manifest"],
+                "probe output differs from its uncached control",
+            )
+        population = indexed["valid-probe"]["stats"]["stats"]
+        warm = indexed["warm-probe"]["stats"]["stats"]
+        require(
+            hits(indexed["valid-probe"]) == 0
+            and hits(indexed["warm-probe"]) == 1
+            and sum(count(value) for value in population["cache_misses"]["counts"].values()) == 1
+            and sum(count(value) for value in warm["cache_misses"]["counts"].values()) == 0
+            and count(population["cache_writes"]) == 1
+            and count(warm["cache_writes"]) == 0
+            and population["cache_write_errors"] == 0
+            and warm["cache_write_errors"] == 0,
+            "probe population or warm-hit control differs",
+        )
+        invalid = indexed["invalid-source"]
+        require(
+            invalid["exit_code"] != 0
+            and invalid["artifact_sha256"] is None
+            and hits(invalid) == 0
+            and not any(name.endswith((".rlib", ".rmeta")) for name in invalid["artifact_manifest"])
+            and b"E0425" in files.read(prefix + worker + "/invalid-source.log"),
+            "missing invalid-compilation control",
+        )
+    reuse = files.json(prefix + "summary.json")
+    for name, result in (
+        ("same_root", workers["a"]["same-root-warm"]),
+        ("cross_root", workers["b"]["cross-root"]),
+        ("worker_b_warm", workers["b"]["same-root-warm"]),
+    ):
+        hits_count = hits(result)
+        misses_count = sum(
+            count(value) for value in result["stats"]["stats"]["cache_misses"]["counts"].values()
+        )
+        require(hits_count + misses_count == 33, "reuse compilation inventory differs")
+        require(
+            reuse[name]["hits"] == hits_count
+            and reuse[name]["misses"] == misses_count
+            and reuse[name]["hit_fraction"] == hits_count / (hits_count + misses_count),
+            "reuse observations differ",
+        )
+    for worker in ("a", "b"):
+        probes = [
+            json.loads(line) for line in files.read(prefix + worker + "/http.jsonl").splitlines()
+        ]
+        require(
+            all(
+                any(
+                    record["phase"] == "simultaneous-probe-startup"
+                    and record["method"] == method
+                    and record["path"] == "/rust-ci/v1/.sccache_check"
+                    and record["status"] in statuses
+                    for record in probes
+                )
+                for method, statuses in (("GET", {200, 404}), ("PUT", {200, 201, 204}))
+            ),
+            "missing simultaneous worker probes",
+        )
+    return len(workers)
+
+
 def verify(artifacts: Path, source_root: Path, lane: str, run_id=None, source_id=None) -> dict:
     files = EvidenceFiles(artifacts)
     summary = files.json("summary.json")
@@ -713,7 +886,7 @@ def verify(artifacts: Path, source_root: Path, lane: str, run_id=None, source_id
     if source_id is not None:
         require(summary["source_id"] == source_id, "caller source label differs")
     phases = ["bootstrap", "setup", "ci", "native", "replay", "replay-again", "versions"]
-    if lane in ("all", "client", "history"):
+    if lane in ("all", "client", "history", "reuse"):
         phases += ["client-clone", "client-identity", "client"]
     if lane in ("all", "bench"):
         phases += ["benchmark"]
@@ -776,6 +949,21 @@ def verify(artifacts: Path, source_root: Path, lane: str, run_id=None, source_id
         history_steps = verify_history(
             files, measurement(files, "history/history-identity.json", binary_sha256, source_sha256)
         )
+    reuse_workers = 0
+    if lane == "reuse":
+        reuse_workers = verify_reuse(
+            files, measurement(files, "reuse/identity.json", binary_sha256, source_sha256)
+        )
+        direct = measurement(files, "direct/client-identity.json", binary_sha256, source_sha256)
+        require(
+            direct["mode"] == "direct"
+            and direct["repetitions"] == 1
+            and direct["build_jobs"] == 4
+            and direct["incremental"] is False
+            and direct["backend_quota_bytes"] == 1073741824,
+            "reuse direct controls differ",
+        )
+        verify_client(files, "direct/", "direct")
     return dict(
         evidence="consistent",
         lane=lane,
@@ -783,6 +971,7 @@ def verify(artifacts: Path, source_root: Path, lane: str, run_id=None, source_id
         binary_sha256=binary_sha256,
         benchmark_windows=windows,
         history_steps=history_steps,
+        reuse_workers=reuse_workers,
         queue_outcome="not_verified",
     )
 
@@ -791,7 +980,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifacts", type=Path)
     parser.add_argument(
-        "--lane", required=True, choices=["fast", "all", "client", "bench", "history"]
+        "--lane",
+        required=True,
+        choices=["fast", "all", "client", "bench", "history", "reuse"],
     )
     parser.add_argument("--source-root", type=Path, default=ROOT)
     parser.add_argument("--run-id")

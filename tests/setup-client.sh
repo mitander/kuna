@@ -40,6 +40,11 @@ case "${1:-client}" in
     KUNA_ARTIFACT_DIR="$KUNA_ARTIFACT_DIR/direct" \
       python3 "$fixture_tools/client.py" --mode direct --repetitions 3
     ;;
+  reuse)
+    python3 "$fixture_tools/client_reuse.py"
+    KUNA_ARTIFACT_DIR="$KUNA_ARTIFACT_DIR/direct" \
+      python3 "$fixture_tools/client.py" --mode direct
+    ;;
   history)
     python3 "$fixture_tools/client.py" --mode trace
     KUNA_ARTIFACT_DIR="$KUNA_ARTIFACT_DIR/history" \

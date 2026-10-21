@@ -24,15 +24,19 @@ units beside their implementation, simulation integration in its runner and E2E 
 OS/client boundary. Don't expose internals as a testing SDK or add another cache/client harness. The
 selected Engine package starts with a working owned-write coordinator, not an empty scaffold.
 
+[DESIGN](docs/DESIGN.md) requires no Kuna client companion and simulation through production Engine
+coordination/settlement as well as Core. Python fixtures and `xtask` remain optional developer
+tools. Keep current implementation and qualification gaps explicit.
+
 DESIGN records the system being built. Preserve it through refactors and partial implementation. An
 intentional change needs its reason and consequences stated. Resolve a conflict with code rather
 than rewriting the document to make it disappear. Update only documentation whose meaning, procedure
 or links changed. Keep unimplemented design labelled.
 
 Recovery, publication, access-control and hostile-input changes need independent read-only review.
-Client, benchmark and exact-artifact changes also need the Linux procedures in TESTING.
-Cross-compilation doesn't test runtime behavior. Report missing required tests or review as
-incomplete. `cargo xtask docs-check` checks shared declarations and rustdoc links.
+Client, benchmark and exact-artifact changes follow lane selection in TESTING. Cross-compilation
+doesn't test runtime behavior. Report missing required tests or review as incomplete.
+`cargo xtask docs-check` checks shared declarations and rustdoc links.
 [STYLE](STYLE.md#documentation-and-checks) owns the caller-documentation requirements.
 
 Kuna is under development, not an installed or remotely exposed service. **Do not commit, publish,

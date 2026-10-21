@@ -146,6 +146,7 @@ class LinuxRun:
             "all",
             "client",
             "history",
+            "reuse",
             "comparison-baseline",
             "comparison-all",
         ):
@@ -176,7 +177,12 @@ class LinuxRun:
                 cwd=fixture,
             )
             command = ["bash", str(self.root / "tests/setup-client.sh")]
-            if self.summary["lane"] in ("history", "comparison-baseline", "comparison-all"):
+            if self.summary["lane"] in (
+                "history",
+                "reuse",
+                "comparison-baseline",
+                "comparison-all",
+            ):
                 command.append(self.summary["lane"])
             self.phase("client", command, cwd=fixture)
         if self.summary["lane"] in ("all", "bench"):
@@ -196,6 +202,7 @@ def main() -> int:
             "client",
             "bench",
             "history",
+            "reuse",
             "comparison-baseline",
             "comparison-all",
         ],

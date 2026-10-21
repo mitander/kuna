@@ -93,7 +93,8 @@ and lints. The client fixture has its own compiler/lockfile.
 
 Run `cargo xtask ci` for ordinary completion. Cross-cutting runtime changes also need
 `cargo xtask native`. Client, benchmark or exact-artifact changes need the applicable Linux lane as
-well. Recovery, publication, access or hostile-input changes also need independent read-only review.
+well, except for [verifier-only completion](#verifier-only-completion). Recovery, publication,
+access or hostile-input changes also need independent read-only review.
 
 During iteration, use the focused owner:
 
@@ -114,9 +115,9 @@ simulation and release compilation. It opens no sockets and does not execute a c
 `docs-check` checks Rust declarations and rustdoc links. Prose still needs review against the code.
 
 `native` uses the built release executable, real files and loopback sockets, ignored adapter tests
-in an optimized Rust test binary, and two proxy tests for partial transfer/credential redaction. All
-storage and listeners belong to the test. Report the command and tested source/artifact, rather than
-treating a CI workflow definition as evidence that it ran.
+in an optimized Rust test binary, and proxy checks for partial transfers, lost replies and
+credential redaction. All storage and listeners belong to the test. Report the command and tested
+source/artifact, rather than treating a CI workflow definition as evidence that it ran.
 
 Cargo's artifact messages locate the `kuna` binary from `kuna-server`, including with a custom
 target directory. The path is saved in `.build/binary-path`. Python launches use `KUNA_BINARY` or
@@ -133,8 +134,10 @@ visibility to make an integration-test SDK.
 
 - Inline `unit_` tests check parsing, arithmetic, capacity/generation edges, literal encodings and
   buffer limits.
-- [simulation.rs](../crates/kuna-server/src/simulation.rs) runs `sim_` tests against production Core
-  transitions, modeled I/O and independent values/resources.
+- Rust simulation histories must run production Engine coordination/settlement and Core transitions
+  with modeled execution and independent values/resources. The current `sim_` tests in
+  [simulation.rs](../crates/kuna-server/src/simulation.rs) call only Core. Engine coverage remains
+  unimplemented.
 - [native_tests.rs](../crates/kuna-server/src/server/native_tests.rs) runs ignored `native_` tests
   with actual files/resources and controlled syscall outcomes.
 - [test_server.py](../tests/test_server.py) checks the executable, socket, wire responses and owned
@@ -142,6 +145,16 @@ visibility to make an integration-test SDK.
 - [client.py](../tests/client.py) checks released client builds, cache use, fallback and independent
   output.
 - [benchmark.py](../tests/benchmark.py) measures matched workload outcomes and costs.
+
+Use the smallest capable owner, not every test style for every feature. Accounting and settlement
+invariants belong in Rust, not in a ripgrep build check. Native Rust tests establish filesystem,
+descriptor, partial-I/O, worker-failure and shutdown behavior. Python observes released clients,
+executable/deployment boundaries, retained artifacts and comparative measurements. A property
+library is optional where it improves history generation or failure reduction.
+
+Retain raw qualification observations once and derive summaries from them. This does not apply to
+independently specified expected results, which must not call production helpers to get their
+answers.
 
 ### Guarantee map
 
@@ -190,9 +203,16 @@ Keep individual regressions beside their implementation instead of cataloguing e
 
 ## Simulation contract
 
-The runner calls production Core. It owns scheduling, RNG, modeled private I/O and the complete
-namespace. The oracle stores complete values by key and pins by version. It doesn't reproduce
-production pool layout, generations or eviction decisions.
+The runner must call production Engine coordination and settlement as well as Core. The runner owns
+scheduling, RNG, modeled execution and the complete namespace. It must not reimplement Engine's
+operation lifecycle, credit accounting or namespace fences. The oracle stores complete values,
+versioned pins and expected resource owners, charges and pending operations. It does not copy
+production pool layout or eviction decisions.
+
+The current runner calls only Core. The histories below establish Core behavior with modeled I/O,
+not the unimplemented Engine boundary. Adding a working Engine coordinator must bring these
+histories through its production paths, including cancellation, late completion, replacement,
+admission and settlement.
 
 After each event, it derives:
 
@@ -202,7 +222,11 @@ After each event, it derives:
 - Complete reservation/live/retired/garbage charges and the resource inequality.
 - Expected lookup and pinned values.
 
-Those checks are independent of production counters.
+Those checks are independent of production counters and assertions. Keep production assertions for
+impossible internal relationships, but require the oracle to detect defects even when no assertion
+fires. Negative controls must challenge the independent observations, not just provoke a panic.
+Preserve important fixed schedules and semantic snapshots of values, owners, charges and pending
+operations. Private pool layouts are not snapshot contracts.
 
 The scheduler separates issued writes from their completions. It can split or duplicate completions,
 cancel pending work, deliver stale outcomes after slot reuse, fail writes/renames, hold readers
@@ -256,6 +280,8 @@ Choose the extra work with an argument:
 - `client`: released client only.
 - `bench`: benchmark only.
 - `history`: trace client and build history.
+- `reuse`: two worker roots with independent artifact controls, followed by one direct-client run.
+  This lane qualifies client reuse, not the whole-build outage allowance.
 - `comparison-baseline` / `comparison-all`: backend comparison without / with Kuna.
 - `fast`: no client or benchmark.
 
@@ -284,6 +310,10 @@ Choose the lane you expected. Requiring `--lane` prevents a successful `fast` ru
 queue, downloading tools or rerunning clients. It checks consistency with the selected source. The
 original command or queue outcome needs separate confirmation. The JSON distinguishes
 `evidence: consistent` from `queue_outcome: not_verified`.
+
+For client reuse qualification, select `--lane reuse`. It requires both workers' artifact controls,
+warm-hit and invalid-source checks, simultaneous startup probes and the separate direct-client
+completion. Its completion record cannot satisfy whole-build outage acceptance.
 
 The verifier checks:
 
@@ -325,6 +355,27 @@ Filesystem calls have no hard wall-clock deadline. Invalid or incomplete evidenc
 without modifying the directory. `tests/test_evidence.py` supplies offline negative controls in
 `ci`.
 
+### Verifier-only completion
+
+Changes confined to `tests/verify_evidence.py`, its offline tests and their documentation do not
+require new compiler builds. Run `cargo xtask ci`, including independent corruption regressions,
+then run the changed verifier on completed evidence for each affected lane:
+
+```sh
+python3 tests/verify_evidence.py /path/to/completed-results --lane history \
+  --source-root /path/to/original-producer-checkout
+```
+
+Choose the lane that exercises the changed check. The producer checkout must match the retained
+source manifest exactly. Keep the existing source checks, saved files and independently observed run
+outcome unchanged. A passing check establishes consistency of the old run, not qualification of a
+new binary or producer. Evidence-boundary changes still need independent read-only review.
+
+Use the full applicable Linux lane if producer code, workloads, client procedures, source identity
+rules or saved formats change. Also use it when matching producer source or suitable completed
+evidence is unavailable. Do not edit old evidence or its source manifest to make a new verifier
+pass.
+
 ### Released-client modes
 
 The fixture builds
@@ -343,9 +394,13 @@ equal hashes and pass an independent search-output check.
 
 Trace mode also checks:
 
-- Invalid compilation reports E0425 and produces no artifact.
+- Invalid compilation reports E0425 without cache hits or compiled outputs. Rustc may emit dep-info.
 - An interrupted upload stays invisible, then permits repair and a later hit.
 - Backend absence produces the expected runtime fallback and startup rejection.
+
+Trace, Dufs comparison and reuse share the small compiler-probe procedure in `ClientSuite`.
+Successful probe outputs must match a worker-local uncached reference, including dep-info. Each
+caller keeps its backend-specific fault schedule.
 
 Direct runs keep the build/output checks without those fault schedules. By default setup runs trace
 mode, then three matched direct repetitions, each with a fresh cache.
@@ -357,6 +412,60 @@ parent:
 ```sh
 python3 /path/to/kuna/tests/client.py --mode direct --repetitions 3
 ```
+
+### Client reuse qualification
+
+Run the released client with two worker roots and a new artifact directory:
+
+```sh
+KUNA_ARTIFACT_DIR="$PWD/.build/client-reuse" bash tests/linux.sh reuse
+```
+
+`tests/client_reuse.py` uses `ClientSuite` to create independent `a/ripgrep` and `b/ripgrep` roots
+under `.build/client-workers`. Targets, client configuration, sockets and statistics are separate.
+Both roots get an uncached reference. A populates the shared cache before B attempts reuse. Each
+root must retain 33 same-root warm hits. Every cached rlib, metadata and dependency-info file must
+match its own worker's uncached artifact. Every executable passes an independent search-output
+check. Valid population and warm probe controls precede invalid-source rejection. Full Cargo
+artifact inventories are collected only here, where they are compared. Other client, history and
+comparison runs retain executable hashes and search-output controls without those inventories.
+
+The selected no-remapping profile records cross-root misses instead of imposing a hit-rate
+threshold. sccache 0.18.0 hashes the compilation working directory and relevant Cargo path inputs.
+Identical sources in different absolute roots do not establish reusable keys or equal executable
+bytes. Do not infer portable Rust keys from general path-normalization settings.
+
+Read `reuse/identity.json`, the derived `reuse/summary.json`, and each worker's `results.json` and
+`http.jsonl`. Statistics belong to the result records. The traces retain simultaneous startup probes
+without copying them into another record. The completion record is `reuse/completed.json`. Require
+the passed lane summary, `direct/client-completed.json`, retained-evidence check and actual command
+success too. Offline `test_client.py` checks worker selection and artifact observers. Same-key
+conflict and publication checks belong to the native executable tests, not ripgrep builds.
+
+### Whole-build outage qualification gap
+
+Direct sccache has not met the
+[five-second additional whole-build outage allowance](DESIGN.md#provisional-operating-contract). A
+relay-assisted experiment is not supported-build acceptance. Kuna does not provide a client
+companion to make that experiment the ordinary build path.
+
+In sccache 0.18.0, the
+[compiler cache lookup](https://github.com/mozilla/sccache/blob/v0.18.0/src/compiler/compiler.rs#L603-L610)
+has a fixed 60-second timeout. The
+[WebDAV configuration](https://github.com/mozilla/sccache/blob/v0.18.0/src/config.rs#L452-L463) has
+no request-timeout or whole-build budget setting. `SCCACHE_SKIP_CACHE_CHECK` skips the startup
+probe, not later remote lookups. `server_startup_timeout_ms` bounds local daemon startup, not the
+build. `SCCACHE_IGNORE_SERVER_IO_ERROR` handles selected local-daemon response errors, not remote
+cache waits or startup rejection. See the
+[released configuration](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Configuration.md) and
+[command handling](https://github.com/mozilla/sccache/blob/v0.18.0/src/commands.rs#L314-L350).
+
+Qualification still needs direct-client trials for startup absence/stall, runtime absence/stall,
+interrupted GET/PUT, overload and lost PUT reply. Include startup, remote attempts, retries, local
+compilation and client retirement in each trial's cost against its matched uncached reference. A
+renewable per-request timeout or proxy deadline is not a whole-build allowance. Supported client
+configuration or an upstream client change remains unresolved. Do not kill and retry an in-flight
+compiler against the same outputs, or treat a missing PUT reply as publication failure.
 
 ### Build-history experiment
 
@@ -540,11 +649,14 @@ environment and must use that package rather than rebuild it during installation
 The current implementation has no protected remote deployment or service installer. TLS, method
 authorization, Unix-socket/storage permissions, protected inspection/readiness and the assembled
 installed journey remain to be tested. Coordinator outcome application, real workers, failure and
-shutdown are also ahead of the synchronous adapter.
+shutdown are also ahead of the synchronous adapter. Simulation currently covers Core, not production
+Engine coordination/settlement. Direct sccache has not met the unchanged five-second additional
+whole-build outage allowance.
 
 The native adapter tests inject enumeration, initial-envelope and private-unlink faults. They
 haven't been induced by the kernel in the ordinary executable. Failed eviction unlink and
 post-verification transmission EOF do have executable fixtures. Power loss, network filesystems,
 hostile local writers, general WebDAV clients, multihost/WAN effects and arbitrary fresh-worker
-reuse remain outside the current evidence. Report the relevant limits with a result. A required lane
-that hasn't run is still incomplete.
+reuse remain outside the current evidence. The two-worker profile does not normalize Rust cache keys
+or establish reuse at different compiler-visible paths. Report the relevant limits with a result. A
+required lane that hasn't run is still incomplete.

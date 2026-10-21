@@ -134,10 +134,18 @@ have a reason to revisit the choice.
 
 <a id="selected-coordinator-boundary"></a>
 
-The coordinator in `kuna-engine` owns one private Core, pending operations, admission rollback,
-namespace ordering and settlement. The server owns HTTP, local file execution, the executor and
-controlled simulation. The package direction is server -> engine -> core. Server also uses Core's
-identities and immutable facts. Mutable metadata stays with its owner.
+The selected product has three crates plus the optional developer tool `xtask`. Core owns concrete,
+deterministic visibility, identity, admission and accounting transitions. The coordinator in
+`kuna-engine` owns one private Core, pending operations, credits, admission rollback, namespace
+fences and settlement. The server owns HTTP, local files, real workers, process lifecycle and
+diagnostic transport. The package direction is server -> engine -> core. Server also uses Core's
+identities and immutable facts, but has no mutable-metadata bypass around Engine.
+
+Simulation must exercise production Engine coordination and settlement as well as Core. The
+simulation runner supplies scheduling and modeled execution, not a second coordinator. Engine is not
+implemented yet. The synchronous server and current simulator call Core directly. This is a coverage
+gap, not the selected simulation boundary. Engine starts with a working owned-write coordinator, not
+an empty package scaffold.
 
 ```text
 HTTP / simulator --calls--> coordinator --calls--> Core
@@ -159,7 +167,9 @@ obsolete requests.
 Real and modeled execution use the same small private operation interface. Core remains concrete and
 independent of filesystem and runtime types. Thread-specific `Send` requirements belong at the
 worker boundary. Further traits, packages or backend machinery need a demonstrated ownership or
-access-pattern benefit.
+access-pattern benefit. Cross-crate Rust interfaces are private implementation contracts, not a
+supported SDK. HTTP, configuration, diagnostics and installation behavior are the external
+interfaces. Tests must not require wider visibility or mutable pool exposure.
 
 ### Keeping namespace operations in order
 
@@ -379,9 +389,10 @@ Include cleanup and proxy companions when comparing deployments. Low empty-store
 rejection doesn't establish useful service.
 
 Keep full replacement reservations and verification before HTTP 200. Their overlap, hashing and
-second read are accepted costs of the ownership and integrity contracts. Larger entry pools, worker
-overhead and cold-page reads need measurement. Neither a larger startup limit nor a same-root warm
-build establishes production scalability or fresh-worker usefulness.
+second read are accepted costs of the ownership and integrity contracts. Measure pool scans,
+hashing, copying, filesystem work and coordinator contention separately under a populated cache.
+Larger entry pools, worker overhead and cold-page reads need measurement. Neither a larger startup
+limit nor a same-root warm build establishes production scalability or fresh-worker usefulness.
 
 ## Inspection and test control
 
@@ -411,8 +422,14 @@ A seed alone won't reproduce it across source changes. Restoring state would als
 filesystem, pending-I/O and scheduler state. Production HTTP exposes no fault injection, mutation
 control or rollback. Human and agent tools stay outside the runtime.
 
-The simulator runs production transitions against a simpler independent value/resource model. It can
-schedule partial writes, failed rename, cancellation and late completions. It can't supply kernel
+Simulation runs production Engine/Core transitions against a simpler independent value/resource
+model. Production assertions check impossible internal relationships. The oracle checks values,
+owners, charges and pending operations after each event and must catch defects without relying on
+those assertions. Fixed important schedules and semantic snapshots remain alongside generated
+histories. They describe behavior, not private pool layouts.
+
+The current Core-only simulator can schedule partial writes, failed rename, cancellation and late
+completions. It does not yet cover Engine coordination or settlement and cannot supply kernel
 behavior. If native defects repeatedly fall outside the model, revisit that boundary rather than
 just adding seeds. [TESTING](TESTING.md) has the actual histories, observers and commands.
 
@@ -463,17 +480,39 @@ cancel a permanently blocked syscall.
 
 <a id="provisional-operating-contract"></a>
 
-The starting client workload is clean Rust builds with sccache 0.18.0. The outage recipe has to
-bound the extra time spent by the whole build, including startup, failed cache work, retries and
-fallback. A timeout restarted for every compiler request could leave the build waiting much longer
-than its budget. That bound needs an executable recipe and matched uncached builds to check it.
+The starting workload is clean ripgrep 15.2.0 debug builds with Rust 1.98.0 and sccache 0.18.0,
+without path remapping. Each worker's cached artifacts must match that worker's uncached reference.
+Cross-root byte equality is not required. The pinned Rust client hashes the compilation working
+directory and most Cargo environment values, including path inputs. Different worker roots therefore
+lose reuse even when sources match. Kuna does not rewrite client keys to hide this limitation.
+Matching compiler-visible paths and other key inputs require separate qualification.
 
-Cross-root reuse, normalization, useful capacity and proxy settings still need testing for this
-workload. Measurements can revise the settings with explicit reasons while preserving publication,
-ownership and access rules. The service must preserve these rules through installation, readiness,
-restart, upgrade and safe removal, with an explicit cache-data retention policy.
+Kuna requires no client companion. Builds use sccache directly with the configured backend. Python
+fixtures and `xtask` are optional developer commands for external qualification and measurement. A
+relay required by ordinary builds would add deployment, failure and maintenance obligations. That
+needs an explicit product decision, regardless of its implementation language. An experimental fault
+relay is a test fixture, not a supported user route.
+
+The selected allowance remains five seconds of additional whole-build outage cost, measured against
+each trial's matched uncached reference. Include startup, cache attempts, retries, local compilation
+and client retirement. A renewable per-request timeout alone cannot establish it. Server or Caddy
+request deadlines do not bound repeated client waits or an unreachable backend. Direct sccache has
+not yet met this allowance. A relay-assisted experiment does not resolve it. Supported sccache
+configuration or upstream client behavior still needs qualification. Revising the target requires an
+explicit operating-policy decision and affected requalification.
+
+Client disconnect or deadline does not cancel server publication, release charges or establish that
+a PUT failed. A lost publication reply remains unknown to the client, even when an independent
+observer establishes the complete stored value. Existing server settlement rules remain unchanged.
+Finite cleanup also relies on issued OS calls returning. A timeout cannot retire a permanently
+blocked syscall.
+
+Useful capacity, proxy settings and the installed two-host route still require qualification.
+Measurements can revise settings with explicit reasons while preserving publication, ownership and
+access rules. The service must preserve these rules through installation, readiness, restart,
+upgrade and safe removal, with an explicit cache-data retention policy.
 
 Experimental Linux x86-64 0.1.0 needs correctness, protected access and resource-lifecycle evidence,
-including worker failure and shutdown, plus the assembled installed client/operator journey.
-Production V1 follows use of that release. Performance comparisons inform the work. A universal win
-over another cache is not a release condition.
+including worker failure and shutdown, plus the assembled installed client/operator journey. A
+production release follows use of that experimental release. Performance comparisons inform the
+work. A universal win over another cache is not a release condition.

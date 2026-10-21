@@ -169,6 +169,34 @@ class NativeServerTests(unittest.TestCase):
             finally:
                 response.close()
 
+    def test_same_key_uploads_conflict_until_publication(self) -> None:
+        old = b"old complete value"
+        replacement = b"replacement" * 16384
+        self.assertEqual(self.daemon.request("PUT", self.path, old)[0], 201)
+        with socket.create_connection(("127.0.0.1", self.daemon.port), timeout=5) as first:
+            first.sendall(
+                f"PUT {self.path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(replacement)}\r\n\r\n".encode()
+            )
+            first.sendall(replacement[:1])
+            deadline = time.monotonic() + 2
+            while self.daemon.snapshot()["reserved_bytes"] == 0:
+                if time.monotonic() >= deadline:
+                    self.fail("the first replacement was not admitted")
+                time.sleep(0.01)
+            self.assertEqual(self.daemon.request("PUT", self.path, b"conflicting value")[0], 409)
+            self.assertEqual(self.daemon.request("GET", self.path), (200, old))
+            first.sendall(replacement[1:])
+            response = http.client.HTTPResponse(first)
+            try:
+                response.begin()
+                self.assertEqual(response.status, 201)
+                response.read()
+            finally:
+                response.close()
+        self.assertEqual(self.daemon.request("GET", self.path), (200, replacement))
+        self.assertEqual(self.daemon.request("PUT", self.path, b"settled replacement")[0], 201)
+        self.assertEqual(self.daemon.request("GET", self.path), (200, b"settled replacement"))
+
     def test_retained_envelope_and_fail_closed_startup(self) -> None:
         # Specify KUNA0001 bytes independently of the server's envelope encoder.
         self.daemon.stop()
