@@ -14,8 +14,12 @@ from dataclasses import asdict
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from client_history import METADATA_ENTRIES_MAX, QUOTAS_BYTES, build_history  # noqa: E402
-from linux import ROOT, source_paths  # noqa: E402
+from kuna_tooling.client_history import (  # noqa: E402
+    METADATA_ENTRIES_MAX,
+    QUOTAS_BYTES,
+    build_history,
+)
+from kuna_tooling.source import ROOT, source_paths  # noqa: E402
 
 JSON_BYTES_MAX = 4 * 1024 * 1024
 TOTAL_BYTES_MAX = 512 * 1024 * 1024
@@ -877,19 +881,9 @@ def verify_reuse(files: EvidenceFiles, configuration: dict) -> int:
     return len(workers)
 
 
-def verify(artifacts: Path, source_root: Path, lane: str, run_id=None, source_id=None) -> dict:
-    files = EvidenceFiles(artifacts)
-    summary = files.json("summary.json")
-    require(summary["lane"] == lane and summary["status"] == "passed", "lane did not complete")
-    if run_id is not None:
-        require(summary["run_id"] == run_id, "caller run label differs")
-    if source_id is not None:
-        require(summary["source_id"] == source_id, "caller source label differs")
-    phases = ["bootstrap", "setup", "ci", "native", "replay", "replay-again", "versions"]
-    if lane in ("all", "client", "history", "reuse"):
-        phases += ["client-clone", "client-identity", "client"]
-    if lane in ("all", "bench"):
-        phases += ["benchmark"]
+def verify_run_files(
+    files: EvidenceFiles, source_root: Path, summary: dict, phases: list[str]
+) -> dict:
     require([phase["name"] for phase in summary["phases"]] == phases, "phase inventory differs")
     for phase in summary["phases"]:
         require(
@@ -913,7 +907,10 @@ def verify(artifacts: Path, source_root: Path, lane: str, run_id=None, source_id
         "retained executable digest differs",
     )
     verify_replay(files, source)
-    source_sha256 = summary["source_manifest_sha256"]
+    return dict(source_files=source_count, binary_sha256=binary_sha256)
+
+
+def verify_suite(files: EvidenceFiles, lane: str, binary_sha256: str, source_sha256: str) -> dict:
     if lane in ("all", "client", "history"):
         configuration = measurement(files, "client-identity.json", binary_sha256, source_sha256)
         require(
@@ -967,8 +964,6 @@ def verify(artifacts: Path, source_root: Path, lane: str, run_id=None, source_id
     return dict(
         evidence="consistent",
         lane=lane,
-        source_files=source_count,
-        binary_sha256=binary_sha256,
         benchmark_windows=windows,
         history_steps=history_steps,
         reuse_workers=reuse_workers,
@@ -976,20 +971,137 @@ def verify(artifacts: Path, source_root: Path, lane: str, run_id=None, source_id
     )
 
 
-def main() -> int:
+def verify(artifacts: Path, source_root: Path, lane: str, run_id=None, source_id=None) -> dict:
+    """Read original single-lane records against their exact producer source."""
+    files = EvidenceFiles(artifacts)
+    summary = files.json("summary.json")
+    require("schema_version" not in summary, "unsupported run schema")
+    require(
+        lane in ("fast", "all", "client", "bench", "history", "reuse"),
+        "original comparison records have no retained verifier",
+    )
+    require(summary["lane"] == lane and summary["status"] == "passed", "lane did not complete")
+    verify_labels(summary, run_id, source_id)
+    phases = ["bootstrap", "setup", "ci", "native", "replay", "replay-again", "versions"]
+    if lane in ("all", "client", "history", "reuse"):
+        phases += ["client-clone", "client-identity", "client"]
+    if lane in ("all", "bench"):
+        phases += ["benchmark"]
+    common = verify_run_files(files, source_root, summary, phases)
+    result = verify_suite(files, lane, common["binary_sha256"], summary["source_manifest_sha256"])
+    return {**result, **common}
+
+
+def verify_labels(summary: dict, run_id, source_id) -> None:
+    if run_id is not None:
+        require(summary["run_id"] == run_id, "caller run label differs")
+    if source_id is not None:
+        require(summary["source_id"] == source_id, "caller source label differs")
+
+
+def verify_assembled_data(artifacts: Path, source_root: Path, summary: dict) -> dict:
+    """Check completed workload observations, also used before the runner marks success.
+
+    This does not establish runner completion. The public verifier additionally
+    requires a passed summary and completed verification. Expectations below are
+    specified independently of the coordinator's dispatch.
+    """
+    require(summary.get("schema_version") == 2, "unsupported run schema")
+    suites = summary["suites"]
+    require(type(suites) is list and len(suites) <= 2, "invalid suite inventory")
+    require(all(type(suite) is str for suite in suites), "invalid suite name")
+    require(len(set(suites)) == len(suites), "duplicate suite selection")
+    suite_phases = {
+        "client": ["client-trace", "client-direct"],
+        "reuse": ["reuse-workers", "reuse-direct"],
+        "history": ["history-trace", "history-sweep"],
+        "bench": ["benchmark"],
+        "comparison-baseline": ["comparison-prepare", "comparison"],
+        "comparison-all": ["comparison-prepare", "comparison"],
+    }
+    require(all(suite in suite_phases for suite in suites), "unknown suite")
+    require(
+        len(suites) <= 1 or set(suites) == {"client", "reuse"},
+        "unsupported suite combination",
+    )
+    phases = ["bootstrap", "setup", "ci", "native", "replay", "replay-again", "versions"]
+    if any(suite != "bench" for suite in suites):
+        phases += ["client-clone", "client-identity", "client-prepare"]
+    for suite in suites:
+        phases += suite_phases[suite]
+    files = EvidenceFiles(artifacts)
+    common = verify_run_files(files, source_root, summary, phases)
+    observations = {}
+    for suite in suites:
+        suite_files = EvidenceFiles(artifacts / suite)
+        if suite.startswith("comparison-"):
+            configuration = measurement(
+                suite_files,
+                "comparison/identity.json",
+                common["binary_sha256"],
+                summary["source_manifest_sha256"],
+            )
+            phase = suite.removeprefix("comparison-")
+            require(
+                configuration["phase"] == phase and configuration["repetitions"] == 3,
+                "comparison configuration differs",
+            )
+            completion = suite_files.completed("comparison/comparison-completed.json")
+            require(
+                completion["phase"] == phase and completion["repetitions"] == 3,
+                "comparison completion differs",
+            )
+            observations[suite] = {"evidence": "completion_and_identity_only"}
+        else:
+            observations[suite] = verify_suite(
+                suite_files, suite, common["binary_sha256"], summary["source_manifest_sha256"]
+            )
+    return dict(evidence="consistent", suites=observations, **common, queue_outcome="not_verified")
+
+
+def verify_assembled(
+    artifacts: Path, source_root: Path, expected: list[str], run_id=None, source_id=None
+) -> dict:
+    summary = EvidenceFiles(artifacts).json("summary.json")
+    require(summary["status"] == "passed", "run did not complete")
+    require(summary["suites"] == expected, "selected suites differ from expectation")
+    require(summary["verification"]["status"] == "passed", "verification did not complete")
+    verify_labels(summary, run_id, source_id)
+    return verify_assembled_data(artifacts, source_root, summary)
+
+
+def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifacts", type=Path)
-    parser.add_argument(
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument(
         "--lane",
-        required=True,
-        choices=["fast", "all", "client", "bench", "history", "reuse"],
+        choices=[
+            "fast",
+            "all",
+            "client",
+            "bench",
+            "history",
+            "reuse",
+        ],
+        help="read original lane-format records, not assembled runs",
+    )
+    selection.add_argument(
+        "--expect", nargs="*", help="exact ordered suite selection (empty for common checks)"
     )
     parser.add_argument("--source-root", type=Path, default=ROOT)
     parser.add_argument("--run-id")
     parser.add_argument("--source-id")
-    args = parser.parse_args()
+    args = parser.parse_args(arguments)
     try:
-        result = verify(args.artifacts, args.source_root, args.lane, args.run_id, args.source_id)
+        if args.expect is not None:
+            result = verify_assembled(
+                args.artifacts, args.source_root, args.expect, args.run_id, args.source_id
+            )
+        else:
+            result = verify(
+                args.artifacts, args.source_root, args.lane, args.run_id, args.source_id
+            )
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
         print(f"Inconsistent or incomplete evidence: {str(error)!r}", file=sys.stderr)
         return 1

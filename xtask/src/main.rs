@@ -31,7 +31,12 @@ fn execute() -> Result<(), String> {
     let mut arguments = env::args().skip(1);
     let lane = arguments.next().unwrap_or_else(|| "help".into());
     let lane_arguments: Vec<String> = arguments.collect();
-    if !lane_arguments.is_empty() && lane != "explore" {
+    if !lane_arguments.is_empty()
+        && !matches!(
+            lane.as_str(),
+            "explore" | "qualify" | "experiment" | "verify"
+        )
+    {
         return Err(format!("{lane} does not accept arguments"));
     }
 
@@ -128,9 +133,14 @@ fn execute() -> Result<(), String> {
             );
             run(&mut command)
         }
+        "qualify" | "experiment" | "verify" => run(Command::new("python3")
+            .arg("tests/tooling.py")
+            .arg(&lane)
+            .args(&lane_arguments)
+            .env("PYTHONDONTWRITEBYTECODE", "1")),
         "help" => {
             eprintln!(
-                "cargo xtask <setup|fmt|fmt-check|docs-check|ci|unit|sim|native|explore [--seed N] [--events N] [--debug-stage STAGE]>"
+                "cargo xtask <setup|fmt|fmt-check|docs-check|ci|unit|sim|native|explore [OPTIONS]|qualify [client reuse] --output DIR|experiment SUITE --output DIR|verify DIR --expect [SUITES] [--source-root ROOT]>"
             );
             Ok(())
         }
@@ -145,7 +155,6 @@ fn format(mode: FormatMode) -> Result<(), String> {
     match mode {
         FormatMode::Check => {
             run(Command::new(&tools.ruff).args(["check", "tests"]))?;
-            run(Command::new("bash").args(["-n", "tests/linux.sh"]))?;
             run(Command::new("bash").args(["-n", "tests/setup-client.sh"]))?;
             run(Command::new("bash").args(["-n", "tests/setup-comparison.sh"]))?;
             tools.dprint("check")

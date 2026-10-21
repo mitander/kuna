@@ -10,8 +10,8 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-from client import measurement_identity, process_usage, write_json
-from test_server import Daemon, object_path
+from kuna_tooling.client import measurement_identity, process_usage, write_json
+from kuna_tooling.server import Daemon, object_path
 
 SUCCESS_STATUS = {"GET": 200, "PUT": 201}
 READ_CHUNK_BYTES = 64 * 1024

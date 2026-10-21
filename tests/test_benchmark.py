@@ -7,19 +7,27 @@ import json
 import subprocess
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from benchmark import ExpectedValue, ResponseObservation, request, response_outcome, workload
-from client import ClientSuite, process_usage
-from client_history import (
+from kuna_tooling.benchmark import (
+    ExpectedValue,
+    ResponseObservation,
+    benchmark,
+    request,
+    response_outcome,
+    workload,
+)
+from kuna_tooling.client import ClientSuite, process_usage
+from kuna_tooling.client_history import (
     build_history,
     history_observation,
     observed_workload,
     require_output,
     store_snapshot,
 )
-from comparison import (
+from kuna_tooling.comparison import (
     Baseline,
     ComparisonSuite,
     churn_window,
@@ -27,7 +35,30 @@ from comparison import (
     redis_config_path,
     require_trace_values,
 )
-from test_server import Daemon
+from kuna_tooling.server import Daemon
+
+
+class BenchmarkScheduleTests(unittest.TestCase):
+    def test_schedule_retains_observations_under_the_existing_filename(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)
+            allocation = {"application_allocations": 0, "application_allocated_bytes": 0}
+
+            def observed(port, pid, size_bytes, concurrency, operations, method, **options):
+                return {"successful": operations}
+
+            with (
+                patch("kuna_tooling.benchmark.Daemon") as daemon,
+                patch("kuna_tooling.benchmark.capture", return_value=allocation),
+                patch("kuna_tooling.benchmark.workload", side_effect=observed),
+            ):
+                benchmark(evidence)
+            records = json.loads((evidence / "benchmark.json").read_text())
+            self.assertEqual(len(records), 18)
+            self.assertEqual(daemon.return_value.start.call_count, 4)
+            self.assertEqual(daemon.return_value.stop.call_count, 4)
+            self.assertEqual(records[-1]["comparison"], "inspection_pair")
+            self.assertTrue((evidence / "inspection-True-capture.json").exists())
 
 
 class ResponsePolicyTests(unittest.TestCase):
@@ -90,12 +121,21 @@ class BenchmarkObserverTests(unittest.TestCase):
         self.get_status = 200
         self.put_status = 201
         self.get_body = lambda _path, body: body
-        self.enterContext(
-            patch("benchmark.http.client.HTTPConnection", side_effect=self.make_connection)
+        cleanup = ExitStack()
+        self.addCleanup(cleanup.close)
+        cleanup.enter_context(
+            patch(
+                "kuna_tooling.benchmark.http.client.HTTPConnection",
+                side_effect=self.make_connection,
+            )
         )
-        self.enterContext(patch("benchmark.process_usage", return_value={"cpu_seconds": 0.0}))
+        cleanup.enter_context(
+            patch("kuna_tooling.benchmark.process_usage", return_value={"cpu_seconds": 0.0})
+        )
         clock = itertools.count()
-        self.enterContext(patch("benchmark.time.monotonic", side_effect=lambda: next(clock)))
+        cleanup.enter_context(
+            patch("kuna_tooling.benchmark.time.monotonic", side_effect=lambda: next(clock))
+        )
 
     def make_connection(self, *_args, **_options) -> Mock:
         connection = Mock()
@@ -209,7 +249,7 @@ class BenchmarkObserverTests(unittest.TestCase):
         self.get_status = 404
         result = self.run_workload("GET")
         self.assertEqual(result["latency_ms"]["miss"]["count"], 2)
-        with patch("benchmark.request", side_effect=TimeoutError):
+        with patch("kuna_tooling.benchmark.request", side_effect=TimeoutError):
             result = self.run_workload("PUT")
         self.assertEqual(result["latency_ms"]["timeout"]["count"], 2)
         self.assertEqual(result["successful_mib_per_second"], 0)
@@ -249,7 +289,7 @@ class BenchmarkObserverTests(unittest.TestCase):
         suite.build = Mock()
         suite.capture = Mock()
         suite.probe = Mock(side_effect=AssertionError("direct mode must not run faults"))
-        with patch("client.write_json") as write:
+        with patch("kuna_tooling.client.write_json") as write:
             suite.run()
         self.assertEqual(
             [call.args[0] for call in suite.build.call_args_list],
@@ -265,8 +305,11 @@ class BenchmarkObserverTests(unittest.TestCase):
         fields[11:15] = ["20", "30", "40", "60"]
         stat = "123 (name with spaces) " + " ".join(fields)
         with (
-            patch("client.Path.read_text", side_effect=[stat, "VmRSS: 7 kB\nVmHWM: 9 kB\n"]),
-            patch("client.os.sysconf", return_value=100),
+            patch(
+                "kuna_tooling.client.Path.read_text",
+                side_effect=[stat, "VmRSS: 7 kB\nVmHWM: 9 kB\n"],
+            ),
+            patch("kuna_tooling.client.os.sysconf", return_value=100),
         ):
             usage = process_usage(123)
         self.assertEqual(usage["cpu_seconds"], 0.5)
@@ -296,11 +339,11 @@ class ComparisonObserverTests(unittest.TestCase):
         process.poll.return_value = None
         log = Mock()
         with (
-            patch("test_server.unused_port", return_value=12345),
-            patch("test_server.binary_path", return_value=Path("/fixture/kuna")),
-            patch("test_server.tempfile.TemporaryFile", return_value=log),
-            patch("test_server.subprocess.Popen", return_value=process) as spawn,
-            patch("test_server.time.sleep") as sleep,
+            patch("kuna_tooling.server.unused_port", return_value=12345),
+            patch("kuna_tooling.server.binary_path", return_value=Path("/fixture/kuna")),
+            patch("kuna_tooling.server.tempfile.TemporaryFile", return_value=log),
+            patch("kuna_tooling.server.subprocess.Popen", return_value=process) as spawn,
+            patch("kuna_tooling.server.time.sleep") as sleep,
         ):
             self.assertEqual(Daemon(Path("unused")).startup_attempts, 100)
             daemon = Daemon(Path("unused"), startup_attempts=2)
@@ -378,10 +421,10 @@ class ComparisonObserverTests(unittest.TestCase):
 
         clock = itertools.count()
         with (
-            patch("comparison.request", side_effect=response),
-            patch("comparison.process_usage", return_value={"cpu_seconds": 0.0}),
-            patch("comparison.time.monotonic", side_effect=lambda: next(clock)),
-            patch("comparison.concurrent.futures.ThreadPoolExecutor") as executor,
+            patch("kuna_tooling.comparison.request", side_effect=response),
+            patch("kuna_tooling.comparison.process_usage", return_value={"cpu_seconds": 0.0}),
+            patch("kuna_tooling.comparison.time.monotonic", side_effect=lambda: next(clock)),
+            patch("kuna_tooling.comparison.concurrent.futures.ThreadPoolExecutor") as executor,
         ):
             executor.return_value.__enter__.return_value.map.side_effect = map
             result = churn_window(0, 0, {})
@@ -404,10 +447,10 @@ class ComparisonObserverTests(unittest.TestCase):
             return response(port, method, path, body, headers=headers)
 
         with (
-            patch("comparison.request", side_effect=reject_churn),
-            patch("comparison.process_usage", return_value={"cpu_seconds": 0.0}),
-            patch("comparison.time.monotonic", side_effect=lambda: next(clock)),
-            patch("comparison.concurrent.futures.ThreadPoolExecutor") as executor,
+            patch("kuna_tooling.comparison.request", side_effect=reject_churn),
+            patch("kuna_tooling.comparison.process_usage", return_value={"cpu_seconds": 0.0}),
+            patch("kuna_tooling.comparison.time.monotonic", side_effect=lambda: next(clock)),
+            patch("kuna_tooling.comparison.concurrent.futures.ThreadPoolExecutor") as executor,
         ):
             executor.return_value.__enter__.return_value.map.side_effect = map
             result = churn_window(0, 0, {})
@@ -569,13 +612,16 @@ class HistoryObserverTests(unittest.TestCase):
         settled = {"stats": {**pending["stats"], "cache_writes": 1}}
         responses = [Mock(stdout=json.dumps(value)) for value in (pending, settled)]
         with (
-            patch("client.subprocess.run", side_effect=responses) as command,
-            patch("client.write_json"),
-            patch("client.time.sleep"),
+            patch("kuna_tooling.client.subprocess.run", side_effect=responses) as command,
+            patch("kuna_tooling.client.write_json"),
+            patch("kuna_tooling.client.time.sleep"),
         ):
             self.assertEqual(suite.stats("build", {}, successful_compilation=True), settled)
             self.assertEqual(command.call_count, 2)
-        with patch("client.subprocess.run", return_value=responses[0]), patch("client.write_json"):
+        with (
+            patch("kuna_tooling.client.subprocess.run", return_value=responses[0]),
+            patch("kuna_tooling.client.write_json"),
+        ):
             self.assertEqual(suite.stats("invalid-source", {}), pending)
 
 

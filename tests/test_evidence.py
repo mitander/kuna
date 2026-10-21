@@ -6,13 +6,13 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
-from client_history import build_history
-from verify_evidence import EvidenceFiles, main, verify
+from kuna_tooling.client_history import build_history
+from kuna_tooling.verify_evidence import EvidenceFiles, main, verify, verify_assembled
 
 
 def sha256(data: bytes) -> str:
@@ -21,7 +21,9 @@ def sha256(data: bytes) -> str:
 
 class EvidenceTests(unittest.TestCase):
     def setUp(self):
-        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cleanup = ExitStack()
+        self.addCleanup(cleanup.close)
+        self.directory = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
         self.source = self.directory / "source"
         self.artifacts = self.directory / "artifacts"
         self.artifacts.mkdir()
@@ -514,6 +516,115 @@ class EvidenceTests(unittest.TestCase):
     def verify(self, lane="fast"):
         return verify(self.artifacts, self.source, lane)
 
+    def assembled(self, suites):
+        self.lane("fast")
+        summary = self.read_json("summary.json")
+        summary.pop("lane")
+        summary.update(schema_version=2, suites=suites, verification={"status": "passed"})
+        names = ["bootstrap", "setup", "ci", "native", "replay", "replay-again", "versions"]
+        if any(suite != "bench" for suite in suites):
+            names += ["client-clone", "client-identity", "client-prepare"]
+        for suite in suites:
+            if suite.startswith("comparison-"):
+                self.identity(
+                    suite + "/comparison/identity.json", {"phase": suite[11:], "repetitions": 3}
+                )
+                self.json(
+                    suite + "/comparison/comparison-completed.json",
+                    {"completed": True, "phase": suite[11:], "repetitions": 3},
+                )
+            else:
+                parent = self.artifacts
+                self.artifacts = parent / suite
+                self.artifacts.mkdir(exist_ok=True)
+                try:
+                    self.lane(suite)
+                finally:
+                    self.artifacts = parent
+            names += {
+                "client": ["client-trace", "client-direct"],
+                "reuse": ["reuse-workers", "reuse-direct"],
+                "bench": ["benchmark"],
+                "history": ["history-trace", "history-sweep"],
+                "comparison-baseline": ["comparison-prepare", "comparison"],
+                "comparison-all": ["comparison-prepare", "comparison"],
+            }[suite]
+        summary["phases"] = [dict(name=name, status="passed", log=name + ".log") for name in names]
+        for phase in summary["phases"]:
+            self.write(phase["log"], b"phase output\n")
+            if phase["name"] in ("replay", "replay-again"):
+                phase["output"] = phase["name"] + ".json"
+        self.json("summary.json", summary)
+
+    def test_assembled_suites_preserve_each_evidence_contract(self):
+        for suites in (
+            [],
+            ["client", "reuse"],
+            ["reuse", "client"],
+            ["bench"],
+            ["history"],
+            ["comparison-baseline"],
+            ["comparison-all"],
+        ):
+            with self.subTest(suites=suites):
+                self.assembled(suites)
+                result = verify_assembled(self.artifacts, self.source, suites)
+                self.assertEqual(result["evidence"], "consistent")
+                self.assertEqual(list(result["suites"]), suites)
+                self.assertEqual(result["queue_outcome"], "not_verified")
+                if suites == ["client", "reuse"]:
+                    self.assertEqual(result["suites"]["reuse"]["reuse_workers"], 2)
+                if suites and suites[0].startswith("comparison-"):
+                    self.assertEqual(
+                        result["suites"][suites[0]]["evidence"], "completion_and_identity_only"
+                    )
+        self.assembled(["client"])
+        with self.assertRaisesRegex(ValueError, "unsupported run schema"):
+            self.verify("client")
+
+    def test_assembled_success_requires_selection_phases_and_verification(self):
+        self.assembled(["client", "reuse"])
+        original = self.read_json("summary.json")
+        for changes in (
+            {"suites": ["client"]},
+            {"status": "running"},
+            {"verification": {"status": "running"}},
+            {"verification": {"status": "failed"}},
+            {"schema_version": 3},
+            {"phases": original["phases"][:-1]},
+            {"phases": original["phases"] + [original["phases"][0]]},
+        ):
+            with self.subTest(changes=changes):
+                self.json("summary.json", {**original, **changes})
+                with self.assertRaises(ValueError):
+                    verify_assembled(self.artifacts, self.source, ["client", "reuse"])
+        self.json("summary.json", original)
+        (self.artifacts / "reuse/reuse/completed.json").unlink()
+        with self.assertRaises(OSError):
+            verify_assembled(self.artifacts, self.source, ["client", "reuse"])
+        # A complete neighboring suite cannot satisfy the missing reuse observations.
+        self.assertTrue((self.artifacts / "client/client-completed.json").exists())
+
+    def test_assembled_paths_and_source_remain_bounded(self):
+        self.assembled(["client"])
+        child = self.artifacts / "client"
+        child.rename(self.artifacts / "elsewhere")
+        child.symlink_to(self.artifacts / "elsewhere", target_is_directory=True)
+        with self.assertRaises(OSError):
+            verify_assembled(self.artifacts, self.source, ["client"])
+        for suites in (
+            ["../elsewhere"],
+            ["client", "client"],
+            ["unknown"],
+            ["history", "reuse"],
+            ["client", "bench"],
+        ):
+            summary = self.read_json("summary.json")
+            summary["suites"] = suites
+            self.json("summary.json", summary)
+            with self.assertRaises(ValueError):
+                verify_assembled(self.artifacts, self.source, suites)
+
     def test_every_lane_checks_contents_without_claiming_queue_success(self):
         for lane in ["fast", "client", "bench", "history", "all", "reuse"]:
             with self.subTest(lane=lane):
@@ -595,6 +706,7 @@ class EvidenceTests(unittest.TestCase):
             dict(status="running"),
             dict(status="failed"),
             dict(lane="all"),
+            dict(schema_version=3),
             dict(phases=[]),
             dict(phases=original["phases"][:-1]),
         ]:
@@ -995,10 +1107,10 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "byte bound"):
             with files.file("bounded", 4):
                 self.fail("oversized file accepted")
-        with patch("verify_evidence.TOTAL_BYTES_MAX", 4):
+        with patch("kuna_tooling.verify_evidence.TOTAL_BYTES_MAX", 4):
             with self.assertRaisesRegex(ValueError, "total byte bound"):
                 EvidenceFiles(self.artifacts).read("bounded")
-        with patch("verify_evidence.FILES_MAX", 0):
+        with patch("kuna_tooling.verify_evidence.FILES_MAX", 0):
             with self.assertRaisesRegex(ValueError, "file count"):
                 EvidenceFiles(self.artifacts).read("bounded")
 

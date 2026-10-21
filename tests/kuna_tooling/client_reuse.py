@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from client import (
+from kuna_tooling.client import (
     BUILD_JOBS,
     ClientSuite,
     measurement_identity,

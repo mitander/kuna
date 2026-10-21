@@ -20,16 +20,22 @@ import tempfile
 import time
 from pathlib import Path
 
-from benchmark import ExpectedValue, latency_summary, request, response_outcome, workload
-from client import (
+from kuna_tooling.benchmark import (
+    ExpectedValue,
+    latency_summary,
+    request,
+    response_outcome,
+    workload,
+)
+from kuna_tooling.client import (
     ClientSuite,
     measurement_identity,
     process_usage,
     require_probe_output,
     write_json,
 )
-from client_history import require_output, store_snapshot
-from test_server import Daemon, object_path, unused_port
+from kuna_tooling.client_history import require_output, store_snapshot
+from kuna_tooling.server import Daemon, object_path, unused_port
 
 RESIDENT_COUNTS = (1024, 16384)
 CHURN_QUOTA_BYTES = 16 * 1048576

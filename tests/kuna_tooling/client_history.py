@@ -15,7 +15,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from client import ClientSuite, measurement_identity, write_json
+from kuna_tooling.client import ClientSuite, measurement_identity, write_json
 
 METADATA_ENTRIES_MAX = 256
 QUOTAS_BYTES = (1024 * 1048576, 16 * 1048576)

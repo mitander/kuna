@@ -8,7 +8,7 @@ import time
 import unittest
 from pathlib import Path
 
-from trace_proxy import TraceProxy
+from kuna_tooling.trace_proxy import TraceProxy
 
 
 class RecordingBackend(http.server.BaseHTTPRequestHandler):

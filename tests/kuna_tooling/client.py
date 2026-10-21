@@ -16,8 +16,8 @@ import threading
 import time
 from pathlib import Path
 
-from test_server import Daemon, binary_path, unused_port
-from trace_proxy import TraceProxy
+from kuna_tooling.server import Daemon, binary_path, unused_port
+from kuna_tooling.trace_proxy import TraceProxy
 
 BUILD_JOBS = 4
 BACKEND_CAPACITY_BYTES = 1024 * 1048576
@@ -106,9 +106,12 @@ def process_tree_memory(root_pids: list[int]) -> dict:
 
 def measurement_identity(evidence: Path, configuration: dict) -> dict:
     binary = binary_path()
-    manifest = evidence / "source-sha256.txt"
-    if not manifest.exists():
-        manifest = evidence.parent / "source-sha256.txt"
+    if explicit := os.environ.get("KUNA_SOURCE_MANIFEST"):
+        manifest = Path(explicit)
+    else:
+        manifest = evidence / "source-sha256.txt"
+        if not manifest.exists():
+            manifest = evidence.parent / "source-sha256.txt"
     return {
         "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "source_manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
@@ -224,7 +227,7 @@ class ClientSuite:
         for label, pid in observed_pids.items():
             try:
                 final = process_usage(pid)
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 usage[label] = {"unavailable": "process exited before final capture"}
             else:
                 usage[label] = {

@@ -9,14 +9,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from client import (
+from kuna_tooling.client import (
     ClientSuite,
     artifact_manifest,
     client_processes,
     require_artifacts,
     require_probe_output,
 )
-from client_reuse import prepare_workers, require_output
+from kuna_tooling.client_reuse import prepare_workers, require_output
 
 
 class ClientWorkerTests(unittest.TestCase):
@@ -33,7 +33,7 @@ class ClientWorkerTests(unittest.TestCase):
                 path.parent.mkdir()
                 path.write_bytes(value)
                 paths.append(path)
-            with patch("client.Path.glob", return_value=paths):
+            with patch("kuna_tooling.client.Path.glob", return_value=paths):
                 self.assertEqual(client_processes("/run/owned.sock"), [101])
 
     def test_command_uses_the_selected_source_root(self):
@@ -47,16 +47,17 @@ class ClientWorkerTests(unittest.TestCase):
             evidence.mkdir()
             with (
                 patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}),
-                patch("client.unused_port", return_value=12345),
+                patch("kuna_tooling.client.unused_port", return_value=12345),
             ):
                 suite = ClientSuite(work, evidence, mode="direct", source_root=source)
             usage = {"cpu_seconds": 0, "reaped_children_cpu_seconds": 0}
             with (
-                patch("client.process_usage", return_value=usage),
+                patch("kuna_tooling.client.process_usage", return_value=usage),
                 patch(
-                    "client.process_tree_memory", return_value={"rss_bytes": 0, "process_count": 0}
+                    "kuna_tooling.client.process_tree_memory",
+                    return_value={"rss_bytes": 0, "process_count": 0},
                 ),
-                patch("client.subprocess.Popen") as popen,
+                patch("kuna_tooling.client.subprocess.Popen") as popen,
             ):
                 process = popen.return_value.__enter__.return_value
                 process.pid = 123
@@ -90,8 +91,8 @@ class ClientWorkerTests(unittest.TestCase):
             evidence = root / "evidence"
             evidence.mkdir()
             with (
-                patch("client_reuse.ClientSuite", side_effect=suite_for),
-                patch("client_reuse.subprocess.run", side_effect=clone),
+                patch("kuna_tooling.client_reuse.ClientSuite", side_effect=suite_for),
+                patch("kuna_tooling.client_reuse.subprocess.run", side_effect=clone),
                 self.assertRaisesRegex(RuntimeError, "fixture interruption"),
                 ExitStack() as cleanup,
             ):
@@ -102,14 +103,41 @@ class ClientWorkerTests(unittest.TestCase):
 
 class ClientProcedureTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cleanup = ExitStack()
+        self.addCleanup(cleanup.close)
+        self.root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
         evidence = self.root / "evidence"
         evidence.mkdir()
         with (
             patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}),
-            patch("client.unused_port", return_value=12345),
+            patch("kuna_tooling.client.unused_port", return_value=12345),
         ):
             self.suite = ClientSuite(self.root, evidence, mode="direct")
+
+    def test_exited_process_has_unavailable_final_usage_not_zero_measurements(self):
+        usage = {"cpu_seconds": 1, "reaped_children_cpu_seconds": 0}
+        self.suite.sccache_pid = 321
+        for missing in (FileNotFoundError(), ProcessLookupError()):
+            with (
+                self.subTest(error=type(missing).__name__),
+                patch(
+                    "kuna_tooling.client.process_usage", side_effect=[usage, usage, usage, missing]
+                ),
+                patch(
+                    "kuna_tooling.client.process_tree_memory",
+                    return_value={"rss_bytes": 0, "process_count": 0},
+                ),
+                patch("kuna_tooling.client.subprocess.Popen") as popen,
+            ):
+                process = popen.return_value.__enter__.return_value
+                process.pid, process.returncode = 123, 0
+                process.wait.return_value = 0
+                result = self.suite.command(["sccache", "--stop-server"], "stop")
+            self.assertEqual(result["exit_code"], 0)
+            self.assertEqual(
+                result["processes"]["sccache"],
+                {"unavailable": "process exited before final capture"},
+            )
 
     def test_only_requested_builds_collect_artifact_inventories(self):
         for collect in (False, True):
@@ -122,7 +150,7 @@ class ClientProcedureTests(unittest.TestCase):
                 ),
                 patch.object(self.suite, "verify_binary", return_value="a" * 64) as verify_binary,
                 patch(
-                    "client.artifact_manifest", return_value={"crate.rlib": "b" * 64}
+                    "kuna_tooling.client.artifact_manifest", return_value={"crate.rlib": "b" * 64}
                 ) as inventory,
             ):
                 result = self.suite.build("control", cached=False, collect_artifacts=collect)

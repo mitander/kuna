@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Run by setup-client.sh inside the test-owned pinned ripgrep checkout. Installs nothing on the host.
+# Provision comparison tools in the owned ripgrep checkout. Installs nothing on the host.
 set -euo pipefail
-fixture_tools=$(cd -- "$(dirname -- "$0")" && pwd)
+if (( $# )); then printf 'setup-comparison.sh accepts no arguments\n' >&2; exit 2; fi
 : "${KUNA_ARTIFACT_DIR:?set the parent Linux evidence directory}"
 mkdir -p .cache-client-tools
 curl --fail --location --silent --show-error --max-time 120 \
@@ -31,5 +31,3 @@ export REDIS_CLI_BINARY="$PWD/.cache-client-tools/redis-8.10.2/src/redis-cli"
 mkdir -p "$KUNA_ARTIFACT_DIR/comparison-binaries"
 cp "$DUFS_BINARY" "$REDIS_BINARY" "$REDIS_CLI_BINARY" "$SCCACHE_BINARY" \
   "$KUNA_ARTIFACT_DIR/comparison-binaries/"
-KUNA_ARTIFACT_DIR="$KUNA_ARTIFACT_DIR/comparison" \
-  python3 "$fixture_tools/comparison.py" "$@"

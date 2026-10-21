@@ -142,9 +142,9 @@ visibility to make an integration-test SDK.
   with actual files/resources and controlled syscall outcomes.
 - [test_server.py](../tests/test_server.py) checks the executable, socket, wire responses and owned
   storage.
-- [client.py](../tests/client.py) checks released client builds, cache use, fallback and independent
-  output.
-- [benchmark.py](../tests/benchmark.py) measures matched workload outcomes and costs.
+- [client.py](../tests/kuna_tooling/client.py) checks released client builds, cache use, fallback
+  and independent output.
+- [benchmark.py](../tests/kuna_tooling/benchmark.py) measures matched workload outcomes and costs.
 
 Use the smallest capable owner, not every test style for every feature. Accounting and settlement
 invariants belong in Rust, not in a ripgrep build check. Native Rust tests establish filesystem,
@@ -265,55 +265,87 @@ Use a fresh owned Linux x86-64 checkout with:
 - [Python 3.10+](https://www.python.org/downloads/).
 - Git, curl, tar, unzip and SHA-256 tools.
 
-Choose a new or empty artifact directory:
+Choose a new or empty output directory and select conformance suites explicitly:
 
 ```sh
-KUNA_ARTIFACT_DIR="$PWD/.build/linux-results" bash tests/linux.sh
+cargo xtask qualify client reuse --output .build/linux-results
 ```
 
-Each lane provisions the tools, runs `ci` and `native`, and replays the same history twice with the
-retained executable.
+One coordinator provisions tools, runs `ci` and `native` once, retains the executable and replays
+the same history twice. It prepares the pinned client fixture once for all selected suites. Then it
+runs each complete suite, verifies retained evidence and prints the result with phase timings. There
+is no pass cache or automatic change detection.
 
-Choose the extra work with an argument:
-
-- Omitted or `all`: released client and benchmark.
-- `client`: released client only.
-- `bench`: benchmark only.
-- `history`: trace client and build history.
+- `client`: trace conformance followed by three direct repetitions.
 - `reuse`: two worker roots with independent artifact controls, followed by one direct-client run.
-  This lane qualifies client reuse, not the whole-build outage allowance.
-- `comparison-baseline` / `comparison-all`: backend comparison without / with Kuna.
-- `fast`: no client or benchmark.
+  This qualifies client reuse, not the whole-build outage allowance.
+- No suite: common checks and replay only. This does not satisfy client or experiment qualification.
 
-`bash tests/linux.sh fast` uses the same artifact-directory setup for shorter feedback. It doesn't
-satisfy a request to run the client or benchmark.
+Experiments are separate, explicit selections. Each command runs the common checks once, then the
+complete existing workload:
 
-Read `summary.json` for the lane, source-manifest/binary digests, phase results, elapsed times and
-log paths. Phase logs contain failure detail, and progress also appears on stdout. Replay captures
-are separate from stderr. `client-completed.json`, `direct/repeat-N/client-completed.json`,
-`benchmark-completed.json` and `history/history-completed.json` record completion of their checks.
+```sh
+cargo xtask experiment history --output .build/history-results
+cargo xtask experiment bench --output .build/bench-results
+cargo xtask experiment comparison-baseline --output .build/baseline-results
+```
 
-A lane passes when its command exits successfully, the summary says `passed`, and the selected
-completion checks pass. A killed runner can leave `running` in the summary. The directory retains
-the tested executable and identities. `KUNA_RUN_ID` and `KUNA_SOURCE_ID` are optional caller labels,
+`history` includes trace conformance and the full two-repetition build-history sweep. It can take
+more than twenty minutes on a prepared machine. `bench` measures HTTP workloads. `comparison-all`
+adds Kuna to the backend comparison. Comparison verification currently checks completion and
+source/binary identity only, not the retained measurement contents. Its report states this limit.
+
+Read `summary.json` for the ordered suite selection, source-manifest/binary digests, individual
+phase results, verification status, elapsed times and log paths. Progress also appears on stdout.
+Replay captures are separate from stderr. Each suite has its own child directory, such as `client/`,
+`reuse/` or `history/`. Within that directory, existing observation formats and completion paths are
+unchanged. For example, client direct completions are
+`client/direct/repeat-N/client-completed.json`, and reuse completion is
+`reuse/reuse/completed.json`.
+
+The command succeeds only after all selected workloads and their retained-evidence checks pass. A
+killed runner can leave `running` in the summary. The directory retains the tested executable,
+identities and derived `verification.json` report. The verifier checks observations independently
+rather than trusting that report. `KUNA_RUN_ID` and `KUNA_SOURCE_ID` are optional caller labels,
 recorded without verification. Offline `tests/test_linux.py` checks orchestration using fake
 commands.
+
+Use xtask for assembled runs. The old `tests/linux.sh` entry point and lane aliases are retired.
+`qualify --output DIR` replaces `fast`. Client qualification and benchmark experiments are separate
+commands rather than an implicit `all` selection. Scenario modules remain directly executable in an
+already prepared fixture, without forwarding scripts.
+
+### Tooling ownership
+
+`tests/kuna_tooling/` is the importable, standard-library tooling package. `run.py` owns
+preparation, selection, isolated output roots and phase reporting. `cli.py` parses developer
+commands. xtask forwards to the single `tests/tooling.py` entry point. The shell setup scripts
+provision pinned tools and dependencies, but do not choose or run scenarios.
+
+`server.py` owns the reusable loopback process fixture, outside the executable tests. Client and
+proxy modules own external process interactions and explicit fault schedules. History, benchmark and
+comparison modules own experiments. `verify_evidence.py` owns bounded retained-evidence reads and
+independently specified acceptance checks. Shared source inventory lives in `source.py`. Expected
+responses and success criteria remain independent of dispatch. Measurement still lives with the
+existing fixture, and history still duplicates build records. Neither is normalized by this
+orchestration boundary.
 
 ### Verify retained evidence
 
 ```sh
-python3 tests/verify_evidence.py /path/to/linux-results --lane all
+cargo xtask verify /path/to/linux-results --expect client reuse
 ```
 
-Choose the lane you expected. Requiring `--lane` prevents a successful `fast` run from satisfying an
-`all` request. The verifier reads saved files without executing the retained binary, invoking the
-queue, downloading tools or rerunning clients. It checks consistency with the selected source. The
-original command or queue outcome needs separate confirmation. The JSON distinguishes
-`evidence: consistent` from `queue_outcome: not_verified`.
+Supply the exact ordered suites you expected. Use `--expect` with no suite names for common checks
+only. Explicit expectations prevent a shorter run from satisfying a larger request. The verifier
+reads saved files without executing the retained binary, invoking the queue, downloading tools or
+rerunning clients. It checks consistency with the selected source. The original command or queue
+outcome needs separate confirmation. The JSON distinguishes `evidence: consistent` from
+`queue_outcome: not_verified`.
 
-For client reuse qualification, select `--lane reuse`. It requires both workers' artifact controls,
-warm-hit and invalid-source checks, simultaneous startup probes and the separate direct-client
-completion. Its completion record cannot satisfy whole-build outage acceptance.
+For standalone client reuse qualification, select `--expect reuse`. It requires both workers'
+artifact controls, warm-hit and invalid-source checks, simultaneous startup probes and the separate
+direct-client completion. Its completion record cannot satisfy whole-build outage acceptance.
 
 The verifier checks:
 
@@ -338,9 +370,11 @@ a recorded 507 error/rejection split but cannot independently establish that a r
 before admission. Internally consistent files also don't establish an honest producer, reconstruct
 missing compilers or replay historical responses. They cannot replace a missing run.
 
-For older evidence, use `--source-root /path/to/tested-checkout`. Input contents must match,
-including added/missing paths. A different Git HEAD with identical inputs is acceptable. `--run-id`
-and `--source-id` check labels, not content or execution success.
+For older evidence, use `--source-root /path/to/tested-checkout`. To read original lane-format
+records, use `cargo xtask verify DIR --lane LANE`. `--lane` is a retained-format reader, not a run
+alias or an alternative to `--expect` for assembled runs. Input contents must match, including
+added/missing paths. A different Git HEAD with identical inputs is acceptable. `--run-id` and
+`--source-id` check labels, not content or execution success.
 
 Use stationary completed evidence and a trusted stationary source root. Component-relative
 descriptor reads reject traversal, symlinks, hard links and nonregular files. Detected
@@ -357,12 +391,12 @@ without modifying the directory. `tests/test_evidence.py` supplies offline negat
 
 ### Verifier-only completion
 
-Changes confined to `tests/verify_evidence.py`, its offline tests and their documentation do not
+Changes confined to the retained-evidence verifier, its offline tests and their documentation do not
 require new compiler builds. Run `cargo xtask ci`, including independent corruption regressions,
 then run the changed verifier on completed evidence for each affected lane:
 
 ```sh
-python3 tests/verify_evidence.py /path/to/completed-results --lane history \
+cargo xtask verify /path/to/completed-results --expect history \
   --source-root /path/to/original-producer-checkout
 ```
 
@@ -383,9 +417,9 @@ The fixture builds
 with its checked lockfile, checksum-pinned
 [sccache 0.18.0](https://github.com/mozilla/sccache/releases/tag/v0.18.0) and Rust 1.98.0. It owns
 `.build/client-fixture` and refuses a preexisting checkout there. `tests/setup-client.sh` downloads
-the client and fetches dependencies before offline builds. The fixture has its own Cargo workspace
-and temporary cache, targets and loopback listeners. It doesn't change Kuna's Cargo files or install
-a service.
+the client and fetches dependencies once before the coordinator starts offline builds. The fixture
+has its own Cargo workspace and temporary cache, targets and loopback listeners. It doesn't change
+Kuna's Cargo files or install a service.
 
 Trace mode puts a buffering/hash/log proxy between sccache and Kuna. Direct mode removes that proxy
 and HTTP instrumentation. Both run uncached clean, population, warm, retained restart and empty
@@ -402,15 +436,15 @@ Trace, Dufs comparison and reuse share the small compiler-probe procedure in `Cl
 Successful probe outputs must match a worker-local uncached reference, including dep-info. Each
 caller keeps its backend-specific fault schedule.
 
-Direct runs keep the build/output checks without those fault schedules. By default setup runs trace
-mode, then three matched direct repetitions, each with a fresh cache.
+Direct runs keep the build/output checks without those fault schedules. The `client` suite runs
+trace mode, then three matched direct repetitions, each with a fresh cache.
 
 To rerun in the prepared ripgrep checkout, retain `SCCACHE_BINARY` and `KUNA_BINARY`. Give
-`KUNA_ARTIFACT_DIR` a new child of the Linux evidence directory, with `source-sha256.txt` in its
-parent:
+`KUNA_ARTIFACT_DIR` a new directory. Set `KUNA_SOURCE_MANIFEST` to the original run's absolute
+`source-sha256.txt` path when it is not in that directory or its parent:
 
 ```sh
-python3 /path/to/kuna/tests/client.py --mode direct --repetitions 3
+PYTHONPATH=/path/to/kuna/tests python3 -m kuna_tooling.client --mode direct --repetitions 3
 ```
 
 ### Client reuse qualification
@@ -418,29 +452,30 @@ python3 /path/to/kuna/tests/client.py --mode direct --repetitions 3
 Run the released client with two worker roots and a new artifact directory:
 
 ```sh
-KUNA_ARTIFACT_DIR="$PWD/.build/client-reuse" bash tests/linux.sh reuse
+cargo xtask qualify reuse --output .build/client-reuse
 ```
 
-`tests/client_reuse.py` uses `ClientSuite` to create independent `a/ripgrep` and `b/ripgrep` roots
-under `.build/client-workers`. Targets, client configuration, sockets and statistics are separate.
-Both roots get an uncached reference. A populates the shared cache before B attempts reuse. Each
-root must retain 33 same-root warm hits. Every cached rlib, metadata and dependency-info file must
-match its own worker's uncached artifact. Every executable passes an independent search-output
-check. Valid population and warm probe controls precede invalid-source rejection. Full Cargo
-artifact inventories are collected only here, where they are compared. Other client, history and
-comparison runs retain executable hashes and search-output controls without those inventories.
+`kuna_tooling.client_reuse` uses `ClientSuite` to create independent `a/ripgrep` and `b/ripgrep`
+roots under `.build/client-workers`. Targets, client configuration, sockets and statistics are
+separate. Both roots get an uncached reference. A populates the shared cache before B attempts
+reuse. Each root must retain 33 same-root warm hits. Every cached rlib, metadata and dependency-info
+file must match its own worker's uncached artifact. Every executable passes an independent
+search-output check. Valid population and warm probe controls precede invalid-source rejection. Full
+Cargo artifact inventories are collected only here, where they are compared. Other client, history
+and comparison runs retain executable hashes and search-output controls without those inventories.
 
 The selected no-remapping profile records cross-root misses instead of imposing a hit-rate
 threshold. sccache 0.18.0 hashes the compilation working directory and relevant Cargo path inputs.
 Identical sources in different absolute roots do not establish reusable keys or equal executable
 bytes. Do not infer portable Rust keys from general path-normalization settings.
 
-Read `reuse/identity.json`, the derived `reuse/summary.json`, and each worker's `results.json` and
-`http.jsonl`. Statistics belong to the result records. The traces retain simultaneous startup probes
-without copying them into another record. The completion record is `reuse/completed.json`. Require
-the passed lane summary, `direct/client-completed.json`, retained-evidence check and actual command
-success too. Offline `test_client.py` checks worker selection and artifact observers. Same-key
-conflict and publication checks belong to the native executable tests, not ripgrep builds.
+Within the suite's `reuse/` directory, read `reuse/identity.json`, the derived `reuse/summary.json`,
+and each worker's `results.json` and `http.jsonl`. Statistics belong to the result records. The
+traces retain simultaneous startup probes without copying them into another record. The completion
+record is `reuse/completed.json`. Require the passed lane summary, `direct/client-completed.json`,
+retained-evidence check and actual command success too. Offline `test_client.py` checks worker
+selection and artifact observers. Same-key conflict and publication checks belong to the native
+executable tests, not ripgrep builds.
 
 ### Whole-build outage qualification gap
 
@@ -469,8 +504,8 @@ compiler against the same outputs, or treat a missing PUT reply as publication f
 
 ### Build-history experiment
 
-Use `bash tests/linux.sh history` with a new `KUNA_ARTIFACT_DIR`. It runs the gates and trace
-conformance, then `tests/client_history.py` reuses `ClientSuite` to build pinned ripgrep 15.0.0,
+Use `cargo xtask experiment history --output DIR` with a new output directory. It runs the gates and
+trace conformance, then `client_history.py` reuses `ClientSuite` to build pinned ripgrep 15.0.0,
 15.1.0 and 15.2.0 and revisit the oldest revision. Eight unused compiler-cfg variants separately
 force key churn. Old/new inputs are revisited and the newest build repeated to observe warm reuse.
 
@@ -491,9 +526,9 @@ arbitrary fresh-worker hit rates or production latency tails.
 
 ### Benchmark workloads and outcomes
 
-`tests/benchmark.py` submits closed-loop batches with at most one request per worker. The next batch
-waits for all of the previous one, so a slow request also lowers the offered rate. Each key has an
-independent expected value. The sequence repeats three times in fresh stores.
+`kuna_tooling.benchmark` submits closed-loop batches with at most one request per worker. The next
+batch waits for all of the previous one, so a slow request also lowers the offered rate. Each key
+has an independent expected value. The sequence repeats three times in fresh stores.
 `KUNA_BENCH_REPETITIONS` accepts values from 1 through 5.
 
 - **Transfer:** PUT/GET of 4 KiB, 1 MiB and 8 MiB objects at concurrency 1 and 8.
@@ -533,7 +568,7 @@ Like the other Linux lanes, it runs CI, native checks and exact-binary replay, t
 pinned ripgrep checkout, compiler, dependencies and released sccache:
 
 ```sh
-KUNA_ARTIFACT_DIR="$PWD/.build/comparison-baseline" bash tests/linux.sh comparison-baseline
+cargo xtask experiment comparison-baseline --output .build/comparison-baseline
 ```
 
 For the matched candidate run, use a fresh owned checkout and artifact directory, replacing
@@ -544,8 +579,8 @@ the sccache socket uses a short temporary runtime path to stay within Linux's Un
 limit. All listeners bind loopback. Dufs and Redis use generated temporary credentials that are
 excluded from retained configuration and traces.
 
-`tests/comparison.py` reuses `ClientSuite`, the transfer observer and independent compiler output
-controls. Its fixed references are released Dufs 0.47.0, Redis 8.10.2 with `maxmemory 64mb`,
+`kuna_tooling.comparison` reuses `ClientSuite`, the transfer observer and independent compiler
+output controls. Its fixed references are released Dufs 0.47.0, Redis 8.10.2 with `maxmemory 64mb`,
 `allkeys-lru`, the libc allocator and persistence disabled, worker-local sccache with a 1-GiB
 budget, and no cache. The setup script pins archive digests and retains executable digests and
 binaries. Stock nginx DAV is not this client's substitute: it lacks PROPFIND. A DAV extension would
@@ -590,7 +625,8 @@ separate. The completion record is `comparison/comparison-completed.json`, with 
 and repetition count. Require command success as well as completion and a passed lane summary.
 Passing the lane establishes completed measurements and value checks, not a comparative win. No
 overall resource or speed advantage over existing backends has been demonstrated. The
-retained-evidence verifier supports the original lanes, not these comparison records.
+retained-evidence verifier checks comparison completion and source/binary identity, but not these
+measurement records. It reports `completion_and_identity_only` for that suite.
 
 Fix the workload, resource budgets, numerical objectives and regression limits from baseline
 observations before candidate judgment. Choose criteria for successful work, read/write tail
