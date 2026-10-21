@@ -98,7 +98,8 @@ and lints. The client fixture has its own compiler/lockfile.
 Run `cargo xtask ci` for ordinary completion. Cross-cutting runtime changes also need
 `cargo xtask native`. Client, benchmark or exact-artifact changes need the applicable Linux lane as
 well, except for [verifier-only completion](#verifier-only-completion). Recovery, publication,
-access or hostile-input changes also need independent read-only review.
+access or hostile-input changes also need independent read-only review. The Linux lanes may run
+after commit in [hosted CI](#hosted-ci). They are not a synchronous local pre-commit requirement.
 
 During iteration, use the focused owner:
 
@@ -128,6 +129,27 @@ source/artifact, rather than treating a CI workflow definition as evidence that 
 Cargo's artifact messages locate the `kuna` binary from `kuna-server`, including with a custom
 target directory. The path is saved in `.build/binary-path`. Python launches use `KUNA_BINARY` or
 that file. They don't assume `target/release/kuna`.
+
+## Hosted CI
+
+The [Checks workflow](../.github/workflows/check.yml) starts on pushes and pull requests. A local
+commit alone does not start a pipeline.
+
+It runs `ci` and `native` on Ubuntu and macOS first. After both platforms pass, four independent
+Ubuntu jobs run the complete client/reuse, history, benchmark and backend-comparison lanes in
+parallel. Each gets a fresh checkout and uses the maintained `qualify` or `experiment` command,
+followed by explicit retained-evidence verification. The lane commands still own preparation and
+common checks for their retained executable. CI does not substitute a different job's binary or
+cache a previous pass.
+
+Use the local checks for development feedback, then let hosted CI complete the long qualification. A
+commit may precede those results. Merge and qualification claims require the `Required checks` job
+to pass for the revision being merged. That job rejects failed, cancelled or skipped dependencies.
+Configure repository branch rules to require it. The workflow alone does not install branch rules.
+
+Each Linux job retains its results and failure logs as `linux-qualification-SUITE-ATTEMPT` for seven
+days. A failure before result creation still has its workflow log. New runs on the same ref cancel
+superseded pipelines. There are no path filters or reduced workload selections.
 
 ## What the tests observe
 

@@ -154,6 +154,10 @@ Setup fetches locked dependencies and provisions the pinned tools. It leaves she
 services alone. Checks run offline and report missing tools rather than downloading them. Stock
 Cargo commands retain their usual meanings.
 
+Pushes and pull requests run the local gates on Linux/macOS, then the long Linux qualification lanes
+in parallel. Commits do not need to wait for those lanes locally. See
+[hosted CI](docs/TESTING.md#hosted-ci) for completion requirements and retained results.
+
 | Command                                         | Purpose                                                             |
 | ----------------------------------------------- | ------------------------------------------------------------------- |
 | `cargo xtask fmt`                               | Format Rust, Python and documentation                               |
