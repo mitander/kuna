@@ -185,14 +185,22 @@ measurements and independent qualification. It isn't just a faster implementatio
 
 ### Admission and eviction
 
-Lookup scans the entry array. Eviction rotates through that fixed array to find an unpinned live
-value. Admission can scan the pool once, evict one value and retry once. A shorter scan could miss
-the only eligible victim in a sparse pool. Repeated eviction until an upload fits could occupy the
-metadata owner for much longer on one request.
+Lookup scans the entry array. Before selecting an eviction victim, admission rejects a
+body-plus-envelope charge larger than the total configured logical byte budget. Eviction cannot make
+that upload fit even in an empty store, so it must not discard useful values. Core owns this budget
+calculation. The executable regression checks the 104-byte budget against a 105-byte charge,
+retained bodies, unchanged ownership and private files.
+
+Eviction rotates through the fixed entry array to find an unpinned live value. Admission can scan
+the pool once, evict one value and retry once. A shorter scan could miss the only eligible victim in
+a sparse pool. Repeated eviction until an upload fits could occupy the metadata owner for much
+longer on one request.
 
 The current policy chooses bounded work over finding every possible admission. An upload can be
 rejected even when several evictions would have made room. Pins, full pools and insufficient
-reserved space can also keep it out.
+reserved space can also keep it out. Other failed pressure admissions can still evict a value
+without admitting the upload. The pre-eviction check is not a general side-effect-free rejection
+promise.
 
 A bounded scan is not necessarily a cheap scan. Measure useful admissions and retention at the
 intended entry count, as well as work per request. Fast rejection isn't the goal. An index or
@@ -635,7 +643,9 @@ handling.
 Use `?slot=N` to advance the entry page. Each page is a separate observation. If event positions
 differ, discard the combined view. Event position orders work within the process. It isn't a durable
 log. Admission counters likewise count attempts, including a failed attempt followed by eviction and
-retry, not unique offered requests.
+retry, not unique offered requests. An upload whose charge exceeds the total byte budget records one
+`Capacity` rejection and no retry. Skipping futile eviction also avoids a second rejected attempt.
+Its HTTP response is 507. The separate object-size limit returns 413.
 
 Capture takes immutable Core access and caller-owned fixed buffers. Exhausting a buffer cannot
 produce partial success. Tests compare authoritative state before and after capture to check that it

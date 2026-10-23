@@ -260,6 +260,9 @@ impl Server {
     fn admit_upload(&mut self, key: Key, body_bytes: u64) -> Result<UploadId, Error> {
         match self.engine.begin_upload(key, body_bytes) {
             Ok(upload) => return Ok(upload),
+            Err(Failure::Capacity) if !self.engine.config().upload_fits_empty_store(body_bytes) => {
+                return Err(Failure::Capacity.into());
+            }
             Err(Failure::Capacity | Failure::MetadataFull) => {}
             Err(failure) => return Err(failure.into()),
         }

@@ -403,6 +403,15 @@ impl Config {
         }
     }
 
+    /// Reports whether the full body-plus-envelope charge fits the total logical byte budget.
+    /// Ignores current ownership, pool availability and the separate object-size limit.
+    /// A false result means eviction cannot make this upload fit. Does not change diagnostics.
+    pub fn upload_fits_empty_store(self, body_bytes: u64) -> bool {
+        body_bytes
+            .checked_add(ENVELOPE_BYTES)
+            .is_some_and(|charge_bytes| charge_bytes <= self.disk_bytes_max)
+    }
+
     /// Validates bounds and calculates the space needed for records in all three startup pools.
     /// Does no allocation or I/O. The total excludes allocator overhead, transport buffers, stacks
     /// and filesystem cache. Compare it with the startup budget before allocating.
@@ -955,6 +964,36 @@ mod tests {
         assert_eq!(
             array_bytes::<Entry>(usize::MAX),
             Err(Failure::InvalidConfig)
+        );
+    }
+
+    #[test]
+    fn unit_upload_empty_store_charge_boundaries() {
+        // Literal budgets specify the expected envelope independently of production arithmetic.
+        for (budget_bytes, body_bytes, fits) in [
+            (47, 0, false),
+            (48, 0, true),
+            (48, 1, false),
+            (104, 56, true),
+            (104, 57, false),
+            (67_108_912, 67_108_864, true),
+            (67_108_912, 67_108_865, false),
+            (u64::MAX, u64::MAX - 48, true),
+            (u64::MAX, u64::MAX - 47, false),
+            (u64::MAX, u64::MAX, false),
+        ] {
+            assert_eq!(
+                Config::standard(budget_bytes).upload_fits_empty_store(body_bytes),
+                fits,
+                "budget {budget_bytes}, body {body_bytes}"
+            );
+        }
+        // Budget feasibility does not replace Core's separate object-size classification.
+        let mut state = Core::new(Config::standard(u64::MAX)).unwrap();
+        assert!(state.config().upload_fits_empty_store(67_108_865));
+        assert_eq!(
+            state.begin_upload(key(0), 67_108_865),
+            Err(Failure::Oversize)
         );
     }
 

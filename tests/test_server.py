@@ -242,6 +242,79 @@ class NativeServerTests(unittest.TestCase):
         self.assertEqual(self.daemon.request_raw(oversized)[0], 413)
         self.assertEqual(self.daemon.snapshot()["reserved_bytes"], 0)
 
+    def test_impossible_upload_preserves_values_before_pressure_eviction(self) -> None:
+        self.daemon.stop()
+        self.daemon = Daemon(self.root, disk_bytes_max=104, entries_max=4)
+        self.daemon.start()
+        retained = {
+            hashlib.sha256(b"first retained key").hexdigest(): b"aaaa",
+            hashlib.sha256(b"second retained key").hexdigest(): b"bbbb",
+        }
+        for key, payload in retained.items():
+            self.assertEqual(self.daemon.request("PUT", object_path(key), payload)[0], 201)
+
+        # Independent envelope expectations: two (4 + 48)-byte charges fill 104 bytes.
+        before = json.loads(self.daemon.request("GET", "/_inspect")[1])["core"]
+        self.assertEqual((before["stored_bytes"], before["reserved_bytes"]), (104, 0))
+        files_before = {path.name: path.read_bytes() for path in self.root.iterdir()}
+        for path in (self.path, object_path(next(iter(retained))), self.path):
+            # A 57-byte body needs 105 bytes, even for a replacement. Send only the head
+            # so rejection cannot depend on receiving or creating a private body first.
+            self.assertEqual(
+                self.daemon.request_raw(
+                    f"PUT {path} HTTP/1.1\r\nContent-Length: 57\r\n\r\n".encode()
+                ),
+                (507, b"upload rejected\n"),
+            )
+        oversized = f"PUT {self.path} HTTP/1.1\r\nContent-Length: 67108865\r\n\r\n".encode()
+        self.assertEqual(self.daemon.request_raw(oversized)[0], 413)
+
+        after = json.loads(self.daemon.request("GET", "/_inspect")[1])["core"]
+        for field in ("stored_bytes", "reserved_bytes", "entries", "uploads", "readers"):
+            self.assertEqual(after[field], before[field], field)
+        self.assertEqual(
+            after["admission_rejection_count"], before["admission_rejection_count"] + 4
+        )
+        self.assertEqual(after["last_admission_failure"], "Oversize")
+        self.assertEqual(
+            {path.name: path.read_bytes() for path in self.root.iterdir()}, files_before
+        )
+        self.assertEqual(list(self.root.glob(".upload-*")), [])
+        for key, payload in retained.items():
+            self.assertEqual(self.daemon.request("GET", object_path(key)), (200, payload))
+
+        # A healthy 52-byte charge still admits after exactly one of the two values is evicted.
+        self.assertEqual(self.daemon.request("PUT", self.path, b"cccc")[0], 201)
+        self.assertEqual(self.daemon.request("GET", self.path), (200, b"cccc"))
+        responses = [self.daemon.request("GET", object_path(key)) for key in retained]
+        self.assertEqual(sorted(status for status, _ in responses), [200, 404])
+        for payload, response in zip(retained.values(), responses, strict=True):
+            if response[0] == 200:
+                self.assertEqual(response[1], payload)
+        capture = self.daemon.snapshot()
+        self.assertEqual((capture["stored_bytes"], capture["reserved_bytes"]), (104, 0))
+        self.assertEqual(list(self.root.glob(".upload-*")), [])
+
+    def test_upload_charge_exact_fit_and_empty_body_boundaries(self) -> None:
+        self.daemon.stop()
+        # Literal limits keep the expected 48-byte envelope independent of production facts.
+        for capacity_bytes, body_bytes in ((104, 56), (48, 0)):
+            with self.subTest(capacity_bytes=capacity_bytes, body_bytes=body_bytes):
+                root = self.root / str(capacity_bytes)
+                root.mkdir()
+                self.daemon = Daemon(root, capacity_bytes, entries_max=4)
+                self.daemon.start()
+                payload = b"x" * body_bytes
+                self.assertEqual(self.daemon.request("PUT", self.path, payload)[0], 201)
+                self.assertEqual(self.daemon.request("GET", self.path), (200, payload))
+                self.assertEqual(self.daemon.snapshot()["stored_bytes"], capacity_bytes)
+                self.assertEqual(self.daemon.request("PUT", self.path, payload + b"x")[0], 507)
+                self.assertEqual(self.daemon.request("GET", self.path), (200, payload))
+                self.assertEqual(self.daemon.snapshot()["stored_bytes"], capacity_bytes)
+                self.assertEqual(self.daemon.snapshot()["reserved_bytes"], 0)
+                self.assertEqual(list(root.glob(".upload-*")), [])
+                self.daemon.stop()
+
     def test_entry_and_byte_limits_are_independent_and_survive_restart(self) -> None:
         self.daemon.stop()
         for label, entries_max, capacity_bytes, operation_count, retained_count in [
