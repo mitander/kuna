@@ -2,8 +2,8 @@
 //!
 //! Each socket turn transfers at most 64 KiB, but disk calls have no time bound and can stall every
 //! connection. The planned disk workers are not implemented here. Request phases own their
-//! resources, including pins kept while sending an error response. Private body writes move through
-//! owned Engine jobs and completions before returning to polling.
+//! resources, including pins kept while sending an error response. Disk work moves through owned
+//! Engine jobs and completions before returning to polling.
 
 mod connection;
 mod response;
@@ -14,14 +14,14 @@ use std::{
     time::Instant,
 };
 
-use kuna_core::{Digest, ENVELOPE_BYTES, EntryState, Failure, Key, UploadId};
-use kuna_engine::{Completion, Engine, Job, Limits, PrivateFile, SetupResult, Submission};
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use sha2::{Digest as _, Sha256};
-
-use self::connection::{
-    Connection, Output, Owner, Phase, PinnedFile, Request, Response, Upload, Verification,
+use kuna_core::{EntryState, Failure, Key, UploadId};
+use kuna_engine::{
+    Completion, Engine, Job, Limits, OperationError, PrivateFile, ReadFailure, SetupResult,
+    Submission,
 };
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+use self::connection::{Connection, Download, Output, Owner, Phase, Request, Response, Upload};
 use crate::{
     configuration,
     files::{self, Files, TRANSFER_BYTES},
@@ -218,11 +218,11 @@ impl Server {
                 drop(upload.file);
                 self.engine.cancel_upload(upload.id)?;
             }
-            Owner::Reader(reader) => self.engine.end_read(reader)?,
-            Owner::Read(read) => {
-                drop(read.file);
-                self.engine.end_read(read.reader)?;
-            }
+            Owner::Reader(reader) => self.engine.cancel_read(reader).map_err(operation_error)?,
+            Owner::Read(read) => self
+                .engine
+                .close_read(read)
+                .map_err(|rejected| operation_error(rejected.into_parts().0))?,
         }
 
         Ok(())
@@ -238,10 +238,11 @@ impl Server {
                 continue;
             }
 
-            let job = self
-                .engine
-                .prepare_cleanup::<std::fs::File>(entry.id())
-                .map_err(|_| Error::State)?;
+            let job = match self.engine.prepare_cleanup::<std::fs::File>(entry.id()) {
+                Ok(job) => job,
+                Err(OperationError::OperationsFull) => return Ok(()),
+                Err(error) => return Err(operation_error(error)),
+            };
             let completion = self.execute_job(job, |job, storage| {
                 job.cleanup(|entry| storage.remove_private(entry).is_ok())
             })?;
@@ -268,17 +269,22 @@ impl Server {
         }
 
         // Scan the whole pool so we don't miss the only entry that can be evicted.
-        if let Some(victim) = self
+        if let Some(job) = self
             .engine
-            .eviction_candidate(self.engine.config().entries_max)
+            .prepare_eviction(self.engine.config().entries_max)
+            .map_err(operation_error)?
         {
-            let value = self.engine.entry(victim).ok_or(Error::State)?.value();
-            if let Err(failure) = self.storage.evict(value.key()) {
-                self.engine.eviction_failed(victim)?;
-                self.record_io_failure(failure.into());
-                return Err(failure.into());
+            let completion = self.execute_job(job, |job, storage| {
+                job.evict(|value| storage.evict(value.key()).is_ok())
+            })?;
+            let succeeded = self
+                .engine
+                .apply_eviction(completion)
+                .map_err(|_| Error::State)?;
+            if !succeeded {
+                self.record_io_failure(Error::Io);
+                return Err(Error::Io);
             }
-            self.engine.evicted(victim)?;
         }
 
         Ok(self.engine.begin_upload(key, body_bytes)?)
@@ -293,7 +299,7 @@ impl Server {
     ) -> Result<(), Error> {
         let (allocation_count, allocated_bytes) = crate::allocation::counts();
         let capture = Capture {
-            schema_version: 2,
+            schema_version: 3,
             process_id: std::process::id(),
             adapter_event_position: self.event_position,
             core: self.engine.inspect(slot),
@@ -400,10 +406,13 @@ impl Server {
         request.phase = Phase::CreatingUpload(upload_id);
         let entry_id = self.engine.upload(upload_id).ok_or(Error::State)?.entry();
 
-        let job = self
-            .engine
-            .prepare_setup(upload_id)
-            .map_err(|_| Error::State)?;
+        let job = match self.engine.prepare_setup(upload_id) {
+            Ok(job) => job,
+            Err(OperationError::OperationsFull) => {
+                return request.respond(buffer, response::UPLOAD_REJECTED);
+            }
+            Err(error) => return Err(operation_error(error)),
+        };
         let completion = self.execute_job(job, |job, storage| {
             job.setup(|entry| {
                 let Ok(file) = storage.create(entry) else {
@@ -455,53 +464,40 @@ impl Server {
         buffer: &mut [u8],
         key: Key,
     ) -> Result<(), Error> {
-        let reader_id = match self.engine.begin_read(key) {
-            Ok(Some(reader_id)) => reader_id,
+        let job = match self.engine.prepare_read(key) {
+            Ok(Some(job)) => job,
             Ok(None) => return request.respond(buffer, response::OBJECT_NOT_FOUND),
-
-            Err(failure) => {
-                let rejection = read_rejection(failure)?;
-                return request.respond(buffer, rejection);
+            Err(
+                OperationError::OperationsFull
+                | OperationError::BuffersFull
+                | OperationError::Core(Failure::Busy),
+            ) => {
+                return request.respond(buffer, response::READ_UNAVAILABLE);
             }
-        };
-        request.phase = Phase::OpeningRead(reader_id);
-
-        let opened = self.storage.open_read(key);
-        self.engine.read_opened(reader_id)?;
-        let file = match opened {
-            Ok(file) => file,
-            Err(failure) => {
-                self.record_io_failure(failure.into());
-                return request.respond(buffer, response::READ_FAILED);
+            Err(OperationError::Core(failure)) => {
+                return request.respond(buffer, read_rejection(failure)?);
             }
+            Err(error) => return Err(operation_error(error)),
         };
+        request.phase = Phase::OpeningRead(job.reader());
 
-        let entry_id = self.engine.reader(reader_id).ok_or(Error::State)?.entry();
-        let value = self.engine.entry(entry_id).ok_or(Error::State)?.value();
-        let envelope_result = files::read_envelope(&file);
+        let completion = self.execute_job(job, |job, storage| {
+            job.open(|value| storage.open_value(value))
+        })?;
+        let applied = self
+            .engine
+            .apply_read(completion, &mut [])
+            .map_err(|_| Error::State)?;
 
-        // Transfer the file and pin before handling failure so an error response retains both.
-        request.phase = Phase::Verify(Verification {
-            read: PinnedFile {
-                reader: reader_id,
-                file,
-                body_bytes: value.body_bytes(),
-            },
-            expected_digest: value.digest(),
-            verified_bytes: 0,
-            hasher: Sha256::new(),
-        });
-
-        let envelope = match envelope_result {
-            Ok(envelope) => envelope,
-            Err(failure) => {
-                self.record_io_failure(failure.into());
-                return request.respond(buffer, response::CORRUPT_OBJECT);
-            }
-        };
-        if envelope.body_bytes != value.body_bytes() || envelope.digest != value.digest() {
-            self.record_io_failure(Error::MetadataMismatch);
-            return request.respond(buffer, response::CORRUPT_METADATA);
+        request.phase = Phase::Verify(applied.read.ok_or(Error::State)?);
+        if let Some(failure) = applied.outcome.failure() {
+            self.record_io_failure(read_error(failure));
+            let message = match failure {
+                ReadFailure::Io => response::READ_FAILED,
+                ReadFailure::MetadataMismatch => response::CORRUPT_METADATA,
+                _ => response::CORRUPT_OBJECT,
+            };
+            return request.respond(buffer, message);
         }
         Ok(())
     }
@@ -523,9 +519,8 @@ impl Server {
                 upload.file = file;
                 request.phase = Phase::Upload(upload);
                 return Err(match error {
-                    kuna_engine::WriteError::Core(failure) => failure.into(),
-                    kuna_engine::WriteError::OperationsFull
-                    | kuna_engine::WriteError::BuffersFull => Error::Io,
+                    OperationError::Core(failure) => failure.into(),
+                    OperationError::OperationsFull | OperationError::BuffersFull => Error::Io,
                     _ => Error::State,
                 });
             }
@@ -560,12 +555,12 @@ impl Server {
         let job = match self.engine.prepare_publication(upload.id, upload.file) {
             Ok(job) => job,
             Err(rejected) => {
-                let (_, file) = rejected.into_parts();
+                let (error, file) = rejected.into_parts();
                 request.phase = Phase::Upload(Upload {
                     file: file.ok_or(Error::State)?,
                     ..upload
                 });
-                return Err(Error::State);
+                return Err(operation_error(error));
             }
         };
         let completion = self.execute_job(job, |job, storage| {
@@ -671,32 +666,46 @@ impl Server {
                 self.write_upload_chunk(request, buffer, count_bytes)?;
             }
 
-            Phase::Verify(verification) => {
-                let remaining_bytes = verification.read.body_bytes - verification.verified_bytes;
-                let wanted_bytes = TRANSFER_BYTES.min(remaining_bytes as usize);
-                if wanted_bytes != 0 {
-                    let count_bytes = files::read_at(
-                        &verification.read.file,
-                        &mut buffer[..wanted_bytes],
-                        ENVELOPE_BYTES + verification.verified_bytes,
-                    )?;
-                    if count_bytes == 0 {
-                        return Err(Error::UnexpectedEof);
+            Phase::Verify(_) => {
+                let read = request.take_read()?;
+                let job = match self.engine.prepare_verification(read) {
+                    Ok(job) => job,
+                    Err(rejected) => {
+                        let (error, read) = rejected.into_parts();
+                        request.phase = Phase::Verify(read);
+                        if matches!(
+                            error,
+                            OperationError::OperationsFull | OperationError::BuffersFull
+                        ) {
+                            request.respond(buffer, response::READ_UNAVAILABLE)?;
+                            return Ok(ConnectionAction::KeepOpen);
+                        }
+                        return Err(operation_error(error));
                     }
-                    verification.hasher.update(&buffer[..count_bytes]);
-                    verification.verified_bytes += count_bytes as u64;
-                }
+                };
 
-                if verification.verified_bytes == verification.read.body_bytes {
-                    let digest: Digest = verification.hasher.clone().finalize().into();
-                    if digest != verification.expected_digest {
-                        self.record_io_failure(Error::ChecksumMismatch);
+                let completion = self.execute_job(job, |job, _| {
+                    job.read(|file, bytes, offset_bytes| files::read_at(file, bytes, offset_bytes))
+                })?;
+                let applied = self
+                    .engine
+                    .apply_read(completion, &mut [])
+                    .map_err(|_| Error::State)?;
+
+                let read = applied.read.ok_or(Error::State)?;
+                let body_bytes = read.body_bytes();
+                let is_verified = read.is_verified();
+                request.phase = Phase::Verify(read);
+                if let Some(failure) = applied.outcome.failure() {
+                    if failure == ReadFailure::ChecksumMismatch {
+                        self.record_io_failure(read_error(failure));
                         request.respond(buffer, response::CHECKSUM_MISMATCH)?;
                         return Ok(ConnectionAction::KeepOpen);
                     }
-
-                    let used_bytes =
-                        response::encode_download_head(buffer, verification.read.body_bytes)?;
+                    return Err(read_error(failure));
+                }
+                if is_verified {
+                    let used_bytes = response::encode_download_head(buffer, body_bytes)?;
                     request.start_send(Output {
                         used_bytes,
                         sent_bytes: 0,
@@ -711,26 +720,44 @@ impl Server {
                 if download.output.sent_bytes < download.output.used_bytes {
                     return send(&request.socket, buffer, &mut download.output);
                 }
-                if download.read_bytes == download.read.body_bytes {
+                if download.read.streamed_bytes() == download.read.body_bytes() {
                     return Ok(ConnectionAction::Close);
                 }
 
-                let remaining_bytes = download.read.body_bytes - download.read_bytes;
-                let wanted_bytes = TRANSFER_BYTES.min(remaining_bytes as usize);
-                let count_bytes = files::read_at(
-                    &download.read.file,
-                    &mut buffer[..wanted_bytes],
-                    ENVELOPE_BYTES + download.read_bytes,
-                )?;
-                if count_bytes == 0 {
-                    return Err(Error::UnexpectedEof);
-                }
-
-                download.output = Output {
-                    used_bytes: count_bytes,
-                    sent_bytes: 0,
+                let read = request.take_read()?;
+                let job = match self.engine.prepare_stream(read) {
+                    Ok(job) => job,
+                    Err(rejected) => {
+                        let (error, read) = rejected.into_parts();
+                        request.phase = Phase::Send(Download {
+                            read,
+                            output: Output {
+                                used_bytes: 0,
+                                sent_bytes: 0,
+                            },
+                        });
+                        return Err(operation_error(error));
+                    }
                 };
-                download.read_bytes += count_bytes as u64;
+
+                let completion = self.execute_job(job, |job, _| {
+                    job.read(|file, bytes, offset_bytes| files::read_at(file, bytes, offset_bytes))
+                })?;
+                let applied = self
+                    .engine
+                    .apply_read(completion, buffer)
+                    .map_err(|_| Error::State)?;
+
+                request.phase = Phase::Send(Download {
+                    read: applied.read.ok_or(Error::State)?,
+                    output: Output {
+                        used_bytes: applied.outcome.read_bytes(),
+                        sent_bytes: 0,
+                    },
+                });
+                if let Some(failure) = applied.outcome.failure() {
+                    return Err(read_error(failure));
+                }
             }
 
             Phase::Response(response) => {
@@ -797,6 +824,26 @@ fn upload_rejection(failure: Error) -> Result<response::Message<'static>, Error>
         )
         | Error::Io => Ok(response::UPLOAD_REJECTED),
         failure => Err(failure),
+    }
+}
+
+fn operation_error(error: OperationError) -> Error {
+    match error {
+        OperationError::Core(Failure::Busy) => Error::Io,
+        OperationError::Core(failure) => Error::Core(failure),
+        OperationError::OperationsFull
+        | OperationError::BuffersFull
+        | OperationError::Submission => Error::Io,
+        OperationError::Length | OperationError::State => Error::State,
+    }
+}
+
+fn read_error(failure: ReadFailure) -> Error {
+    match failure {
+        ReadFailure::Io | ReadFailure::Corrupt => Error::Io,
+        ReadFailure::UnexpectedEof => Error::UnexpectedEof,
+        ReadFailure::MetadataMismatch => Error::MetadataMismatch,
+        ReadFailure::ChecksumMismatch => Error::ChecksumMismatch,
     }
 }
 

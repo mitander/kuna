@@ -4,6 +4,9 @@
 //! eviction algorithm. It assumes atomic rename and eventual I/O completion. Native filesystem and
 //! client tests check what the model cannot. Replay records the source and scheduler identities.
 
+#[cfg(test)]
+mod reads;
+
 use std::io::{self, Write as _};
 
 use kuna_core::{
@@ -11,7 +14,8 @@ use kuna_core::{
 };
 use kuna_engine::{
     AppliedLifecycle, AppliedWrite, Engine, Job, LifecycleCompletion, LifecycleJob, Limits,
-    PrivateFile, SetupResult, Submission, WriteError, WriteJob, inspection::EngineSnapshot,
+    OpenResult, OperationError, PinnedRead, PrivateFile, SetupResult, Submission, WriteJob,
+    inspection::EngineSnapshot,
 };
 use serde::Serialize;
 
@@ -65,7 +69,7 @@ pub(super) const EVENT_COUNT_MAX: u32 = 1_000_000;
 #[derive(Debug)]
 pub(super) enum Error {
     Core(Failure),
-    Write(WriteError),
+    Operation(OperationError),
     Check(&'static str),
 }
 
@@ -75,9 +79,9 @@ impl From<Failure> for Error {
     }
 }
 
-impl From<WriteError> for Error {
-    fn from(failure: WriteError) -> Self {
-        Self::Write(failure)
+impl From<OperationError> for Error {
+    fn from(failure: OperationError) -> Self {
+        Self::Operation(failure)
     }
 }
 
@@ -85,7 +89,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Core(failure) => write!(output, "core: {failure}"),
-            Self::Write(failure) => write!(output, "write: {failure}"),
+            Self::Operation(failure) => write!(output, "operation: {failure}"),
             Self::Check(label) => output.write_str(label),
         }
     }
@@ -195,7 +199,7 @@ fn check_owned_credits(
     let held = buffers_held + lifecycle.iter().sum::<usize>();
     let expected = std::array::from_fn::<_, 4, _>(|index| writes[index] + lifecycle[index]);
     require(
-        capture.schema_version == 2
+        capture.schema_version == 3
             && capture.operations_max == PENDING_UPLOADS_MAX
             && [
                 capture.preparing,
@@ -348,12 +352,19 @@ fn finish_publication(
     Ok(())
 }
 
-fn open_model_read(state: &mut Engine, key: Key) -> Result<Option<ReaderId>, Failure> {
-    let reader = state.begin_read(key)?;
-    if let Some(reader) = reader {
-        state.read_opened(reader)?;
-    }
-    Ok(reader)
+fn open_model_read(state: &mut Engine, key: Key) -> Result<Option<PinnedRead<ModelFile>>, Error> {
+    let Some(job) = state.prepare_read(key)? else {
+        return Ok(None);
+    };
+    let job = submit_job(state, job)?;
+    state.executing(job.id())?;
+
+    let completion = job.open(|_| OpenResult::Opened(ModelFile::new(Vec::new())));
+    state.finished(completion.receipt())?;
+    let applied = state
+        .apply_read(completion, &mut [])
+        .map_err(|rejected| rejected.into_parts().0)?;
+    Ok(applied.read)
 }
 
 fn publish(state: &mut Engine, key: Key, body_bytes: u64, digest: Digest) -> Result<(), Error> {
@@ -671,6 +682,8 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
     let mut publications: [Option<LifecycleJob<ModelFile>>; PENDING_UPLOADS_MAX] =
         std::array::from_fn(|_| None);
     let mut pinned: [Option<PinnedValue>; PINNED_READS_MAX] = [None; PINNED_READS_MAX];
+    let mut read_files: [Option<PinnedRead<ModelFile>>; PINNED_READS_MAX] =
+        std::array::from_fn(|_| None);
     let mut signature = SIGNATURE_OFFSET_BASIS ^ seed;
     let mut coverage = 0;
     let mut published_count = 0;
@@ -906,7 +919,7 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                         Err(rejected) => {
                             let (error, file) = rejected.into_parts();
                             private[transfer_index] = file;
-                            if error != WriteError::Core(Failure::Busy) {
+                            if error != OperationError::Core(Failure::Busy) {
                                 return Err(error.into());
                             }
                         }
@@ -938,7 +951,9 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                             disk[key_index].is_some() == reader.is_some(),
                             "read visibility",
                         )?;
-                        if let Some(reader) = reader {
+                        if let Some(read) = reader {
+                            let reader = read.reader();
+                            read_files[read_index] = Some(read);
                             pinned[read_index] = Some(PinnedValue {
                                 reader,
                                 entry: state
@@ -953,27 +968,45 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                         coverage |= operation.coverage_bit();
                     }
                     // Rejection must still reach the independent after-event ownership checks.
-                    Err(Failure::Busy) => {}
-                    Err(error) => return Err(error.into()),
+                    Err(Error::Operation(
+                        OperationError::Core(Failure::Busy) | OperationError::OperationsFull,
+                    )) => {}
+                    Err(error) => return Err(error),
                 }
             }
             Operation::EndRead => {
                 if let Some(reader) = pinned[read_index]
                     && event_index % READ_RELEASE_INTERVAL_EVENTS == 0
                 {
-                    state.end_read(reader.reader)?;
+                    let read = read_files[read_index]
+                        .take()
+                        .ok_or(Error::Check("missing read owner"))?;
+                    require(read.reader() == reader.reader, "read identity owner")?;
+                    state
+                        .close_read(read)
+                        .map_err(|rejected| rejected.into_parts().0)?;
                     pinned[read_index] = None;
                     coverage |= operation.coverage_bit();
                 }
             }
             Operation::Evict => {
-                if let Some(victim) = state.eviction_candidate(EVICTION_SCAN_MAX) {
-                    let selected = state
-                        .entry(victim)
-                        .ok_or(Error::Check("missing victim"))?
-                        .value()
-                        .key();
-                    let Key::Object(key) = selected else {
+                let job = match state.prepare_eviction(EVICTION_SCAN_MAX) {
+                    Ok(job) => job,
+                    Err(OperationError::Core(Failure::Busy) | OperationError::OperationsFull) => {
+                        None
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                if let Some(job) = job {
+                    let job = submit_job(&mut state, job)?;
+                    state.executing(job.id())?;
+                    let mut selected = None;
+                    let completion = job.evict(|value| {
+                        selected = Some(value.key());
+                        true
+                    });
+
+                    let Some(Key::Object(key)) = selected else {
                         return Err(Error::Check("unexpected probe eviction"));
                     };
                     let index = (key.bytes()[0] - b'0') as usize;
@@ -981,9 +1014,12 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                     for pin in pinned.iter().flatten() {
                         require(pin.value.version != value.version, "evicted pinned version")?;
                     }
-
-                    state.evicted(victim)?;
                     disk[index] = None;
+
+                    state.finished(completion.receipt())?;
+                    state
+                        .apply_eviction(completion)
+                        .map_err(|rejected| rejected.into_parts().0)?;
                     coverage |= operation.coverage_bit();
                 }
             }
@@ -994,6 +1030,7 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                 jobs = std::array::from_fn(|_| None);
                 publications = std::array::from_fn(|_| None);
                 pinned = [None; PINNED_READS_MAX];
+                read_files = std::array::from_fn(|_| None);
                 for (index, stored) in disk.iter().enumerate() {
                     if let Some(value) = stored {
                         publish(
@@ -1029,6 +1066,10 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
             Operation::BeginUpload | Operation::BeginRead | Operation::Restart => {}
         }
 
+        require(
+            read_files.iter().flatten().count() == pinned.iter().flatten().count(),
+            "read resource owners",
+        )?;
         for index in 0..PENDING_UPLOADS_MAX {
             if let (Some(request), Some(file)) = (pending[index], &private[index]) {
                 require(
@@ -1278,7 +1319,7 @@ mod tests {
             ),
             Err(Error::Check("reader/model bijection"))
         ));
-        state.end_read(reader).unwrap();
+        state.close_read(reader).unwrap();
         check_model(
             &state,
             &disk,
@@ -1301,7 +1342,7 @@ mod tests {
             .err()
             .unwrap()
             .into_parts();
-        assert_eq!(error, WriteError::Submission);
+        assert_eq!(error, OperationError::Submission);
         check_credits(&state.operations(), [1, 0, 0, 0]).unwrap();
         let private = state.rollback(returned).unwrap();
         assert!(private.file().get_ref().is_empty());
@@ -1333,7 +1374,7 @@ mod tests {
         assert_eq!(state.upload(upload).unwrap().written_bytes(), 0);
         assert_eq!(state.inspect(0).reserved_bytes, 52);
         let (error, completion) = state.apply(completion).err().unwrap().into_parts();
-        assert_eq!(error, WriteError::State);
+        assert_eq!(error, OperationError::State);
         check_credits(&state.operations(), [0, 0, 1, 0]).unwrap();
         let receipt = completion.receipt();
         assert!(state.finished(receipt).unwrap());
@@ -1402,7 +1443,7 @@ mod tests {
         assert!(!state.can_cleanup(entry));
         assert_eq!(
             state.prepare_cleanup::<ModelFile>(entry).err(),
-            Some(WriteError::State)
+            Some(OperationError::State)
         );
         let AppliedWrite {
             private: returned,
@@ -1443,14 +1484,14 @@ mod tests {
                     operations_max: 1,
                     buffers_max: 1,
                 },
-                WriteError::OperationsFull,
+                OperationError::OperationsFull,
             ),
             (
                 Limits {
                     operations_max: 2,
                     buffers_max: 1,
                 },
-                WriteError::BuffersFull,
+                OperationError::BuffersFull,
             ),
         ] {
             let mut state = Engine::new(MODEL_CONFIG, limits).unwrap();
@@ -1501,7 +1542,12 @@ mod tests {
                 .unwrap_err()
                 .into_parts();
             let private = state.rollback_lifecycle(rejected).unwrap().unwrap();
-            assert!(state.begin_read(key_for(1)).unwrap().is_none());
+            assert!(
+                state
+                    .prepare_read::<ModelFile>(key_for(1))
+                    .unwrap()
+                    .is_none()
+            );
             let job = state.prepare_publication(upload, private).unwrap();
             let job = submit_job(&mut state, job).unwrap();
             check_owned_credits(&state.operations(), [0; 4], [0, 1, 0, 0]).unwrap();
@@ -1524,9 +1570,15 @@ mod tests {
             assert!(check_owned_credits(&premature, [0; 4], [0, 0, 0, 1]).is_err());
             let before = state.operations();
             assert_eq!(state.operations(), before);
-            assert_eq!(state.begin_read(key_for(0)), Err(Failure::Busy));
+            assert_eq!(
+                state.prepare_read::<ModelFile>(key_for(0)).err(),
+                Some(OperationError::Core(Failure::Busy))
+            );
             assert_eq!(state.begin_upload(key_for(1), 1), Err(Failure::Busy));
-            assert_eq!(state.eviction_candidate(4), None);
+            assert_eq!(
+                state.prepare_eviction(4).err(),
+                Some(OperationError::Core(Failure::Busy))
+            );
             assert_eq!(state.cancel_upload(upload), Err(Failure::State));
             assert_eq!(state.lookup(key_for(0)), Some(old));
             assert_eq!(state.entry(old).unwrap().value().digest(), digest_for(1));
@@ -1552,7 +1604,7 @@ mod tests {
                 state.entry(visible).unwrap().value().digest(),
                 digest_for(namespace_version)
             );
-            assert_eq!(state.reader(reader).unwrap().entry(), old);
+            assert_eq!(state.reader(reader.reader()).unwrap().entry(), old);
             assert_eq!(state.inspect(0).stored_bytes, 103);
             if !succeeds {
                 let garbage = state
@@ -1576,13 +1628,13 @@ mod tests {
                 state.apply_lifecycle(completion).unwrap();
                 assert_eq!(state.inspect(0).stored_bytes, 51);
             }
-            state.end_read(reader).unwrap();
+            state.close_read(reader).unwrap();
             assert_eq!(
                 state.inspect(0).stored_bytes,
                 if succeeds { 52 } else { 51 }
             );
             let reader = open_model_read(&mut state, key_for(0)).unwrap().unwrap();
-            state.end_read(reader).unwrap();
+            state.close_read(reader).unwrap();
             publish(&mut state, key_for(1), 2, digest_for(3)).unwrap();
             assert!(state.lookup(key_for(1)).is_some());
         }
@@ -1592,17 +1644,32 @@ mod tests {
     fn sim_read_open_eviction_and_lost_publication_own_the_same_namespace_fence() {
         let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
         publish(&mut state, key_for(0), 3, digest_for(1)).unwrap();
-        let reader = state.begin_read(key_for(0)).unwrap().unwrap();
-        assert_eq!(state.begin_read(key_for(0)), Err(Failure::Busy));
-        assert_eq!(state.eviction_candidate(4), None);
+        let job = state
+            .prepare_read::<ModelFile>(key_for(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.prepare_read::<ModelFile>(key_for(0)).err(),
+            Some(OperationError::Core(Failure::Busy))
+        );
+        assert_eq!(
+            state.prepare_eviction(4).err(),
+            Some(OperationError::Core(Failure::Busy))
+        );
         assert_eq!(state.begin_upload(key_for(1), 1), Err(Failure::Busy));
-        assert_eq!(state.end_read(reader), Err(Failure::Busy));
-        state.read_opened(reader).unwrap();
-        state.end_read(reader).unwrap();
-        let victim = state.eviction_candidate(4).unwrap();
-        assert_eq!(state.begin_read(key_for(0)), Err(Failure::Busy));
+        state.rollback_read(job).unwrap();
+
+        let job = state.prepare_eviction(4).unwrap().unwrap();
+        assert_eq!(
+            state.prepare_read::<ModelFile>(key_for(0)).err(),
+            Some(OperationError::Core(Failure::Busy))
+        );
         assert_eq!(state.begin_upload(key_for(1), 1), Err(Failure::Busy));
-        state.eviction_failed(victim).unwrap();
+        let job = submit_job(&mut state, job).unwrap();
+        state.executing(job.id()).unwrap();
+        let completion = job.evict(|_| false);
+        state.finished(completion.receipt()).unwrap();
+        assert!(!state.apply_eviction(completion).unwrap());
         assert_eq!(state.inspect(0).stored_bytes, 51);
         let upload = state.begin_upload(key_for(0), 4).unwrap();
         let private = setup(&mut state, upload).unwrap();
@@ -1615,9 +1682,15 @@ mod tests {
         // Model lost delivery, not observed failure. Neither retry nor resource reclamation is safe.
         drop(completion);
         check_owned_credits(&state.operations(), [0; 4], [0, 0, 1, 0]).unwrap();
-        assert_eq!(state.begin_read(key_for(0)), Err(Failure::Busy));
+        assert_eq!(
+            state.prepare_read::<ModelFile>(key_for(0)).err(),
+            Some(OperationError::Core(Failure::Busy))
+        );
         assert_eq!(state.begin_upload(key_for(1), 1), Err(Failure::Busy));
-        assert_eq!(state.eviction_candidate(4), None);
+        assert_eq!(
+            state.prepare_eviction(4).err(),
+            Some(OperationError::Core(Failure::Busy))
+        );
         assert_eq!(state.cancel_upload(upload), Err(Failure::State));
         assert_eq!(
             (
@@ -1644,14 +1717,14 @@ mod tests {
         let job = state.prepare_setup::<ModelFile>(first).unwrap();
         assert_eq!(
             state.prepare_setup::<ModelFile>(second).err(),
-            Some(WriteError::OperationsFull)
+            Some(OperationError::OperationsFull)
         );
         let (error, file) = state
             .prepare_write(second, PrivateFile::new(12_u32), b"b")
             .err()
             .unwrap()
             .into_parts();
-        assert_eq!(error, WriteError::OperationsFull);
+        assert_eq!(error, OperationError::OperationsFull);
         assert_eq!(*file.file(), 12);
         assert_eq!(state.operations().buffers_available, 1);
         let (_, job) = state
@@ -1664,7 +1737,7 @@ mod tests {
         let job = state.prepare_write(second, file, b"b").unwrap();
         assert_eq!(
             state.prepare_setup::<ModelFile>(first).err(),
-            Some(WriteError::OperationsFull)
+            Some(OperationError::OperationsFull)
         );
         state.rollback(job).unwrap();
         setup(&mut state, first).unwrap();
@@ -1685,7 +1758,7 @@ mod tests {
         assert_eq!(upload.slot(), replacement.slot());
         assert_eq!(
             state.prepare_cleanup::<ModelFile>(entry).err(),
-            Some(WriteError::State)
+            Some(OperationError::State)
         );
         let completion = job.setup(|_| SetupResult {
             private: Some(PrivateFile::new(ModelFile::new(vec![7; 7]))),
@@ -1785,7 +1858,7 @@ mod tests {
             assert_eq!(state.inspect(0).stored_bytes, 2 * charge_bytes);
             assert_eq!(
                 state
-                    .entry(state.reader(reader).unwrap().entry())
+                    .entry(state.reader(reader.reader()).unwrap().entry())
                     .unwrap()
                     .value()
                     .digest(),
@@ -1793,7 +1866,7 @@ mod tests {
             );
             assert_eq!(state.begin_upload(key_for(1), 1), Err(Failure::Capacity));
 
-            state.end_read(reader).unwrap();
+            state.close_read(reader).unwrap();
             assert_eq!(state.inspect(0).stored_bytes, charge_bytes);
             let next = state.begin_upload(key_for(1), 1).unwrap();
             let garbage = state.cancel_upload(next).unwrap();

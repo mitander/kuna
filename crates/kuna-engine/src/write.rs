@@ -144,7 +144,7 @@ impl<F> Job<PrivateWrite<F>> {
 /// Resources returned when preparation, submission, rollback or application is rejected.
 /// The caller retains the value and must not infer that a pending operation was settled.
 pub struct Rejected<T> {
-    pub(crate) error: crate::WriteError,
+    pub(crate) error: crate::OperationError,
     pub(crate) owned: T,
 }
 
@@ -157,7 +157,7 @@ impl<T> std::fmt::Debug for Rejected<T> {
 
 impl<T> Rejected<T> {
     /// Returns the rejection and the unchanged owned input for explicit retry or retirement.
-    pub fn into_parts(self) -> (crate::WriteError, T) {
+    pub fn into_parts(self) -> (crate::OperationError, T) {
         (self.error, self.owned)
     }
 }

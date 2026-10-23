@@ -4,6 +4,8 @@
 //! Run them with `cargo xtask native`. Tests inject only syscall outcomes, not Core policy, recovery
 //! or request order. The Python fixture checks external HTTP and client behavior.
 
+mod reads;
+
 use std::{
     fs,
     net::Shutdown,
@@ -75,6 +77,23 @@ impl Fixture {
             },
             directory,
         }
+    }
+
+    fn open_read(&mut self) -> kuna_engine::PinnedRead<fs::File> {
+        let job = self.server.engine.prepare_read(key()).unwrap().unwrap();
+
+        let completion = self
+            .server
+            .execute_job(job, |job, storage| {
+                job.open(|value| storage.open_value(value))
+            })
+            .unwrap();
+        self.server
+            .engine
+            .apply_read(completion, &mut [])
+            .unwrap()
+            .read
+            .unwrap()
     }
 
     fn put(&mut self, body: &[u8]) -> EntryId {
@@ -397,7 +416,7 @@ fn native_cancelled_owned_write_settles_before_cleanup_after_slot_reuse() {
             .engine
             .prepare_cleanup::<std::fs::File>(entry)
             .err(),
-        Some(kuna_engine::WriteError::State)
+        Some(kuna_engine::OperationError::State)
     );
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 52);
 
@@ -541,9 +560,8 @@ fn native_owned_setup_and_unlink_retain_descriptors_and_charges_until_applicatio
 fn native_rename_completion_holds_namespace_fence_and_old_reader_until_application() {
     let mut fixture = Fixture::new(4096);
     let old = fixture.put(b"old");
-    let reader = fixture.server.engine.begin_read(key()).unwrap().unwrap();
-    let old_file = fixture.server.storage.open_read(key()).unwrap();
-    fixture.server.engine.read_opened(reader).unwrap();
+    let reader = fixture.open_read();
+    let old_file = reader.file().unwrap();
     let upload = fixture.server.engine.begin_upload(key(), 4).unwrap();
     let setup = fixture.server.engine.prepare_setup(upload).unwrap();
     let completion = fixture
@@ -611,8 +629,14 @@ fn native_rename_completion_holds_namespace_fence_and_old_reader_until_applicati
     old_file.read_exact_at(&mut bytes, 48).unwrap();
     assert_eq!(&bytes, b"old");
     for _ in 0..2 {
-        assert_eq!(fixture.server.engine.begin_read(key()), Err(Failure::Busy));
-        assert_eq!(fixture.server.engine.eviction_candidate(4), None);
+        assert_eq!(
+            fixture.server.engine.prepare_read::<fs::File>(key()).err(),
+            Some(OperationError::Core(Failure::Busy))
+        );
+        assert_eq!(
+            fixture.server.engine.prepare_eviction(4).err(),
+            Some(OperationError::Core(Failure::Busy))
+        );
         assert_eq!(fixture.server.engine.lookup(key()), Some(old));
         assert_eq!(fixture.server.engine.inspect(0).reserved_bytes, 52);
         fixture
@@ -633,15 +657,18 @@ fn native_rename_completion_holds_namespace_fence_and_old_reader_until_applicati
         EntryState::Retired
     );
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 103);
-    let new_reader = fixture.server.engine.begin_read(key()).unwrap().unwrap();
+    let new_reader = fixture.open_read();
     assert_ne!(
-        fixture.server.engine.reader(new_reader).unwrap().entry(),
+        fixture
+            .server
+            .engine
+            .reader(new_reader.reader())
+            .unwrap()
+            .entry(),
         old
     );
-    fixture.server.engine.read_opened(new_reader).unwrap();
-    fixture.server.engine.end_read(new_reader).unwrap();
-    drop(old_file);
-    fixture.server.engine.end_read(reader).unwrap();
+    fixture.server.engine.close_read(new_reader).unwrap();
+    fixture.server.engine.close_read(reader).unwrap();
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 52);
     fixture.put(b"healthy");
 }
@@ -781,14 +808,15 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
             panic!("the error response must still own the old reader");
         };
         match (&damage, &response.retained) {
-            (Damage::Missing, Owner::Reader(_)) => {}
+            (Damage::Missing, Owner::Read(read)) => assert!(read.file().is_none()),
             (_, Owner::Read(read)) => {
                 let (metadata, bytes) = original.as_ref().unwrap();
-                let held = read.file.metadata().unwrap();
+                let held = read.file().unwrap().metadata().unwrap();
                 assert_eq!((held.dev(), held.ino()), (metadata.dev(), metadata.ino()));
                 assert_ne!(held.ino(), fs::metadata(&path).unwrap().ino());
                 let mut observed = [0; 64];
-                read.file
+                read.file()
+                    .unwrap()
                     .read_exact_at(&mut observed[..bytes.len()], 0)
                     .unwrap();
                 assert_eq!(&observed[..bytes.len()], bytes);

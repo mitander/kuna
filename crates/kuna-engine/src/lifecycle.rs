@@ -4,29 +4,24 @@
 //! application permits namespace reuse or charge release. No request record is borrowed.
 
 use kuna_core::{EntryId, EntryState, Failure, RequestId, UploadId, Value};
-use serde::Serialize;
 
 use crate::{
-    Engine, Namespace, PrivateFile, Rejected, WriteError,
+    Engine, Namespace, OperationError, PrivateFile, Rejected,
     operation::{Completion, Job, Outcome, Work},
 };
 
-/// Physical upload operation, separate from its submission/application phase.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LifecycleKind {
-    /// Create and initialize a private file, returning even a partly initialized descriptor.
+/// Upload lifecycle, separate from its submission/application phase and inspection label.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UploadKind {
     Setup,
-    /// Write the sealed envelope and rename while retaining the namespace fence.
     Publish,
-    /// Remove an unowned private name after all earlier work has settled.
     Cleanup,
 }
 
 /// Bounded coordination facts, independent of the job's owned descriptor.
 #[derive(Clone, Copy)]
 pub(crate) struct Lifecycle {
-    pub(crate) kind: LifecycleKind,
+    pub(crate) kind: UploadKind,
     pub(crate) entry: EntryId,
     pub(crate) upload: Option<UploadId>,
     pub(crate) request: Option<RequestId>,
@@ -70,7 +65,8 @@ impl<F> Job<UploadLifecycle<F>> {
         mut self,
         create: impl FnOnce(EntryId) -> SetupResult<F>,
     ) -> LifecycleCompletion<F> {
-        assert_eq!(self.payload.record.kind, LifecycleKind::Setup);
+        assert_eq!(self.payload.record.kind, UploadKind::Setup);
+
         let result = create(self.payload.record.entry);
         assert!(
             !result.succeeded || result.private.is_some(),
@@ -89,12 +85,13 @@ impl<F> Job<UploadLifecycle<F>> {
         mut self,
         publish: impl FnOnce(&mut F, EntryId, Value) -> bool,
     ) -> LifecycleCompletion<F> {
-        assert_eq!(self.payload.record.kind, LifecycleKind::Publish);
+        assert_eq!(self.payload.record.kind, UploadKind::Publish);
         let private = self
             .payload
             .private
             .as_mut()
             .expect("publication owns its file");
+
         let succeeded = publish(
             private.file_mut(),
             self.payload.record.entry,
@@ -108,7 +105,8 @@ impl<F> Job<UploadLifecycle<F>> {
 
     /// Executes private unlink. Confirmed absence counts as success, an unknown outcome does not.
     pub fn cleanup(self, unlink: impl FnOnce(EntryId) -> bool) -> LifecycleCompletion<F> {
-        assert_eq!(self.payload.record.kind, LifecycleKind::Cleanup);
+        assert_eq!(self.payload.record.kind, UploadKind::Cleanup);
+
         let succeeded = unlink(self.payload.record.entry);
         Completion {
             job: self,
@@ -133,6 +131,7 @@ impl Engine {
                 });
             }
         };
+
         let id = self.prepare_operation(slot, Work::Lifecycle(record));
         Ok(Job {
             id,
@@ -146,25 +145,29 @@ impl Engine {
 
     /// Claims setup ownership before creating the file. No second operation may own the entry.
     /// Cancellation after issue keeps the credit and full charge until application and cleanup.
-    pub fn prepare_setup<F>(&mut self, upload: UploadId) -> Result<LifecycleJob<F>, WriteError> {
+    pub fn prepare_setup<F>(
+        &mut self,
+        upload: UploadId,
+    ) -> Result<LifecycleJob<F>, OperationError> {
         let description = self
             .core
             .upload(upload)
-            .ok_or(WriteError::Core(Failure::Stale))?;
+            .ok_or(OperationError::Core(Failure::Stale))?;
         if description.state() != kuna_core::UploadState::Receiving
             || description.written_bytes() != 0
             || self.has_pending_entry(description.entry())
         {
-            return Err(WriteError::State);
+            return Err(OperationError::State);
         }
         let value = self
             .core
             .entry(description.entry())
-            .ok_or(WriteError::State)?
+            .ok_or(OperationError::State)?
             .value();
+
         self.claim_lifecycle(
             Lifecycle {
-                kind: LifecycleKind::Setup,
+                kind: UploadKind::Setup,
                 entry: description.entry(),
                 upload: Some(upload),
                 request: Some(description.request_id()),
@@ -182,32 +185,33 @@ impl Engine {
         upload: UploadId,
         private: PrivateFile<F>,
     ) -> Result<LifecycleJob<F>, Rejected<Option<PrivateFile<F>>>> {
-        let prepare = (|| {
+        let preparation = (|| {
             if self.namespace.is_some() {
-                return Err(WriteError::Core(Failure::Busy));
+                return Err(OperationError::Core(Failure::Busy));
             }
             let description = self
                 .core
                 .upload(upload)
-                .ok_or(WriteError::Core(Failure::Stale))?;
+                .ok_or(OperationError::Core(Failure::Stale))?;
             if self.has_pending_entry(description.entry()) {
-                return Err(WriteError::State);
+                return Err(OperationError::State);
             }
+
             if description.state() == kuna_core::UploadState::Receiving {
                 self.core
                     .seal(upload, private.digest())
-                    .map_err(WriteError::Core)?;
+                    .map_err(OperationError::Core)?;
             } else if description.state() != kuna_core::UploadState::Ready {
-                return Err(WriteError::State);
+                return Err(OperationError::State);
             }
             let value = self
                 .core
                 .entry(description.entry())
-                .ok_or(WriteError::State)?
+                .ok_or(OperationError::State)?
                 .value();
             Ok((description, value))
         })();
-        let (description, value) = match prepare {
+        let (description, value) = match preparation {
             Ok(facts) => facts,
             Err(error) => {
                 return Err(Rejected {
@@ -216,9 +220,10 @@ impl Engine {
                 });
             }
         };
+
         let job = self.claim_lifecycle(
             Lifecycle {
-                kind: LifecycleKind::Publish,
+                kind: UploadKind::Publish,
                 entry: description.entry(),
                 upload: Some(upload),
                 request: Some(description.request_id()),
@@ -232,17 +237,21 @@ impl Engine {
 
     /// Claims a garbage entry only after every earlier operation has settled and files were closed.
     /// Close returned setup/write/publication descriptors before preparing cleanup.
-    pub fn prepare_cleanup<F>(&mut self, entry: EntryId) -> Result<LifecycleJob<F>, WriteError> {
+    pub fn prepare_cleanup<F>(
+        &mut self,
+        entry: EntryId,
+    ) -> Result<LifecycleJob<F>, OperationError> {
         let description = self
             .core
             .entry(entry)
-            .ok_or(WriteError::Core(Failure::Stale))?;
+            .ok_or(OperationError::Core(Failure::Stale))?;
         if description.state() != EntryState::Garbage || self.has_pending_entry(entry) {
-            return Err(WriteError::State);
+            return Err(OperationError::State);
         }
+
         self.claim_lifecycle(
             Lifecycle {
-                kind: LifecycleKind::Cleanup,
+                kind: UploadKind::Cleanup,
                 entry,
                 upload: None,
                 request: None,
@@ -265,10 +274,11 @@ impl Engine {
     ) -> Result<Option<PrivateFile<F>>, Rejected<LifecycleJob<F>>> {
         if !matches!(self.preparing(job.id), Ok(Work::Lifecycle(_))) {
             return Err(Rejected {
-                error: WriteError::State,
+                error: OperationError::State,
                 owned: job,
             });
         }
+
         self.release_operation(job.id);
         Ok(job.payload.private)
     }
@@ -287,35 +297,37 @@ impl Engine {
             (self.awaiting(&completion), completion.outcome)
         else {
             return Err(Rejected {
-                error: WriteError::State,
+                error: OperationError::State,
                 owned: completion,
             });
         };
+
         let delivered = record
             .upload
             .is_some_and(|upload| self.core.upload(upload).is_some());
         let applied = match record.kind {
-            LifecycleKind::Setup if !succeeded && delivered => self
+            UploadKind::Setup if !succeeded && delivered => self
                 .core
                 .cancel_upload(record.upload.expect("setup upload"))
                 .map(|_| ()),
-            LifecycleKind::Setup => Ok(()),
-            LifecycleKind::Publish if succeeded => self
+            UploadKind::Setup => Ok(()),
+            UploadKind::Publish if succeeded => self
                 .core
                 .published(record.upload.expect("publication upload")),
-            LifecycleKind::Publish => self
+            UploadKind::Publish => self
                 .core
                 .publication_failed(record.upload.expect("publication upload"))
                 .map(|_| ()),
-            LifecycleKind::Cleanup if succeeded => self.core.reaped(record.entry),
-            LifecycleKind::Cleanup => Ok(()),
+            UploadKind::Cleanup if succeeded => self.core.reaped(record.entry),
+            UploadKind::Cleanup => Ok(()),
         };
         if let Err(error) = applied {
             return Err(Rejected {
-                error: WriteError::Core(error),
+                error: OperationError::Core(error),
                 owned: completion,
             });
         }
+
         self.release_operation(completion.job.id);
         Ok(AppliedLifecycle {
             private: completion.job.payload.private,

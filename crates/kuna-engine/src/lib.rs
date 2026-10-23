@@ -1,41 +1,47 @@
-//! Single-owner coordination of Core metadata and bounded owned upload operations.
+//! Single-owner coordination of Core metadata and bounded owned disk operations.
 //!
 //! Credits and buffers remain unavailable through preparation, submission, execution and unapplied
 //! completion. Cancellation frees the request, not its physical work. A namespace fence spans physical
-//! results and metadata application, including transitional read-open and eviction. This workspace API
+//! results and metadata application for owned read-open, publication and eviction. This workspace API
 //! is not a cache SDK. There is no mutable Core escape hatch.
 
 #![deny(unsafe_code)]
 
+mod eviction;
 pub mod inspection;
 mod lifecycle;
 mod metadata;
 mod operation;
+mod read;
 mod write;
 
 use kuna_core::{Config, Core, EntryId, Failure, RequestId, UploadId, UploadState};
 use serde::Serialize;
 
-use self::{
-    inspection::NamespaceOwner as Namespace,
-    operation::{Outcome, Phase, Work},
-};
 pub use self::{
+    eviction::{EvictionCompletion, EvictionJob, EvictionOperation},
     lifecycle::{
-        AppliedLifecycle, LifecycleCompletion, LifecycleJob, LifecycleKind, SetupResult,
-        UploadLifecycle,
+        AppliedLifecycle, LifecycleCompletion, LifecycleJob, SetupResult, UploadLifecycle,
     },
     operation::{Completion, Job, Receipt, Submission},
+    read::{
+        AppliedRead, OpenResult, PinnedRead, ReadCompletion, ReadFailure, ReadJob, ReadOperation,
+        ReadOutcome,
+    },
     write::{
         AppliedWrite, PrivateFile, PrivateWrite, Rejected, WriteCompletion, WriteFailure, WriteJob,
         WriteOutcome,
     },
 };
+use self::{
+    inspection::NamespaceOwner as Namespace,
+    operation::{Outcome, Phase, Work},
+};
 
 /// Maximum supported operation-credit pool size. The starting profile uses eight credits.
 pub const OPERATIONS_MAX: usize = 16;
 
-/// Fixed capacity of a private-write transfer buffer, excluding the storage envelope.
+/// Fixed capacity of an operation transfer buffer, excluding the storage envelope.
 pub const TRANSFER_BYTES: usize = 64 * 1024;
 
 /// Startup operation and buffer capacities. Buffers are a separately owned subset of credits.
@@ -65,14 +71,14 @@ pub struct OperationId {
 
 /// Why owned disk work could not transition. Rejection returns the owned input unchanged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WriteError {
-    /// The upload identity or phase no longer admits this operation.
+pub enum OperationError {
+    /// The Core identity or phase no longer admits this operation.
     Core(Failure),
     /// All operation records are occupied or retired.
     OperationsFull,
     /// Every transfer buffer is owned by an unfinished operation.
     BuffersFull,
-    /// The offered bytes exceed the buffer or remaining declared body.
+    /// Offered or reported progress exceeds its bound, or application output is too small.
     Length,
     /// The operation identity or expected phase differs.
     State,
@@ -80,12 +86,12 @@ pub enum WriteError {
     Submission,
 }
 
-impl std::fmt::Display for WriteError {
+impl std::fmt::Display for OperationError {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(output, "{self:?}")
     }
 }
-impl std::error::Error for WriteError {}
+impl std::error::Error for OperationError {}
 
 /// Private-write facts needed to apply physical progress, without borrowing executor resources.
 #[derive(Clone, Copy)]
@@ -162,7 +168,7 @@ impl Engine {
         private: PrivateFile<F>,
         bytes: &[u8],
     ) -> Result<WriteJob<F>, Rejected<PrivateFile<F>>> {
-        match self.prepare(upload, bytes) {
+        match self.prepare_write_resources(upload, bytes) {
             Ok((id, buffer)) => Ok(Job {
                 id,
                 payload: PrivateWrite {
@@ -178,32 +184,32 @@ impl Engine {
         }
     }
 
-    fn prepare(
+    fn prepare_write_resources(
         &mut self,
         upload: UploadId,
         bytes: &[u8],
-    ) -> Result<(OperationId, Box<[u8]>), WriteError> {
+    ) -> Result<(OperationId, Box<[u8]>), OperationError> {
         let description = self
             .core
             .upload(upload)
-            .ok_or(WriteError::Core(Failure::Stale))?;
+            .ok_or(OperationError::Core(Failure::Stale))?;
         if description.state() != UploadState::Receiving {
-            return Err(WriteError::Core(Failure::State));
+            return Err(OperationError::Core(Failure::State));
         }
         if self.has_pending_entry(description.entry()) {
-            return Err(WriteError::State);
+            return Err(OperationError::State);
         }
         let value = self
             .core
             .entry(description.entry())
-            .ok_or(WriteError::State)?
+            .ok_or(OperationError::State)?
             .value();
         if bytes.len() > TRANSFER_BYTES {
-            return Err(WriteError::Length);
+            return Err(OperationError::Length);
         }
         let remaining_body_bytes = value.body_bytes() - description.written_bytes();
         if bytes.len() as u64 > remaining_body_bytes {
-            return Err(WriteError::Length);
+            return Err(OperationError::Length);
         }
 
         let slot = self.available_operation()?;
@@ -211,7 +217,7 @@ impl Engine {
             .buffers
             .iter()
             .position(Option::is_some)
-            .ok_or(WriteError::BuffersFull)?;
+            .ok_or(OperationError::BuffersFull)?;
         let mut buffer = self.buffers[buffer_slot]
             .take()
             .expect("selected an available buffer");
@@ -242,10 +248,11 @@ impl Engine {
     ) -> Result<PrivateFile<F>, Rejected<WriteJob<F>>> {
         let Ok(Work::Write(write)) = self.preparing(job.id) else {
             return Err(Rejected {
-                error: WriteError::State,
+                error: OperationError::State,
                 owned: job,
             });
         };
+
         self.buffers[write.buffer_slot] = Some(job.payload.buffer);
         self.release_operation(job.id);
         Ok(job.payload.private)
@@ -265,10 +272,11 @@ impl Engine {
             (self.awaiting(&completion), completion.outcome)
         else {
             return Err(Rejected {
-                error: WriteError::State,
+                error: OperationError::State,
                 owned: completion,
             });
         };
+
         let delivered = match self.core.wrote(
             write.upload,
             write.offset_bytes,
@@ -277,11 +285,12 @@ impl Engine {
             Ok(delivered) => delivered,
             Err(error) => {
                 return Err(Rejected {
-                    error: WriteError::Core(error),
+                    error: OperationError::Core(error),
                     owned: completion,
                 });
             }
         };
+
         self.buffers[write.buffer_slot] = Some(completion.job.payload.buffer);
         self.release_operation(completion.job.id);
         Ok(AppliedWrite {
@@ -310,6 +319,42 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_retired_operations_reject_reads_and_eviction_without_claiming_pins_or_fences() {
+        let mut engine = Engine::new(
+            Config::standard(1024),
+            Limits {
+                operations_max: 1,
+                buffers_max: 1,
+            },
+        )
+        .unwrap();
+        engine
+            .recover_value(kuna_core::Key::Probe, 3, [7; 32])
+            .unwrap();
+        engine.operations[0].generation = u64::MAX;
+        let before = engine.inspect(0);
+        assert_eq!(
+            engine.prepare_read::<()>(kuna_core::Key::Probe).err(),
+            Some(OperationError::OperationsFull)
+        );
+        assert_eq!(
+            engine.prepare_eviction(256).err(),
+            Some(OperationError::OperationsFull)
+        );
+        assert_eq!(engine.inspect(0), before);
+        let capture = engine.operations();
+        assert_eq!(
+            (
+                capture.available,
+                capture.retired,
+                capture.buffers_available
+            ),
+            (0, 1, 1)
+        );
+        assert_eq!(capture.namespace, None);
+    }
 
     #[test]
     fn unit_limits_reject_invalid_relationships_and_bound_startup_allocations() {
@@ -358,7 +403,7 @@ mod tests {
             .err()
             .unwrap()
             .into_parts();
-        assert_eq!(error, WriteError::Length);
+        assert_eq!(error, OperationError::Length);
         assert_eq!(*private.file(), 123);
         assert_eq!(engine.operations().available, 1);
 
@@ -368,7 +413,7 @@ mod tests {
             .err()
             .unwrap()
             .into_parts();
-        assert_eq!(error, WriteError::OperationsFull);
+        assert_eq!(error, OperationError::OperationsFull);
         assert_eq!(*private.file(), 123);
         assert_eq!(engine.operations[0].generation, u64::MAX);
         assert_eq!(engine.operations().buffers_available, 1);

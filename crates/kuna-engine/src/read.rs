@@ -1,0 +1,546 @@
+//! Owned read-open, bounded verification and streaming on the shared operation lifecycle.
+//!
+//! A read keeps its Core pin through failed I/O and error responses. Cancellation of pending work
+//! suppresses delivery, but only application closes returned files and releases the pin. Executors
+//! never borrow request buffers. Streaming is possible only after complete-value verification.
+
+use std::io;
+
+use kuna_core::{Digest, ENVELOPE_BYTES, EntryId, Failure, Key, ReaderId, RequestId, Value};
+use sha2::{Digest as _, Sha256};
+
+use crate::{
+    Engine, Namespace, OperationError, Rejected, TRANSFER_BYTES,
+    operation::{Completion, Job, Outcome, Work},
+};
+
+/// Static read failures, without OS messages, paths or payloads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadFailure {
+    /// Opening or reading failed.
+    Io,
+    /// The declared body ended before its expected length.
+    UnexpectedEof,
+    /// The envelope or file length is invalid.
+    Corrupt,
+    /// The envelope disagrees with the pinned metadata.
+    MetadataMismatch,
+    /// The complete body disagrees with its expected digest.
+    ChecksumMismatch,
+}
+
+/// A known read outcome. Partial physical progress remains observable even on error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReadOutcome {
+    pub(crate) read_bytes: usize,
+    pub(crate) failure: Option<ReadFailure>,
+}
+
+impl ReadOutcome {
+    /// Counts actual body bytes read by this operation, including a prefix before failure.
+    pub fn read_bytes(self) -> usize {
+        self.read_bytes
+    }
+
+    /// Reports the final failure, or None for a complete successful operation.
+    pub fn failure(self) -> Option<ReadFailure> {
+        self.failure
+    }
+}
+
+/// The physical open/envelope result. Failure retains any descriptor that was opened.
+pub enum OpenResult<F> {
+    /// An opened file whose envelope and length match the pinned metadata.
+    Opened(F),
+    /// A known failure, including any file retained for an error response or cancellation settlement.
+    Failed {
+        /// Descriptor returned even when envelope validation failed after opening.
+        file: Option<F>,
+        /// Static open/envelope failure, never an ambiguous physical outcome.
+        failure: ReadFailure,
+    },
+}
+
+enum ReadState {
+    Verifying,
+    Verified,
+    Failed,
+}
+
+/// One read's descriptor, integrity state and pin. Only Engine constructs this owner.
+/// A failed open can own a pin without a descriptor while an error response is pending.
+/// Finish an idle owner with Engine::close_read. Dropping it cannot release the Core pin.
+pub struct PinnedRead<F> {
+    reader: ReaderId,
+    value: Value,
+    file: Option<F>,
+    verified_bytes: u64,
+    streamed_bytes: u64,
+    hasher: Sha256,
+    state: ReadState,
+}
+
+impl<F> PinnedRead<F> {
+    /// Identifies the pin, not permission to release it independently of this owner.
+    pub fn reader(&self) -> ReaderId {
+        self.reader
+    }
+
+    /// Counts the complete expected body, excluding the envelope.
+    pub fn body_bytes(&self) -> u64 {
+        self.value.body_bytes()
+    }
+
+    /// Counts physical verification bytes, including a prefix before failure.
+    pub fn verified_bytes(&self) -> u64 {
+        self.verified_bytes
+    }
+
+    /// Counts physical second-pass bytes, not socket delivery.
+    pub fn streamed_bytes(&self) -> u64 {
+        self.streamed_bytes
+    }
+
+    /// True only after all expected bytes matched the pinned digest without error.
+    pub fn is_verified(&self) -> bool {
+        matches!(self.state, ReadState::Verified)
+    }
+
+    /// Observes the descriptor without changing recorded integrity or streaming progress.
+    pub fn file(&self) -> Option<&F> {
+        self.file.as_ref()
+    }
+}
+
+/// Body-read purpose, with verification distinct from already-verified streaming.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReadChunkKind {
+    Verify,
+    Stream,
+}
+
+/// Runtime read kind, separate from upload lifecycles and diagnostic labels.
+#[derive(Clone, Copy)]
+pub(crate) enum ReadKind {
+    Open,
+    Chunk(ReadChunkKind),
+}
+
+/// Copied coordination facts. Cancellation and buffer-slot ownership never move to the executor.
+#[derive(Clone, Copy)]
+pub(crate) struct ReadWork {
+    pub(crate) reader: ReaderId,
+    pub(crate) request: RequestId,
+    pub(crate) entry: EntryId,
+    pub(crate) kind: ReadKind,
+    pub(crate) offset_bytes: u64,
+    pub(crate) count_bytes: usize,
+    pub(crate) buffer_slot: Option<usize>,
+    pub(crate) is_cancelled: bool,
+}
+
+enum ReadExecution {
+    Open,
+    Chunk {
+        buffer: Box<[u8]>,
+        kind: ReadChunkKind,
+        offset_bytes: u64,
+        count_bytes: usize,
+    },
+}
+
+/// Read execution resources. Open carries no transfer buffer. A chunk owns its fixed buffer.
+pub struct ReadOperation<F> {
+    read: PinnedRead<F>,
+    execution: ReadExecution,
+}
+
+/// A read job owns its file, integrity state and any chunk buffer through execution.
+pub type ReadJob<F> = Job<ReadOperation<F>>;
+
+/// A known read result retains all resources until metadata application.
+pub type ReadCompletion<F> = Completion<ReadOperation<F>>;
+
+/// An applied read result. Cancelled work has no deliverable read, but has fully settled its pin.
+pub struct AppliedRead<F> {
+    /// Returned pin/file owner, including failed-open or failed-verification error responses.
+    pub read: Option<PinnedRead<F>>,
+    /// Actual progress and failure, independent of delivery to an active request.
+    pub outcome: ReadOutcome,
+}
+
+impl<F> Job<ReadOperation<F>> {
+    /// Identifies the pin retained by this job, without transferring its ownership.
+    pub fn reader(&self) -> ReaderId {
+        self.payload.read.reader
+    }
+
+    /// Executes open and envelope validation against the copied pinned value facts.
+    /// Ordinary failure returns any opened descriptor for settlement.
+    /// Panics if invoked on a verification or streaming job rather than an open job.
+    pub fn open(mut self, open: impl FnOnce(Value) -> OpenResult<F>) -> ReadCompletion<F> {
+        assert!(matches!(self.payload.execution, ReadExecution::Open));
+
+        let failure = match open(self.payload.read.value) {
+            OpenResult::Opened(file) => {
+                self.payload.read.file = Some(file);
+                None
+            }
+            OpenResult::Failed { file, failure } => {
+                self.payload.read.file = file;
+                self.payload.read.state = ReadState::Failed;
+                Some(failure)
+            }
+        };
+        Completion {
+            job: self,
+            outcome: Outcome::Read(ReadOutcome {
+                read_bytes: 0,
+                failure,
+            }),
+        }
+    }
+
+    /// Executes one bounded verification or streaming chunk. The callback reads at the absolute
+    /// file offset, including the envelope. Interrupted reads retry. Short reads preserve progress.
+    /// A zero read before the requested length is UnexpectedEof, never successful completion.
+    /// Panics on an open job or if the adapter reports a count beyond its offered slice.
+    pub fn read(
+        mut self,
+        mut read_at: impl FnMut(&mut F, &mut [u8], u64) -> io::Result<usize>,
+    ) -> ReadCompletion<F> {
+        let ReadExecution::Chunk {
+            buffer,
+            kind,
+            offset_bytes,
+            count_bytes,
+        } = &mut self.payload.execution
+        else {
+            panic!("body reads require a prepared chunk");
+        };
+        let read = &mut self.payload.read;
+        let file = read.file.as_mut().expect("prepared read owns a file");
+
+        let mut read_bytes = 0;
+        let mut failure = None;
+        while read_bytes < *count_bytes {
+            let bytes = &mut buffer[read_bytes..*count_bytes];
+            match read_at(
+                file,
+                bytes,
+                ENVELOPE_BYTES + *offset_bytes + read_bytes as u64,
+            ) {
+                Ok(0) => {
+                    failure = Some(ReadFailure::UnexpectedEof);
+                    break;
+                }
+                Ok(count_bytes) => {
+                    assert!(
+                        count_bytes <= bytes.len(),
+                        "read adapter returned an impossible count"
+                    );
+                    if *kind == ReadChunkKind::Verify {
+                        read.hasher.update(&bytes[..count_bytes]);
+                    }
+                    read_bytes += count_bytes;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    failure = Some(ReadFailure::Io);
+                    break;
+                }
+            }
+        }
+
+        match kind {
+            ReadChunkKind::Verify => {
+                read.verified_bytes += read_bytes as u64;
+                if failure.is_none() && read.verified_bytes == read.value.body_bytes() {
+                    let digest: Digest = read.hasher.clone().finalize().into();
+                    if digest == read.value.digest() {
+                        read.state = ReadState::Verified;
+                    } else {
+                        failure = Some(ReadFailure::ChecksumMismatch);
+                    }
+                }
+            }
+            ReadChunkKind::Stream => read.streamed_bytes += read_bytes as u64,
+        }
+        if failure.is_some() {
+            read.state = ReadState::Failed;
+        }
+        Completion {
+            job: self,
+            outcome: Outcome::Read(ReadOutcome {
+                read_bytes,
+                failure,
+            }),
+        }
+    }
+}
+
+impl Engine {
+    /// Claims an operation credit, Core pin and namespace fence before opening a visible value.
+    /// Missing values return None. Exhaustion and conflicts claim no pin, file or fence.
+    pub fn prepare_read<F>(&mut self, key: Key) -> Result<Option<ReadJob<F>>, OperationError> {
+        if self.namespace.is_some() {
+            return Err(OperationError::Core(Failure::Busy));
+        }
+        let slot = self.available_operation()?;
+
+        let Some(reader) = self.core.begin_read(key).map_err(OperationError::Core)? else {
+            return Ok(None);
+        };
+        let description = self.core.reader(reader).expect("newly claimed reader");
+        let value = self
+            .core
+            .entry(description.entry())
+            .expect("pinned entry")
+            .value();
+        let work = ReadWork {
+            reader,
+            request: description.request_id(),
+            entry: description.entry(),
+            kind: ReadKind::Open,
+            offset_bytes: 0,
+            count_bytes: 0,
+            buffer_slot: None,
+            is_cancelled: false,
+        };
+        let read = PinnedRead {
+            reader,
+            value,
+            file: None,
+            verified_bytes: 0,
+            streamed_bytes: 0,
+            hasher: Sha256::new(),
+            state: ReadState::Verifying,
+        };
+
+        let id = self.prepare_operation(slot, Work::Read(work));
+        self.namespace = Some(Namespace::ReadOpen(id));
+        Ok(Some(Job {
+            id,
+            payload: ReadOperation {
+                read,
+                execution: ReadExecution::Open,
+            },
+        }))
+    }
+
+    /// Claims a fixed buffer and credit for the next verification chunk. Rejection returns the
+    /// exact read owner. Complete verification, including an empty body, must precede streaming.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Rejection returns inline file and hash ownership without allocation"
+    )]
+    pub fn prepare_verification<F>(
+        &mut self,
+        read: PinnedRead<F>,
+    ) -> Result<ReadJob<F>, Rejected<PinnedRead<F>>> {
+        self.prepare_read_chunk(read, ReadChunkKind::Verify)
+    }
+
+    /// Claims a fixed buffer and credit for the next second-pass chunk of a verified descriptor.
+    /// Rejection returns its pin/file unchanged. Already-open reads do not take the namespace fence.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Rejection returns inline file and hash ownership without allocation"
+    )]
+    pub fn prepare_stream<F>(
+        &mut self,
+        read: PinnedRead<F>,
+    ) -> Result<ReadJob<F>, Rejected<PinnedRead<F>>> {
+        self.prepare_read_chunk(read, ReadChunkKind::Stream)
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "Rejection returns inline file and hash ownership without allocation"
+    )]
+    fn prepare_read_chunk<F>(
+        &mut self,
+        read: PinnedRead<F>,
+        kind: ReadChunkKind,
+    ) -> Result<ReadJob<F>, Rejected<PinnedRead<F>>> {
+        let preparation = (|| {
+            let description = self
+                .core
+                .reader(read.reader)
+                .ok_or(OperationError::Core(Failure::Stale))?;
+            if !matches!(
+                (&read.state, kind),
+                (ReadState::Verifying, ReadChunkKind::Verify)
+                    | (ReadState::Verified, ReadChunkKind::Stream)
+            ) || read.file.is_none()
+            {
+                return Err(OperationError::State);
+            }
+            let slot = self.available_operation()?;
+            let buffer_slot = self
+                .buffers
+                .iter()
+                .position(Option::is_some)
+                .ok_or(OperationError::BuffersFull)?;
+            Ok((description, slot, buffer_slot))
+        })();
+        let (description, slot, buffer_slot) = match preparation {
+            Ok(facts) => facts,
+            Err(error) => return Err(Rejected { error, owned: read }),
+        };
+
+        let offset_bytes = match kind {
+            ReadChunkKind::Verify => read.verified_bytes,
+            ReadChunkKind::Stream => read.streamed_bytes,
+        };
+        let count_bytes =
+            (read.value.body_bytes() - offset_bytes).min(TRANSFER_BYTES as u64) as usize;
+        let work = ReadWork {
+            reader: read.reader,
+            request: description.request_id(),
+            entry: description.entry(),
+            kind: ReadKind::Chunk(kind),
+            offset_bytes,
+            count_bytes,
+            buffer_slot: Some(buffer_slot),
+            is_cancelled: false,
+        };
+
+        let buffer = self.buffers[buffer_slot]
+            .take()
+            .expect("selected available buffer");
+        let id = self.prepare_operation(slot, Work::Read(work));
+        Ok(Job {
+            id,
+            payload: ReadOperation {
+                read,
+                execution: ReadExecution::Chunk {
+                    buffer,
+                    kind,
+                    offset_bytes,
+                    count_bytes,
+                },
+            },
+        })
+    }
+
+    /// Marks pending read work undeliverable without releasing its pin, credit, buffer or fence.
+    /// Apply the eventual known result even after cancellation. Idle owners use close_read instead.
+    pub fn cancel_read(&mut self, reader: ReaderId) -> Result<(), OperationError> {
+        for operation in &mut self.operations {
+            if let Some(Work::Read(work)) = operation.phase.work_mut()
+                && work.reader == reader
+            {
+                work.is_cancelled = true;
+                return Ok(());
+            }
+        }
+        Err(OperationError::Core(Failure::Stale))
+    }
+
+    /// Rolls back an unissued read and returns its descriptor for retry. A cancelled job or an
+    /// unissued open closes its resources and releases its pin. Never use for issued/lost work.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Rollback returns inline owned resources without allocation"
+    )]
+    pub fn rollback_read<F>(
+        &mut self,
+        job: ReadJob<F>,
+    ) -> Result<Option<PinnedRead<F>>, Rejected<ReadJob<F>>> {
+        let Ok(Work::Read(work)) = self.preparing(job.id) else {
+            return Err(Rejected {
+                error: OperationError::State,
+                owned: job,
+            });
+        };
+
+        if let ReadExecution::Chunk { buffer, .. } = job.payload.execution {
+            let slot = work.buffer_slot.expect("prepared chunk owns a buffer slot");
+            self.buffers[slot] = Some(buffer);
+        }
+        self.release_operation(job.id);
+        if work.is_cancelled || matches!(work.kind, ReadKind::Open) {
+            self.close_read(job.payload.read)
+                .expect("prepared read retains its pin");
+            Ok(None)
+        } else {
+            Ok(Some(job.payload.read))
+        }
+    }
+
+    /// Applies a known read exactly once, returning its file/pin and releasing credit/buffer/fence.
+    /// Streaming copies the actual prefix into caller-owned output before returning the fixed buffer.
+    /// A short output rejects application without losing resources. Cancelled work closes its file
+    /// before releasing its pin and never writes output or returns deliverable resources.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Rejected outcomes retain inline resources without allocation"
+    )]
+    pub fn apply_read<F>(
+        &mut self,
+        completion: ReadCompletion<F>,
+        output: &mut [u8],
+    ) -> Result<AppliedRead<F>, Rejected<ReadCompletion<F>>> {
+        let (Ok(Work::Read(work)), Outcome::Read(outcome)) =
+            (self.awaiting(&completion), completion.outcome)
+        else {
+            return Err(Rejected {
+                error: OperationError::State,
+                owned: completion,
+            });
+        };
+        let copies_output =
+            !work.is_cancelled && matches!(work.kind, ReadKind::Chunk(ReadChunkKind::Stream));
+        if copies_output && output.len() < outcome.read_bytes {
+            return Err(Rejected {
+                error: OperationError::Length,
+                owned: completion,
+            });
+        }
+
+        let ReadOperation { read, execution } = completion.job.payload;
+        if let ReadExecution::Chunk { buffer, .. } = execution {
+            if copies_output {
+                output[..outcome.read_bytes].copy_from_slice(&buffer[..outcome.read_bytes]);
+            }
+            let slot = work
+                .buffer_slot
+                .expect("completed chunk retains its buffer slot");
+            self.buffers[slot] = Some(buffer);
+        }
+        self.release_operation(completion.job.id);
+        let read = if work.is_cancelled {
+            self.close_read(read).expect("pending read retains its pin");
+            None
+        } else {
+            Some(read)
+        };
+        Ok(AppliedRead { read, outcome })
+    }
+
+    /// Closes an idle read's descriptor before releasing its Core pin. Pending work must instead be
+    /// cancelled and applied. Rejection retains the owner unchanged and does not release its pin.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Rejection retains the inline file and pin owner without allocation"
+    )]
+    pub fn close_read<F>(&mut self, read: PinnedRead<F>) -> Result<(), Rejected<PinnedRead<F>>> {
+        let has_pending_read = self.operations.iter().any(|operation| {
+            matches!(operation.phase.work(), Some(Work::Read(work)) if work.reader == read.reader)
+        });
+        if has_pending_read {
+            return Err(Rejected {
+                error: OperationError::State,
+                owned: read,
+            });
+        }
+
+        let reader = read.reader;
+        drop(read);
+        self.core
+            .end_read(reader)
+            .expect("owned idle read retains a live pin");
+        Ok(())
+    }
+}

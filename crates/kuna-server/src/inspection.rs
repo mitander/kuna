@@ -39,8 +39,8 @@ pub(super) struct ConnectionView {
     pub(super) deadline_ms: u64,
 }
 
-/// Complete schema version 2, adding bounded Engine ownership facts. The caller supplies process facts, counters and a Core page captured
-/// after an applied transition. Failure tags must be static, never formatted OS errors or user input.
+/// Complete schema version 3 with operation-owned fences and reader identities.
+/// The caller supplies process facts, counters and a Core page after an applied transition. Failure tags must be static, never formatted OS errors or user input.
 /// Allocation counters total Rust allocation requests. They don't measure live heap or resident memory.
 #[derive(Serialize)]
 pub(super) struct Capture<'a> {
@@ -64,6 +64,49 @@ mod tests {
 
     use super::*;
     use crate::diagnostic::encode;
+
+    #[test]
+    fn unit_operation_labels_preserve_literal_wire_spelling() {
+        use kuna_engine::inspection::OperationKind;
+
+        // Literal labels keep the expected wire spelling independent of the serializer.
+        let mut output = [0; 32];
+        for (kind, expected) in [
+            (OperationKind::Setup, b"\"setup\"".as_slice()),
+            (OperationKind::Publish, b"\"publish\""),
+            (OperationKind::Cleanup, b"\"cleanup\""),
+            (OperationKind::ReadOpen, b"\"read_open\""),
+            (OperationKind::Verify, b"\"verify\""),
+            (OperationKind::Stream, b"\"stream\""),
+            (OperationKind::Evict, b"\"evict\""),
+        ] {
+            assert_eq!(encode(&mut output, &kind).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn unit_pending_read_inspection_has_literal_redacted_ownership_and_does_not_mutate() {
+        let mut state =
+            kuna_engine::Engine::new(Config::standard(1024), kuna_engine::Limits::default())
+                .unwrap();
+        let key = Key::object(&[b'a'; 64]).unwrap();
+        state.recover_value(key, 3, [7; 32]).unwrap();
+        let job = state.prepare_read::<()>(key).unwrap().unwrap();
+        let core_before = state.inspect(0);
+        let engine_before = state.operations();
+
+        // Literal fields catch leaked value facts and changes in identity/namespace spelling.
+        let expected = concat!(
+            r#"{"schema_version":3,"operations_max":8,"available":7,"retired":0,"preparing":1,"queued":0,"executing":0,"awaiting_application":0,"namespace":{"read_open":{"slot":0,"generation":1}},"buffers_max":8,"buffers_available":8,"operations":["#,
+            r#"{"operation":{"slot":0,"generation":1},"request":2,"upload":null,"reader":{"slot":0,"generation":1},"kind":"read_open","entry":{"slot":0,"generation":1},"phase":"preparing","offset_bytes":0,"count_bytes":0},"#,
+            "null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]}"
+        ).as_bytes();
+        let mut output = [0; CAPTURE_BYTES_MAX];
+        assert_eq!(encode(&mut output, &state.operations()).unwrap(), expected);
+        assert_eq!(state.inspect(0), core_before);
+        assert_eq!(state.operations(), engine_before);
+        state.rollback_read(job).unwrap();
+    }
 
     #[test]
     fn unit_capture_preserves_literal_schema_within_http_budget() {
@@ -108,14 +151,15 @@ mod tests {
             deadline_ms: 43,
         });
         let capture = Capture {
-            schema_version: 2,
+            schema_version: 3,
             process_id: 17,
             adapter_event_position: 18,
             core: state.inspect(0),
             engine: EngineSnapshot {
-                schema_version: 2,
+                schema_version: 3,
                 operations_max: 8,
                 available: 8,
+                retired: 0,
                 preparing: 0,
                 queued: 0,
                 executing: 0,
@@ -136,7 +180,7 @@ mod tests {
 
         // Literal bytes also catch accidentally exposed keys, digests or new record fields.
         let expected = concat!(
-            r#"{"schema_version":2,"process_id":17,"adapter_event_position":18,"#,
+            r#"{"schema_version":3,"process_id":17,"adapter_event_position":18,"#,
             r#""core":{"schema_version":1,"event_position":10,"#,
             r#""reserved_bytes":50,"stored_bytes":51,"disk_bytes_max":1024,"#,
             r#""admission_rejection_count":1,"stale_count":1,"last_admission_failure":"Busy","#,
@@ -152,7 +196,7 @@ mod tests {
             r#"{"slot":2,"generation":0,"state":"free","body_bytes":0,"reader_count":0},"#,
             "null,null,null,null,null,null,null,null,null,null,null,null,null],",
             r#""next_slot":null,"transfers_truncated":false},"#,
-            r#""engine":{"schema_version":2,"operations_max":8,"available":8,"preparing":0,"queued":0,"executing":0,"awaiting_application":0,"namespace":null,"buffers_max":8,"buffers_available":8,"operations":["#,
+            r#""engine":{"schema_version":3,"operations_max":8,"available":8,"retired":0,"preparing":0,"queued":0,"executing":0,"awaiting_application":0,"namespace":null,"buffers_max":8,"buffers_available":8,"operations":["#,
             "null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]},",
             r#""connections":[{"slot":0,"phase":"upload","upload":{"slot":0,"generation":2},"#,
             r#""reader":null,"transferred_bytes":1,"deadline_ms":42},"#,

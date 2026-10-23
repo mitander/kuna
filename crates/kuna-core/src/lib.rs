@@ -206,12 +206,18 @@ impl UploadDescription {
 pub struct ReaderDescription {
     id: ReaderId,
     entry: EntryId,
+    request_id: RequestId,
 }
 
 impl ReaderDescription {
     /// Identifies the pin to release after closing its descriptor.
     pub fn id(self) -> ReaderId {
         self.id
+    }
+
+    /// Identifies the admitted read independently of its reusable reader slot.
+    pub fn request_id(self) -> RequestId {
+        self.request_id
     }
 
     /// Identifies the pinned entry, even after another value replaces its pathname.
@@ -373,6 +379,7 @@ impl Reader {
                 generation: self.generation,
             },
             entry: self.entry,
+            request_id: self.request_id,
         }
     }
 }

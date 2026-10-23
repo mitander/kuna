@@ -7,8 +7,10 @@ use kuna_core::{EntryId, ReaderId, RequestId, UploadId};
 use serde::Serialize;
 
 use crate::{
-    Engine, LifecycleKind, OPERATIONS_MAX, OperationId,
+    Engine, OPERATIONS_MAX, OperationId,
+    lifecycle::UploadKind,
     operation::{Phase, Work},
+    read::{ReadChunkKind, ReadKind},
 };
 
 /// Applied coordination phase, independent of the executor's physical scheduling.
@@ -32,12 +34,32 @@ pub enum NamespaceOwner {
     /// An owned publication, including an unknown or unapplied outcome.
     Publication(OperationId),
     /// A pinned read whose file-open result has not been applied.
-    ReadOpen(ReaderId),
+    ReadOpen(OperationId),
     /// A selected victim whose unlink result has not been applied.
-    Eviction(EntryId),
+    Eviction(OperationId),
 }
 
-/// One bounded private-write observation. Identities are generation checked, not ownership tokens.
+/// Redacted disk-operation label. Runtime transitions use their own operation-specific kinds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationKind {
+    /// Create and initialize a private file.
+    Setup,
+    /// Write a sealed envelope and replace the visible name.
+    Publish,
+    /// Unlink an abandoned private file.
+    Cleanup,
+    /// Open a pinned complete value and validate its envelope.
+    ReadOpen,
+    /// Hash one bounded body chunk before permitting HTTP success.
+    Verify,
+    /// Read one bounded chunk from a verified descriptor.
+    Stream,
+    /// Unlink one selected unpinned live value.
+    Evict,
+}
+
+/// One bounded disk-operation observation. Identities are generation checked, not ownership tokens.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct OperationView {
     /// Identifies this use of an operation slot.
@@ -46,9 +68,11 @@ pub struct OperationView {
     pub request: Option<RequestId>,
     /// Identifies the original upload slot incarnation, not a replacement request.
     pub upload: Option<UploadId>,
-    /// Upload lifecycle kind, or null for a private body write.
-    pub kind: Option<LifecycleKind>,
-    /// Identifies the charged private entry that cannot yet be cleaned up.
+    /// Original read pin, including cancelled work awaiting settlement.
+    pub reader: Option<ReaderId>,
+    /// Read/eviction or upload lifecycle kind, or null for a private body write.
+    pub kind: Option<OperationKind>,
+    /// Identifies the entry whose charge this operation protects.
     pub entry: EntryId,
     /// Last coordination phase applied by the owner.
     pub phase: OperationPhase,
@@ -58,8 +82,9 @@ pub struct OperationView {
     pub count_bytes: usize,
 }
 
-/// Version 2 credit/resource and namespace facts. Available excludes executing and unapplied work.
-/// Preparing + queued + executing + awaiting_application + available equals operations_max.
+/// Version 3 credit/resource and operation-owned namespace facts.
+/// Available excludes executing, unapplied and retired records.
+/// Preparing + queued + executing + awaiting_application + available + retired equals operations_max.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct EngineSnapshot {
     /// Version of these Engine records, separate from Core's and HTTP's schemas.
@@ -68,6 +93,8 @@ pub struct EngineSnapshot {
     pub operations_max: usize,
     /// Credits with no pending physical owner.
     pub available: usize,
+    /// Free records permanently unavailable because their generation space is exhausted.
+    pub retired: usize,
     /// Credits preparing submission.
     pub preparing: usize,
     /// Credits accepted by the executor.
@@ -90,9 +117,10 @@ impl Engine {
     /// Copies one coherent applied-state view without changing Core, resources or credit ownership.
     pub fn operations(&self) -> EngineSnapshot {
         let mut snapshot = EngineSnapshot {
-            schema_version: 2,
+            schema_version: 3,
             operations_max: self.limits.operations_max,
             available: 0,
+            retired: 0,
             preparing: 0,
             queued: 0,
             executing: 0,
@@ -110,7 +138,11 @@ impl Engine {
         for (slot, operation) in self.operations.iter().enumerate() {
             let (work, phase) = match operation.phase {
                 Phase::Free => {
-                    snapshot.available += 1;
+                    if operation.generation == u64::MAX {
+                        snapshot.retired += 1;
+                    } else {
+                        snapshot.available += 1;
+                    }
                     continue;
                 }
                 Phase::Preparing(work) => {
@@ -138,6 +170,7 @@ impl Engine {
                 },
                 request: None,
                 upload: None,
+                reader: None,
                 kind: None,
                 entry: work.entry(),
                 phase,
@@ -154,7 +187,25 @@ impl Engine {
                 Work::Lifecycle(record) => {
                     view.request = record.request;
                     view.upload = record.upload;
-                    view.kind = Some(record.kind);
+                    view.kind = Some(match record.kind {
+                        UploadKind::Setup => OperationKind::Setup,
+                        UploadKind::Publish => OperationKind::Publish,
+                        UploadKind::Cleanup => OperationKind::Cleanup,
+                    });
+                }
+                Work::Read(record) => {
+                    view.request = Some(record.request);
+                    view.reader = Some(record.reader);
+                    view.kind = Some(match record.kind {
+                        ReadKind::Open => OperationKind::ReadOpen,
+                        ReadKind::Chunk(ReadChunkKind::Verify) => OperationKind::Verify,
+                        ReadKind::Chunk(ReadChunkKind::Stream) => OperationKind::Stream,
+                    });
+                    view.offset_bytes = record.offset_bytes;
+                    view.count_bytes = record.count_bytes;
+                }
+                Work::Eviction(_) => {
+                    view.kind = Some(OperationKind::Evict);
                 }
             }
             snapshot.operations[slot] = Some(view);

@@ -221,6 +221,29 @@ owners rather than relying on queue length:
 - Held successful private unlink keeps its logical charge until application. Failed unlink retains
   the charge for a later healthy retry.
 
+### Owned reads and eviction
+
+Fixed histories in `crates/kuna-server/src/simulation/reads.rs` use production Engine operations
+with independent literal bytes, digest vectors and ownership expectations:
+
+- Cancel read-open, verification and streaming in Preparing, Queued, Executing and
+  AwaitingApplication. Pins, credits, buffers and fences remain until rollback or application.
+- Reject submission without losing the job. Exercise credit/buffer exhaustion, generation
+  retirement, short application buffers and healthy retry.
+- Hold open/unlink results before application and challenge replacement, eviction and admission.
+  Already-open reads can proceed while namespace work is fenced. Replacement keeps old pins charged.
+- Preserve partial read progress before error/EOF. Reject failed complete verification before
+  streaming. Duplicate or late receipts cannot alter reused owners.
+- Reconstruct eviction crash windows from the physical namespace. Lost outcomes retain their
+  namespace fence and charge instead of becoming failed-unlink retries.
+- Negative controls conserve reported totals while releasing an unapplied buffer/credit or fence.
+  Independent observations must reject those forged records.
+
+Native read/eviction histories use the real adapter and observe descriptor identity, closure,
+retired charges, successful and failed unlink, backpressure and healthy progress. The existing
+executable pressure, corruption, restart and post-header EOF cases remain required. None of these
+checks establishes real worker-thread scheduling or shutdown.
+
 ### HTTP and diagnostic encoding
 
 Protocol tables check probe, prefix and fanout paths, rejected heads, and count and length bounds.
@@ -360,11 +383,12 @@ and AwaitingApplication credit/buffer owners against independent model jobs and 
 Receiving a completion is not enough to make its resources available. The fixed cancellation history
 preserves its reviewed Core semantic snapshot through this path.
 
-The independent model also holds namespace and pinned-value expectations. Setup, publication and
-cleanup pass through owned Engine jobs and completions. Read-open and eviction still use
-transitional Engine methods that claim the same namespace fence through result application. These
-checks do not qualify future owned read/verification/eviction jobs or real worker scheduling,
-failure, delivery and shutdown.
+The independent model also holds namespace and pinned-value expectations. Upload setup, publication,
+cleanup, read-open and eviction pass through owned Engine jobs and completions. Fixed read histories
+also exercise bounded verification and streaming with actual modeled bytes. The random driver's
+semantic version oracle remains independent of these byte/digest fixtures. Both use the maintained
+coordinator, not synchronous compatibility mutation methods. These checks do not qualify real worker
+scheduling, failure, delivery and shutdown.
 
 <a id="check-values-and-resource-owners"></a>
 
@@ -605,8 +629,8 @@ Keep the limits relevant to a result attached to that result:
   inspection/readiness and the assembled installed journey still need testing. See the
   [implementation status](DESIGN.md#implementation-and-qualification-status) and
   [selected access boundary](DESIGN.md#selected-remote-access-boundary).
-- **Runtime:** owned upload and namespace-fence coverage does not qualify future owned
-  read/verification/eviction jobs or real worker delivery/failure and shutdown.
+- **Runtime:** owned upload/read/eviction and namespace-fence coverage does not qualify real worker
+  delivery, failure or shutdown.
 - **Client outages:** direct sccache has not met the unchanged five-second additional whole-build
   outage allowance. The
   [client reference](testing/client-qualification.md#whole-build-outage-qualification) lists the

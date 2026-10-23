@@ -6,9 +6,8 @@
 
 use std::{fs::File, mem, net::TcpStream};
 
-use kuna_core::{Digest, EntryId, ReaderId, UploadId};
-use kuna_engine::PrivateFile;
-use sha2::Sha256;
+use kuna_core::{EntryId, ReaderId, UploadId};
+use kuna_engine::{PinnedRead, PrivateFile};
 
 use super::{Error, response};
 use crate::{
@@ -41,7 +40,7 @@ pub(super) enum Phase {
     CreatingUpload(UploadId),
     Upload(Upload),
     OpeningRead(ReaderId),
-    Verify(Verification),
+    Verify(PinnedRead<File>),
     Send(Download),
     Response(Response),
 }
@@ -56,26 +55,9 @@ pub(super) struct Upload {
     pub(super) written_bytes: u64,
 }
 
-/// An open value file and the Core pin that keeps its entry charged.
-/// Close the file before releasing the pin. Dropping this record does not notify Core.
-pub(super) struct PinnedFile {
-    pub(super) reader: ReaderId,
-    pub(super) file: File,
-    pub(super) body_bytes: u64,
-}
-
-/// Bounded first-pass body verification before any HTTP 200 response is sent.
-pub(super) struct Verification {
-    pub(super) read: PinnedFile,
-    pub(super) expected_digest: Digest,
-    pub(super) verified_bytes: u64,
-    pub(super) hasher: Sha256,
-}
-
 /// Second-pass streaming through the same verified descriptor, preserving its pin until close.
 pub(super) struct Download {
-    pub(super) read: PinnedFile,
-    pub(super) read_bytes: u64,
+    pub(super) read: PinnedRead<File>,
     pub(super) output: Output,
 }
 
@@ -93,7 +75,7 @@ pub(super) enum Owner {
     Reservation(UploadId),
     Upload(Upload),
     Reader(ReaderId),
-    Read(PinnedFile),
+    Read(PinnedRead<File>),
 }
 
 /// One bounded buffer's pending socket output. A short write advances only `sent_bytes`.
@@ -163,16 +145,24 @@ impl Request {
         }
     }
 
-    /// Moves the file and pin into response streaming. The caller must have verified the body first.
-    /// Checks only the phase, not the digest or length. A wrong phase leaves resource ownership unchanged.
+    /// Takes an idle read for an owned verification or streaming job. Other phases retain resources.
+    pub(super) fn take_read(&mut self) -> Result<PinnedRead<File>, Error> {
+        match mem::replace(&mut self.phase, Phase::Headers { used_bytes: 0 }) {
+            Phase::Verify(read) => Ok(read),
+            Phase::Send(download) => Ok(download.read),
+            other => {
+                self.phase = other;
+                Err(Error::State)
+            }
+        }
+    }
+
+    /// Moves the file and pin into response streaming only after Engine records complete verification.
+    /// Does not rehash the body. A wrong phase or unverified read retains its resources unchanged.
     pub(super) fn start_send(&mut self, output: Output) -> Result<(), Error> {
         match mem::replace(&mut self.phase, Phase::Headers { used_bytes: 0 }) {
-            Phase::Verify(verification) => {
-                self.phase = Phase::Send(Download {
-                    read: verification.read,
-                    read_bytes: 0,
-                    output,
-                });
+            Phase::Verify(read) if read.is_verified() => {
+                self.phase = Phase::Send(Download { read, output });
                 Ok(())
             }
             other => {
@@ -188,19 +178,15 @@ impl Request {
             Phase::CreatingUpload(upload) => (ConnectionPhase::Headers, Some(*upload), None),
             Phase::Upload(upload) => (ConnectionPhase::Upload, Some(upload.id), None),
             Phase::OpeningRead(reader) => (ConnectionPhase::Headers, None, Some(*reader)),
-            Phase::Verify(verification) => (
-                ConnectionPhase::Verify,
-                None,
-                Some(verification.read.reader),
-            ),
-            Phase::Send(download) => (ConnectionPhase::Send, None, Some(download.read.reader)),
+            Phase::Verify(read) => (ConnectionPhase::Verify, None, Some(read.reader())),
+            Phase::Send(download) => (ConnectionPhase::Send, None, Some(download.read.reader())),
             Phase::Response(response) => {
                 let (upload, reader) = match &response.retained {
                     Owner::None => (None, None),
                     Owner::Reservation(upload) => (Some(*upload), None),
                     Owner::Upload(upload) => (Some(upload.id), None),
                     Owner::Reader(reader) => (None, Some(*reader)),
-                    Owner::Read(read) => (None, Some(read.reader)),
+                    Owner::Read(read) => (None, Some(read.reader())),
                 };
                 (ConnectionPhase::Response, upload, reader)
             }
@@ -226,7 +212,7 @@ impl Phase {
             Self::CreatingUpload(upload) => Owner::Reservation(upload),
             Self::Upload(upload) => Owner::Upload(upload),
             Self::OpeningRead(reader) => Owner::Reader(reader),
-            Self::Verify(verification) => Owner::Read(verification.read),
+            Self::Verify(read) => Owner::Read(read),
             Self::Send(download) => Owner::Read(download.read),
             Self::Response(response) => response.retained,
         }
@@ -236,8 +222,8 @@ impl Phase {
         match self {
             Self::Headers { .. } | Self::CreatingUpload(_) | Self::OpeningRead(_) => 0,
             Self::Upload(upload) => upload.written_bytes,
-            Self::Verify(verification) => verification.verified_bytes,
-            Self::Send(download) => download.read_bytes,
+            Self::Verify(read) => read.verified_bytes(),
+            Self::Send(download) => download.read.streamed_bytes(),
             Self::Response(response) => response.transferred_bytes,
         }
     }

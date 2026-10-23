@@ -6,7 +6,8 @@
 use kuna_core::EntryId;
 
 use crate::{
-    Engine, Namespace, OperationId, Rejected, Write, WriteError, WriteOutcome, lifecycle::Lifecycle,
+    Engine, Namespace, OperationError, OperationId, Rejected, Write, WriteOutcome,
+    lifecycle::{Lifecycle, UploadKind},
 };
 
 /// An operation identity and its exclusively owned execution payload. Jobs cannot be cloned.
@@ -58,6 +59,8 @@ impl<P> Completion<P> {
 pub(crate) enum Work {
     Write(Write),
     Lifecycle(Lifecycle),
+    Read(crate::read::ReadWork),
+    Eviction(crate::eviction::Eviction),
 }
 
 impl Work {
@@ -66,6 +69,8 @@ impl Work {
         match self {
             Self::Write(write) => write.entry,
             Self::Lifecycle(record) => record.entry,
+            Self::Read(record) => record.entry,
+            Self::Eviction(record) => record.entry,
         }
     }
 }
@@ -75,9 +80,11 @@ impl Work {
 pub(crate) enum Outcome {
     Write(WriteOutcome),
     Lifecycle(bool),
+    Read(crate::ReadOutcome),
+    Eviction(bool),
 }
 
-/// The single credit state machine shared by write and upload-lifecycle operations.
+/// The single credit state machine shared by writes, reads and namespace lifecycles.
 #[derive(Clone, Copy, Default)]
 pub(crate) enum Phase {
     #[default]
@@ -89,6 +96,17 @@ pub(crate) enum Phase {
 }
 
 impl Phase {
+    /// Updates pending delivery facts without transferring physical ownership or releasing credits.
+    pub(crate) fn work_mut(&mut self) -> Option<&mut Work> {
+        match self {
+            Self::Free => None,
+            Self::Preparing(work)
+            | Self::Queued(work)
+            | Self::Executing(work)
+            | Self::AwaitingApplication(work, _) => Some(work),
+        }
+    }
+
     /// Copies pending facts without granting physical-resource ownership.
     pub(crate) fn work(self) -> Option<Work> {
         match self {
@@ -114,14 +132,12 @@ impl Engine {
         let Some(Phase::Preparing(work)) = self.operation_mut(id).map(|operation| operation.phase)
         else {
             return Err(Rejected {
-                error: WriteError::State,
+                error: OperationError::State,
                 owned: job,
             });
         };
         let publication = match work {
-            Work::Lifecycle(record) if record.kind == crate::LifecycleKind::Publish => {
-                record.upload
-            }
+            Work::Lifecycle(record) if record.kind == UploadKind::Publish => record.upload,
             _ => None,
         };
         if publication.is_some_and(|upload| {
@@ -131,7 +147,7 @@ impl Engine {
                 .is_some_and(|upload| upload.state() == kuna_core::UploadState::Ready)
         }) {
             return Err(Rejected {
-                error: WriteError::Core(kuna_core::Failure::Stale),
+                error: OperationError::Core(kuna_core::Failure::Stale),
                 owned: job,
             });
         }
@@ -142,7 +158,7 @@ impl Engine {
                 self.operations[id.slot].phase = Phase::Preparing(work);
             }
             return Err(Rejected {
-                error: WriteError::Submission,
+                error: OperationError::Submission,
                 owned: job,
             });
         }
@@ -155,18 +171,19 @@ impl Engine {
     }
 
     /// Applies a start notification. Dequeue returns neither the credit nor any transfer buffer.
-    pub fn executing(&mut self, id: OperationId) -> Result<(), WriteError> {
-        let operation = self.operation_mut(id).ok_or(WriteError::State)?;
+    pub fn executing(&mut self, id: OperationId) -> Result<(), OperationError> {
+        let operation = self.operation_mut(id).ok_or(OperationError::State)?;
         let Phase::Queued(work) = operation.phase else {
-            return Err(WriteError::State);
+            return Err(OperationError::State);
         };
+
         operation.phase = Phase::Executing(work);
         Ok(())
     }
 
     /// Records a known result without releasing its resources, credit or namespace fence.
     /// Duplicate and obsolete notifications return false. Invalid progress leaves the owner unchanged.
-    pub fn finished(&mut self, receipt: Receipt) -> Result<bool, WriteError> {
+    pub fn finished(&mut self, receipt: Receipt) -> Result<bool, OperationError> {
         let Some(operation) = self.operation_mut(receipt.id) else {
             return Ok(false);
         };
@@ -178,28 +195,36 @@ impl Engine {
                         let incomplete_success =
                             outcome.failure.is_none() && outcome.written_bytes != write.count_bytes;
                         if exceeds_offered || incomplete_success {
-                            return Err(WriteError::Length);
+                            return Err(OperationError::Length);
                         }
                     }
                     (Work::Lifecycle(_), Outcome::Lifecycle(_)) => {}
-                    _ => return Err(WriteError::State),
+                    (Work::Eviction(_), Outcome::Eviction(_)) => {}
+                    (Work::Read(read), Outcome::Read(outcome)) => {
+                        if outcome.read_bytes > read.count_bytes
+                            || (outcome.failure.is_none() && outcome.read_bytes != read.count_bytes)
+                        {
+                            return Err(OperationError::Length);
+                        }
+                    }
+                    _ => return Err(OperationError::State),
                 }
                 operation.phase = Phase::AwaitingApplication(work, receipt.outcome);
                 Ok(true)
             }
             Phase::Free | Phase::AwaitingApplication(_, _) => Ok(false),
-            Phase::Preparing(_) | Phase::Queued(_) => Err(WriteError::State),
+            Phase::Preparing(_) | Phase::Queued(_) => Err(OperationError::State),
         }
     }
 
     /// Finds an available nonretired credit without mutating the pool.
-    pub(super) fn available_operation(&self) -> Result<usize, WriteError> {
+    pub(super) fn available_operation(&self) -> Result<usize, OperationError> {
         self.operations
             .iter()
             .position(|operation| {
                 matches!(operation.phase, Phase::Free) && operation.generation < u64::MAX
             })
-            .ok_or(WriteError::OperationsFull)
+            .ok_or(OperationError::OperationsFull)
     }
 
     /// Claims the previously checked free slot before transferring a payload to its job.
@@ -214,15 +239,18 @@ impl Engine {
     }
 
     /// Checks unissued ownership. The operation-specific owner restores resources before release.
-    pub(super) fn preparing(&mut self, id: OperationId) -> Result<Work, WriteError> {
+    pub(super) fn preparing(&mut self, id: OperationId) -> Result<Work, OperationError> {
         match self.operation_mut(id).map(|operation| operation.phase) {
             Some(Phase::Preparing(work)) => Ok(work),
-            _ => Err(WriteError::State),
+            _ => Err(OperationError::State),
         }
     }
 
     /// Checks that this completion's exact physical outcome is awaiting metadata application.
-    pub(super) fn awaiting<P>(&mut self, completion: &Completion<P>) -> Result<Work, WriteError> {
+    pub(super) fn awaiting<P>(
+        &mut self,
+        completion: &Completion<P>,
+    ) -> Result<Work, OperationError> {
         match self
             .operation_mut(completion.job.id)
             .map(|operation| operation.phase)
@@ -230,14 +258,22 @@ impl Engine {
             Some(Phase::AwaitingApplication(work, outcome)) if outcome == completion.outcome => {
                 Ok(work)
             }
-            _ => Err(WriteError::State),
+            _ => Err(OperationError::State),
         }
     }
 
     /// Releases a validated, rolled-back or fully applied operation and its namespace fence.
     pub(super) fn release_operation(&mut self, id: OperationId) {
         self.operations[id.slot].phase = Phase::Free;
-        if self.namespace == Some(Namespace::Publication(id)) {
+        let namespace_owner = match self.namespace {
+            Some(
+                Namespace::Publication(owner)
+                | Namespace::ReadOpen(owner)
+                | Namespace::Eviction(owner),
+            ) => Some(owner),
+            None => None,
+        };
+        if namespace_owner == Some(id) {
             self.namespace = None;
         }
     }

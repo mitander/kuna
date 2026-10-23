@@ -16,7 +16,7 @@ use std::{
 };
 
 use kuna_core::{Digest, ENVELOPE_BYTES, EntryId, Failure, Key, OBJECT_BYTES_MAX, Value};
-use kuna_engine::Engine;
+use kuna_engine::{Engine, OpenResult, ReadFailure};
 use rustix::fs::{self, AtFlags, Dir, FlockOperation, Mode, OFlags};
 use sha2::{Digest as _, Sha256};
 
@@ -330,6 +330,37 @@ impl Files {
             return Err(Error::Corrupt);
         }
         Ok(file)
+    }
+
+    /// Opens a pinned value and validates its envelope against immutable metadata. Return any
+    /// opened descriptor even on envelope failure so the coordinator preserves error-response pins.
+    pub(super) fn open_value(&self, value: Value) -> OpenResult<File> {
+        let file = match self.open_read(value.key()) {
+            Ok(file) => file,
+            Err(_) => {
+                return OpenResult::Failed {
+                    file: None,
+                    failure: ReadFailure::Io,
+                };
+            }
+        };
+
+        let envelope = match read_envelope(&file) {
+            Ok(envelope) => envelope,
+            Err(_) => {
+                return OpenResult::Failed {
+                    file: Some(file),
+                    failure: ReadFailure::Corrupt,
+                };
+            }
+        };
+        if envelope.body_bytes != value.body_bytes() || envelope.digest != value.digest() {
+            return OpenResult::Failed {
+                file: Some(file),
+                failure: ReadFailure::MetadataMismatch,
+            };
+        }
+        OpenResult::Opened(file)
     }
 
     /// Unlinks a named value without changing metadata. During serving, hold the namespace boundary

@@ -1,14 +1,14 @@
-//! Metadata observations and transitional read-open/eviction settlement.
+//! Immutable metadata observations and direct upload admission/startup recovery transitions.
 //!
-//! Engine fences each namespace operation until its physical result is applied. Read and eviction
-//! execution remain synchronous adapter responsibilities. Owned upload operations share this fence.
+//! File-owning reads and eviction settle through Engine jobs, not metadata compatibility methods.
+//! Recovery reconstructs verified complete values only during exclusive startup.
 
 use kuna_core::{
     Config, Digest, EntryDescription, EntryId, Failure, Key, ReaderDescription, ReaderId,
     UploadDescription, UploadId, inspection::CoreSnapshot,
 };
 
-use crate::{Engine, Namespace};
+use crate::Engine;
 
 impl Engine {
     /// Copies configured Core bounds without exposing mutable metadata.
@@ -93,69 +93,6 @@ impl Engine {
     /// Close returned descriptors before preparing cleanup. This does not establish unlink success.
     pub fn can_cleanup(&self, entry: EntryId) -> bool {
         !self.has_pending_entry(entry)
-    }
-
-    /// Pins visible metadata and fences the namespace until `read_opened` applies the open result.
-    /// A missing value takes no fence. Open failure still requires `read_opened`, then pin release.
-    pub fn begin_read(&mut self, key: Key) -> Result<Option<ReaderId>, Failure> {
-        if self.namespace.is_some() {
-            return Err(Failure::Busy);
-        }
-        let reader = self.core.begin_read(key)?;
-        if let Some(reader) = reader {
-            self.namespace = Some(Namespace::ReadOpen(reader));
-        }
-        Ok(reader)
-    }
-
-    /// Applies completion of a known read-open, successful or failed, before releasing its fence.
-    /// The caller retains the pin until the returned descriptor has closed, including error replies.
-    pub fn read_opened(&mut self, reader: ReaderId) -> Result<(), Failure> {
-        if self.namespace != Some(Namespace::ReadOpen(reader)) {
-            return Err(Failure::State);
-        }
-        self.namespace = None;
-        Ok(())
-    }
-
-    /// Releases a pin after its descriptor is closed, including error-response readers.
-    pub fn end_read(&mut self, reader: ReaderId) -> Result<(), Failure> {
-        if self.namespace == Some(Namespace::ReadOpen(reader)) {
-            return Err(Failure::Busy);
-        }
-        self.core.end_read(reader)
-    }
-
-    /// Selects a bounded eviction candidate. Selection, unlink and evicted must stay serialized.
-    pub fn eviction_candidate(&mut self, scan_max: usize) -> Option<EntryId> {
-        if self.namespace.is_some() {
-            return None;
-        }
-        let entry = self.core.eviction_candidate(scan_max);
-        if let Some(entry) = entry {
-            self.namespace = Some(Namespace::Eviction(entry));
-        }
-        entry
-    }
-
-    /// Applies a successful synchronous eviction. Failed or unknown unlink cannot release the charge.
-    pub fn evicted(&mut self, entry: EntryId) -> Result<(), Failure> {
-        if self.namespace != Some(Namespace::Eviction(entry)) {
-            return Err(Failure::State);
-        }
-        self.core.evicted(entry)?;
-        self.namespace = None;
-        Ok(())
-    }
-
-    /// Applies an observed failed eviction unlink, retaining its entry/charge and releasing the fence.
-    /// Unknown or lost outcomes must not use this method.
-    pub fn eviction_failed(&mut self, entry: EntryId) -> Result<(), Failure> {
-        if self.namespace != Some(Namespace::Eviction(entry)) {
-            return Err(Failure::State);
-        }
-        self.namespace = None;
-        Ok(())
     }
 
     /// Reconstructs one already verified complete value during exclusive startup recovery only.
