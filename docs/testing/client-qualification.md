@@ -152,3 +152,33 @@ allowance. Supported client configuration or an upstream change remains unresolv
 
 Do not kill an in-flight compiler and retry it against the same outputs. Do not classify a missing
 PUT reply as publication failure. Neither action resolves the unknown outcome.
+
+### Reproduce one stalled lookup
+
+With Python 3.10+, Rust 1.98.0 and sccache 0.18.0 with WebDAV, run from the Kuna repository root on
+Linux x86-64:
+
+```sh
+export SCCACHE_BINARY=/absolute/path/to/sccache
+KUNA_ARTIFACT_DIR=$(mktemp -d) PYTHONPATH=tests \
+  python3 -m kuna_tooling.client_lookup
+```
+
+This compiles the existing tiny library probe without caching, then compares two cached attempts
+with that uncached output. One gets HTTP 502 from a refused upstream connection. The other holds one
+accepted cache-key GET without sending a response. No Kuna backend or ripgrep build is needed.
+Startup capability checks are explicitly skipped to isolate runtime lookup behavior. Keep the
+executable named `sccache`. Renaming it activates compiler-wrapper dispatch.
+
+`results.json` and `probe-reference.json` retain compiler-command observations. `summary.json`
+derives command costs, while `identity.json` records the client digest, compiler, probe source and
+settings. `http.jsonl` records the external fault. Successful artifacts, including dep-info, must
+match the uncached reference. Daemon startup and retirement are outside these command timings. This
+experiment does not establish the five-second whole-build allowance.
+
+The fault normally stays held until cleanup. A 90-second watchdog releases it only as a fixture
+safeguard. That assistance produces `watchdog-release.json` and fails the experiment instead of
+claiming unassisted fallback. Require command success and `observations-completed.json`.
+
+The related upstream timeout discussion is
+[sccache #2820](https://github.com/mozilla/sccache/issues/2820).

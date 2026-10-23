@@ -2,11 +2,13 @@ import hashlib
 import http.client
 import http.server
 import json
+import socket
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from kuna_tooling.trace_proxy import TraceEvent, TraceProxy
 
@@ -16,6 +18,10 @@ class RecordingBackend(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self) -> None:
+        server = self.server
+        if not isinstance(server, RecordingServer):
+            raise RuntimeError("recording handler requires its owning server")
+        server.received_get.set()
         body = b"independent complete backend value" * 4
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -42,14 +48,32 @@ class RecordingServer(http.server.ThreadingHTTPServer):
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), RecordingBackend)
         self.finished = threading.Event()
+        self.received_get = threading.Event()
         self.received: bytes | None = None
 
 
 class ProxyFaultScheduleTests(unittest.TestCase):
+    def test_binding_failure_closes_the_socket_and_preserves_the_original_error(self) -> None:
+        opened_sockets: list[socket.socket] = []
+
+        def fail_bind(proxy: TraceProxy) -> None:
+            opened_sockets.append(proxy.socket)
+            raise OSError("injected bind failure")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(TraceProxy, "server_bind", autospec=True, side_effect=fail_bind),
+                self.assertRaisesRegex(OSError, "injected bind failure"),
+            ):
+                TraceProxy(12345, Path(directory) / "http.jsonl")
+        self.assertEqual(len(opened_sockets), 1)
+        self.assertEqual(opened_sockets[0].fileno(), -1)
+
     def test_fault_waits_for_its_method_and_skips_the_startup_probe(self) -> None:
         # Fault selection itself owns no sockets; the native cases below exercise transport.
         for fault, method in (
             ("interrupted-get", "GET"),
+            ("stalled-get", "GET"),
             ("interrupted-put", "PUT"),
             ("lost-put-reply", "PUT"),
         ):
@@ -118,6 +142,32 @@ class TraceProxyTests(unittest.TestCase):
         self.assertEqual(event["request_sha256"], hashlib.sha256(b"complete bundle").hexdigest())
         self.assertEqual(event["auth_scheme"], "Bearer")
         self.assertNotIn("synthetic-test-value", json.dumps(event))
+
+    def test_stalled_lookup_sends_nothing_until_cleanup_and_retires_its_handler(self) -> None:
+        self.proxy.fault = "stalled-get"
+        with socket.create_connection(
+            ("127.0.0.1", self.proxy.server_port), timeout=5
+        ) as connection:
+            connection.sendall(b"GET /prefix/a/b/c/key HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            self.assertTrue(self.proxy.fault_seen.wait(5))
+            self.assertFalse(self.backend.received_get.is_set())
+            connection.settimeout(0.1)
+            with self.assertRaises(TimeoutError):
+                connection.recv(1)
+
+            self.proxy.shutdown()
+            self.proxy.server_close()
+            connection.settimeout(5)
+            self.assertEqual(connection.recv(1), b"")
+        self.assertIsNotNone(self.proxy.stall_thread)
+        if self.proxy.stall_thread is not None:
+            self.assertFalse(self.proxy.stall_thread.is_alive())
+        event = self.recorded_event()
+        self.assertEqual(event.get("status"), None)
+        self.assertEqual(event.get("forwarded_bytes"), 0)
+        self.assertEqual(event.get("response_bytes"), 0)
+        self.assertEqual(event.get("fault"), "stalled-get")
+        self.assertFalse(self.backend.received_get.is_set())
 
     def test_lost_reply_is_after_an_observed_complete_backend_publication(self) -> None:
         self.proxy.fault = "lost-put-reply"

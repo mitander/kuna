@@ -155,6 +155,48 @@ class ClientProcedureTests(unittest.TestCase):
         ):
             self.suite = ClientSuite(self.root, evidence, mode="direct")
 
+    def test_renamed_client_is_rejected_before_starting_a_daemon(self):
+        with (
+            patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache-candidate"}),
+            self.assertRaisesRegex(ValueError, "compiler-wrapper mode"),
+        ):
+            ClientSuite(self.root, self.suite.evidence)
+
+    def test_client_cleanup_waits_for_the_fixture_owned_process_to_retire(self):
+        self.suite.is_cache_active = True
+        self.suite.sccache_pid = 123
+        with (
+            patch.object(self.suite, "command") as command,
+            patch("kuna_tooling.client.client_processes", side_effect=[[123], []]) as processes,
+            patch("kuna_tooling.client.time.sleep") as sleep,
+        ):
+            self.suite.stop_cache("cleanup")
+        command.assert_called_once_with(
+            [self.suite.sccache, "--stop-server"], "cleanup-stop", timeout_seconds=60
+        )
+        self.assertTrue(
+            all(
+                call.args == (self.suite.environment["SCCACHE_SERVER_UDS"],)
+                for call in processes.call_args_list
+            )
+        )
+        sleep.assert_called_once_with(0.01)
+        self.assertFalse(self.suite.is_cache_active)
+        self.assertIsNone(self.suite.sccache_pid)
+
+    def test_client_cleanup_timeout_does_not_claim_process_retirement(self):
+        self.suite.is_cache_active = True
+        self.suite.sccache_pid = 123
+        with (
+            patch.object(self.suite, "command"),
+            patch("kuna_tooling.client.client_processes", return_value=[123]),
+            patch("kuna_tooling.client.time.monotonic", side_effect=[10, 71]),
+            self.assertRaisesRegex(RuntimeError, "did not retire"),
+        ):
+            self.suite.stop_cache("cleanup")
+        self.assertTrue(self.suite.is_cache_active)
+        self.assertEqual(self.suite.sccache_pid, 123)
+
     def test_exited_process_has_unavailable_final_usage_not_zero_measurements(self):
         process_counters = {"cpu_seconds": 1, "reaped_children_cpu_seconds": 0}
         self.suite.sccache_pid = 321

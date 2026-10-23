@@ -163,6 +163,10 @@ class ClientSuite:
         self.work = work
         self.evidence = evidence
         self.sccache = os.environ["SCCACHE_BINARY"]
+        if Path(self.sccache).stem.lower() != "sccache":
+            raise ValueError(
+                "SCCACHE_BINARY must be named sccache; renaming activates compiler-wrapper mode"
+            )
 
         self.environment = {
             key: value
@@ -349,6 +353,11 @@ class ClientSuite:
     def stop_cache(self, phase: str) -> None:
         if self.is_cache_active:
             self.command([self.sccache, "--stop-server"], phase + "-stop", timeout_seconds=60)
+            retirement_deadline_seconds = time.monotonic() + 60
+            while client_processes(self.environment["SCCACHE_SERVER_UDS"]):
+                if time.monotonic() >= retirement_deadline_seconds:
+                    raise RuntimeError(f"{phase}: fixture-owned client processes did not retire")
+                time.sleep(0.01)
             self.is_cache_active = False
             self.sccache_pid = None
 
