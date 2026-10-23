@@ -8,7 +8,7 @@ use std::io;
 use kuna_core::Digest;
 use sha2::{Digest as _, Sha256};
 
-use crate::OperationId;
+use crate::operation::{Completion, Job, Outcome};
 
 /// An exclusively owned private descriptor and the digest state of its physically completed body writes.
 /// The adapter writes the initial envelope before issuing body work and publishes only after settlement.
@@ -49,22 +49,18 @@ impl<F> PrivateFile<F> {
     }
 }
 
-/// A bounded operation's owned descriptor, digest and fixed buffer. It is deliberately not Clone.
-/// A rejected executor submission must return this same job to its coordinator.
-pub struct WriteJob<F> {
-    pub(crate) id: OperationId,
+/// Private-body execution resources. Only Engine can construct a job containing this payload.
+pub struct PrivateWrite<F> {
     pub(crate) private: PrivateFile<F>,
     pub(crate) buffer: Box<[u8]>,
     pub(crate) count_bytes: usize,
 }
 
-/// An executor's ownership decision. Rejection must return the exact offered job.
-pub enum Submission<F> {
-    /// The executor retained the job for execution.
-    Accepted,
-    /// No work was issued and the caller still owns this job.
-    Rejected(WriteJob<F>),
-}
+/// A private-write job owning its descriptor, digest and fixed buffer through execution.
+pub type WriteJob<F> = Job<PrivateWrite<F>>;
+
+/// Returned private-write resources awaiting metadata application and buffer/credit release.
+pub type WriteCompletion<F> = Completion<PrivateWrite<F>>;
 
 /// A known physical outcome. Partial successful bytes remain distinct from the final error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,26 +92,7 @@ impl WriteOutcome {
     }
 }
 
-/// A copyable notification, not ownership of the returned file or buffer.
-/// Repeated or late notifications cannot release a credit or apply bytes a second time.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WriteReceipt {
-    pub(crate) id: OperationId,
-    pub(crate) outcome: WriteOutcome,
-}
-
-/// Returned resources awaiting metadata application. Receiving this value does not free a credit.
-pub struct WriteCompletion<F> {
-    pub(crate) job: WriteJob<F>,
-    pub(crate) outcome: WriteOutcome,
-}
-
-impl<F> WriteJob<F> {
-    /// Identifies this operation separately from its originating upload and request.
-    pub fn id(&self) -> OperationId {
-        self.id
-    }
-
+impl<F> Job<PrivateWrite<F>> {
     /// Executes against the exclusively owned descriptor and returns every resource on known outcomes.
     /// The adapter must obey Write's count contract and return the actual successful prefix.
     /// Interrupted calls retry. A panic or lost job does not settle its coordinator record.
@@ -128,10 +105,9 @@ impl<F> WriteJob<F> {
     ) -> WriteCompletion<F> {
         let mut written_bytes = 0;
         let mut failure = None;
-
-        while written_bytes < self.count_bytes {
-            let bytes = &self.buffer[written_bytes..self.count_bytes];
-            match write(&mut self.private.file, bytes) {
+        while written_bytes < self.payload.count_bytes {
+            let bytes = &self.payload.buffer[written_bytes..self.payload.count_bytes];
+            match write(&mut self.payload.private.file, bytes) {
                 Ok(0) => {
                     failure = Some(WriteFailure::WriteZero);
                     break;
@@ -141,8 +117,7 @@ impl<F> WriteJob<F> {
                         count <= bytes.len(),
                         "write adapter returned an impossible count"
                     );
-
-                    self.private.hasher.update(&bytes[..count]);
+                    self.payload.private.hasher.update(&bytes[..count]);
                     written_bytes += count;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -156,23 +131,12 @@ impl<F> WriteJob<F> {
                 }
             }
         }
-
-        WriteCompletion {
+        Completion {
             job: self,
-            outcome: WriteOutcome {
+            outcome: Outcome::Write(WriteOutcome {
                 written_bytes,
                 failure,
-            },
-        }
-    }
-}
-
-impl<F> WriteCompletion<F> {
-    /// Copies the physical notification without duplicating its resources or settlement authority.
-    pub fn receipt(&self) -> WriteReceipt {
-        WriteReceipt {
-            id: self.job.id,
-            outcome: self.outcome,
+            }),
         }
     }
 }
@@ -200,15 +164,10 @@ impl<T> Rejected<T> {
 
 /// A fully applied completion. The descriptor and digest may now return to an active request.
 pub struct AppliedWrite<F> {
-    pub(crate) private: PrivateFile<F>,
-    pub(crate) outcome: WriteOutcome,
-    pub(crate) delivered: bool,
-}
-
-impl<F> AppliedWrite<F> {
-    /// Returns resources, physical progress and whether the originating upload accepted that progress.
-    /// False means cancellation or obsolete identity suppressed delivery, not physical settlement.
-    pub fn into_parts(self) -> (PrivateFile<F>, WriteOutcome, bool) {
-        (self.private, self.outcome, self.delivered)
-    }
+    /// Returned descriptor and digest, no longer owned by a pending operation.
+    pub private: PrivateFile<F>,
+    /// Actual successful prefix and final failure, independent of response delivery.
+    pub outcome: WriteOutcome,
+    /// Whether the originating upload accepted progress. False suppresses delivery, not settlement.
+    pub delivered: bool,
 }

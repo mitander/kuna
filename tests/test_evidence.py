@@ -890,6 +890,20 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "replay differs"):
             self.verify()
 
+    def test_replay_accepts_owned_upload_scheduler_without_accepting_unknown_versions(self) -> None:
+        self.lane("fast")
+        for version in (3, 4):
+            capture = deepcopy(self.replay)
+            object_record(capture["bookmark"])["scheduler_version"] = version
+            self.write_replays(capture)
+            self.verify()
+        for version in (0, 5, "4", True):
+            capture = deepcopy(self.replay)
+            object_record(capture["bookmark"])["scheduler_version"] = version
+            self.write_replays(capture)
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                self.verify()
+
     def test_replay_requires_supported_shape_and_consistent_results(self) -> None:
         self.lane("fast")
         corruptions: list[tuple[tuple[str, ...], object]] = [

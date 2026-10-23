@@ -15,7 +15,7 @@ use std::{
 };
 
 use kuna_core::{Digest, ENVELOPE_BYTES, EntryState, Failure, Key, UploadId};
-use kuna_engine::{Engine, Limits, PrivateFile, Submission};
+use kuna_engine::{Completion, Engine, Job, Limits, PrivateFile, SetupResult, Submission};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use sha2::{Digest as _, Sha256};
 
@@ -238,13 +238,20 @@ impl Server {
                 continue;
             }
 
-            let entry_id = entry.id();
-            if let Err(failure) = self.storage.remove_private(entry_id) {
-                self.record_io_failure(failure.into());
-                return Ok(());
+            let job = self
+                .engine
+                .prepare_cleanup::<std::fs::File>(entry.id())
+                .map_err(|_| Error::State)?;
+            let completion = self.execute_job(job, |job, storage| {
+                job.cleanup(|entry| storage.remove_private(entry).is_ok())
+            })?;
+            let applied = self
+                .engine
+                .apply_lifecycle(completion)
+                .map_err(|_| Error::State)?;
+            if !applied.succeeded {
+                self.record_io_failure(Error::Io);
             }
-
-            self.engine.reaped(entry_id)?;
             return Ok(());
         }
         Ok(())
@@ -264,6 +271,7 @@ impl Server {
         {
             let value = self.engine.entry(victim).ok_or(Error::State)?.value();
             if let Err(failure) = self.storage.evict(value.key()) {
+                self.engine.eviction_failed(victim)?;
                 self.record_io_failure(failure.into());
                 return Err(failure.into());
             }
@@ -389,27 +397,50 @@ impl Server {
         request.phase = Phase::CreatingUpload(upload_id);
         let entry_id = self.engine.upload(upload_id).ok_or(Error::State)?.entry();
 
-        let file = match self.storage.create(entry_id) {
-            Ok(file) => file,
-            Err(failure) => {
-                self.record_io_failure(failure.into());
-                self.engine.cancel_upload(upload_id)?;
-                request.phase = Phase::Headers { used_bytes: 0 };
+        let job = self
+            .engine
+            .prepare_setup(upload_id)
+            .map_err(|_| Error::State)?;
+        let completion = self.execute_job(job, |job, storage| {
+            job.setup(|entry| {
+                let Ok(file) = storage.create(entry) else {
+                    return SetupResult {
+                        private: None,
+                        succeeded: false,
+                    };
+                };
+                let mut private = PrivateFile::new(file);
+                let succeeded = files::write_initial_envelope(private.file_mut()).is_ok();
+                SetupResult {
+                    private: Some(private),
+                    succeeded,
+                }
+            })
+        })?;
+        let applied = self
+            .engine
+            .apply_lifecycle(completion)
+            .map_err(|_| Error::State)?;
+        if !applied.succeeded {
+            let was_created = applied.private.is_some();
+            drop(applied.private);
+            request.phase = Phase::Headers { used_bytes: 0 };
+            if !was_created {
+                self.record_io_failure(Error::Io);
                 return request.respond(buffer, response::FILE_CREATION_FAILED);
             }
-        };
+            return Err(Error::Io);
+        }
+        if !applied.delivered {
+            return Err(Error::State);
+        }
         request.phase = Phase::Upload(Upload {
             id: upload_id,
             entry: entry_id,
-            file: PrivateFile::new(file),
+            file: applied.private.ok_or(Error::State)?,
             body_bytes,
             written_bytes: 0,
         });
-
-        let Phase::Upload(upload) = &mut request.phase else {
-            return Err(Error::State);
-        };
-        files::write_initial_envelope(upload.file.file_mut())?;
 
         buffer[..initial_body.len()].copy_from_slice(initial_body);
         self.write_upload_chunk(request, buffer, initial_body.len())
@@ -432,7 +463,9 @@ impl Server {
         };
         request.phase = Phase::OpeningRead(reader_id);
 
-        let file = match self.storage.open_read(key) {
+        let opened = self.storage.open_read(key);
+        self.engine.read_opened(reader_id)?;
+        let file = match opened {
             Ok(file) => file,
             Err(failure) => {
                 self.record_io_failure(failure.into());
@@ -497,36 +530,16 @@ impl Server {
 
         // This executor is synchronous, but owns the same queued job and completion as simulation.
         // A coordination rejection here is an invariant failure: stop, retaining pending charges.
-        let mut queued = None;
-        let operation = self
-            .engine
-            .submit(job, |job| {
-                queued = Some(job);
-                Submission::Accepted
-            })
-            .map_err(|_| Error::State)?;
-        self.engine.executing(operation).map_err(|_| Error::State)?;
-        let completion = queued.ok_or(Error::State)?.execute(files::write_private);
-        if !self
-            .engine
-            .finished(completion.receipt())
-            .map_err(|_| Error::State)?
-        {
-            return Err(Error::State);
-        }
-        let (file, outcome, delivered) = self
-            .engine
-            .apply(completion)
-            .map_err(|_| Error::State)?
-            .into_parts();
-        upload.file = file;
-        upload.written_bytes += outcome.written_bytes() as u64;
+        let completion = self.execute_job(job, |job, _| job.execute(files::write_private))?;
+        let applied = self.engine.apply(completion).map_err(|_| Error::State)?;
+        upload.file = applied.private;
+        upload.written_bytes += applied.outcome.written_bytes() as u64;
         let is_complete = upload.written_bytes == upload.body_bytes;
         request.phase = Phase::Upload(upload);
-        if !delivered {
+        if !applied.delivered {
             return Err(Error::State);
         }
-        if outcome.failure().is_some() {
+        if applied.outcome.failure().is_some() {
             return Err(Error::Io);
         }
         if is_complete {
@@ -536,36 +549,65 @@ impl Server {
     }
 
     fn publish_upload(&mut self, request: &mut Request, buffer: &mut [u8]) -> Result<(), Error> {
-        let Phase::Upload(upload) = &mut request.phase else {
+        let upload = request.take_upload()?;
+        let written_bytes = upload.written_bytes;
+        if self.engine.upload(upload.id).ok_or(Error::State)?.entry() != upload.entry {
             return Err(Error::State);
-        };
-
-        let digest = upload.file.digest();
-        self.engine.seal(upload.id, digest)?;
-        self.engine.start_publish(upload.id)?;
-        let value = self.engine.entry(upload.entry).ok_or(Error::State)?.value();
-
-        let mut upload = request.take_upload()?;
-        let publication_result = self
-            .storage
-            .publish(upload.file.file_mut(), upload.entry, value);
-        drop(upload.file);
-
-        // Apply the rename result before another file open, eviction or publication.
-        let mut response = match publication_result {
-            Ok(()) => {
-                self.engine.published(upload.id)?;
-                Response::encode(buffer, response::UPLOAD_CREATED)?
-            }
-            Err(failure) => {
-                self.record_io_failure(failure.into());
-                self.engine.publication_failed(upload.id)?;
-                Response::encode(buffer, response::PUBLICATION_FAILED)?
+        }
+        let job = match self.engine.prepare_publication(upload.id, upload.file) {
+            Ok(job) => job,
+            Err(rejected) => {
+                let (_, file) = rejected.into_parts();
+                request.phase = Phase::Upload(Upload {
+                    file: file.ok_or(Error::State)?,
+                    ..upload
+                });
+                return Err(Error::State);
             }
         };
-        response.transferred_bytes = upload.written_bytes;
+        let completion = self.execute_job(job, |job, storage| {
+            job.publish(|file, entry, value| storage.publish(file, entry, value).is_ok())
+        })?;
+        let applied = self
+            .engine
+            .apply_lifecycle(completion)
+            .map_err(|_| Error::State)?;
+        drop(applied.private);
+        let message = if applied.succeeded {
+            response::UPLOAD_CREATED
+        } else {
+            self.record_io_failure(Error::Io);
+            response::PUBLICATION_FAILED
+        };
+        let mut response = Response::encode(buffer, message)?;
+        response.transferred_bytes = written_bytes;
         request.phase = Phase::Response(response);
         Ok(())
+    }
+
+    fn execute_job<P>(
+        &mut self,
+        job: Job<P>,
+        execute: impl FnOnce(Job<P>, &Files) -> Completion<P>,
+    ) -> Result<Completion<P>, Error> {
+        let mut queued = None;
+        let id = self
+            .engine
+            .submit(job, |job| {
+                queued = Some(job);
+                Submission::Accepted
+            })
+            .map_err(|_| Error::State)?;
+        self.engine.executing(id).map_err(|_| Error::State)?;
+        let completion = execute(queued.ok_or(Error::State)?, &self.storage);
+        if !self
+            .engine
+            .finished(completion.receipt())
+            .map_err(|_| Error::State)?
+        {
+            return Err(Error::State);
+        }
+        Ok(completion)
     }
 
     fn step_connection(

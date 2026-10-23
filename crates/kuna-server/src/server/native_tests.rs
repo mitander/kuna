@@ -13,6 +13,7 @@ use std::{
 };
 
 use kuna_core::{Config, EntryId};
+use kuna_engine::{AppliedLifecycle, AppliedWrite};
 
 use super::*;
 use crate::{
@@ -274,9 +275,10 @@ fn native_initial_envelope_failure_keeps_file_and_charge_until_cleanup() {
         );
         assert!(matches!(
             connection.request.as_ref().unwrap().phase,
-            Phase::Upload(_)
+            Phase::Headers { .. }
         ));
-        assert_eq!(fixture.server.engine.inspect(0).reserved_bytes, 148);
+        let applied = fixture.server.engine.inspect(0);
+        assert_eq!((applied.reserved_bytes, applied.stored_bytes), (0, 148));
 
         fixture.server.close_connection(&mut connection).unwrap();
         let cancelled = fixture.server.engine.inspect(0);
@@ -389,7 +391,14 @@ fn native_cancelled_owned_write_settles_before_cleanup_after_slot_reuse() {
         .join(format!(".upload-{}-{}", entry.slot(), entry.generation()));
     fixture.server.cleanup_step().unwrap();
     assert!(path.is_file());
-    assert_eq!(fixture.server.engine.reaped(entry), Err(Failure::Busy));
+    assert_eq!(
+        fixture
+            .server
+            .engine
+            .prepare_cleanup::<std::fs::File>(entry)
+            .err(),
+        Some(kuna_engine::WriteError::State)
+    );
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 52);
 
     let completion = queued.unwrap().execute(files::write_private);
@@ -398,12 +407,11 @@ fn native_cancelled_owned_write_settles_before_cleanup_after_slot_reuse() {
     fixture.server.cleanup_step().unwrap();
     assert!(path.is_file());
     assert_eq!(fixture.server.engine.operations().awaiting_application, 1);
-    let (file, outcome, delivered) = fixture
-        .server
-        .engine
-        .apply(completion)
-        .unwrap()
-        .into_parts();
+    let AppliedWrite {
+        private: file,
+        outcome,
+        delivered,
+    } = fixture.server.engine.apply(completion).unwrap();
     assert!(!delivered);
     assert_eq!(outcome.written_bytes(), 4);
     assert_eq!(outcome.failure(), None);
@@ -427,6 +435,214 @@ fn native_cancelled_owned_write_settles_before_cleanup_after_slot_reuse() {
     assert_eq!(fixture.server.engine.operations().available, 8);
     fixture.server.engine.cancel_upload(replacement).unwrap();
     fixture.server.cleanup_step().unwrap();
+    fixture.put(b"healthy");
+}
+
+#[test]
+#[ignore = "real filesystem and sockets: cargo xtask native"]
+fn native_owned_setup_and_unlink_retain_descriptors_and_charges_until_application() {
+    let mut fixture = Fixture::new(4096);
+    let upload = fixture.server.engine.begin_upload(key(), 8).unwrap();
+    let entry = fixture.server.engine.upload(upload).unwrap().entry();
+    let job = fixture
+        .server
+        .engine
+        .prepare_setup::<std::fs::File>(upload)
+        .unwrap();
+    let mut queued = None;
+    let id = fixture
+        .server
+        .engine
+        .submit(job, |job| {
+            queued = Some(job);
+            Submission::Accepted
+        })
+        .unwrap();
+    fixture.server.engine.executing(id).unwrap();
+    let _fault = faults::install(Faults {
+        initial_envelope_prefix_bytes: Some(7),
+        ..Faults::default()
+    });
+    let completion = queued.unwrap().setup(|entry| {
+        let mut file = PrivateFile::new(fixture.server.storage.create(entry).unwrap());
+        let success = files::write_initial_envelope(file.file_mut()).is_ok();
+        SetupResult {
+            private: Some(file),
+            succeeded: success,
+        }
+    });
+    let path = fixture
+        .directory
+        .0
+        .join(format!(".upload-{}-{}", entry.slot(), entry.generation()));
+    assert_eq!(fs::metadata(&path).unwrap().len(), 7);
+    fixture.server.engine.cancel_upload(upload).unwrap();
+    let replacement = fixture.server.engine.begin_upload(Key::Probe, 4).unwrap();
+    assert_eq!(replacement.slot(), upload.slot());
+    fixture.server.cleanup_step().unwrap();
+    assert!(path.exists());
+    assert!(
+        fixture
+            .server
+            .engine
+            .finished(completion.receipt())
+            .unwrap()
+    );
+    assert_eq!(fixture.server.engine.operations().awaiting_application, 1);
+    let AppliedLifecycle {
+        private: file,
+        succeeded: success,
+        delivered,
+    } = fixture.server.engine.apply_lifecycle(completion).unwrap();
+    assert!(!success && !delivered);
+    let file = file.unwrap();
+    let held = file.file().metadata().unwrap();
+    let named = fs::metadata(&path).unwrap();
+    assert_eq!((held.dev(), held.ino()), (named.dev(), named.ino()));
+    assert_eq!(held.len(), 7);
+    drop(file);
+    let job = fixture
+        .server
+        .engine
+        .prepare_cleanup::<std::fs::File>(entry)
+        .unwrap();
+    let mut queued = None;
+    let id = fixture
+        .server
+        .engine
+        .submit(job, |job| {
+            queued = Some(job);
+            Submission::Accepted
+        })
+        .unwrap();
+    fixture.server.engine.executing(id).unwrap();
+    let completion = queued
+        .unwrap()
+        .cleanup(|entry| fixture.server.storage.remove_private(entry).is_ok());
+    assert!(!path.exists());
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 56);
+    assert!(
+        fixture
+            .server
+            .engine
+            .finished(completion.receipt())
+            .unwrap()
+    );
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 56);
+    fixture.server.engine.apply_lifecycle(completion).unwrap();
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 0);
+    fixture.server.engine.cancel_upload(replacement).unwrap();
+    fixture.server.cleanup_step().unwrap();
+    fixture.put(b"healthy");
+}
+
+#[test]
+#[ignore = "real filesystem and sockets: cargo xtask native"]
+fn native_rename_completion_holds_namespace_fence_and_old_reader_until_application() {
+    let mut fixture = Fixture::new(4096);
+    let old = fixture.put(b"old");
+    let reader = fixture.server.engine.begin_read(key()).unwrap().unwrap();
+    let old_file = fixture.server.storage.open_read(key()).unwrap();
+    fixture.server.engine.read_opened(reader).unwrap();
+    let upload = fixture.server.engine.begin_upload(key(), 4).unwrap();
+    let setup = fixture.server.engine.prepare_setup(upload).unwrap();
+    let completion = fixture
+        .server
+        .execute_job(setup, |job, storage| {
+            job.setup(|entry| {
+                let mut file = PrivateFile::new(storage.create(entry).unwrap());
+                let success = files::write_initial_envelope(file.file_mut()).is_ok();
+                SetupResult {
+                    private: Some(file),
+                    succeeded: success,
+                }
+            })
+        })
+        .unwrap();
+    let applied = fixture.server.engine.apply_lifecycle(completion).unwrap();
+    assert!(applied.succeeded);
+    let job = fixture
+        .server
+        .engine
+        .prepare_write(upload, applied.private.unwrap(), b"next")
+        .unwrap();
+    let mut queued = None;
+    let id = fixture
+        .server
+        .engine
+        .submit(job, |job| {
+            queued = Some(job);
+            Submission::Accepted
+        })
+        .unwrap();
+    fixture.server.engine.executing(id).unwrap();
+    let completion = queued.unwrap().execute(files::write_private);
+    fixture
+        .server
+        .engine
+        .finished(completion.receipt())
+        .unwrap();
+    let AppliedWrite { private: file, .. } = fixture.server.engine.apply(completion).unwrap();
+    let job = fixture
+        .server
+        .engine
+        .prepare_publication(upload, file)
+        .unwrap();
+    let mut queued = None;
+    let id = fixture
+        .server
+        .engine
+        .submit(job, |job| {
+            queued = Some(job);
+            Submission::Accepted
+        })
+        .unwrap();
+    fixture.server.engine.executing(id).unwrap();
+    let completion = queued
+        .unwrap()
+        .publish(|file, entry, value| fixture.server.storage.publish(file, entry, value).is_ok());
+    let path = fixture.directory.0.join("a".repeat(64));
+    assert_eq!(&fs::read(&path).unwrap()[48..], b"next");
+    assert_ne!(
+        old_file.metadata().unwrap().ino(),
+        fs::metadata(&path).unwrap().ino()
+    );
+    let mut bytes = [0; 3];
+    old_file.read_exact_at(&mut bytes, 48).unwrap();
+    assert_eq!(&bytes, b"old");
+    for _ in 0..2 {
+        assert_eq!(fixture.server.engine.begin_read(key()), Err(Failure::Busy));
+        assert_eq!(fixture.server.engine.eviction_candidate(4), None);
+        assert_eq!(fixture.server.engine.lookup(key()), Some(old));
+        assert_eq!(fixture.server.engine.inspect(0).reserved_bytes, 52);
+        fixture
+            .server
+            .engine
+            .finished(completion.receipt())
+            .unwrap();
+    }
+    let AppliedLifecycle {
+        private: file,
+        succeeded: success,
+        ..
+    } = fixture.server.engine.apply_lifecycle(completion).unwrap();
+    assert!(success);
+    drop(file);
+    assert_eq!(
+        fixture.server.engine.entry(old).unwrap().state(),
+        EntryState::Retired
+    );
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 103);
+    let new_reader = fixture.server.engine.begin_read(key()).unwrap().unwrap();
+    assert_ne!(
+        fixture.server.engine.reader(new_reader).unwrap().entry(),
+        old
+    );
+    fixture.server.engine.read_opened(new_reader).unwrap();
+    fixture.server.engine.end_read(new_reader).unwrap();
+    drop(old_file);
+    fixture.server.engine.end_read(reader).unwrap();
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 52);
     fixture.put(b"healthy");
 }
 

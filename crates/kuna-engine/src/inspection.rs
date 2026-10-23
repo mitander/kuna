@@ -3,16 +3,19 @@
 //! Executor notifications describe only facts already applied by the metadata owner. These copies
 //! are not resource owners and cannot restore or release an operation.
 
-use kuna_core::{EntryId, RequestId, UploadId};
+use kuna_core::{EntryId, ReaderId, RequestId, UploadId};
 use serde::Serialize;
 
-use crate::{Engine, OPERATIONS_MAX, OperationId, Phase};
+use crate::{
+    Engine, LifecycleKind, OPERATIONS_MAX, OperationId,
+    operation::{Phase, Work},
+};
 
 /// Applied coordination phase, independent of the executor's physical scheduling.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationPhase {
-    /// A credit and buffer are claimed but no executor owns the job yet.
+    /// A credit and any required buffer are claimed, but no executor owns the job yet.
     Preparing,
     /// Submission succeeded, retaining the same resources and credit.
     Queued,
@@ -22,15 +25,29 @@ pub enum OperationPhase {
     AwaitingApplication,
 }
 
+/// Owner of the single namespace fence, retained through physical result and metadata application.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NamespaceOwner {
+    /// An owned publication, including an unknown or unapplied outcome.
+    Publication(OperationId),
+    /// A pinned read whose file-open result has not been applied.
+    ReadOpen(ReaderId),
+    /// A selected victim whose unlink result has not been applied.
+    Eviction(EntryId),
+}
+
 /// One bounded private-write observation. Identities are generation checked, not ownership tokens.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct OperationView {
     /// Identifies this use of an operation slot.
     pub operation: OperationId,
     /// Identifies the admitted request, even after cancellation.
-    pub request: RequestId,
+    pub request: Option<RequestId>,
     /// Identifies the original upload slot incarnation, not a replacement request.
-    pub upload: UploadId,
+    pub upload: Option<UploadId>,
+    /// Upload lifecycle kind, or null for a private body write.
+    pub kind: Option<LifecycleKind>,
     /// Identifies the charged private entry that cannot yet be cleaned up.
     pub entry: EntryId,
     /// Last coordination phase applied by the owner.
@@ -41,7 +58,7 @@ pub struct OperationView {
     pub count_bytes: usize,
 }
 
-/// Version 1 credit/resource facts. Available excludes executing and unapplied work.
+/// Version 2 credit/resource and namespace facts. Available excludes executing and unapplied work.
 /// Preparing + queued + executing + awaiting_application + available equals operations_max.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct EngineSnapshot {
@@ -59,6 +76,8 @@ pub struct EngineSnapshot {
     pub executing: usize,
     /// Credits whose known completion has not yet been applied.
     pub awaiting_application: usize,
+    /// Namespace work blocked until this owner's result has been applied.
+    pub namespace: Option<NamespaceOwner>,
     /// Startup fixed-buffer count.
     pub buffers_max: usize,
     /// Buffers returned to the pool after rollback or full application.
@@ -71,13 +90,14 @@ impl Engine {
     /// Copies one coherent applied-state view without changing Core, resources or credit ownership.
     pub fn operations(&self) -> EngineSnapshot {
         let mut snapshot = EngineSnapshot {
-            schema_version: 1,
+            schema_version: 2,
             operations_max: self.limits.operations_max,
             available: 0,
             preparing: 0,
             queued: 0,
             executing: 0,
             awaiting_application: 0,
+            namespace: self.namespace,
             buffers_max: self.limits.buffers_max,
             buffers_available: self
                 .buffers
@@ -88,41 +108,56 @@ impl Engine {
         };
 
         for (slot, operation) in self.operations.iter().enumerate() {
-            let (write, phase) = match operation.phase {
+            let (work, phase) = match operation.phase {
                 Phase::Free => {
                     snapshot.available += 1;
                     continue;
                 }
-                Phase::Preparing(write) => {
+                Phase::Preparing(work) => {
                     snapshot.preparing += 1;
-                    (write, OperationPhase::Preparing)
+                    (work, OperationPhase::Preparing)
                 }
-                Phase::Queued(write) => {
+                Phase::Queued(work) => {
                     snapshot.queued += 1;
-                    (write, OperationPhase::Queued)
+                    (work, OperationPhase::Queued)
                 }
-                Phase::Executing(write) => {
+                Phase::Executing(work) => {
                     snapshot.executing += 1;
-                    (write, OperationPhase::Executing)
+                    (work, OperationPhase::Executing)
                 }
-                Phase::AwaitingApplication(write, _) => {
+                Phase::AwaitingApplication(work, _) => {
                     snapshot.awaiting_application += 1;
-                    (write, OperationPhase::AwaitingApplication)
+                    (work, OperationPhase::AwaitingApplication)
                 }
             };
 
-            snapshot.operations[slot] = Some(OperationView {
+            let mut view = OperationView {
                 operation: OperationId {
                     slot,
                     generation: operation.generation,
                 },
-                request: write.request,
-                upload: write.upload,
-                entry: write.entry,
+                request: None,
+                upload: None,
+                kind: None,
+                entry: work.entry(),
                 phase,
-                offset_bytes: write.offset_bytes,
-                count_bytes: write.count_bytes,
-            });
+                offset_bytes: 0,
+                count_bytes: 0,
+            };
+            match work {
+                Work::Write(write) => {
+                    view.request = Some(write.request);
+                    view.upload = Some(write.upload);
+                    view.offset_bytes = write.offset_bytes;
+                    view.count_bytes = write.count_bytes;
+                }
+                Work::Lifecycle(record) => {
+                    view.request = record.request;
+                    view.upload = record.upload;
+                    view.kind = Some(record.kind);
+                }
+            }
+            snapshot.operations[slot] = Some(view);
         }
 
         snapshot

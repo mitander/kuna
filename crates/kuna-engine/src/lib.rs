@@ -1,22 +1,35 @@
-//! Single-owner coordination of Core metadata and bounded owned private writes.
+//! Single-owner coordination of Core metadata and bounded owned upload operations.
 //!
 //! Credits and buffers remain unavailable through preparation, submission, execution and unapplied
-//! completion. Cancellation frees the request, not its physical work. Namespace operations remain
-//! synchronous adapter obligations during the partial migration. This unpublished workspace API is
-//! not a cache SDK. There is no mutable Core escape hatch.
+//! completion. Cancellation frees the request, not its physical work. A namespace fence spans physical
+//! results and metadata application, including transitional read-open and eviction. This workspace API
+//! is not a cache SDK. There is no mutable Core escape hatch.
 
 #![deny(unsafe_code)]
 
 pub mod inspection;
+mod lifecycle;
 mod metadata;
+mod operation;
 mod write;
 
 use kuna_core::{Config, Core, EntryId, Failure, RequestId, UploadId, UploadState};
 use serde::Serialize;
 
-pub use self::write::{
-    AppliedWrite, PrivateFile, Rejected, Submission, WriteCompletion, WriteFailure, WriteJob,
-    WriteOutcome, WriteReceipt,
+use self::{
+    inspection::NamespaceOwner as Namespace,
+    operation::{Outcome, Phase, Work},
+};
+pub use self::{
+    lifecycle::{
+        AppliedLifecycle, LifecycleCompletion, LifecycleJob, LifecycleKind, SetupResult,
+        UploadLifecycle,
+    },
+    operation::{Completion, Job, Receipt, Submission},
+    write::{
+        AppliedWrite, PrivateFile, PrivateWrite, Rejected, WriteCompletion, WriteFailure, WriteJob,
+        WriteOutcome,
+    },
 };
 
 /// Maximum supported operation-credit pool size. The starting profile uses eight credits.
@@ -28,7 +41,7 @@ pub const TRANSFER_BYTES: usize = 64 * 1024;
 /// Startup operation and buffer capacities. Buffers are a separately owned subset of credits.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Bounds preparing, queued, executing and unapplied writes together, from 1 through OPERATIONS_MAX.
+    /// Bounds all preparing, queued, executing and unapplied operations, from 1 through OPERATIONS_MAX.
     pub operations_max: usize,
     /// Bounds fixed transfer buffers. Must be positive and no greater than operations_max.
     pub buffers_max: usize,
@@ -50,10 +63,10 @@ pub struct OperationId {
     generation: u64,
 }
 
-/// Why a private write could not transition. Owned inputs are returned with rejected transitions.
+/// Why owned disk work could not transition. Rejection returns the owned input unchanged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WriteError {
-    /// The upload identity or phase no longer admits this write.
+    /// The upload identity or phase no longer admits this operation.
     Core(Failure),
     /// All operation records are occupied or retired.
     OperationsFull,
@@ -74,36 +87,15 @@ impl std::fmt::Display for WriteError {
 }
 impl std::error::Error for WriteError {}
 
+/// Private-write facts needed to apply physical progress, without borrowing executor resources.
 #[derive(Clone, Copy)]
-struct Write {
+pub(crate) struct Write {
     upload: UploadId,
     request: RequestId,
     entry: EntryId,
     offset_bytes: u64,
     count_bytes: usize,
     buffer_slot: usize,
-}
-
-#[derive(Clone, Copy, Default)]
-enum Phase {
-    #[default]
-    Free,
-    Preparing(Write),
-    Queued(Write),
-    Executing(Write),
-    AwaitingApplication(Write, WriteOutcome),
-}
-
-impl Phase {
-    fn write(self) -> Option<Write> {
-        match self {
-            Self::Free => None,
-            Self::Preparing(write)
-            | Self::Queued(write)
-            | Self::Executing(write)
-            | Self::AwaitingApplication(write, _) => Some(write),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -119,6 +111,7 @@ pub struct Engine {
     operations: Box<[Operation]>,
     buffers: Box<[Option<Box<[u8]>>]>,
     limits: Limits,
+    namespace: Option<Namespace>,
 }
 
 impl Engine {
@@ -151,18 +144,18 @@ impl Engine {
             buffer.resize(TRANSFER_BYTES, 0);
             buffers.push(Some(buffer.into_boxed_slice()));
         }
-
         Ok(Self {
             core,
             operations: operations.into_boxed_slice(),
             buffers: buffers.into_boxed_slice(),
             limits,
+            namespace: None,
         })
     }
 
-    /// Claims a credit and a fixed buffer, copying the offered bytes before returning the owned job.
-    /// Rejects a second pending write for an upload. Rejection leaves metadata and resources unchanged.
-    /// No disk work occurs here. Even an empty body takes a credit until its completion is applied.
+    /// Claims a credit and fixed buffer, copying offered bytes before returning the owned job.
+    /// Rejects overlapping entry work without changing metadata or taking resources.
+    /// Even an empty body takes a credit until its completion is applied.
     pub fn prepare_write<F>(
         &mut self,
         upload: UploadId,
@@ -170,11 +163,13 @@ impl Engine {
         bytes: &[u8],
     ) -> Result<WriteJob<F>, Rejected<PrivateFile<F>>> {
         match self.prepare(upload, bytes) {
-            Ok((id, buffer)) => Ok(WriteJob {
+            Ok((id, buffer)) => Ok(Job {
                 id,
-                private,
-                buffer,
-                count_bytes: bytes.len(),
+                payload: PrivateWrite {
+                    private,
+                    buffer,
+                    count_bytes: bytes.len(),
+                },
             }),
             Err(error) => Err(Rejected {
                 error,
@@ -195,17 +190,9 @@ impl Engine {
         if description.state() != UploadState::Receiving {
             return Err(WriteError::Core(Failure::State));
         }
-
-        let has_pending_write = self.operations.iter().any(|operation| {
-            operation
-                .phase
-                .write()
-                .is_some_and(|write| write.upload == upload)
-        });
-        if has_pending_write {
+        if self.has_pending_entry(description.entry()) {
             return Err(WriteError::State);
         }
-
         let value = self
             .core
             .entry(description.entry())
@@ -214,179 +201,78 @@ impl Engine {
         if bytes.len() > TRANSFER_BYTES {
             return Err(WriteError::Length);
         }
-
         let remaining_body_bytes = value.body_bytes() - description.written_bytes();
         if bytes.len() as u64 > remaining_body_bytes {
             return Err(WriteError::Length);
         }
 
-        let slot = self
-            .operations
-            .iter()
-            .position(|operation| {
-                let is_free = matches!(operation.phase, Phase::Free);
-                let can_advance_generation = operation.generation < u64::MAX;
-                is_free && can_advance_generation
-            })
-            .ok_or(WriteError::OperationsFull)?;
+        let slot = self.available_operation()?;
         let buffer_slot = self
             .buffers
             .iter()
             .position(Option::is_some)
             .ok_or(WriteError::BuffersFull)?;
-
-        let operation = &mut self.operations[slot];
-        operation.generation += 1;
-        let id = OperationId {
-            slot,
-            generation: operation.generation,
-        };
         let mut buffer = self.buffers[buffer_slot]
             .take()
             .expect("selected an available buffer");
         buffer[..bytes.len()].copy_from_slice(bytes);
-
-        operation.phase = Phase::Preparing(Write {
-            upload,
-            request: description.request_id(),
-            entry: description.entry(),
-            offset_bytes: description.written_bytes(),
-            count_bytes: bytes.len(),
-            buffer_slot,
-        });
+        let id = self.prepare_operation(
+            slot,
+            Work::Write(Write {
+                upload,
+                request: description.request_id(),
+                entry: description.entry(),
+                offset_bytes: description.written_bytes(),
+                count_bytes: bytes.len(),
+                buffer_slot,
+            }),
+        );
         Ok((id, buffer))
     }
 
-    /// Offers the owned job to an executor without releasing its credit. The callback must either
-    /// retain it or return that same job. Rejection restores Preparing for explicit rollback or retry.
-    #[expect(
-        clippy::result_large_err,
-        reason = "Rejected jobs return inline hash state and resources without allocation"
-    )]
-    pub fn submit<F>(
-        &mut self,
-        job: WriteJob<F>,
-        submit: impl FnOnce(WriteJob<F>) -> Submission<F>,
-    ) -> Result<OperationId, Rejected<WriteJob<F>>> {
-        let id = job.id;
-        let Some(operation) = self.operation_mut(id) else {
-            return Err(Rejected {
-                error: WriteError::State,
-                owned: job,
-            });
-        };
-        let Phase::Preparing(write) = operation.phase else {
-            return Err(Rejected {
-                error: WriteError::State,
-                owned: job,
-            });
-        };
-
-        operation.phase = Phase::Queued(write);
-        if let Submission::Rejected(job) = submit(job) {
-            if job.id == id {
-                self.operations[id.slot].phase = Phase::Preparing(write);
-            }
-            return Err(Rejected {
-                error: WriteError::Submission,
-                owned: job,
-            });
-        }
-        Ok(id)
-    }
-
-    /// Retires an unsubmitted or rejected job, returning its descriptor and digest without applying bytes.
+    /// Retires an unsubmitted/rejected write, returning its file and digest without applying bytes.
     /// Only a Preparing job from this Engine can roll back. Rejection returns the job unchanged.
     #[expect(
         clippy::result_large_err,
-        reason = "Rollback must return the owned job without allocating"
+        reason = "Rollback returns inline resources without allocation"
     )]
     pub fn rollback<F>(
         &mut self,
         job: WriteJob<F>,
     ) -> Result<PrivateFile<F>, Rejected<WriteJob<F>>> {
-        let Some(operation) = self.operation_mut(job.id) else {
+        let Ok(Work::Write(write)) = self.preparing(job.id) else {
             return Err(Rejected {
                 error: WriteError::State,
                 owned: job,
             });
         };
-        let Phase::Preparing(write) = operation.phase else {
-            return Err(Rejected {
-                error: WriteError::State,
-                owned: job,
-            });
-        };
-
-        operation.phase = Phase::Free;
-        self.buffers[write.buffer_slot] = Some(job.buffer);
-        Ok(job.private)
+        self.buffers[write.buffer_slot] = Some(job.payload.buffer);
+        self.release_operation(job.id);
+        Ok(job.payload.private)
     }
 
-    /// Applies the executor's start notification. Dequeue does not make any credit or buffer available.
-    pub fn executing(&mut self, id: OperationId) -> Result<(), WriteError> {
-        let operation = self.operation_mut(id).ok_or(WriteError::State)?;
-        let Phase::Queued(write) = operation.phase else {
-            return Err(WriteError::State);
-        };
-
-        operation.phase = Phase::Executing(write);
-        Ok(())
-    }
-
-    /// Records a known result awaiting application. Duplicate and obsolete notifications return false.
-    /// Resources remain with the completion owner, and neither credit nor buffer becomes available.
-    pub fn finished(&mut self, receipt: WriteReceipt) -> Result<bool, WriteError> {
-        let Some(operation) = self.operation_mut(receipt.id) else {
-            return Ok(false);
-        };
-
-        match operation.phase {
-            Phase::Executing(write) => {
-                let outcome = receipt.outcome;
-                let exceeds_offered_bytes = outcome.written_bytes > write.count_bytes;
-                let is_incomplete_success =
-                    outcome.failure.is_none() && outcome.written_bytes != write.count_bytes;
-                if exceeds_offered_bytes || is_incomplete_success {
-                    return Err(WriteError::Length);
-                }
-
-                operation.phase = Phase::AwaitingApplication(write, receipt.outcome);
-                Ok(true)
-            }
-            Phase::Free | Phase::AwaitingApplication(_, _) => Ok(false),
-            Phase::Preparing(_) | Phase::Queued(_) => Err(WriteError::State),
-        }
-    }
-
-    /// Applies a matching known result exactly once, including successful prefixes before failure.
-    /// Cancellation suppresses delivery but never settlement. Returns descriptor/digest only after the
-    /// buffer and credit return to their pools. An invalid completion is returned unchanged, still owned.
+    /// Applies a matching physical result exactly once, including successful prefixes before failure.
+    /// Cancellation suppresses delivery, not settlement. Invalid outcomes retain all owned resources.
     #[expect(
         clippy::result_large_err,
-        reason = "Rejected completions retain their owned resources without allocation"
+        reason = "Rejected outcomes retain resources without allocation"
     )]
     pub fn apply<F>(
         &mut self,
         completion: WriteCompletion<F>,
     ) -> Result<AppliedWrite<F>, Rejected<WriteCompletion<F>>> {
-        let id = completion.job.id;
-        let write = match self.operation_mut(id).map(|operation| operation.phase) {
-            Some(Phase::AwaitingApplication(write, outcome)) if outcome == completion.outcome => {
-                write
-            }
-            _ => {
-                return Err(Rejected {
-                    error: WriteError::State,
-                    owned: completion,
-                });
-            }
+        let (Ok(Work::Write(write)), Outcome::Write(outcome)) =
+            (self.awaiting(&completion), completion.outcome)
+        else {
+            return Err(Rejected {
+                error: WriteError::State,
+                owned: completion,
+            });
         };
-
         let delivered = match self.core.wrote(
             write.upload,
             write.offset_bytes,
-            completion.outcome.written_bytes as u64,
+            outcome.written_bytes as u64,
         ) {
             Ok(delivered) => delivered,
             Err(error) => {
@@ -396,12 +282,11 @@ impl Engine {
                 });
             }
         };
-
-        self.operations[id.slot].phase = Phase::Free;
-        self.buffers[write.buffer_slot] = Some(completion.job.buffer);
+        self.buffers[write.buffer_slot] = Some(completion.job.payload.buffer);
+        self.release_operation(completion.job.id);
         Ok(AppliedWrite {
-            private: completion.job.private,
-            outcome: completion.outcome,
+            private: completion.job.payload.private,
+            outcome,
             delivered,
         })
     }
@@ -416,8 +301,8 @@ impl Engine {
         self.operations.iter().any(|operation| {
             operation
                 .phase
-                .write()
-                .is_some_and(|write| write.entry == entry)
+                .work()
+                .is_some_and(|work| work.entry() == entry)
         })
     }
 }
@@ -468,7 +353,6 @@ mod tests {
         )
         .unwrap();
         let upload = engine.begin_upload(kuna_core::Key::Probe, 1).unwrap();
-
         let (error, private) = engine
             .prepare_write(upload, PrivateFile::new(123_u32), b"xx")
             .err()

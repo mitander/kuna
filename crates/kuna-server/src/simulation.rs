@@ -10,7 +10,8 @@ use kuna_core::{
     Config, Digest, EntryId, EntryState, Failure, Key, ReaderId, UploadId, inspection::CoreSnapshot,
 };
 use kuna_engine::{
-    Engine, Limits, PrivateFile, Submission, WriteError, WriteJob, inspection::EngineSnapshot,
+    AppliedLifecycle, AppliedWrite, Engine, Job, LifecycleCompletion, LifecycleJob, Limits,
+    PrivateFile, SetupResult, Submission, WriteError, WriteJob, inspection::EngineSnapshot,
 };
 use serde::Serialize;
 
@@ -27,7 +28,7 @@ const MODEL_ENGINE_LIMITS: Limits = Limits {
     buffers_max: PENDING_UPLOADS_MAX,
 };
 
-// These workload settings and the RNG draw order define scheduler version 3.
+// These workload settings and the RNG draw order define scheduler version 4.
 const INITIAL_VALUE_COUNT: usize = 2;
 const INITIAL_BODY_BYTES: u64 = 32;
 const HOT_KEY_COUNT: usize = 2;
@@ -55,7 +56,7 @@ pub(super) const MODEL_CONFIG: Config = Config {
 pub(super) const INITIAL_STATE_ID: &str = "two_complete_values_v1";
 
 /// Version of operation selection and RNG draw order, recorded with the source and seed.
-pub(super) const SCHEDULER_VERSION: u32 = 3;
+pub(super) const SCHEDULER_VERSION: u32 = 4;
 
 /// Largest event prefix accepted by both exploration and its CLI adapter.
 pub(super) const EVENT_COUNT_MAX: u32 = 1_000_000;
@@ -172,10 +173,29 @@ fn audit_core_records(state: &Engine) -> Result<(), Error> {
 }
 
 // Expected owners come from the driver's pending jobs/completions, never Engine's counters.
+#[cfg(test)]
 fn check_credits(capture: &EngineSnapshot, expected: [usize; 4]) -> Result<(), Error> {
-    let held = expected.iter().sum::<usize>();
+    check_credits_with_publications(capture, expected, 0)
+}
+
+fn check_credits_with_publications(
+    capture: &EngineSnapshot,
+    writes: [usize; 4],
+    publications: usize,
+) -> Result<(), Error> {
+    check_owned_credits(capture, writes, [0, publications, 0, 0])
+}
+
+fn check_owned_credits(
+    capture: &EngineSnapshot,
+    writes: [usize; 4],
+    lifecycle: [usize; 4],
+) -> Result<(), Error> {
+    let buffers_held = writes.iter().sum::<usize>();
+    let held = buffers_held + lifecycle.iter().sum::<usize>();
+    let expected = std::array::from_fn::<_, 4, _>(|index| writes[index] + lifecycle[index]);
     require(
-        capture.schema_version == 1
+        capture.schema_version == 2
             && capture.operations_max == PENDING_UPLOADS_MAX
             && [
                 capture.preparing,
@@ -188,7 +208,7 @@ fn check_credits(capture: &EngineSnapshot, expected: [usize; 4]) -> Result<(), E
     )?;
     require(
         capture.buffers_max == PENDING_UPLOADS_MAX
-            && capture.buffers_available == PENDING_UPLOADS_MAX - held,
+            && capture.buffers_available == PENDING_UPLOADS_MAX - buffers_held,
         "transfer buffer owners",
     )
 }
@@ -200,19 +220,28 @@ fn issue_write(
     bytes: &[u8],
     other_queued: usize,
 ) -> Result<WriteJob<ModelFile>, Error> {
+    issue_write_with_publications(state, upload, private, bytes, other_queued, 0)
+}
+
+fn issue_write_with_publications(
+    state: &mut Engine,
+    upload: UploadId,
+    private: PrivateFile<ModelFile>,
+    bytes: &[u8],
+    other_queued: usize,
+    publications: usize,
+) -> Result<WriteJob<ModelFile>, Error> {
     let job = state
         .prepare_write(upload, private, bytes)
         .map_err(|rejected| rejected.into_parts().0)?;
-    check_credits(&state.operations(), [1, other_queued, 0, 0])?;
-    let mut queued = None;
-    state
-        .submit(job, |job| {
-            queued = Some(job);
-            Submission::Accepted
-        })
-        .map_err(|rejected| rejected.into_parts().0)?;
-    check_credits(&state.operations(), [0, other_queued + 1, 0, 0])?;
-    queued.ok_or(Error::Check("accepted job has no executor owner"))
+    check_credits_with_publications(&state.operations(), [1, other_queued, 0, 0], publications)?;
+    let queued = submit_job(state, job)?;
+    check_credits_with_publications(
+        &state.operations(),
+        [0, other_queued + 1, 0, 0],
+        publications,
+    )?;
+    Ok(queued)
 }
 
 fn complete_write(
@@ -220,9 +249,19 @@ fn complete_write(
     job: WriteJob<ModelFile>,
     should_fail: bool,
     other_queued: usize,
-) -> Result<(PrivateFile<ModelFile>, bool), Error> {
+) -> Result<AppliedWrite<ModelFile>, Error> {
+    complete_write_with_publications(state, job, should_fail, other_queued, 0)
+}
+
+fn complete_write_with_publications(
+    state: &mut Engine,
+    job: WriteJob<ModelFile>,
+    should_fail: bool,
+    other_queued: usize,
+    publications: usize,
+) -> Result<AppliedWrite<ModelFile>, Error> {
     state.executing(job.id())?;
-    check_credits(&state.operations(), [0, other_queued, 1, 0])?;
+    check_credits_with_publications(&state.operations(), [0, other_queued, 1, 0], publications)?;
     let completion = job.execute(|file, bytes| {
         if should_fail {
             Err(io::ErrorKind::StorageFull.into())
@@ -232,29 +271,104 @@ fn complete_write(
     });
     let receipt = completion.receipt();
     require(state.finished(receipt)?, "completion notification accepted")?;
-    check_credits(&state.operations(), [0, other_queued, 0, 1])?;
-    let (private, outcome, delivered) = state
+    check_credits_with_publications(&state.operations(), [0, other_queued, 0, 1], publications)?;
+    let applied = state
         .apply(completion)
-        .map_err(|rejected| rejected.into_parts().0)?
-        .into_parts();
+        .map_err(|rejected| rejected.into_parts().0)?;
     require(
-        outcome.failure().is_some() == should_fail,
+        applied.outcome.failure().is_some() == should_fail,
         "physical failure observation",
     )?;
     require(!state.finished(receipt)?, "duplicate completion accepted")?;
-    check_credits(&state.operations(), [0, other_queued, 0, 0])?;
-    Ok((private, delivered))
+    check_credits_with_publications(&state.operations(), [0, other_queued, 0, 0], publications)?;
+    Ok(applied)
+}
+
+fn submit_job<P>(state: &mut Engine, job: Job<P>) -> Result<Job<P>, Error> {
+    let mut queued = None;
+    state
+        .submit(job, |job| {
+            queued = Some(job);
+            Submission::Accepted
+        })
+        .map_err(|rejected| rejected.into_parts().0)?;
+    queued.ok_or(Error::Check("missing executor owner"))
+}
+
+fn apply_lifecycle(
+    state: &mut Engine,
+    completion: LifecycleCompletion<ModelFile>,
+) -> Result<AppliedLifecycle<ModelFile>, Error> {
+    let receipt = completion.receipt();
+    require(state.finished(receipt)?, "lifecycle notification accepted")?;
+    let applied = state
+        .apply_lifecycle(completion)
+        .map_err(|rejected| rejected.into_parts().0)?;
+    require(
+        !state.finished(receipt)?,
+        "duplicate lifecycle notification accepted",
+    )?;
+    Ok(applied)
+}
+
+fn setup(state: &mut Engine, upload: UploadId) -> Result<PrivateFile<ModelFile>, Error> {
+    let job = state.prepare_setup(upload)?;
+    let job = submit_job(state, job)?;
+    state.executing(job.id())?;
+    let completion = job.setup(|_| SetupResult {
+        private: Some(PrivateFile::new(ModelFile::new(Vec::new()))),
+        succeeded: true,
+    });
+    apply_lifecycle(state, completion)?
+        .private
+        .ok_or(Error::Check("setup file missing"))
+}
+
+fn cleanup(state: &mut Engine, entry: EntryId) -> Result<(), Error> {
+    let job = state.prepare_cleanup(entry)?;
+    let job = submit_job(state, job)?;
+    state.executing(job.id())?;
+    let completion = job.cleanup(|_| true);
+    apply_lifecycle(state, completion)?;
+    Ok(())
+}
+
+fn finish_publication(
+    state: &mut Engine,
+    upload: UploadId,
+    private: PrivateFile<ModelFile>,
+) -> Result<(), Error> {
+    let job = state
+        .prepare_publication(upload, private)
+        .map_err(|rejected| rejected.into_parts().0)?;
+    let job = submit_job(state, job)?;
+    state.executing(job.id())?;
+    let completion = job.publish(|_, _, _| true);
+    drop(apply_lifecycle(state, completion)?.private);
+    Ok(())
+}
+
+fn open_model_read(state: &mut Engine, key: Key) -> Result<Option<ReaderId>, Failure> {
+    let reader = state.begin_read(key)?;
+    if let Some(reader) = reader {
+        state.read_opened(reader)?;
+    }
+    Ok(reader)
 }
 
 fn publish(state: &mut Engine, key: Key, body_bytes: u64, digest: Digest) -> Result<(), Error> {
     let upload = state.begin_upload(key, body_bytes)?;
-    let mut private = PrivateFile::new(ModelFile::new(Vec::new()));
+    let mut private = setup(state, upload)?;
     let buffer = [0; kuna_engine::TRANSFER_BYTES];
     let mut written_bytes = 0;
     loop {
         let count_bytes = (body_bytes - written_bytes).min(buffer.len() as u64) as usize;
         let job = issue_write(state, upload, private, &buffer[..count_bytes], 0)?;
-        let (returned, delivered) = complete_write(state, job, false, 0)?;
+        let AppliedWrite {
+            private: returned,
+            delivered,
+            ..
+        } = complete_write(state, job, false, 0)?;
         require(delivered, "complete write accepted")?;
         private = returned;
         written_bytes += count_bytes as u64;
@@ -262,10 +376,8 @@ fn publish(state: &mut Engine, key: Key, body_bytes: u64, digest: Digest) -> Res
             break;
         }
     }
-    drop(private);
     state.seal(upload, digest)?;
-    state.start_publish(upload)?;
-    state.published(upload)?;
+    finish_publication(state, upload, private)?;
     Ok(())
 }
 
@@ -324,7 +436,9 @@ pub(super) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
         &[0; 3],
         0,
     )?;
-    let (private, delivered) = complete_write(&mut state, first, false, 0)?;
+    let AppliedWrite {
+        private, delivered, ..
+    } = complete_write(&mut state, first, false, 0)?;
     require(delivered, "initial prefix accepted")?;
     let pending = issue_write(&mut state, old, private, &[0; 7], 0)?;
     let garbage = state.cancel_upload(old)?;
@@ -369,7 +483,11 @@ pub(super) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
         "inspection changes authority",
     )?;
 
-    let (settled, was_stale_accepted) = complete_write(&mut state, pending, false, 0)?;
+    let AppliedWrite {
+        private: settled,
+        delivered: was_stale_accepted,
+        ..
+    } = complete_write(&mut state, pending, false, 0)?;
     drop(settled);
     require(
         !was_stale_accepted
@@ -384,7 +502,7 @@ pub(super) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
         return Ok(result);
     }
 
-    state.reaped(garbage)?; // modeled I/O settled and cleanup succeeded
+    cleanup(&mut state, garbage)?;
     let job = issue_write(
         &mut state,
         reused,
@@ -392,12 +510,14 @@ pub(super) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
         &[0; 20],
         0,
     )?;
-    let (settled, delivered) = complete_write(&mut state, job, false, 0)?;
+    let AppliedWrite {
+        private: settled,
+        delivered,
+        ..
+    } = complete_write(&mut state, job, false, 0)?;
     require(delivered, "replacement write accepted")?;
-    drop(settled);
     state.seal(reused, digest_for(1))?;
-    state.start_publish(reused)?;
-    state.published(reused)?;
+    finish_publication(&mut state, reused, settled)?;
     audit_core_records(&state)?;
     result.finished = state.inspect(0);
     Ok(result)
@@ -436,7 +556,7 @@ struct PendingUpload {
 }
 
 // This order fixes both scheduler choices and coverage bits. Renaming an operation must not
-// change the RNG draw count or the histories selected by scheduler version 3.
+// change the RNG draw count or the histories selected by scheduler version 4.
 #[derive(Clone, Copy)]
 enum Operation {
     BeginUpload,
@@ -548,6 +668,8 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
         std::array::from_fn(|_| None);
     let mut jobs: [Option<WriteJob<ModelFile>>; PENDING_UPLOADS_MAX] =
         std::array::from_fn(|_| None);
+    let mut publications: [Option<LifecycleJob<ModelFile>>; PENDING_UPLOADS_MAX] =
+        std::array::from_fn(|_| None);
     let mut pinned: [Option<PinnedValue>; PINNED_READS_MAX] = [None; PINNED_READS_MAX];
     let mut signature = SIGNATURE_OFFSET_BASIS ^ seed;
     let mut coverage = 0;
@@ -609,8 +731,7 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                             phase: Phase::Writing,
                             pending_io: None,
                         });
-                        private[transfer_index] =
-                            Some(PrivateFile::new(ModelFile::new(Vec::new())));
+                        private[transfer_index] = Some(setup(&mut state, upload)?);
                         coverage |= operation.coverage_bit();
                     }
                     Err(Failure::MetadataFull) => semantic_coverage.metadata_exhaustion += 1,
@@ -627,7 +748,7 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                     let remaining_bytes = request.value.body_bytes - request.written_bytes;
                     let count_bytes = WRITE_CHUNK_BYTES_MAX.min(remaining_bytes);
                     let other_queued = jobs.iter().filter(|job| job.is_some()).count();
-                    jobs[transfer_index] = Some(issue_write(
+                    jobs[transfer_index] = Some(issue_write_with_publications(
                         &mut state,
                         request.upload,
                         private[transfer_index]
@@ -635,6 +756,7 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                             .ok_or(Error::Check("missing private resource"))?,
                         &[0; WRITE_CHUNK_BYTES_MAX as usize][..count_bytes as usize],
                         other_queued,
+                        publications.iter().flatten().count(),
                     )?);
                     request.pending_io = Some(PendingIo::Write { count_bytes });
                     coverage |= operation.coverage_bit();
@@ -655,8 +777,12 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                             // Apply rename and metadata together here. The separate crash tests
                             // stop between these steps.
                             disk[request.key_index as usize] = Some(request.value);
-                            drop(private[transfer_index].take());
-                            state.published(request.upload)?;
+                            let job = publications[transfer_index]
+                                .take()
+                                .ok_or(Error::Check("missing publication job"))?;
+                            state.executing(job.id())?;
+                            let completion = job.publish(|_, _, _| true);
+                            drop(apply_lifecycle(&mut state, completion)?.private);
                             pending[transfer_index] = None;
                             published_count += 1;
                             if is_healthy_window {
@@ -677,8 +803,17 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                                 .take()
                                 .ok_or(Error::Check("missing issued job"))?;
                             let other_queued = jobs.iter().filter(|job| job.is_some()).count();
-                            let (returned, was_write_accepted) =
-                                complete_write(&mut state, job, false, other_queued)?;
+                            let AppliedWrite {
+                                private: returned,
+                                delivered: was_write_accepted,
+                                ..
+                            } = complete_write_with_publications(
+                                &mut state,
+                                job,
+                                false,
+                                other_queued,
+                                publications.iter().flatten().count(),
+                            )?;
                             request.physical_bytes += count_bytes;
                             require(
                                 returned.file().get_ref().len() as u64 == request.physical_bytes,
@@ -713,14 +848,28 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                     }
 
                     if request.phase == Phase::Publishing {
-                        state.publication_failed(request.upload)?;
+                        let job = publications[transfer_index]
+                            .take()
+                            .ok_or(Error::Check("missing failed publication"))?;
+                        state.executing(job.id())?;
+                        let completion = job.publish(|_, _, _| false);
+                        private[transfer_index] = apply_lifecycle(&mut state, completion)?.private;
                     } else {
                         let job = jobs[transfer_index]
                             .take()
                             .ok_or(Error::Check("missing failed job"))?;
                         let other_queued = jobs.iter().filter(|job| job.is_some()).count();
-                        let (returned, delivered) =
-                            complete_write(&mut state, job, true, other_queued)?;
+                        let AppliedWrite {
+                            private: returned,
+                            delivered,
+                            ..
+                        } = complete_write_with_publications(
+                            &mut state,
+                            job,
+                            true,
+                            other_queued,
+                            publications.iter().flatten().count(),
+                        )?;
                         require(delivered, "failed prefix belongs to active upload")?;
                         private[transfer_index] = Some(returned);
                         state.cancel_upload(request.upload)?;
@@ -745,9 +894,23 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                 if let Some(request) = &mut pending[transfer_index]
                     && request.phase == Phase::Sealed
                 {
-                    state.start_publish(request.upload)?;
-                    request.phase = Phase::Publishing;
-                    request.pending_io = Some(PendingIo::Publish);
+                    let file = private[transfer_index]
+                        .take()
+                        .ok_or(Error::Check("publication needs file"))?;
+                    match state.prepare_publication(request.upload, file) {
+                        Ok(job) => {
+                            publications[transfer_index] = Some(submit_job(&mut state, job)?);
+                            request.phase = Phase::Publishing;
+                            request.pending_io = Some(PendingIo::Publish);
+                        }
+                        Err(rejected) => {
+                            let (error, file) = rejected.into_parts();
+                            private[transfer_index] = file;
+                            if error != WriteError::Core(Failure::Busy) {
+                                return Err(error.into());
+                            }
+                        }
+                    }
                     coverage |= operation.coverage_bit();
                 }
             }
@@ -769,23 +932,30 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                 }
             }
             Operation::BeginRead if pinned[read_index].is_none() => {
-                let reader = state.begin_read(key_for(key_index as u8))?;
-                require(
-                    disk[key_index].is_some() == reader.is_some(),
-                    "read visibility",
-                )?;
-                if let Some(reader) = reader {
-                    pinned[read_index] = Some(PinnedValue {
-                        reader,
-                        entry: state
-                            .reader(reader)
-                            .ok_or(Error::Check("missing reader"))?
-                            .entry(),
-                        key_index: key_index as u8,
-                        value: disk[key_index].ok_or(Error::Check("read missing model value"))?,
-                    });
+                match open_model_read(&mut state, key_for(key_index as u8)) {
+                    Ok(reader) => {
+                        require(
+                            disk[key_index].is_some() == reader.is_some(),
+                            "read visibility",
+                        )?;
+                        if let Some(reader) = reader {
+                            pinned[read_index] = Some(PinnedValue {
+                                reader,
+                                entry: state
+                                    .reader(reader)
+                                    .ok_or(Error::Check("missing reader"))?
+                                    .entry(),
+                                key_index: key_index as u8,
+                                value: disk[key_index]
+                                    .ok_or(Error::Check("read missing model value"))?,
+                            });
+                        }
+                        coverage |= operation.coverage_bit();
+                    }
+                    // Rejection must still reach the independent after-event ownership checks.
+                    Err(Failure::Busy) => {}
+                    Err(error) => return Err(error.into()),
                 }
-                coverage |= operation.coverage_bit();
             }
             Operation::EndRead => {
                 if let Some(reader) = pinned[read_index]
@@ -822,6 +992,7 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                 pending = [None; PENDING_UPLOADS_MAX];
                 private = std::array::from_fn(|_| None);
                 jobs = std::array::from_fn(|_| None);
+                publications = std::array::from_fn(|_| None);
                 pinned = [None; PINNED_READS_MAX];
                 for (index, stored) in disk.iter().enumerate() {
                     if let Some(value) = stored {
@@ -841,7 +1012,7 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                     && request.pending_io.is_none()
                 {
                     drop(private[transfer_index].take());
-                    state.reaped(request.entry)?;
+                    cleanup(&mut state, request.entry)?;
                     pending[transfer_index] = None;
                     coverage |= operation.coverage_bit();
                 }
@@ -867,8 +1038,10 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                 )?;
             }
             require(
-                pending[index].is_some() == (private[index].is_some() || jobs[index].is_some())
-                    && !(private[index].is_some() && jobs[index].is_some()),
+                usize::from(pending[index].is_some())
+                    == usize::from(private[index].is_some())
+                        + usize::from(jobs[index].is_some())
+                        + usize::from(publications[index].is_some()),
                 "private resource owners",
             )?;
         }
@@ -881,7 +1054,11 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
             jobs.iter().filter(|job| job.is_some()).count() == expected_queued,
             "issued job owners",
         )?;
-        check_credits(&state.operations(), [0, expected_queued, 0, 0])?;
+        check_credits_with_publications(
+            &state.operations(),
+            [0, expected_queued, 0, 0],
+            publications.iter().flatten().count(),
+        )?;
         audit_core_records(&state)?;
         check_model(&state, &disk, &pending, &pinned, &mut signature)?;
     }
@@ -1090,7 +1267,7 @@ mod tests {
         ));
 
         publish(&mut state, key_for(0), 3, value_digest(expected)).unwrap();
-        let reader = state.begin_read(key_for(0)).unwrap().unwrap();
+        let reader = open_model_read(&mut state, key_for(0)).unwrap().unwrap();
         assert!(matches!(
             check_model(
                 &state,
@@ -1173,7 +1350,11 @@ mod tests {
             Err(Error::Check("operation credit owners"))
         ));
 
-        let (private, outcome, delivered) = state.apply(completion).unwrap().into_parts();
+        let AppliedWrite {
+            private,
+            outcome,
+            delivered,
+        } = state.apply(completion).unwrap();
         assert!(delivered);
         assert_eq!(outcome.written_bytes(), 3);
         assert_eq!(outcome.failure(), Some(kuna_engine::WriteFailure::DiskFull));
@@ -1193,7 +1374,7 @@ mod tests {
         drop(private);
         let garbage = state.cancel_upload(upload).unwrap();
         assert_eq!(state.inspect(0).stored_bytes, 52);
-        state.reaped(garbage).unwrap(); // modeled descriptor closure and observed cleanup
+        cleanup(&mut state, garbage).unwrap();
         publish(&mut state, key_for(0), 4, digest_for(1)).unwrap();
         assert_eq!(state.inspect(0).stored_bytes, 52);
         check_credits(&state.operations(), [0; 4]).unwrap();
@@ -1219,13 +1400,20 @@ mod tests {
         assert_eq!(old.slot(), replacement.slot());
         assert_ne!(old.generation(), replacement.generation());
         assert!(!state.can_cleanup(entry));
-        assert_eq!(state.reaped(entry), Err(Failure::Busy));
-        let (returned, delivered) = complete_write(&mut state, pending, false, 0).unwrap();
+        assert_eq!(
+            state.prepare_cleanup::<ModelFile>(entry).err(),
+            Some(WriteError::State)
+        );
+        let AppliedWrite {
+            private: returned,
+            delivered,
+            ..
+        } = complete_write(&mut state, pending, false, 0).unwrap();
         assert!(!delivered);
         assert_eq!(state.upload(replacement).unwrap().written_bytes(), 0);
         assert_eq!(state.inspect(0).stored_bytes, 52);
         drop(returned);
-        state.reaped(entry).unwrap();
+        cleanup(&mut state, entry).unwrap();
         let next = issue_write(
             &mut state,
             replacement,
@@ -1234,12 +1422,14 @@ mod tests {
             0,
         )
         .unwrap();
-        let (returned, delivered) = complete_write(&mut state, next, false, 0).unwrap();
+        let AppliedWrite {
+            private: returned,
+            delivered,
+            ..
+        } = complete_write(&mut state, next, false, 0).unwrap();
         assert!(delivered);
-        drop(returned);
         state.seal(replacement, digest_for(2)).unwrap();
-        state.start_publish(replacement).unwrap();
-        state.published(replacement).unwrap();
+        finish_publication(&mut state, replacement, returned).unwrap();
         assert_eq!(state.inspect(0).reserved_bytes, 0);
         assert_eq!(state.inspect(0).stored_bytes, 52);
         check_credits(&state.operations(), [0; 4]).unwrap();
@@ -1290,6 +1480,237 @@ mod tests {
     }
 
     #[test]
+    fn sim_lifecycle_fences_physical_namespace_until_application_and_preserves_pins() {
+        for succeeds in [false, true] {
+            let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
+            publish(&mut state, key_for(0), 3, digest_for(1)).unwrap();
+            let old = state.lookup(key_for(0)).unwrap();
+            let reader = open_model_read(&mut state, key_for(0)).unwrap().unwrap();
+            let upload = state.begin_upload(key_for(0), 4).unwrap();
+            let private = setup(&mut state, upload).unwrap();
+            let job = issue_write(&mut state, upload, private, b"next", 0).unwrap();
+            let AppliedWrite {
+                private, delivered, ..
+            } = complete_write(&mut state, job, false, 0).unwrap();
+            assert!(delivered);
+            state.seal(upload, digest_for(2)).unwrap();
+            let job = state.prepare_publication(upload, private).unwrap();
+            check_owned_credits(&state.operations(), [0; 4], [1, 0, 0, 0]).unwrap();
+            let (_, rejected) = state
+                .submit(job, Submission::Rejected)
+                .unwrap_err()
+                .into_parts();
+            let private = state.rollback_lifecycle(rejected).unwrap().unwrap();
+            assert!(state.begin_read(key_for(1)).unwrap().is_none());
+            let job = state.prepare_publication(upload, private).unwrap();
+            let job = submit_job(&mut state, job).unwrap();
+            check_owned_credits(&state.operations(), [0; 4], [0, 1, 0, 0]).unwrap();
+            state.executing(job.id()).unwrap();
+            let mut namespace_version = 1;
+            let completion = job.publish(|_, _, _| {
+                if succeeds {
+                    namespace_version = 2;
+                }
+                succeeds
+            });
+            // A completed physical effect alone cannot permit conflicting work or return a credit.
+            check_owned_credits(&state.operations(), [0; 4], [0, 0, 1, 0]).unwrap();
+            let receipt = completion.receipt();
+            assert!(state.finished(receipt).unwrap());
+            check_owned_credits(&state.operations(), [0; 4], [0, 0, 0, 1]).unwrap();
+            let mut premature = state.operations();
+            premature.awaiting_application = 0;
+            premature.available += 1;
+            assert!(check_owned_credits(&premature, [0; 4], [0, 0, 0, 1]).is_err());
+            let before = state.operations();
+            assert_eq!(state.operations(), before);
+            assert_eq!(state.begin_read(key_for(0)), Err(Failure::Busy));
+            assert_eq!(state.begin_upload(key_for(1), 1), Err(Failure::Busy));
+            assert_eq!(state.eviction_candidate(4), None);
+            assert_eq!(state.cancel_upload(upload), Err(Failure::State));
+            assert_eq!(state.lookup(key_for(0)), Some(old));
+            assert_eq!(state.entry(old).unwrap().value().digest(), digest_for(1));
+            assert_eq!(
+                (
+                    state.inspect(0).reserved_bytes,
+                    state.inspect(0).stored_bytes
+                ),
+                (52, 51)
+            );
+            let AppliedLifecycle {
+                private,
+                succeeded: observed_success,
+                ..
+            } = state.apply_lifecycle(completion).unwrap();
+            assert_eq!(observed_success, succeeds);
+            drop(private);
+            assert!(!state.finished(receipt).unwrap());
+            check_owned_credits(&state.operations(), [0; 4], [0; 4]).unwrap();
+            assert_eq!(namespace_version, if succeeds { 2 } else { 1 });
+            let visible = state.lookup(key_for(0)).unwrap();
+            assert_eq!(
+                state.entry(visible).unwrap().value().digest(),
+                digest_for(namespace_version)
+            );
+            assert_eq!(state.reader(reader).unwrap().entry(), old);
+            assert_eq!(state.inspect(0).stored_bytes, 103);
+            if !succeeds {
+                let garbage = state
+                    .entries()
+                    .find(|entry| entry.state() == EntryState::Garbage)
+                    .unwrap()
+                    .id();
+                let job = state.prepare_cleanup(garbage).unwrap();
+                let job = submit_job(&mut state, job).unwrap();
+                state.executing(job.id()).unwrap();
+                let completion = job.cleanup(|_| false);
+                let applied = apply_lifecycle(&mut state, completion).unwrap();
+                assert!(!applied.succeeded);
+                assert_eq!(state.inspect(0).stored_bytes, 103);
+                let job = state.prepare_cleanup::<ModelFile>(garbage).unwrap();
+                let job = submit_job(&mut state, job).unwrap();
+                state.executing(job.id()).unwrap();
+                let completion = job.cleanup(|_| true);
+                assert!(state.finished(completion.receipt()).unwrap());
+                assert_eq!(state.inspect(0).stored_bytes, 103);
+                state.apply_lifecycle(completion).unwrap();
+                assert_eq!(state.inspect(0).stored_bytes, 51);
+            }
+            state.end_read(reader).unwrap();
+            assert_eq!(
+                state.inspect(0).stored_bytes,
+                if succeeds { 52 } else { 51 }
+            );
+            let reader = open_model_read(&mut state, key_for(0)).unwrap().unwrap();
+            state.end_read(reader).unwrap();
+            publish(&mut state, key_for(1), 2, digest_for(3)).unwrap();
+            assert!(state.lookup(key_for(1)).is_some());
+        }
+    }
+
+    #[test]
+    fn sim_read_open_eviction_and_lost_publication_own_the_same_namespace_fence() {
+        let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
+        publish(&mut state, key_for(0), 3, digest_for(1)).unwrap();
+        let reader = state.begin_read(key_for(0)).unwrap().unwrap();
+        assert_eq!(state.begin_read(key_for(0)), Err(Failure::Busy));
+        assert_eq!(state.eviction_candidate(4), None);
+        assert_eq!(state.begin_upload(key_for(1), 1), Err(Failure::Busy));
+        assert_eq!(state.end_read(reader), Err(Failure::Busy));
+        state.read_opened(reader).unwrap();
+        state.end_read(reader).unwrap();
+        let victim = state.eviction_candidate(4).unwrap();
+        assert_eq!(state.begin_read(key_for(0)), Err(Failure::Busy));
+        assert_eq!(state.begin_upload(key_for(1), 1), Err(Failure::Busy));
+        state.eviction_failed(victim).unwrap();
+        assert_eq!(state.inspect(0).stored_bytes, 51);
+        let upload = state.begin_upload(key_for(0), 4).unwrap();
+        let private = setup(&mut state, upload).unwrap();
+        let job = issue_write(&mut state, upload, private, b"next", 0).unwrap();
+        let AppliedWrite { private: file, .. } = complete_write(&mut state, job, false, 0).unwrap();
+        let job = state.prepare_publication(upload, file).unwrap();
+        let job = submit_job(&mut state, job).unwrap();
+        state.executing(job.id()).unwrap();
+        let completion = job.publish(|_, _, _| true);
+        // Model lost delivery, not observed failure. Neither retry nor resource reclamation is safe.
+        drop(completion);
+        check_owned_credits(&state.operations(), [0; 4], [0, 0, 1, 0]).unwrap();
+        assert_eq!(state.begin_read(key_for(0)), Err(Failure::Busy));
+        assert_eq!(state.begin_upload(key_for(1), 1), Err(Failure::Busy));
+        assert_eq!(state.eviction_candidate(4), None);
+        assert_eq!(state.cancel_upload(upload), Err(Failure::State));
+        assert_eq!(
+            (
+                state.inspect(0).reserved_bytes,
+                state.inspect(0).stored_bytes
+            ),
+            (52, 51)
+        );
+        assert!(state.operations().namespace.is_some());
+    }
+
+    #[test]
+    fn sim_lifecycle_shares_credit_exhaustion_without_taking_transfer_buffers() {
+        let mut state = Engine::new(
+            MODEL_CONFIG,
+            Limits {
+                operations_max: 1,
+                buffers_max: 1,
+            },
+        )
+        .unwrap();
+        let first = state.begin_upload(key_for(0), 1).unwrap();
+        let second = state.begin_upload(key_for(1), 1).unwrap();
+        let job = state.prepare_setup::<ModelFile>(first).unwrap();
+        assert_eq!(
+            state.prepare_setup::<ModelFile>(second).err(),
+            Some(WriteError::OperationsFull)
+        );
+        let (error, file) = state
+            .prepare_write(second, PrivateFile::new(12_u32), b"b")
+            .err()
+            .unwrap()
+            .into_parts();
+        assert_eq!(error, WriteError::OperationsFull);
+        assert_eq!(*file.file(), 12);
+        assert_eq!(state.operations().buffers_available, 1);
+        let (_, job) = state
+            .submit(job, Submission::Rejected)
+            .unwrap_err()
+            .into_parts();
+        assert_eq!(state.operations().preparing, 1);
+        state.rollback_lifecycle(job).unwrap();
+        assert_eq!(state.operations().available, 1);
+        let job = state.prepare_write(second, file, b"b").unwrap();
+        assert_eq!(
+            state.prepare_setup::<ModelFile>(first).err(),
+            Some(WriteError::OperationsFull)
+        );
+        state.rollback(job).unwrap();
+        setup(&mut state, first).unwrap();
+    }
+
+    #[test]
+    fn sim_setup_outlives_cancellation_and_retains_partial_file_and_cleanup_charge() {
+        let mut config = MODEL_CONFIG;
+        config.uploads_max = 1;
+        let mut state = Engine::new(config, MODEL_ENGINE_LIMITS).unwrap();
+        let upload = state.begin_upload(key_for(0), 8).unwrap();
+        let entry = state.upload(upload).unwrap().entry();
+        let job = state.prepare_setup::<ModelFile>(upload).unwrap();
+        let job = submit_job(&mut state, job).unwrap();
+        state.executing(job.id()).unwrap();
+        state.cancel_upload(upload).unwrap();
+        let replacement = state.begin_upload(key_for(1), 4).unwrap();
+        assert_eq!(upload.slot(), replacement.slot());
+        assert_eq!(
+            state.prepare_cleanup::<ModelFile>(entry).err(),
+            Some(WriteError::State)
+        );
+        let completion = job.setup(|_| SetupResult {
+            private: Some(PrivateFile::new(ModelFile::new(vec![7; 7]))),
+            succeeded: false,
+        });
+        let receipt = completion.receipt();
+        assert!(state.finished(receipt).unwrap());
+        check_owned_credits(&state.operations(), [0; 4], [0, 0, 0, 1]).unwrap();
+        assert_eq!(state.inspect(0).stored_bytes, 56);
+        let AppliedLifecycle {
+            private: file,
+            succeeded,
+            delivered,
+        } = state.apply_lifecycle(completion).unwrap();
+        assert!(!succeeded && !delivered);
+        assert_eq!(file.as_ref().unwrap().file().get_ref(), &vec![7; 7]);
+        assert_eq!(state.upload(replacement).unwrap().written_bytes(), 0);
+        assert!(!state.finished(receipt).unwrap());
+        drop(file);
+        cleanup(&mut state, entry).unwrap();
+        assert_eq!(state.inspect(0).stored_bytes, 0);
+        assert_eq!(state.inspect(0).reserved_bytes, 52);
+    }
+
+    #[test]
     fn sim_interleaved_faults_independent_values_and_ownership() {
         let mut coverage = 0;
         let mut healthy_published_count = 0;
@@ -1331,7 +1752,7 @@ mod tests {
             "missing semantic coverage: {semantic:?}"
         );
 
-        // Keep the expected version 3 coverage independent of the operation list under test.
+        // Keep the expected coverage independent of the operation list under test.
         assert_eq!(coverage, 0x1fff);
         assert!(
             healthy_published_count > 0,
@@ -1358,7 +1779,7 @@ mod tests {
             )
             .unwrap();
             publish(&mut state, key_for(0), body_bytes, digest_for(1)).unwrap();
-            let reader = state.begin_read(key_for(0)).unwrap().unwrap();
+            let reader = open_model_read(&mut state, key_for(0)).unwrap().unwrap();
 
             publish(&mut state, key_for(0), body_bytes, digest_for(2)).unwrap();
             assert_eq!(state.inspect(0).stored_bytes, 2 * charge_bytes);
@@ -1376,7 +1797,7 @@ mod tests {
             assert_eq!(state.inspect(0).stored_bytes, charge_bytes);
             let next = state.begin_upload(key_for(1), 1).unwrap();
             let garbage = state.cancel_upload(next).unwrap();
-            state.reaped(garbage).unwrap();
+            cleanup(&mut state, garbage).unwrap();
             audit_core_records(&state).unwrap();
         }
     }
@@ -1403,28 +1824,39 @@ mod tests {
             let mut disk_value = 1;
             publish(&mut state, key_for(0), 32, digest_for(1)).unwrap();
             let upload = state.begin_upload(key_for(0), 32).unwrap();
+            let mut private = Some(setup(&mut state, upload).unwrap());
+            let mut completion = None;
             if crash_stage >= CrashStage::BodyWritten {
-                let job = issue_write(
-                    &mut state,
-                    upload,
-                    PrivateFile::new(ModelFile::new(Vec::new())),
-                    &[0; 32],
-                    0,
-                )
-                .unwrap();
-                let (returned, delivered) = complete_write(&mut state, job, false, 0).unwrap();
+                let job =
+                    issue_write(&mut state, upload, private.take().unwrap(), &[0; 32], 0).unwrap();
+                let AppliedWrite {
+                    private: returned,
+                    delivered,
+                    ..
+                } = complete_write(&mut state, job, false, 0).unwrap();
                 assert!(delivered);
-                drop(returned);
+                private = Some(returned);
             }
             if crash_stage >= CrashStage::Sealed {
                 state.seal(upload, digest_for(2)).unwrap();
             }
             if crash_stage >= CrashStage::Renamed {
-                state.start_publish(upload).unwrap();
-                disk_value = 2;
+                let job = state
+                    .prepare_publication(upload, private.take().unwrap())
+                    .unwrap();
+                let job = submit_job(&mut state, job).unwrap();
+                state.executing(job.id()).unwrap();
+                completion = Some(job.publish(|_, _, _| {
+                    disk_value = 2;
+                    true
+                }));
             }
             if crash_stage >= CrashStage::MetadataApplied {
-                state.published(upload).unwrap();
+                drop(
+                    apply_lifecycle(&mut state, completion.take().unwrap())
+                        .unwrap()
+                        .private,
+                );
             }
 
             state = Engine::new(Config::standard(4096), MODEL_ENGINE_LIMITS).unwrap();

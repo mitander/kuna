@@ -20,12 +20,12 @@ The current server executes disk calls synchronously and binds loopback only. Im
 qualification are separate: an existing path may have bounded test coverage, while a selected
 architecture still needs both code and observations.
 
-| Area                            | Implementation                                                                                                                                              | Qualification                                                                                                                                    |
-| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Private writes                  | Serving and simulation share Engine's owned private-write coordination and settlement. Engine privately owns Core.                                          | Simulation checks operation, credit and buffer owners. Native private-file tests cover partial failure and delayed completion after slot reuse.  |
-| Namespace and read coordination | Setup/publication, read/verification and eviction use transitional synchronous Engine methods. Owned coordination and namespace fences are not implemented. | Current modeled histories and native tests cover publication, reader pins and recovery at the synchronous boundary, not future owned lifecycles. |
-| Real workers                    | Planned. Real disk execution remains synchronous.                                                                                                           | Actual startup, failure, disconnect, completion-delivery and shutdown checks are outstanding.                                                    |
-| Protected remote service        | TLS/authentication, protected operator access and service installation are not implemented.                                                                 | Proxy, permissions and the assembled installed client/operator journey remain unqualified.                                                       |
+| Area                            | Implementation                                                                                                                                                            | Qualification                                                                                                                                                    |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Upload lifecycle                | Serving and simulation share Engine's owned setup, body-write, publication and cleanup operations. Engine privately owns Core.                                            | Simulation checks credits, buffers, cancellation and held outcomes. Native tests observe partial files, rename/unlink and pinned descriptors across application. |
+| Namespace and read coordination | One Engine fence spans read-open, publication and eviction through physical result and metadata application. Read/verification and eviction execution remain synchronous. | Fixed histories challenge conflicting operations before and after application. Owned read/verification and eviction jobs remain outstanding.                     |
+| Real workers                    | Planned. Real disk execution remains synchronous.                                                                                                                         | Actual startup, failure, disconnect, completion-delivery and shutdown checks are outstanding.                                                                    |
+| Protected remote service        | TLS/authentication, protected operator access and service installation are not implemented.                                                                               | Proxy, permissions and the assembled installed client/operator journey remain unqualified.                                                                       |
 
 The mechanisms below describe current behavior or identify selected but unimplemented paths.
 [TESTING](TESTING.md) explains what each observation establishes. [README](../README.md) covers
@@ -238,10 +238,11 @@ A known partial or error outcome returns those resources with the actual success
 Cancelling the request suppresses old progress delivery, not ownership of the operation or storage.
 
 Real disk execution is still synchronous. The simulator schedules modeled execution through the same
-coordinator rather than implementing another one. Setup/publication, read/verification and eviction
-still use narrow transitional Engine methods with synchronous namespace obligations. Their physical
-coordination, namespace fences and real worker delivery, failure and shutdown remain unimplemented.
-Private-write tests do not qualify those future lifecycles.
+coordinator rather than implementing another one. Uploads use owned Engine jobs and completions for
+setup, publication and cleanup too. Read/verification and eviction still use transitional
+synchronous methods, protected by the same Engine namespace fence. Owned read/verification and
+eviction jobs, plus real worker delivery, failure and shutdown remain unimplemented. Upload tests do
+not qualify those future lifecycles.
 
 ```text
                        ┌──────────────┐              ┌──────┐
@@ -258,10 +259,13 @@ HTTP / simulator ────→ │    Engine    │ ──calls────→
 _Figure 1. Selected architecture. Calls transfer control. Jobs and completions transfer ownership of
 files, buffers, hash state and outcomes. The independent oracle isn't shown._
 
-Each operation has an identity and phase record of its own. Its job takes files, fixed buffers and
-hash state into I/O. Ordinary success and failure return those resources, partial progress and a
-physical outcome. Rejected submission returns the job so admission can roll back. The coordinator
-applies each outcome exactly once, including work whose request is now obsolete.
+Each operation has an identity and phase record of its own. Upload work shares one job/completion
+envelope and one credit phase machine. Operation-specific payloads own execution and metadata
+settlement, so adding work does not require another submission or notification lifecycle. Jobs take
+files, fixed buffers and hash state into I/O. Ordinary success and failure return those resources,
+partial progress and a physical outcome. Rejected submission returns the job so admission can roll
+back. The coordinator applies each outcome exactly once, including work whose request is now
+obsolete.
 
 Real and modeled execution share a small private operation interface. Core stays concrete and
 independent of filesystem or runtime types. Put thread-specific `Send` requirements at the worker
@@ -278,11 +282,10 @@ without wider visibility or mutable pool exposure.
 
 ### Namespace fences
 
-In the selected worker design, rename can finish before the coordinator applies its completion.
-Opening the new filename against old metadata in that interval could give a reader the wrong file.
-The coordinator therefore fences read-open, publication and eviction until both the filesystem
-result and metadata transition have been applied. Releasing at rename would leave the very gap the
-fence is meant to close.
+An owned rename can finish before the coordinator applies its completion. Opening the new filename
+against old metadata in that interval could give a reader the wrong file. The coordinator therefore
+fences read-open, publication and eviction until both the filesystem result and metadata transition
+have been applied. Releasing at rename would leave the very gap the fence is meant to close.
 
 ```text
 acquire ─→ namespace I/O ─→ result ready ─→ apply to Core ─→ release
@@ -294,8 +297,15 @@ _Figure 2. A known outcome reaches metadata application and release. An unknown 
 keeps the fence held._
 
 Private chunks and already-open readers don't need that fence. They can progress while it is held if
-resources allow. Other namespace work waits. An ambiguous or lost outcome retains the fence and
-resources, and stops affected admission.
+resources allow. Other namespace work and new upload admission wait. An ambiguous or lost outcome
+retains the fence and credit, and cannot be retried as an observed failure.
+
+Engine claims publication's fence during preparation. Rejected submission returns the job, and
+rollback releases its unissued fence. Acceptance moves the upload to noncancellable Publishing.
+Read-open claims the same fence when it pins metadata and releases it only when the adapter applies
+the open result, including failure. Eviction claims it at victim selection and releases it after
+successful metadata application or observed unlink failure. Unknown outcomes keep the fence held.
+These transitional reads and evictions do not yet own operation credits or executor jobs.
 
 <a id="credits-and-buffers"></a>
 
@@ -326,9 +336,12 @@ both running jobs and unapplied completions. The selected starting budgets are:
 | Disk workers      |          4 | Concurrent disk execution                                      |
 
 The current Engine checks `0 < buffers_max <= operations_max <= 16` before allocation or admission.
-Serving uses eight credits and eight fixed buffers. A rejected submission returns the job in
-Preparing state. Explicit rollback returns its credit and buffer without applying bytes. Merely
-receiving a completion returns neither.
+Serving uses eight credits and eight fixed buffers. All owned upload jobs share the credit pool.
+Only body writes take transfer buffers. A rejected submission returns the job in Preparing state.
+Explicit rollback returns its credit and any buffer without applying bytes. Merely receiving a
+completion returns neither. Setup returns a created descriptor even after a partial envelope
+failure. Application cancels failed setup and retains its full cleanup charge. Failed unlink retains
+that charge for retry, while successful unlink releases it only at application.
 
 An entry cannot be reaped while any write for it remains pending, including an unapplied or missing
 outcome. Before releasing its charge, the adapter must close the returned descriptor and observe
@@ -603,14 +616,16 @@ aren't serializable.
 The versions describe distinct parts of the response:
 
 - Aggregate schema version 2 includes the `engine` observation.
-- Engine operation/credit records use version 1, as does Core's nested schema.
+- Engine operation/credit records use version 2. Core's nested schema remains version 1.
+- Engine records include the namespace owner and lifecycle kind. Cleanup has no request or upload
+  identity. Body writes have a null lifecycle kind and own one transfer buffer.
 - Pool identities retain the spelling `{slot, generation}`. Operation identities remain separate
   from request and pool identities.
 - Available credits exclude work that is preparing, queued, executing or awaiting application.
 
 These records describe applied state, not executor scheduling at the instant of the request. The
-synchronous adapter applies writes before returning to HTTP dispatch, so ordinary HTTP captures see
-settled write operations. An incompatible schema change requires a new version and consumer
+synchronous adapter applies upload outcomes before returning to HTTP dispatch, so ordinary HTTP
+captures see settled operations. An incompatible schema change requires a new version and consumer
 handling.
 
 <a id="page-snapshots-without-mutating-core"></a>
@@ -649,10 +664,12 @@ oracle checks values, owners, charges and pending operations without relying on 
 Keep important fixed schedules and semantic snapshots alongside generated histories. They capture
 behavior, not private pool layout.
 
-The current simulator schedules private writes through production Engine, including cancellation,
-late or duplicate notifications and partial/error completion. Independent resource owners check
-credits and buffers at coordination boundaries. Publication, reads and eviction still pass through
-the transitional synchronous namespace boundary, not their future owned lifecycles.
+The simulator schedules upload setup, private writes, publication and cleanup through production
+Engine, including cancellation, late or duplicate notifications and partial/error completion.
+Independent resource owners check credits and buffers at coordination boundaries. Fixed histories
+hold physical rename/unlink outcomes before application, challenge the shared namespace fence and
+retain lost publication ownership. Reads and eviction use the transitional fenced boundary, not
+future owned executor jobs.
 
 A model cannot supply kernel behavior. If native defects repeatedly escape it, revisit the model's
 boundary instead of adding seeds indefinitely. [TESTING](TESTING.md) describes the histories,

@@ -363,7 +363,7 @@ def verify_replay(files: EvidenceFiles, source: EvidenceFiles) -> None:
         replay_integer(bookmark["schema_version"], 32) == 2
         and replay_integer(bookmark["seed"], 64) == 7
         and replay_integer(bookmark["event_prefix"], 32) == 1000
-        and replay_integer(bookmark["scheduler_version"], 32) == 3
+        and replay_integer(bookmark["scheduler_version"], 32) in (3, 4)
         and bookmark["initial_state"] == "two_complete_values_v1"
         and bookmark["debug_stage"] == "complete"
         and bookmark["config"]

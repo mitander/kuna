@@ -201,7 +201,7 @@ leave partially claimed records. Identity tests check distinct Rust types and st
 entry, upload and reader reuse. Inspection checks page/transfer bounds and leaves the complete Core
 state unchanged.
 
-### Owned private writes
+### Owned upload operations
 
 A private write carries several resources through more than one phase. The checks follow those
 owners rather than relying on queue length:
@@ -213,6 +213,13 @@ owners rather than relying on queue length:
 - A negative control keeps reported totals balanced while incorrectly making an unapplied completion
   available. The independent owner check must still reject it.
 - Native cases use real private files for partial failure and delayed completion after slot reuse.
+- Setup/publication/cleanup jobs share credits but do not take transfer buffers. Fixed histories
+  independently derive these owners and reject an unapplied completion counted as available.
+- Held rename completions block conflicting read-open, eviction and admission until application. Old
+  reader descriptors remain pinned through replacement. Lost outcomes retain ownership rather than
+  taking the observed-failure path.
+- Held successful private unlink keeps its logical charge until application. Failed unlink retains
+  the charge for a later healthy retry.
 
 ### HTTP and diagnostic encoding
 
@@ -313,9 +320,10 @@ Each checkpoint has a specific observation:
 
 The random scheduler also stops at a requested event prefix. Asking for N+1 reruns the history from
 the beginning and executes one event beyond N. A bookmark binds source SHA-256, compiler, target,
-configuration, the two-value initial store, scheduler version, seed and prefix. Version 3 uses
-source-owned SplitMix64 with an FNV semantic signature. Refactors must preserve operation choice
-order, coverage bits and RNG draw order.
+configuration, the two-value initial store, scheduler version, seed and prefix. Version 4 uses
+source-owned SplitMix64 with an FNV semantic signature. It includes owned upload lifecycle jobs and
+the shared namespace fence, which changes which scheduled operations can proceed. Refactors must
+preserve operation choice order, coverage bits and RNG draw order.
 
 On failure, the runner emits a bookmark and exits nonzero. Save stdout and stderr, not just the
 seed. Invalid arguments or output failure can prevent a complete capture. For a longer history:
@@ -352,10 +360,11 @@ and AwaitingApplication credit/buffer owners against independent model jobs and 
 Receiving a completion is not enough to make its resources available. The fixed cancellation history
 preserves its reviewed Core semantic snapshot through this path.
 
-The independent model also holds namespace and pinned-value expectations. Setup/publication,
-read/verification and eviction still use transitional Engine methods with synchronous namespace
-obligations. Private-write coverage doesn't qualify their future owned lifecycles or real worker
-scheduling, failure, delivery and shutdown.
+The independent model also holds namespace and pinned-value expectations. Setup, publication and
+cleanup pass through owned Engine jobs and completions. Read-open and eviction still use
+transitional Engine methods that claim the same namespace fence through result application. These
+checks do not qualify future owned read/verification/eviction jobs or real worker scheduling,
+failure, delivery and shutdown.
 
 <a id="check-values-and-resource-owners"></a>
 
@@ -596,8 +605,8 @@ Keep the limits relevant to a result attached to that result:
   inspection/readiness and the assembled installed journey still need testing. See the
   [implementation status](DESIGN.md#implementation-and-qualification-status) and
   [selected access boundary](DESIGN.md#selected-remote-access-boundary).
-- **Runtime:** private-write coverage does not qualify owned setup/publication/read/eviction
-  lifecycles, namespace fences or real worker delivery/failure and shutdown.
+- **Runtime:** owned upload and namespace-fence coverage does not qualify future owned
+  read/verification/eviction jobs or real worker delivery/failure and shutdown.
 - **Client outages:** direct sccache has not met the unchanged five-second additional whole-build
   outage allowance. The
   [client reference](testing/client-qualification.md#whole-build-outage-qualification) lists the
