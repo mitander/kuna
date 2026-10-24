@@ -6,9 +6,9 @@
 //! doesn't reclaim its storage.
 //!
 //! Construct [`Core`] with validated [`Config`] limits. Uploads follow [`Core::begin_upload`],
-//! sequential [`Core::wrote`] acknowledgments, [`Core::seal`] and publication settlement. Reads pin
-//! a visible version with [`Core::begin_read`] until its descriptor is closed and [`Core::end_read`]
-//! releases the pin. Core checks identities and phases, not whether the reported I/O really happened.
+//! sequential [`Core::wrote`] acknowledgments, [`Core::seal`] and publication settlement. Reads use
+//! [`Core::begin_read`] to pin a visible version. Close the descriptor before releasing that pin
+//! with [`Core::end_read`]. Core checks identities and phases, not whether reported I/O happened.
 //! Serving coordinates these obligations through `kuna-engine`, which owns its Core privately.
 
 #![deny(unsafe_code)]
@@ -63,7 +63,7 @@ fn is_lower_hex(byte: u8) -> bool {
     byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
 
-/// Identifies one use of an entry slot. Only Core issues active identities. Copies don't retain storage.
+/// Core-issued identity for one use of an entry slot. Copying it doesn't retain storage.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct EntryId {
     slot: usize,
@@ -267,8 +267,8 @@ pub enum UploadState {
     Publishing,
 }
 
-/// Why configuration, admission or a transition was rejected. Tags are safe for diagnostics.
-/// `Busy` means another upload owns the key. `Capacity` means insufficient logical bytes, not a full pool.
+/// Diagnostic-safe rejection of configuration, admission or a transition.
+/// `Busy` means an upload owns the key. `Capacity` means too few logical bytes, not a full pool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum Failure {
     /// Startup capacities or byte budget are invalid.
@@ -382,8 +382,8 @@ impl Reader {
     }
 }
 
-/// Startup pool capacities and logical byte budget, validated by [`Config::pool_bytes`] and [`Core::new`].
-/// Pool capacities must be nonzero, fit u32 and have representable allocation layouts.
+/// Pool capacities and logical byte budget, checked by [`Config::pool_bytes`] and [`Core::new`].
+/// Capacities must be nonzero, fit u32 and have representable allocation layouts.
 /// The byte budget must fit at least one envelope.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Config {
@@ -398,7 +398,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// Selects default pool capacities and the supplied byte budget, without validating that budget.
+    /// Uses default pool capacities with the supplied, unvalidated byte budget.
     pub fn standard(disk_bytes_max: u64) -> Self {
         Self {
             disk_bytes_max,
@@ -497,7 +497,7 @@ impl Core {
         }
     }
 
-    /// Returns at most `entries_max` entry copies, including free slots, without exposing pool records.
+    /// Copies up to `entries_max` entries, including free slots, without exposing pool records.
     pub fn entries(&self) -> impl ExactSizeIterator<Item = EntryDescription> + '_ {
         self.entries
             .iter()
@@ -542,7 +542,7 @@ impl Core {
             .map(|reader| reader.describe(id.slot))
     }
 
-    /// Returns the visible entry's identity. This does not pin the value or make a later file open safe.
+    /// Looks up a visible identity without pinning the value or making a later file open safe.
     pub fn lookup(&self, key: Key) -> Option<EntryId> {
         self.entries.iter().enumerate().find_map(|(slot, entry)| {
             (entry.state == EntryState::Live && entry.key == key)
@@ -616,7 +616,7 @@ impl Core {
         })
     }
 
-    /// Returns a copy of the active upload. Revalidate it before using it after another owner transition.
+    /// Copies the active upload's description. Revalidate it after another owner transition.
     pub fn upload(&self, handle: UploadId) -> Option<UploadDescription> {
         self.uploads
             .get(handle.slot)
@@ -626,10 +626,10 @@ impl Core {
             .map(|upload| upload.describe(handle.slot))
     }
 
-    /// Records an actual successful write prefix at the expected body offset, even if a later write
-    /// failed. Returns `Ok(true)` when applied, `Ok(false)` for an obsolete upload or a mismatched
-    /// offset, and an error for a wrong phase or excessive count. The caller must still settle any
-    /// obsolete physical operation. A zero count at the expected offset is accepted without progress.
+    /// Records a successful write prefix at the expected body offset, even if a later write failed.
+    /// Returns `Ok(true)` when applied, `Ok(false)` for an obsolete upload or mismatched offset,
+    /// and an error for a wrong phase or excessive count. The caller must still settle obsolete
+    /// physical work. A zero count at the expected offset is accepted but makes no progress.
     pub fn wrote(
         &mut self,
         handle: UploadId,

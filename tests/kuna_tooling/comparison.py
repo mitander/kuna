@@ -458,7 +458,7 @@ def direct_builds(
     work: Path, evidence: Path, kinds: list[str], repetitions: int, socket_root: Path
 ) -> None:
     for repetition in range(repetitions):
-        # Give every backend and control the same worker root and target path within each repetition.
+        # Reuse one worker root and target path across all backends and controls in this repetition.
         repetition_evidence = evidence / f"build-{repetition}"
         repetition_evidence.mkdir()
         control_suite = ComparisonSuite(work, repetition_evidence, "local", socket_root)

@@ -25,7 +25,7 @@ impl<P> Job<P> {
     }
 }
 
-/// An executor's ownership decision. Rejection must return the exact offered job without issuing I/O.
+/// Executor acceptance or rejection. Rejection must return the exact offered job without I/O.
 pub enum Submission<J> {
     /// The executor retained the job.
     Accepted,
@@ -33,8 +33,8 @@ pub enum Submission<J> {
     Rejected(J),
 }
 
-/// A copyable physical notification, not ownership or authority to release an operation.
-/// Notify only the originating Engine. A receipt cannot replace the owned completion at application.
+/// A copyable notification for the originating Engine, not authority to release an operation.
+/// Applying the result requires the owned completion, not a receipt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Receipt {
     pub(crate) id: OperationId,
@@ -179,7 +179,7 @@ impl Engine {
     }
 
     /// Records a known result without releasing its resources, credit or namespace fence.
-    /// Duplicate and obsolete notifications return false. Invalid progress leaves the owner unchanged.
+    /// Duplicate or obsolete notifications return false. Invalid progress leaves the owner intact.
     pub fn finished(&mut self, receipt: Receipt) -> Result<bool, OperationError> {
         let Some(operation) = self.operation_mut(receipt.id) else {
             return Ok(false);

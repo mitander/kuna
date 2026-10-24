@@ -10,8 +10,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::operation::{Completion, Job, Outcome};
 
-/// An exclusively owned private descriptor and the digest state of its physically completed body writes.
-/// The adapter writes the initial envelope before issuing body work and publishes only after settlement.
+/// An exclusively owned private descriptor tracking the digest of physically completed body writes.
+/// The adapter initializes its envelope before body work and publishes only after settlement.
 pub struct PrivateFile<F> {
     pub(crate) file: F,
     hasher: Sha256,
@@ -90,7 +90,7 @@ impl WriteOutcome {
 }
 
 impl<F> Job<PrivateWrite<F>> {
-    /// Executes against the exclusively owned descriptor and returns every resource on known outcomes.
+    /// Executes on the exclusively owned descriptor. Known outcomes return every resource.
     /// The adapter must obey Write's count contract and return the actual successful prefix.
     /// Interrupted calls retry. A panic or lost job does not settle its coordinator record.
     ///
@@ -162,6 +162,6 @@ pub struct AppliedWrite<F> {
     pub private: PrivateFile<F>,
     /// Actual successful prefix and final failure, independent of response delivery.
     pub outcome: WriteOutcome,
-    /// Whether the originating upload accepted progress. False suppresses delivery, not settlement.
+    /// Whether the original upload accepted progress. False skips delivery, not settlement.
     pub delivered: bool,
 }

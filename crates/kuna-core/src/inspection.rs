@@ -10,7 +10,7 @@ use crate::{Core, EntryId, EntryState, Failure, RequestId, UploadState};
 /// Maximum entry, upload or reader records of each kind on one inspection page.
 pub const PAGE_RECORDS: usize = 16;
 
-/// Entry-slot state with sensitive data removed. A free slot's leftover length is not a storage charge.
+/// Redacted entry-slot state. Leftover length in a free slot is uncharged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct EntryView {
     /// Reusable pool position, not a stable identity.
@@ -36,7 +36,7 @@ pub struct UploadView {
     pub request_id: RequestId,
     /// Private entry retaining the upload's reservation.
     pub entry: EntryId,
-    /// Applied sequential body bytes, including successful prefixes before failure, not pending I/O.
+    /// Applied sequential body bytes, including prefixes before failure but excluding pending I/O.
     pub written_bytes: u64,
 }
 
@@ -54,9 +54,9 @@ pub struct ReaderView {
     pub entry: EntryId,
 }
 
-/// One bounded Core page with sensitive data removed. Transfer arrays keep pool positions,
-/// including empty slots. Compare entry pages only when their event positions match.
-/// `transfers_truncated` means a pool exceeds the page limit. It doesn't count omitted active transfers.
+/// A bounded, redacted Core page. Transfer arrays preserve pool positions, including empty slots.
+/// Compare entry pages only at matching event positions. `transfers_truncated` flags a pool beyond
+/// the page limit, not a count of omitted active transfers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct CoreSnapshot {
     /// Version of the redacted Core schema.
@@ -88,9 +88,8 @@ pub struct CoreSnapshot {
 }
 
 impl Core {
-    /// Captures a page without changing Core or exposing sensitive data.
-    /// Examines at most [`PAGE_RECORDS`] of each record kind. The page is not a whole-store snapshot
-    /// and cannot restore state.
+    /// Captures up to [`PAGE_RECORDS`] per kind without changing Core or exposing sensitive data.
+    /// This bounded page neither describes the whole store nor supports restoring it.
     pub fn inspect(&self, start_slot: usize) -> CoreSnapshot {
         let mut snapshot = CoreSnapshot {
             schema_version: 1,

@@ -1,4 +1,4 @@
-//! Storage in an owned local directory. Dropping a file closes it, but doesn't unlink or publish it.
+//! Owned local storage. Dropping a file closes it but neither unlinks nor publishes it.
 //!
 //! The caller must keep conflicting namespace operations apart until both the filesystem result
 //! and its Core transition are applied. Files use the KUNA0001 envelope. There is no fsync policy
@@ -85,8 +85,8 @@ pub(super) struct Envelope {
     pub(super) digest: Digest,
 }
 
-/// Encodes an envelope without checking the body length or hashing the body.
-/// Publication supplies the sealed length and digest. New private files use a zero-length placeholder.
+/// Encodes an envelope without validating length or hashing the body. Publication supplies the
+/// sealed length and digest. New private files use a placeholder body length of zero.
 pub(super) fn encode_envelope(body_bytes: u64, digest: Digest) -> [u8; ENVELOPE_BYTES as usize] {
     let mut bytes = [0; ENVELOPE_BYTES as usize];
     bytes[..BODY_LENGTH_OFFSET].copy_from_slice(MAGIC);
@@ -110,7 +110,7 @@ pub(super) fn write_initial_envelope(file: &mut File) -> Result<(), Error> {
     Ok(())
 }
 
-/// Performs one private-body write on a job-owned descriptor, returning its actual successful prefix.
+/// Writes one private-body prefix on a job-owned descriptor. Returns the actual successful count.
 /// The executor retries interruption and carries partial progress, failure and the descriptor back.
 pub(super) fn write_private(file: &mut File, bytes: &[u8]) -> io::Result<usize> {
     #[cfg(test)]
@@ -360,19 +360,19 @@ impl Files {
         OpenResult::Opened(file)
     }
 
-    /// Unlinks a named value without changing metadata. During serving, hold the namespace boundary
-    /// through selection, unlink and successful `evicted` application. Failed unlink retains the charge.
-    /// Startup recovery can discard recognized corrupt or excess files before metadata admission.
+    /// Unlinks a named value without changing metadata. Failure retains the charge.
+    /// Serving holds the namespace boundary from selection until unlink and `evicted` succeed.
+    /// Startup recovery may discard recognized corrupt or excess files before metadata admission.
     pub(super) fn evict(&self, key: Key) -> Result<(), Error> {
         let mut name = [0; KEY_NAME_BYTES];
         fs::unlinkat(&self.root, key_name(key, &mut name)?, AtFlags::empty())?;
         Ok(())
     }
 
-    /// Rebuilds metadata within the directory-record limit. Enumeration and I/O errors stop startup.
-    /// Private files and recognized corrupt or excess values may be discarded. Unknown names stop startup.
-    /// Start with a fresh Engine. Failure can leave partial metadata and completed cleanup.
-    /// Discard that Engine before retrying, and never start serving from a partial result.
+    /// Rebuilds metadata within the directory-record limit, starting with a fresh Engine.
+    /// May discard private files and recognized corrupt or excess values. Unknown names,
+    /// enumeration errors and I/O failures stop startup. Failure can leave partial metadata and
+    /// completed cleanup. Discard that Engine before retrying. Never serve from a partial result.
     pub(super) fn recover(&self, engine: &mut Engine) -> Result<(), Error> {
         let config = engine.config();
         let records_max =
@@ -470,7 +470,7 @@ fn directory_records(
 }
 
 /// Performs one positional read, retrying interruption without moving the descriptor's cursor.
-/// Returns short reads and EOF as normal results. The caller checks whether enough body bytes were read.
+/// Short reads and EOF are normal results. The caller checks whether enough body bytes were read.
 pub(super) fn read_at(file: &File, buffer: &mut [u8], offset_bytes: u64) -> io::Result<usize> {
     loop {
         match file.read_at(buffer, offset_bytes) {

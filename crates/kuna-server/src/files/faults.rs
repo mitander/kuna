@@ -1,7 +1,7 @@
 //! Injected syscall failures for the current native test thread, with no production controls.
 //!
-//! Tests can inject enumeration, envelope/body-write and cleanup failures. The adapter still owns real files and
-//! iterates the real directory. A guard restores previous settings even if an assertion panics.
+//! Injects enumeration, envelope/body-write and cleanup failures while using real files and
+//! directory iteration. A guard restores previous settings even if an assertion panics.
 
 use std::cell::Cell;
 
@@ -29,7 +29,7 @@ thread_local! {
 /// Restores previous thread-local fault settings on drop, including during unwinding.
 pub(crate) struct FaultGuard(Faults);
 
-/// Injects failures until the returned guard is dropped, without affecting other threads or production.
+/// Injects thread-local test failures until the returned guard drops. Production is unaffected.
 /// Panics if the failed initial write would leave a complete envelope instead of a partial prefix.
 pub(crate) fn install(faults: Faults) -> FaultGuard {
     if let Some(prefix_bytes) = faults.initial_envelope_prefix_bytes {

@@ -353,8 +353,8 @@ mod tests {
             vec![("RUSTUP_AUTO_INSTALL".as_ref(), Some("0".as_ref()))]
         );
 
-        // Stable cargo fmt uses the same layout. Only the canonical formatter adds nightly import
-        // grouping, so switching commands doesn't change width or density.
+        // Stable cargo fmt shares the code layout. Canonical formatting also uses nightly import
+        // grouping and comment wrapping.
         let stable = include_str!("../../rustfmt.toml");
         let nightly = include_str!("../../rustfmt-nightly.toml");
         for line in stable.lines().filter(|line| !line.is_empty()) {
@@ -362,6 +362,8 @@ mod tests {
         }
         assert!(nightly.contains("imports_granularity = \"Crate\""));
         assert!(nightly.contains("group_imports = \"StdExternalCrate\""));
+        assert!(nightly.contains("wrap_comments = true"));
+        assert!(nightly.contains("comment_width = 100"));
     }
 
     #[test]

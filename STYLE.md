@@ -133,8 +133,14 @@ overrides keep short records and homogeneous fixture rows compact while larger r
 Calls, chains and conditional expressions retain Default widths. The canonical config adds `Crate`
 import granularity and `StdExternalCrate` import groups. Canonical Rust formatting uses
 `nightly-2026-07-03`, separate from the compiler pin. Ordinary `cargo fmt` works, but doesn't apply
-canonical import formatting. See [TESTING](docs/TESTING.md#setup-and-commands) for setup and offline
-checks.
+canonical import grouping or comment wrapping. See [TESTING](docs/TESTING.md#setup-and-commands) for
+setup and offline checks.
+
+Canonical rustfmt also sets `wrap_comments = true` and `comment_width = 100` to wrap comments and
+Rustdoc without a separate width checker. These nightly options are best-effort: links, tables,
+examples and trailing comments can exceed the target. Long exact literals remain intact. Review
+still owns documentation quality. Reword awkward comments rather than accepting a one-word spill
+line just because the formatter produced it.
 
 `Cargo.toml` starts with Clippy `all` and adds `dbg_macro`, `todo`, `unimplemented`,
 `redundant_clone`, `wildcard_imports` and production `unwrap_used`. Local test scopes allow ordinary

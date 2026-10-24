@@ -1,8 +1,8 @@
-//! Fixed fault scenarios using the real server and storage adapter, not a second cache implementation.
+//! Fixed fault scenarios using the real server and storage adapter, not a second cache.
 //!
 //! These tests own temporary files and loopback sockets. The deterministic gate skips them.
-//! Run them with `cargo xtask native`. Tests inject only syscall outcomes, not Core policy, recovery
-//! or request order. The Python fixture checks external HTTP and client behavior.
+//! Run them with `cargo xtask native`. Tests inject only syscall outcomes, not Core policy,
+//! recovery or request order. The Python fixture checks external HTTP and client behavior.
 
 mod reads;
 

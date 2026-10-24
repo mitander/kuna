@@ -1,12 +1,12 @@
 //! Single-owner coordination of Core metadata and bounded owned disk operations.
 //!
 //! Credits and buffers remain unavailable through preparation, submission, execution and unapplied
-//! completion. Cancellation frees the request, not its physical work. A namespace fence spans physical
-//! results and metadata application for owned read-open, publication and eviction. This workspace API
-//! is not a cache SDK. There is no mutable Core escape hatch.
+//! completion. Cancellation frees the request, not its physical work. A namespace fence spans
+//! physical results and metadata application for owned read-open, publication and eviction.
+//! This workspace API is not a cache SDK. There is no mutable Core escape hatch.
 //!
 //! Construct [`Engine`] before storage recovery or admission. Prepare an owned [`Job`], offer it
-//! through [`Engine::submit`], record [`Engine::executing`] before execution, then pass the returned
+//! through [`Engine::submit`] and record [`Engine::executing`] before execution. Pass the returned
 //! completion's [`Receipt`] to [`Engine::finished`]. The operation-specific apply method settles
 //! metadata and returns resources. A rejected submission instead returns the unissued job for retry
 //! or rollback. Dropping a job or completion does not roll back its credit or settle its charge.
@@ -78,7 +78,7 @@ pub const TRANSFER_BYTES: usize = 64 * 1024;
 /// Startup operation and buffer capacities. Buffers are a separately owned subset of credits.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Bounds all preparing, queued, executing and unapplied operations, from 1 through OPERATIONS_MAX.
+    /// Preparing, queued, executing and unapplied operation limit: 1 through OPERATIONS_MAX.
     pub operations_max: usize,
     /// Bounds fixed transfer buffers. Must be positive and no greater than operations_max.
     pub buffers_max: usize,
@@ -150,7 +150,7 @@ pub struct Engine {
 
 impl Engine {
     /// Validates capacities and allocates Core, operation records and transfer buffers at startup.
-    /// Invalid relationships or allocation failure return before any disk work or request admission.
+    /// Invalid capacities or allocation failure return before disk work or admission.
     pub fn new(config: Config, limits: Limits) -> Result<Self, Failure> {
         let has_valid_operation_count = (1..=OPERATIONS_MAX).contains(&limits.operations_max);
         let has_valid_buffer_count = (1..=limits.operations_max).contains(&limits.buffers_max);
@@ -187,11 +187,11 @@ impl Engine {
         })
     }
 
-    /// Claims a credit and fixed buffer, copying offered bytes before returning the owned job.
-    /// Supply this upload's initialized private file and at most [`TRANSFER_BYTES`] of its remaining
-    /// body. Rejects overlapping entry work, wrong phases, excessive lengths and exhausted pools
-    /// without changing metadata or taking resources. Rejection returns the private file unchanged.
-    /// Even an empty body takes a credit until rollback or completion application.
+    /// Copies offered bytes into a fixed buffer and returns a job owning that buffer and a credit.
+    /// Supply this upload's initialized private file and no more than [`TRANSFER_BYTES`] or its
+    /// remaining body length. Overlapping work, wrong phases, excessive lengths and pool exhaustion
+    /// reject the offer without changing metadata. Rejection returns the private file unchanged.
+    /// Even an empty body holds a credit until rollback or completion application.
     pub fn prepare_write<F>(
         &mut self,
         upload: UploadId,
@@ -282,8 +282,8 @@ impl Engine {
         Ok(job.payload.private)
     }
 
-    /// Applies a matching physical result exactly once, including successful prefixes before failure.
-    /// Cancellation suppresses delivery, not settlement. Invalid outcomes retain all owned resources.
+    /// Applies matching physical results exactly once, including prefixes completed before failure.
+    /// Cancellation suppresses delivery, not settlement. Invalid outcomes retain owned resources.
     #[expect(
         clippy::result_large_err,
         reason = "Rejected outcomes retain resources without allocation"

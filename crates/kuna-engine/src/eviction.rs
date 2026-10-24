@@ -40,7 +40,7 @@ impl Job<EvictionOperation> {
 }
 
 impl Engine {
-    /// Checks credit availability, then scans at most `scan_max` entries for one unpinned live victim.
+    /// Checks for credit, then scans up to `scan_max` entries for an unpinned live victim.
     /// A selected victim claims the credit and namespace fence until rollback or application.
     /// No victim returns `None`. Conflicts and exhaustion perform no scan or unlink.
     pub fn prepare_eviction(

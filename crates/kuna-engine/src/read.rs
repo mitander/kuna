@@ -52,7 +52,7 @@ impl ReadOutcome {
 pub enum OpenResult<F> {
     /// An opened file whose envelope and length match the pinned metadata.
     Opened(F),
-    /// A known failure, including any file retained for an error response or cancellation settlement.
+    /// A known failure with any file retained for an error response or cancellation settlement.
     Failed {
         /// Descriptor returned even when envelope validation failed after opening.
         file: Option<F>,
@@ -329,7 +329,7 @@ impl Engine {
     }
 
     /// Claims a fixed buffer and credit for the next second-pass chunk of a verified descriptor.
-    /// Rejection returns its pin/file unchanged. Already-open reads do not take the namespace fence.
+    /// Already-open reads need no namespace fence. Rejection returns the pin/file unchanged.
     #[expect(
         clippy::result_large_err,
         reason = "Rejection returns inline file and hash ownership without allocation"
@@ -449,7 +449,7 @@ impl Engine {
     }
 
     /// Applies a known read exactly once, returning its file/pin and releasing credit/buffer/fence.
-    /// Streaming copies the actual prefix into caller-owned output before returning the fixed buffer.
+    /// Streaming copies the actual prefix to caller-owned output before returning the fixed buffer.
     /// A short output rejects application without losing resources. Cancelled work closes its file
     /// before releasing its pin and never writes output or returns deliverable resources.
     #[expect(

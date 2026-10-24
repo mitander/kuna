@@ -4,8 +4,8 @@
 //! copying Core's pools or eviction algorithm. Its digests identify semantic versions, not actual
 //! modeled body hashes. Fixed read histories in the test-only `reads` module instead verify literal
 //! body bytes and digest vectors. Modeled namespace effects are atomic. These histories do not
-//! qualify native filesystem behavior or real worker delivery, or establish progress under permanently
-//! stalled I/O. Replay records the source and scheduler identities.
+//! qualify native filesystem behavior, real worker delivery or progress under permanently stalled
+//! I/O. Replay records the source and scheduler identities.
 
 #[cfg(test)]
 #[allow(
@@ -663,8 +663,8 @@ impl Random {
     }
 }
 
-/// Runs a bounded event prefix starting from two specified complete values. After every event,
-/// compares independent value/resource observations with production Engine and Core. This does not check
+/// Runs a bounded event prefix from two specified complete values, checking independent value and
+/// resource observations against production Engine and Core after each event. Does not establish
 /// progress under permanently stalled I/O.
 pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
     require(event_count <= EVENT_COUNT_MAX, "event prefix exceeds bound")?;
@@ -1665,7 +1665,7 @@ mod tests {
         let job = submit_job(&mut state, job).unwrap();
         state.executing(job.id()).unwrap();
         let completion = job.publish(|_, _, _| true);
-        // Model lost delivery, not observed failure. Neither retry nor resource reclamation is safe.
+        // Lost delivery leaves the outcome unknown. Neither retry nor resource reclamation is safe.
         drop(completion);
         check_owned_credits(&state.operations(), [0; 4], [0, 0, 1, 0]).unwrap();
         assert_eq!(

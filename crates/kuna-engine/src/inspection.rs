@@ -23,7 +23,7 @@ pub enum OperationPhase {
     Queued,
     /// The owner applied the executor's start notification.
     Executing,
-    /// A known physical result arrived, but metadata application and resource return remain pending.
+    /// A known physical result awaits metadata application and resource return.
     AwaitingApplication,
 }
 
@@ -83,8 +83,8 @@ pub struct OperationView {
 }
 
 /// Version 3 credit/resource and operation-owned namespace facts.
-/// Available excludes executing, unapplied and retired records.
-/// Preparing + queued + executing + awaiting_application + available + retired equals operations_max.
+/// The six credit counts sum to operations_max. Available excludes preparing, queued, executing,
+/// unapplied and retired records.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct EngineSnapshot {
     /// Version of these Engine records, separate from Core's and HTTP's schemas.

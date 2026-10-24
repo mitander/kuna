@@ -67,9 +67,10 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Parses required directory/port and optional decimal byte/entry limits, without I/O or pool allocation.
-/// The legacy third positional byte limit remains accepted. Supplying it together with the named
-/// byte option, repeating an option, or exceeding the Core-pool budget is an error.
+/// Parses startup arguments without I/O or pool allocation. A directory and port are required,
+/// with optional decimal limits for bytes and entries.
+/// Accepts the legacy third positional byte limit, but not alongside the named byte option.
+/// Repeated options and limits exceeding the Core-pool budget are errors.
 pub(super) fn parse(arguments: &[String]) -> Result<ServerConfig, Error> {
     if arguments.len() < 2 {
         return Err(Error::Usage);

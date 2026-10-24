@@ -1,8 +1,8 @@
 //! Response definitions, bounded HTTP encoding and collection discovery XML.
 //!
 //! Handlers select responses without assembling wire fields. This module owns status, body text,
-//! content types and CRLF framing, not socket progress or request resources. Collection targets must
-//! already have passed protocol routing.
+//! content types and CRLF framing, not socket progress or request resources.
+//! Collection targets must already have passed protocol routing.
 
 use std::{
     fmt,

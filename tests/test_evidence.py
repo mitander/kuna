@@ -1,4 +1,4 @@
-"""Test evidence verification with independent saved files, without running Linux lanes or clients."""
+"""Test evidence verification with independent saved files, without Linux lanes or clients."""
 
 import hashlib
 import io

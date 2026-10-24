@@ -764,7 +764,7 @@ impl Server {
                 return send(&request.socket, buffer, &mut response.output);
             }
 
-            // Create and read-open are synchronous. Apply their results before returning to polling.
+            // Create and read-open are synchronous. Apply their results before polling again.
             Phase::CreatingUpload(_) | Phase::OpeningRead(_) => return Err(Error::State),
         }
         Ok(ConnectionAction::KeepOpen)

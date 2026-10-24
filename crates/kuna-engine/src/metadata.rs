@@ -26,7 +26,7 @@ impl Engine {
         self.core.entries()
     }
 
-    /// Observes a reusable entry slot, including Free state, without granting authority to mutate it.
+    /// Observes a reusable entry slot, including Free state, without granting mutation authority.
     pub fn entry_at(&self, slot: usize) -> Option<EntryDescription> {
         self.core.entry_at(slot)
     }
@@ -61,8 +61,8 @@ impl Engine {
         self.core.lookup(key)
     }
 
-    /// Reserves the full body and envelope before creating storage. Cancelled private entries stay
-    /// charged and cannot be reused while issued work remains, even if their upload slot is reusable.
+    /// Reserves the full body and envelope before storage creation. Issued work keeps a cancelled
+    /// private entry charged and unavailable for reuse, even when its upload slot is reusable.
     /// A held namespace fence returns [`Failure::Busy`], even when no upload owns this key.
     /// Other admission failures follow [`kuna_core::Core::begin_upload`]. No eviction is attempted.
     pub fn begin_upload(&mut self, key: Key, body_bytes: u64) -> Result<UploadId, Failure> {
@@ -101,7 +101,7 @@ impl Engine {
     }
 
     /// Reconstructs one already verified complete value during exclusive startup recovery only.
-    /// The adapter must not serve from partial recovery or use this to acknowledge new private writes.
+    /// Do not serve from partial recovery or use this to acknowledge new private writes.
     pub fn recover_value(
         &mut self,
         key: Key,

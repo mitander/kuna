@@ -24,8 +24,8 @@ pub(super) struct Connection {
     pub(super) buffer: Box<[u8]>,
 }
 
-/// An accepted socket and the phase that owns its resources. The deadline is measured from server
-/// startup and never renewed by input or phase changes. Dropping the request doesn't release Core pins.
+/// An accepted socket with phase-owned resources and an absolute deadline since server startup.
+/// Input and phase changes never renew the deadline. Dropping a request doesn't release Core pins.
 pub(super) struct Request {
     pub(super) socket: TcpStream,
     pub(super) deadline_ms: u64,
@@ -115,10 +115,9 @@ impl Request {
         }
     }
 
-    /// Encodes the response before moving resources.
-    /// Keeps any upload or reader until the connection closes.
-    /// If encoding fails, the old phase still owns its resources for cleanup. Discard partial bytes.
-    /// The message borrows its body only during encoding, not while the response is sent.
+    /// Encodes a response, then transfers any upload or reader to it until the connection closes.
+    /// Encoding failure leaves resources with the old phase for cleanup. Discard partial bytes.
+    /// The body is borrowed only during encoding, not while sending the response.
     pub(super) fn respond(
         &mut self,
         buffer: &mut [u8],
@@ -148,7 +147,7 @@ impl Request {
         }
     }
 
-    /// Takes an idle read for an owned verification or streaming job. Other phases retain resources.
+    /// Takes an idle read for a verification or streaming job. Other phases keep their resources.
     pub(super) fn take_read(&mut self) -> Result<PinnedRead<File>, Error> {
         match mem::replace(&mut self.phase, Phase::Headers { used_bytes: 0 }) {
             Phase::Verify(read) => Ok(read),
@@ -160,8 +159,8 @@ impl Request {
         }
     }
 
-    /// Moves the file and pin into response streaming only after Engine records complete verification.
-    /// Does not rehash the body. A wrong phase or unverified read retains its resources unchanged.
+    /// Starts response streaming with the file and pin after Engine records complete verification.
+    /// Does not rehash the body. A wrong phase or unverified read keeps its resources unchanged.
     pub(super) fn start_send(&mut self, output: Output) -> Result<(), Error> {
         match mem::replace(&mut self.phase, Phase::Headers { used_bytes: 0 }) {
             Phase::Verify(read) if read.is_verified() => {
@@ -233,9 +232,9 @@ impl Phase {
 }
 
 impl Response {
-    /// Encodes a message into the caller's buffer without taking any request resources.
-    /// The returned response owns no upload or reader. Discard partial bytes if the buffer is too small.
-    /// [`Request::respond`] moves existing resources into the response only after encoding succeeds.
+    /// Encodes a message into the caller's buffer without taking an upload or reader.
+    /// Discard partial bytes if the buffer is too small. [`Request::respond`] transfers request
+    /// resources only after successful encoding.
     pub(super) fn encode(buffer: &mut [u8], message: response::Message<'_>) -> Result<Self, Error> {
         let used_bytes = message.encode(buffer)?;
         Ok(Self {

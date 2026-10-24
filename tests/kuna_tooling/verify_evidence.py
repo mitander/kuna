@@ -91,7 +91,7 @@ class AssembledReport(CommonReport):
 
 
 class EvidenceFiles:
-    """Limit reads under a root that the caller keeps unchanged, without following artifact links."""
+    """Limit reads under a root the caller keeps unchanged, without following artifact links."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -308,7 +308,8 @@ def verify_debug_page(page: Mapping[str, object]) -> None:
 
 
 def replay_source_sha256(source: EvidenceFiles) -> str:
-    # Bookmark schema 2 hashes sorted product inputs as path NUL contents NUL, not the lane manifest.
+    # Bookmark schema 2 hashes sorted product inputs, not the lane manifest:
+    # path NUL contents NUL for each input.
     configuration_paths = {
         "Cargo.toml",
         "Cargo.lock",

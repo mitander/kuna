@@ -2,7 +2,7 @@
 //!
 //! This is the only application-owned unsafe code. It forwards each operation unchanged to System.
 //! Counts include Rust runtime/library allocation, but exclude libc, stacks, kernel and page cache.
-//! Optimizations can remove allocations. These counters describe this run, not every possible build.
+//! Optimizations can remove allocations, so these counts describe this run rather than all builds.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -30,8 +30,8 @@ fn record(size: usize) {
     });
 }
 
-// SAFETY: This allocator adds only nonallocating, nonpanicking atomic observations. System receives
-// the original pointer/layout/size for every call. No operation unwinds or accesses allocated bytes.
+// SAFETY: Atomic observations neither allocate nor panic. Each call forwards its original pointer,
+// layout and size to System without unwinding or accessing allocated bytes.
 unsafe impl GlobalAlloc for Meter {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record(layout.size());

@@ -55,8 +55,8 @@ fn native_owned_read_keeps_open_fence_and_cancelled_verification_descriptor_unti
         .unwrap();
     let descriptor_path = PathBuf::from(format!("/dev/fd/{}", read.file().unwrap().as_raw_fd()));
     let original = fs::metadata(&descriptor_path).unwrap();
-    // Other native tests can reuse a closed descriptor number. Keep the original inode allocated
-    // with an observer-owned link outside the store, then distinguish that inode from any new owner.
+    // Other native tests can reuse a closed descriptor number. An observer-owned link outside the
+    // store keeps the original inode allocated, preventing a reused descriptor from matching it.
     let observer_directory = OwnedDirectory::new();
     fs::hard_link(
         fixture.directory.0.join("a".repeat(64)),

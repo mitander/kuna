@@ -63,8 +63,8 @@ impl<F> Job<UploadLifecycle<F>> {
     /// A panic or lost result retains the coordinator's credit and storage charge.
     ///
     /// # Panics
-    /// Panics unless this is a job from [`Engine::prepare_setup`], or if the callback reports success
-    /// without returning a file. Submit the job and record execution before calling this method.
+    /// Panics for a job not from [`Engine::prepare_setup`] or callback success without a file.
+    /// Submit the job and record execution before calling.
     pub fn setup(
         mut self,
         create: impl FnOnce(EntryId) -> SetupResult<F>,
@@ -186,10 +186,10 @@ impl Engine {
     }
 
     /// Seals a fully written upload and claims publication plus the namespace fence before issue.
-    /// Supply this upload's private file with all body writes applied. Sealing uses its body digest.
-    /// Rejection returns the descriptor, but credit exhaustion after sealing leaves the upload Ready.
-    /// A Ready upload can retry preparation with the same file. No physical publication is issued
-    /// here, and only accepted submission makes it noncancellable. Never retry unknown publication I/O.
+    /// Supply this upload's private file after all body writes apply. Sealing uses its body digest.
+    /// Rejection returns the descriptor. If sealing succeeds but credits are exhausted, the upload
+    /// stays Ready and can retry preparation with the same file. Preparation performs no I/O.
+    /// Accepted submission makes publication noncancellable. Never retry unknown publication I/O.
     pub fn prepare_publication<F>(
         &mut self,
         upload: UploadId,

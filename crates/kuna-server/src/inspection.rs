@@ -39,9 +39,10 @@ pub(super) struct ConnectionView {
     pub(super) deadline_ms: u64,
 }
 
-/// Complete schema version 3 with operation-owned fences and reader identities.
-/// The caller supplies process facts, counters and a Core page after an applied transition. Failure tags must be static, never formatted OS errors or user input.
-/// Allocation counters total Rust allocation requests. They don't measure live heap or resident memory.
+/// Schema version 3 with operation-owned fences and reader identities. After an applied transition,
+/// the caller supplies process facts, counters and a Core page. Failure tags must be static, never
+/// formatted OS errors or user input. Allocation counters total Rust allocation requests, not live
+/// heap or resident memory.
 #[derive(Serialize)]
 pub(super) struct Capture<'a> {
     pub(super) schema_version: u32,

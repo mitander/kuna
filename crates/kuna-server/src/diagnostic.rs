@@ -1,4 +1,4 @@
-//! Serializes diagnostics into a fixed buffer supplied by the caller. Partial output is not success.
+//! Serializes diagnostics into the caller's fixed buffer. Partial output is not success.
 
 use std::io::Cursor;
 

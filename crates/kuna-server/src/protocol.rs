@@ -1,7 +1,7 @@
-//! HTTP/WebDAV requests used by the released client. Parsing a request does not admit it to the cache.
+//! HTTP/WebDAV parsing for the released client. Parsed requests still need cache admission.
 //!
 //! Targets must match exact ASCII paths. They are not decoded into filesystem names. Framing is
-//! stricter than httparse's accepted syntax. Every response closes the connection. There is no pipelining.
+//! stricter than httparse's syntax. Responses close the connection, so pipelining is unsupported.
 
 use kuna_core::Key;
 
@@ -102,8 +102,8 @@ pub(super) struct Head<'a> {
     pub(super) content_length: Option<u64>,
 }
 
-/// Returns the first complete head's byte length, including its terminator, or `None` if incomplete.
-/// Ignores bytes after the head. Finding the end doesn't validate syntax or framing.
+/// Returns the first complete head's byte length with its terminator, or `None` if incomplete.
+/// Ignores bytes after the head without validating syntax or framing.
 pub(super) fn complete_head_bytes(received_bytes: &[u8]) -> Option<usize> {
     received_bytes
         .windows(HTTP_HEAD_TERMINATOR.len())
