@@ -20,10 +20,7 @@ pub struct PrivateFile<F> {
 impl<F> PrivateFile<F> {
     /// Takes the newly created private file. No body bytes have been hashed yet.
     pub fn new(file: F) -> Self {
-        Self {
-            file,
-            hasher: Sha256::new(),
-        }
+        Self { file, hasher: Sha256::new() }
     }
 
     /// Borrows the descriptor while no job owns it, for envelope initialization or publication.
@@ -133,10 +130,7 @@ impl<F> Job<PrivateWrite<F>> {
         }
         Completion {
             job: self,
-            outcome: Outcome::Write(WriteOutcome {
-                written_bytes,
-                failure,
-            }),
+            outcome: Outcome::Write(WriteOutcome { written_bytes, failure }),
         }
     }
 }

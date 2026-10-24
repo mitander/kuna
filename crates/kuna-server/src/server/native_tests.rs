@@ -146,10 +146,7 @@ fn native_connection_actions_keep_waiting_and_sending_open_until_close() {
     {
         let socket = &connection.request.as_ref().unwrap().socket;
         let mut poll_fds = [PollFd::new(socket, PollFlags::IN)];
-        let timeout = Timespec {
-            tv_sec: 1,
-            tv_nsec: 0,
-        };
+        let timeout = Timespec { tv_sec: 1, tv_nsec: 0 };
         assert_eq!(poll(&mut poll_fds, Some(&timeout)).unwrap(), 1);
         assert!(poll_fds[0].revents().contains(PollFlags::IN));
     }
@@ -426,11 +423,8 @@ fn native_cancelled_owned_write_settles_before_cleanup_after_slot_reuse() {
     fixture.server.cleanup_step().unwrap();
     assert!(path.is_file());
     assert_eq!(fixture.server.engine.operations().awaiting_application, 1);
-    let AppliedWrite {
-        private: file,
-        outcome,
-        delivered,
-    } = fixture.server.engine.apply(completion).unwrap();
+    let AppliedWrite { private: file, outcome, delivered } =
+        fixture.server.engine.apply(completion).unwrap();
     assert!(!delivered);
     assert_eq!(outcome.written_bytes(), 4);
     assert_eq!(outcome.failure(), None);
@@ -485,10 +479,7 @@ fn native_owned_setup_and_unlink_retain_descriptors_and_charges_until_applicatio
     let completion = queued.unwrap().setup(|entry| {
         let mut file = PrivateFile::new(fixture.server.storage.create(entry).unwrap());
         let success = files::write_initial_envelope(file.file_mut()).is_ok();
-        SetupResult {
-            private: Some(file),
-            succeeded: success,
-        }
+        SetupResult { private: Some(file), succeeded: success }
     });
     let path = fixture
         .directory
@@ -570,10 +561,7 @@ fn native_rename_completion_holds_namespace_fence_and_old_reader_until_applicati
             job.setup(|entry| {
                 let mut file = PrivateFile::new(storage.create(entry).unwrap());
                 let success = files::write_initial_envelope(file.file_mut()).is_ok();
-                SetupResult {
-                    private: Some(file),
-                    succeeded: success,
-                }
+                SetupResult { private: Some(file), succeeded: success }
             })
         })
         .unwrap();
@@ -645,11 +633,8 @@ fn native_rename_completion_holds_namespace_fence_and_old_reader_until_applicati
             .finished(completion.receipt())
             .unwrap();
     }
-    let AppliedLifecycle {
-        private: file,
-        succeeded: success,
-        ..
-    } = fixture.server.engine.apply_lifecycle(completion).unwrap();
+    let AppliedLifecycle { private: file, succeeded: success, .. } =
+        fixture.server.engine.apply_lifecycle(completion).unwrap();
     assert!(success);
     drop(file);
     assert_eq!(
@@ -737,13 +722,9 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
         Body,
     }
 
-    for damage in [
-        Damage::Missing,
-        Damage::Envelope,
-        Damage::LengthOverflow,
-        Damage::Metadata,
-        Damage::Body,
-    ] {
+    for damage in
+        [Damage::Missing, Damage::Envelope, Damage::LengthOverflow, Damage::Metadata, Damage::Body]
+    {
         let mut fixture = Fixture::new(4096);
         let old = fixture.put(b"old");
         let path = fixture.directory.0.join("a".repeat(64));

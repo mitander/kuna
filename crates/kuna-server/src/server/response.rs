@@ -91,11 +91,7 @@ struct Head<'a> {
 
 impl<'a> Message<'a> {
     const fn text(status: u16, body: &'a [u8]) -> Self {
-        Self {
-            status,
-            body,
-            content_type: "text/plain",
-        }
+        Self { status, body, content_type: "text/plain" }
     }
 
     /// Encodes the complete head and body and returns the number of bytes written.

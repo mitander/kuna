@@ -183,10 +183,7 @@ fn native_operation_pressure_rejects_requests_and_defers_cleanup() {
     let mut fixture = Fixture::new(4096);
     fixture.server.engine = Engine::new(
         fixture.server.engine.config(),
-        Limits {
-            operations_max: 1,
-            buffers_max: 1,
-        },
+        Limits { operations_max: 1, buffers_max: 1 },
     )
     .unwrap();
     fixture.put(b"old");
@@ -245,10 +242,7 @@ fn native_buffer_pressure_rejects_verification_without_losing_pins() {
     let mut fixture = Fixture::new(4096);
     fixture.server.engine = Engine::new(
         fixture.server.engine.config(),
-        Limits {
-            operations_max: 2,
-            buffers_max: 1,
-        },
+        Limits { operations_max: 2, buffers_max: 1 },
     )
     .unwrap();
     fixture.put(b"old");

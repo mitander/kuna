@@ -58,11 +58,7 @@ struct Capture<'a> {
 /// are accepted. A simulation failure writes a failed capture before returning an error.
 /// Bad arguments or output errors can prevent a complete capture.
 pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let Options {
-        seed,
-        events,
-        debug_stage,
-    } = parse_options(arguments)?;
+    let Options { seed, events, debug_stage } = parse_options(arguments)?;
 
     let bookmark = Bookmark {
         schema_version: 2,
@@ -183,11 +179,7 @@ mod tests {
             let arguments: Vec<String> = arguments.into_iter().map(String::from).collect();
             assert_eq!(
                 parse_options(&arguments).unwrap(),
-                Options {
-                    seed,
-                    events,
-                    debug_stage
-                }
+                Options { seed, events, debug_stage }
             );
         }
     }

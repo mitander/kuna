@@ -75,12 +75,9 @@ fn execute() -> Result<(), String> {
                 "warnings",
             ])?;
             check_documentation()?;
-            for pattern in [
-                "test_linux.py",
-                "test_benchmark.py",
-                "test_evidence.py",
-                "test_client.py",
-            ] {
+            for pattern in
+                ["test_linux.py", "test_benchmark.py", "test_evidence.py", "test_client.py"]
+            {
                 run(Command::new("python3")
                     .args(["-m", "unittest", "discover", "-s", "tests", "-p", pattern])
                     .env("PYTHONDONTWRITEBYTECODE", "1"))?;
@@ -89,14 +86,7 @@ fn execute() -> Result<(), String> {
             build_binary().map(|_| ())
         }
         "unit" => cargo(&["test", "--offline", "--locked", "--workspace", "unit_"]),
-        "sim" => cargo(&[
-            "test",
-            "--offline",
-            "--locked",
-            "--package",
-            "kuna-server",
-            "sim_",
-        ]),
+        "sim" => cargo(&["test", "--offline", "--locked", "--package", "kuna-server", "sim_"]),
         "native" => {
             let binary = build_binary()?;
             run(Command::new("python3")
@@ -115,15 +105,7 @@ fn execute() -> Result<(), String> {
                 "--ignored",
             ])?;
             run(Command::new("python3")
-                .args([
-                    "-m",
-                    "unittest",
-                    "discover",
-                    "-s",
-                    "tests",
-                    "-p",
-                    "test_trace_proxy.py",
-                ])
+                .args(["-m", "unittest", "discover", "-s", "tests", "-p", "test_trace_proxy.py"])
                 .env("PYTHONDONTWRITEBYTECODE", "1"))
         }
         "explore" => {

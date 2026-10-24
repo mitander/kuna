@@ -137,21 +137,14 @@ impl Engine {
         let slot = match self.available_operation() {
             Ok(slot) => slot,
             Err(error) => {
-                return Err(Rejected {
-                    error,
-                    owned: private,
-                });
+                return Err(Rejected { error, owned: private });
             }
         };
 
         let id = self.prepare_operation(slot, Work::Lifecycle(record));
         Ok(Job {
             id,
-            payload: UploadLifecycle {
-                record,
-                value,
-                private,
-            },
+            payload: UploadLifecycle { record, value, private },
         })
     }
 
@@ -231,10 +224,7 @@ impl Engine {
         let (description, value) = match preparation {
             Ok(facts) => facts,
             Err(error) => {
-                return Err(Rejected {
-                    error,
-                    owned: Some(private),
-                });
+                return Err(Rejected { error, owned: Some(private) });
             }
         };
 
@@ -291,10 +281,7 @@ impl Engine {
         job: LifecycleJob<F>,
     ) -> Result<Option<PrivateFile<F>>, Rejected<LifecycleJob<F>>> {
         if !matches!(self.preparing(job.id), Ok(Work::Lifecycle(_))) {
-            return Err(Rejected {
-                error: OperationError::State,
-                owned: job,
-            });
+            return Err(Rejected { error: OperationError::State, owned: job });
         }
 
         self.release_operation(job.id);

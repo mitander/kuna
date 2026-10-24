@@ -419,17 +419,11 @@ impl Server {
         let completion = self.execute_job(job, |job, storage| {
             job.setup(|entry| {
                 let Ok(file) = storage.create(entry) else {
-                    return SetupResult {
-                        private: None,
-                        succeeded: false,
-                    };
+                    return SetupResult { private: None, succeeded: false };
                 };
                 let mut private = PrivateFile::new(file);
                 let succeeded = files::write_initial_envelope(private.file_mut()).is_ok();
-                SetupResult {
-                    private: Some(private),
-                    succeeded,
-                }
+                SetupResult { private: Some(private), succeeded }
             })
         })?;
         let applied = self
@@ -712,10 +706,7 @@ impl Server {
                 }
                 if is_verified {
                     let used_bytes = response::encode_download_head(buffer, body_bytes)?;
-                    request.start_send(Output {
-                        used_bytes,
-                        sent_bytes: 0,
-                    })?;
+                    request.start_send(Output { used_bytes, sent_bytes: 0 })?;
                 }
             }
 
@@ -737,10 +728,7 @@ impl Server {
                         let (error, read) = rejected.into_parts();
                         request.phase = Phase::Send(Download {
                             read,
-                            output: Output {
-                                used_bytes: 0,
-                                sent_bytes: 0,
-                            },
+                            output: Output { used_bytes: 0, sent_bytes: 0 },
                         });
                         return Err(operation_error(error));
                     }

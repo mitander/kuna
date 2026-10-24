@@ -86,10 +86,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self {
-            operations_max: 8,
-            buffers_max: 8,
-        }
+        Self { operations_max: 8, buffers_max: 8 }
     }
 }
 
@@ -210,10 +207,7 @@ impl Engine {
                     count_bytes: bytes.len(),
                 },
             }),
-            Err(error) => Err(Rejected {
-                error,
-                owned: private,
-            }),
+            Err(error) => Err(Rejected { error, owned: private }),
         }
     }
 
@@ -280,10 +274,7 @@ impl Engine {
         job: WriteJob<F>,
     ) -> Result<PrivateFile<F>, Rejected<WriteJob<F>>> {
         let Ok(Work::Write(write)) = self.preparing(job.id) else {
-            return Err(Rejected {
-                error: OperationError::State,
-                owned: job,
-            });
+            return Err(Rejected { error: OperationError::State, owned: job });
         };
 
         self.buffers[write.buffer_slot] = Some(job.payload.buffer);
@@ -361,10 +352,7 @@ mod tests {
     fn unit_retired_operations_reject_reads_and_eviction_without_claiming_pins_or_fences() {
         let mut engine = Engine::new(
             Config::standard(1024),
-            Limits {
-                operations_max: 1,
-                buffers_max: 1,
-            },
+            Limits { operations_max: 1, buffers_max: 1 },
         )
         .unwrap();
         engine
@@ -396,18 +384,9 @@ mod tests {
     #[test]
     fn unit_limits_reject_invalid_relationships_and_bound_startup_allocations() {
         for limits in [
-            Limits {
-                operations_max: 0,
-                buffers_max: 1,
-            },
-            Limits {
-                operations_max: 1,
-                buffers_max: 0,
-            },
-            Limits {
-                operations_max: 1,
-                buffers_max: 2,
-            },
+            Limits { operations_max: 0, buffers_max: 1 },
+            Limits { operations_max: 1, buffers_max: 0 },
+            Limits { operations_max: 1, buffers_max: 2 },
             Limits {
                 operations_max: OPERATIONS_MAX + 1,
                 buffers_max: 1,
@@ -428,10 +407,7 @@ mod tests {
     fn unit_rejected_write_returns_resources_without_claiming_or_wrapping_identity() {
         let mut engine = Engine::new(
             Config::standard(1024),
-            Limits {
-                operations_max: 1,
-                buffers_max: 1,
-            },
+            Limits { operations_max: 1, buffers_max: 1 },
         )
         .unwrap();
         let upload = engine.begin_upload(kuna_core::Key::Probe, 1).unwrap();

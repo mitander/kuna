@@ -164,10 +164,7 @@ impl Engine {
             };
 
             let mut view = OperationView {
-                operation: OperationId {
-                    slot,
-                    generation: operation.generation,
-                },
+                operation: OperationId { slot, generation: operation.generation },
                 request: None,
                 upload: None,
                 reader: None,

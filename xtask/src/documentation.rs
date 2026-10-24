@@ -232,10 +232,7 @@ mod tests {
         "#;
         assert_eq!(
             missing_documentation(source).unwrap(),
-            [
-                "parent::child::unrestricted",
-                "parent::child::Record::observe"
-            ]
+            ["parent::child::unrestricted", "parent::child::Record::observe"]
         );
     }
 
@@ -256,26 +253,13 @@ mod tests {
         "#;
         assert_eq!(
             missing_documentation(source).unwrap(),
-            [
-                "Alias",
-                "COUNT",
-                "State",
-                "Bits",
-                "Record::LIMIT",
-                "Record::Value",
-                "external_call",
-            ]
+            ["Alias", "COUNT", "State", "Bits", "Record::LIMIT", "Record::Value", "external_call",]
         );
     }
 
     #[test]
     fn unit_shared_documentation_leaves_restricted_contract_selection_to_review() {
-        for visibility in [
-            "pub(crate)",
-            "pub(super)",
-            "pub(self)",
-            "pub(in crate::parent)",
-        ] {
+        for visibility in ["pub(crate)", "pub(super)", "pub(self)", "pub(in crate::parent)"] {
             let source = format!(
                 r#"
                     {visibility} fn helper() {{}}

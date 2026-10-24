@@ -76,10 +76,7 @@ impl Engine {
     )]
     pub fn rollback_eviction(&mut self, job: EvictionJob) -> Result<(), Rejected<EvictionJob>> {
         if !matches!(self.preparing(job.id), Ok(Work::Eviction(_))) {
-            return Err(Rejected {
-                error: OperationError::State,
-                owned: job,
-            });
+            return Err(Rejected { error: OperationError::State, owned: job });
         }
 
         self.release_operation(job.id);

@@ -208,12 +208,8 @@ fn check_owned_credits(
     require(
         capture.schema_version == 3
             && capture.operations_max == PENDING_UPLOADS_MAX
-            && [
-                capture.preparing,
-                capture.queued,
-                capture.executing,
-                capture.awaiting_application,
-            ] == expected
+            && [capture.preparing, capture.queued, capture.executing, capture.awaiting_application]
+                == expected
             && capture.available == PENDING_UPLOADS_MAX - held,
         "operation credit owners",
     )?;
@@ -384,11 +380,8 @@ fn publish(state: &mut Engine, key: Key, body_bytes: u64, digest: Digest) -> Res
     loop {
         let count_bytes = (body_bytes - written_bytes).min(buffer.len() as u64) as usize;
         let job = issue_write(state, upload, private, &buffer[..count_bytes], 0)?;
-        let AppliedWrite {
-            private: returned,
-            delivered,
-            ..
-        } = complete_write(state, job, false, 0)?;
+        let AppliedWrite { private: returned, delivered, .. } =
+            complete_write(state, job, false, 0)?;
         require(delivered, "complete write accepted")?;
         private = returned;
         written_bytes += count_bytes as u64;
@@ -456,9 +449,7 @@ pub(super) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
         &[0; 3],
         0,
     )?;
-    let AppliedWrite {
-        private, delivered, ..
-    } = complete_write(&mut state, first, false, 0)?;
+    let AppliedWrite { private, delivered, .. } = complete_write(&mut state, first, false, 0)?;
     require(delivered, "initial prefix accepted")?;
     let pending = issue_write(&mut state, old, private, &[0; 7], 0)?;
     let garbage = state.cancel_upload(old)?;
@@ -530,11 +521,8 @@ pub(super) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
         &[0; 20],
         0,
     )?;
-    let AppliedWrite {
-        private: settled,
-        delivered,
-        ..
-    } = complete_write(&mut state, job, false, 0)?;
+    let AppliedWrite { private: settled, delivered, .. } =
+        complete_write(&mut state, job, false, 0)?;
     require(delivered, "replacement write accepted")?;
     state.seal(reused, digest_for(1))?;
     finish_publication(&mut state, reused, settled)?;
@@ -882,17 +870,14 @@ pub(super) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
                             .take()
                             .ok_or(Error::Check("missing failed job"))?;
                         let other_queued = jobs.iter().filter(|job| job.is_some()).count();
-                        let AppliedWrite {
-                            private: returned,
-                            delivered,
-                            ..
-                        } = complete_write_with_publications(
-                            &mut state,
-                            job,
-                            true,
-                            other_queued,
-                            publications.iter().flatten().count(),
-                        )?;
+                        let AppliedWrite { private: returned, delivered, .. } =
+                            complete_write_with_publications(
+                                &mut state,
+                                job,
+                                true,
+                                other_queued,
+                                publications.iter().flatten().count(),
+                            )?;
                         require(delivered, "failed prefix belongs to active upload")?;
                         private[transfer_index] = Some(returned);
                         state.cancel_upload(request.upload)?;
@@ -1297,14 +1282,8 @@ mod tests {
     #[test]
     fn sim_oracle_rejects_wrong_values_and_unowned_pins() {
         let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
-        let expected = Value {
-            version: 1,
-            body_bytes: 3,
-        };
-        let wrong = Value {
-            version: 2,
-            body_bytes: 3,
-        };
+        let expected = Value { version: 1, body_bytes: 3 };
+        let wrong = Value { version: 2, body_bytes: 3 };
         let mut disk = [None; KEY_COUNT];
         disk[0] = Some(expected);
         let mut signature = 0;
@@ -1405,11 +1384,7 @@ mod tests {
             Err(Error::Check("operation credit owners"))
         ));
 
-        let AppliedWrite {
-            private,
-            outcome,
-            delivered,
-        } = state.apply(completion).unwrap();
+        let AppliedWrite { private, outcome, delivered } = state.apply(completion).unwrap();
         assert!(delivered);
         assert_eq!(outcome.written_bytes(), 3);
         assert_eq!(outcome.failure(), Some(kuna_engine::WriteFailure::DiskFull));
@@ -1459,11 +1434,8 @@ mod tests {
             state.prepare_cleanup::<ModelFile>(entry).err(),
             Some(OperationError::State)
         );
-        let AppliedWrite {
-            private: returned,
-            delivered,
-            ..
-        } = complete_write(&mut state, pending, false, 0).unwrap();
+        let AppliedWrite { private: returned, delivered, .. } =
+            complete_write(&mut state, pending, false, 0).unwrap();
         assert!(!delivered);
         assert_eq!(state.upload(replacement).unwrap().written_bytes(), 0);
         assert_eq!(state.inspect(0).stored_bytes, 52);
@@ -1477,11 +1449,8 @@ mod tests {
             0,
         )
         .unwrap();
-        let AppliedWrite {
-            private: returned,
-            delivered,
-            ..
-        } = complete_write(&mut state, next, false, 0).unwrap();
+        let AppliedWrite { private: returned, delivered, .. } =
+            complete_write(&mut state, next, false, 0).unwrap();
         assert!(delivered);
         state.seal(replacement, digest_for(2)).unwrap();
         finish_publication(&mut state, replacement, returned).unwrap();
@@ -1494,17 +1463,11 @@ mod tests {
     fn sim_private_write_credit_and_buffer_exhaustion_return_resources() {
         for (limits, expected) in [
             (
-                Limits {
-                    operations_max: 1,
-                    buffers_max: 1,
-                },
+                Limits { operations_max: 1, buffers_max: 1 },
                 OperationError::OperationsFull,
             ),
             (
-                Limits {
-                    operations_max: 2,
-                    buffers_max: 1,
-                },
+                Limits { operations_max: 2, buffers_max: 1 },
                 OperationError::BuffersFull,
             ),
         ] {
@@ -1545,9 +1508,8 @@ mod tests {
             let upload = state.begin_upload(key_for(0), 4).unwrap();
             let private = setup(&mut state, upload).unwrap();
             let job = issue_write(&mut state, upload, private, b"next", 0).unwrap();
-            let AppliedWrite {
-                private, delivered, ..
-            } = complete_write(&mut state, job, false, 0).unwrap();
+            let AppliedWrite { private, delivered, .. } =
+                complete_write(&mut state, job, false, 0).unwrap();
             assert!(delivered);
             state.seal(upload, digest_for(2)).unwrap();
 
@@ -1611,11 +1573,8 @@ mod tests {
                 (52, 51)
             );
 
-            let AppliedLifecycle {
-                private,
-                succeeded: observed_success,
-                ..
-            } = state.apply_lifecycle(completion).unwrap();
+            let AppliedLifecycle { private, succeeded: observed_success, .. } =
+                state.apply_lifecycle(completion).unwrap();
             assert_eq!(observed_success, succeeds);
             drop(private);
             assert!(!state.finished(receipt).unwrap());
@@ -1731,14 +1690,8 @@ mod tests {
 
     #[test]
     fn sim_lifecycle_shares_credit_exhaustion_without_taking_transfer_buffers() {
-        let mut state = Engine::new(
-            MODEL_CONFIG,
-            Limits {
-                operations_max: 1,
-                buffers_max: 1,
-            },
-        )
-        .unwrap();
+        let mut state =
+            Engine::new(MODEL_CONFIG, Limits { operations_max: 1, buffers_max: 1 }).unwrap();
         let first = state.begin_upload(key_for(0), 1).unwrap();
         let second = state.begin_upload(key_for(1), 1).unwrap();
         let job = state.prepare_setup::<ModelFile>(first).unwrap();
@@ -1795,11 +1748,8 @@ mod tests {
         assert!(state.finished(receipt).unwrap());
         check_owned_credits(&state.operations(), [0; 4], [0, 0, 0, 1]).unwrap();
         assert_eq!(state.inspect(0).stored_bytes, 56);
-        let AppliedLifecycle {
-            private: file,
-            succeeded,
-            delivered,
-        } = state.apply_lifecycle(completion).unwrap();
+        let AppliedLifecycle { private: file, succeeded, delivered } =
+            state.apply_lifecycle(completion).unwrap();
         assert!(!succeeded && !delivered);
         assert_eq!(file.as_ref().unwrap().file().get_ref(), &vec![7; 7]);
         assert_eq!(state.upload(replacement).unwrap().written_bytes(), 0);
@@ -1929,11 +1879,8 @@ mod tests {
             if crash_stage >= CrashStage::BodyWritten {
                 let job =
                     issue_write(&mut state, upload, private.take().unwrap(), &[0; 32], 0).unwrap();
-                let AppliedWrite {
-                    private: returned,
-                    delivered,
-                    ..
-                } = complete_write(&mut state, job, false, 0).unwrap();
+                let AppliedWrite { private: returned, delivered, .. } =
+                    complete_write(&mut state, job, false, 0).unwrap();
                 assert!(delivered);
                 private = Some(returned);
             }

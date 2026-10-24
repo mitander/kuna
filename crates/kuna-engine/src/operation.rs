@@ -50,10 +50,7 @@ pub struct Completion<P> {
 impl<P> Completion<P> {
     /// Copies the notification without duplicating resources or settlement authority.
     pub fn receipt(&self) -> Receipt {
-        Receipt {
-            id: self.job.id,
-            outcome: self.outcome,
-        }
+        Receipt { id: self.job.id, outcome: self.outcome }
     }
 }
 
@@ -134,10 +131,7 @@ impl Engine {
         let id = job.id;
         let Some(Phase::Preparing(work)) = self.operation_mut(id).map(|operation| operation.phase)
         else {
-            return Err(Rejected {
-                error: OperationError::State,
-                owned: job,
-            });
+            return Err(Rejected { error: OperationError::State, owned: job });
         };
         let publication = match work {
             Work::Lifecycle(record) if record.kind == UploadKind::Publish => record.upload,
@@ -236,10 +230,7 @@ impl Engine {
         let operation = &mut self.operations[slot];
         operation.generation += 1;
         operation.phase = Phase::Preparing(work);
-        OperationId {
-            slot,
-            generation: operation.generation,
-        }
+        OperationId { slot, generation: operation.generation }
     }
 
     /// Checks unissued ownership. The operation-specific owner restores resources before release.

@@ -127,8 +127,11 @@ pinned Markdown, Rust and Python formatters. Python import sorting is included. 
 repairs, run `.dev-tools/bin/ruff check --fix tests` separately and review the diff. Use
 sentence-case Markdown headings and let dprint wrap prose to 100 columns.
 
-[rustfmt-nightly.toml](rustfmt-nightly.toml) sets 100 columns, `Default` small-item heuristics,
-`Crate` import granularity and `StdExternalCrate` import groups. Canonical Rust formatting uses
+Both [rustfmt.toml](rustfmt.toml) and [rustfmt-nightly.toml](rustfmt-nightly.toml) set 100 columns
+and `Default` small-item heuristics, with `struct_lit_width = 40` and `array_width = 100`. These
+overrides keep short records and homogeneous fixture rows compact while larger records expand.
+Calls, chains and conditional expressions retain Default widths. The canonical config adds `Crate`
+import granularity and `StdExternalCrate` import groups. Canonical Rust formatting uses
 `nightly-2026-07-03`, separate from the compiler pin. Ordinary `cargo fmt` works, but doesn't apply
 canonical import formatting. See [TESTING](docs/TESTING.md#setup-and-commands) for setup and offline
 checks.

@@ -318,10 +318,7 @@ struct Entry {
 impl Entry {
     fn describe(self, slot: usize) -> EntryDescription {
         EntryDescription {
-            id: EntryId {
-                slot,
-                generation: self.generation,
-            },
+            id: EntryId { slot, generation: self.generation },
             state: self.state,
             value: Value {
                 key: self.key,
@@ -358,10 +355,7 @@ struct Upload {
 impl Upload {
     fn describe(self, slot: usize) -> UploadDescription {
         UploadDescription {
-            id: UploadId {
-                slot,
-                generation: self.generation,
-            },
+            id: UploadId { slot, generation: self.generation },
             request_id: self.request_id,
             state: self.state,
             entry: self.entry,
@@ -381,10 +375,7 @@ struct Reader {
 impl Reader {
     fn describe(self, slot: usize) -> ReaderDescription {
         ReaderDescription {
-            id: ReaderId {
-                slot,
-                generation: self.generation,
-            },
+            id: ReaderId { slot, generation: self.generation },
             entry: self.entry,
             request_id: self.request_id,
         }
@@ -554,10 +545,8 @@ impl Core {
     /// Returns the visible entry's identity. This does not pin the value or make a later file open safe.
     pub fn lookup(&self, key: Key) -> Option<EntryId> {
         self.entries.iter().enumerate().find_map(|(slot, entry)| {
-            (entry.state == EntryState::Live && entry.key == key).then_some(EntryId {
-                slot,
-                generation: entry.generation,
-            })
+            (entry.state == EntryState::Live && entry.key == key)
+                .then_some(EntryId { slot, generation: entry.generation })
         })
     }
 
@@ -829,10 +818,7 @@ impl Core {
             self.eviction_cursor = (slot + 1) % self.entries.len();
             let entry = self.entries[slot];
             if entry.state == EntryState::Live && entry.reader_count == 0 {
-                return Some(EntryId {
-                    slot,
-                    generation: entry.generation,
-                });
+                return Some(EntryId { slot, generation: entry.generation });
             }
         }
         None
@@ -959,18 +945,9 @@ mod tests {
 
         for config in [
             Config::standard(47),
-            Config {
-                entries_max: 0,
-                ..Config::standard(48)
-            },
-            Config {
-                uploads_max: 0,
-                ..Config::standard(48)
-            },
-            Config {
-                readers_max: 0,
-                ..Config::standard(48)
-            },
+            Config { entries_max: 0, ..Config::standard(48) },
+            Config { uploads_max: 0, ..Config::standard(48) },
+            Config { readers_max: 0, ..Config::standard(48) },
             Config {
                 entries_max: usize::MAX,
                 ..Config::standard(48)
@@ -1033,14 +1010,8 @@ mod tests {
             assert_eq!(key.bytes(), bytes);
         }
 
-        for bytes in [
-            b"".as_slice(),
-            &[b'a'; 63],
-            &[b'a'; 65],
-            &[b'A'; 64],
-            &[b'/'; 64],
-            &[0; 64],
-        ] {
+        for bytes in [b"".as_slice(), &[b'a'; 63], &[b'a'; 65], &[b'A'; 64], &[b'/'; 64], &[0; 64]]
+        {
             assert!(Key::object(bytes).is_none());
         }
     }
@@ -1101,20 +1072,8 @@ mod tests {
 
         let upload = state.begin_upload(key(1), 1).unwrap();
         let entry = state.upload(upload).unwrap().entry();
-        assert_eq!(
-            upload,
-            UploadId {
-                slot: 0,
-                generation: 2
-            }
-        );
-        assert_eq!(
-            entry,
-            EntryId {
-                slot: 0,
-                generation: 2
-            }
-        );
+        assert_eq!(upload, UploadId { slot: 0, generation: 2 });
+        assert_eq!(entry, EntryId { slot: 0, generation: 2 });
         assert!(state.upload(old_upload).is_none());
         assert!(state.entry(old_entry).is_none());
         assert_eq!(state.reaped(old_entry), Err(Failure::Stale));
@@ -1129,13 +1088,7 @@ mod tests {
         let old_reader = state.begin_read(key(1)).unwrap().unwrap();
         state.end_read(old_reader).unwrap();
         let reader = state.begin_read(key(1)).unwrap().unwrap();
-        assert_eq!(
-            reader,
-            ReaderId {
-                slot: 0,
-                generation: 2
-            }
-        );
+        assert_eq!(reader, ReaderId { slot: 0, generation: 2 });
         assert!(state.reader(old_reader).is_none());
         assert_eq!(state.end_read(old_reader), Err(Failure::Stale));
         assert_eq!(state.reader(reader).unwrap().entry(), entry);
@@ -1192,10 +1145,9 @@ mod tests {
 
         let victim = state.eviction_candidate(256).unwrap();
         state.evicted(victim).unwrap();
-        state.entries.fill(Entry {
-            generation: u64::MAX,
-            ..Entry::default()
-        });
+        state
+            .entries
+            .fill(Entry { generation: u64::MAX, ..Entry::default() });
         assert_eq!(state.begin_upload(key(1), 1), Err(Failure::MetadataFull));
     }
 
@@ -1245,14 +1197,7 @@ mod tests {
         state.stale_count = u64::MAX;
         assert!(
             !state
-                .wrote(
-                    UploadId {
-                        slot: usize::MAX,
-                        generation: 0
-                    },
-                    0,
-                    1
-                )
+                .wrote(UploadId { slot: usize::MAX, generation: 0 }, 0, 1)
                 .unwrap()
         );
         assert_eq!(state.begin_upload(key(1), 1), Err(Failure::Exhausted));

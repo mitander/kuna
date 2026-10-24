@@ -338,10 +338,7 @@ impl Files {
         let file = match self.open_read(value.key()) {
             Ok(file) => file,
             Err(_) => {
-                return OpenResult::Failed {
-                    file: None,
-                    failure: ReadFailure::Io,
-                };
+                return OpenResult::Failed { file: None, failure: ReadFailure::Io };
             }
         };
 

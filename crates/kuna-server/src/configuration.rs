@@ -57,10 +57,7 @@ impl fmt::Display for Error {
                 output.write_str("Core pool byte budget must be a positive platform-sized integer")
             }
             Self::Core(failure) => write!(output, "invalid Core configuration: {failure}"),
-            Self::PoolBudgetExceeded {
-                required_bytes,
-                max_bytes,
-            } => write!(
+            Self::PoolBudgetExceeded { required_bytes, max_bytes } => write!(
                 output,
                 "Core pools require {required_bytes} bytes, exceeding --core-pool-bytes-max {max_bytes}"
             ),
@@ -171,22 +168,8 @@ mod tests {
 
         for values in [
             vec!["cache", "8080", "4096", "--entries-max", "32"],
-            vec![
-                "cache",
-                "8080",
-                "--entries-max",
-                "32",
-                "--disk-bytes-max",
-                "4096",
-            ],
-            vec![
-                "cache",
-                "8080",
-                "--disk-bytes-max",
-                "4096",
-                "--entries-max",
-                "32",
-            ],
+            vec!["cache", "8080", "--entries-max", "32", "--disk-bytes-max", "4096"],
+            vec!["cache", "8080", "--disk-bytes-max", "4096", "--entries-max", "32"],
         ] {
             let startup = parse(&arguments(&values)).unwrap();
             assert_eq!(
@@ -215,14 +198,7 @@ mod tests {
             vec!["cache", "8080", "--unknown", "1"],
             vec!["cache", "8080", "--entries-max", "1", "--entries-max", "2"],
             vec!["cache", "8080", "4096", "--disk-bytes-max", "8192"],
-            vec![
-                "cache",
-                "8080",
-                "--core-pool-bytes-max",
-                "1",
-                "--core-pool-bytes-max",
-                "2",
-            ],
+            vec!["cache", "8080", "--core-pool-bytes-max", "1", "--core-pool-bytes-max", "2"],
             vec!["cache", "8080", "--entries-max", "0"],
             vec!["cache", "8080", "--entries-max", "-1"],
             vec!["cache", "8080", "--entries-max", "4294967296"],

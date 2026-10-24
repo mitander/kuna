@@ -239,10 +239,7 @@ impl Response {
     pub(super) fn encode(buffer: &mut [u8], message: response::Message<'_>) -> Result<Self, Error> {
         let used_bytes = message.encode(buffer)?;
         Ok(Self {
-            output: Output {
-                used_bytes,
-                sent_bytes: 0,
-            },
+            output: Output { used_bytes, sent_bytes: 0 },
             retained: Owner::None,
             transferred_bytes: 0,
         })

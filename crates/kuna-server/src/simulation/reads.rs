@@ -92,12 +92,8 @@ fn check_read_owners(
 ) -> Result<(), Error> {
     let credits_held_count = expected_phases.iter().sum::<usize>();
     require(
-        [
-            capture.preparing,
-            capture.queued,
-            capture.executing,
-            capture.awaiting_application,
-        ] == expected_phases
+        [capture.preparing, capture.queued, capture.executing, capture.awaiting_application]
+            == expected_phases
             && capture.available == 4 - credits_held_count,
         "read credit owners",
     )?;
@@ -113,11 +109,7 @@ fn check_read_owners(
 
 #[test]
 fn sim_read_cancellation_in_every_pending_phase_settles_without_delivery() {
-    for stage in [
-        ReadStage::Open,
-        ReadStage::Verification,
-        ReadStage::Streaming,
-    ] {
+    for stage in [ReadStage::Open, ReadStage::Verification, ReadStage::Streaming] {
         for cancellation_phase in [
             CancellationPhase::Preparing,
             CancellationPhase::Queued,
@@ -436,17 +428,11 @@ fn sim_failed_complete_verification_does_not_permit_streaming() {
 fn sim_read_pressure_returns_owner_for_healthy_retry() {
     for (limits, expected_error) in [
         (
-            Limits {
-                operations_max: 1,
-                buffers_max: 1,
-            },
+            Limits { operations_max: 1, buffers_max: 1 },
             OperationError::OperationsFull,
         ),
         (
-            Limits {
-                operations_max: 2,
-                buffers_max: 1,
-            },
+            Limits { operations_max: 2, buffers_max: 1 },
             OperationError::BuffersFull,
         ),
     ] {
@@ -484,11 +470,7 @@ fn sim_read_pressure_returns_owner_for_healthy_retry() {
 
 #[test]
 fn sim_failed_open_retains_pin_through_replacement_until_close() {
-    for failure in [
-        ReadFailure::Io,
-        ReadFailure::Corrupt,
-        ReadFailure::MetadataMismatch,
-    ] {
+    for failure in [ReadFailure::Io, ReadFailure::Corrupt, ReadFailure::MetadataMismatch] {
         let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
         state.recover_value(key_for(0), 3, ABC_DIGEST).unwrap();
         let old_entry = state.lookup(key_for(0)).unwrap();
@@ -499,10 +481,7 @@ fn sim_failed_open_retains_pin_through_replacement_until_close() {
         let job = submit_job(&mut state, job).unwrap();
         state.executing(job.id()).unwrap();
 
-        let completion = job.open(|_| OpenResult::Failed {
-            file: None,
-            failure,
-        });
+        let completion = job.open(|_| OpenResult::Failed { file: None, failure });
         state.finished(completion.receipt()).unwrap();
         let applied = state.apply_read(completion, &mut []).unwrap();
         assert_eq!(applied.outcome.failure(), Some(failure));

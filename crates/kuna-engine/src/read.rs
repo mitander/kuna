@@ -194,10 +194,7 @@ impl<F> Job<ReadOperation<F>> {
         };
         Completion {
             job: self,
-            outcome: Outcome::Read(ReadOutcome {
-                read_bytes: 0,
-                failure,
-            }),
+            outcome: Outcome::Read(ReadOutcome { read_bytes: 0, failure }),
         }
     }
 
@@ -209,12 +206,8 @@ impl<F> Job<ReadOperation<F>> {
         mut self,
         mut read_at: impl FnMut(&mut F, &mut [u8], u64) -> io::Result<usize>,
     ) -> ReadCompletion<F> {
-        let ReadExecution::Chunk {
-            buffer,
-            kind,
-            offset_bytes,
-            count_bytes,
-        } = &mut self.payload.execution
+        let ReadExecution::Chunk { buffer, kind, offset_bytes, count_bytes } =
+            &mut self.payload.execution
         else {
             panic!("body reads require a prepared chunk");
         };
@@ -271,10 +264,7 @@ impl<F> Job<ReadOperation<F>> {
         }
         Completion {
             job: self,
-            outcome: Outcome::Read(ReadOutcome {
-                read_bytes,
-                failure,
-            }),
+            outcome: Outcome::Read(ReadOutcome { read_bytes, failure }),
         }
     }
 }
@@ -321,10 +311,7 @@ impl Engine {
         self.namespace = Some(Namespace::ReadOpen(id));
         Ok(Some(Job {
             id,
-            payload: ReadOperation {
-                read,
-                execution: ReadExecution::Open,
-            },
+            payload: ReadOperation { read, execution: ReadExecution::Open },
         }))
     }
 
@@ -414,12 +401,7 @@ impl Engine {
             id,
             payload: ReadOperation {
                 read,
-                execution: ReadExecution::Chunk {
-                    buffer,
-                    kind,
-                    offset_bytes,
-                    count_bytes,
-                },
+                execution: ReadExecution::Chunk { buffer, kind, offset_bytes, count_bytes },
             },
         })
     }
@@ -449,10 +431,7 @@ impl Engine {
         job: ReadJob<F>,
     ) -> Result<Option<PinnedRead<F>>, Rejected<ReadJob<F>>> {
         let Ok(Work::Read(work)) = self.preparing(job.id) else {
-            return Err(Rejected {
-                error: OperationError::State,
-                owned: job,
-            });
+            return Err(Rejected { error: OperationError::State, owned: job });
         };
 
         if let ReadExecution::Chunk { buffer, .. } = job.payload.execution {
