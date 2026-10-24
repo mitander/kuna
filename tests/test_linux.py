@@ -37,7 +37,7 @@ class QualificationRunTests(unittest.TestCase):
         stdout.write(b"fixture output\n")
         return subprocess.CompletedProcess(arguments, 0)
 
-    def test_selected_suites_prepare_once_and_keep_full_workloads(self):
+    def test_selected_suites_prepare_once_and_keep_full_workloads(self) -> None:
         # Expected inventories are independent of the runner's dispatch declarations.
         cases: list[tuple[list[str], list[str]]] = [
             ([], []),
@@ -160,7 +160,7 @@ class QualificationRunTests(unittest.TestCase):
                         ["bash", str(self.root / "tests/setup-client.sh")],
                     )
 
-    def test_source_manifest_includes_imported_tooling(self):
+    def test_source_manifest_includes_imported_tooling(self) -> None:
         root = Path(__file__).resolve().parent.parent
         run = QualificationRun(root, self.artifacts, [])
 
@@ -211,7 +211,7 @@ class QualificationRunTests(unittest.TestCase):
             run.summary.get("source_manifest_sha256"), hashlib.sha256(manifest.encode()).hexdigest()
         )
 
-    def test_failure_stops_run_and_retains_evidence(self):
+    def test_failure_stops_run_and_retains_evidence(self) -> None:
         for failing_phase in (
             "ci",
             "client-trace",
@@ -273,7 +273,7 @@ class QualificationRunTests(unittest.TestCase):
                     )
                     verify.assert_not_called()
 
-    def test_replay_mismatch_cannot_report_success(self):
+    def test_replay_mismatch_cannot_report_success(self) -> None:
         run = QualificationRun(self.root, self.artifacts, [])
         captures = iter([b"first observation\n", b"different observation\n"])
 
@@ -298,7 +298,7 @@ class QualificationRunTests(unittest.TestCase):
             (self.artifacts / "replay-again.json").read_bytes(), b"different observation\n"
         )
 
-    def test_cli_separates_conformance_from_experiments(self):
+    def test_cli_separates_conformance_from_experiments(self) -> None:
         for arguments, expected in [
             (["qualify", "--output", "out"], []),
             (["qualify", "client", "reuse", "--output", "out"], ["client", "reuse"]),
@@ -316,7 +316,7 @@ class QualificationRunTests(unittest.TestCase):
                 main(arguments)
             self.assertEqual(error.exception.code, 2)
 
-    def test_nonempty_artifacts_and_existing_fixture_are_preserved(self):
+    def test_nonempty_artifacts_and_existing_fixture_are_preserved(self) -> None:
         marker = self.artifacts / "summary.json"
         marker.write_text("retained evidence")
 

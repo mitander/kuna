@@ -1,3 +1,5 @@
+"""Observe proxy faults through backend bytes, trace records and handler retirement."""
+
 import hashlib
 import http.client
 import http.server

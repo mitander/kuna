@@ -66,6 +66,8 @@ def unused_port() -> int:
 
 
 class Daemon:
+    """Caller-owned process fixture. Call stop even when start raises."""
+
     def __init__(
         self,
         root: Path,
@@ -73,7 +75,7 @@ class Daemon:
         *,
         entries_max: int | None = None,
         startup_attempts: int = 100,
-    ):
+    ) -> None:
         self.root = root
         self.disk_bytes_max = disk_bytes_max
         self.entries_max = entries_max
@@ -85,6 +87,7 @@ class Daemon:
 
     def start(self) -> None:
         self.log = tempfile.TemporaryFile()
+
         arguments = [str(binary_path()), str(self.root), str(self.port), str(self.disk_bytes_max)]
         if self.entries_max is not None:
             arguments.extend(("--entries-max", str(self.entries_max)))
@@ -95,6 +98,7 @@ class Daemon:
             if self.process.poll() is not None:
                 self.log.seek(0)
                 raise RuntimeError(self.log.read().decode(errors="replace"))
+
             try:
                 self.request("GET", "/_inspect")
                 return
@@ -103,11 +107,13 @@ class Daemon:
         raise RuntimeError("Kuna did not listen")
 
     def stop(self, *, crash: bool = False) -> None:
+        """Reap before closing the log. A wait failure retains process and log for caller retry."""
         if self.process is not None:
             if crash:
                 self.process.kill()
             else:
                 self.process.terminate()
+
             self.process.wait(timeout=10)
             self.process = None
 

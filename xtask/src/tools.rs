@@ -158,9 +158,16 @@ impl Tools {
     /// Runs a dprint operation with this checkout's config, plugins and cache.
     /// Check tool readiness first. The operation must be chosen by xtask, not untrusted input.
     pub(super) fn dprint(&self, operation: &str) -> Result<(), String> {
-        run(Command::new(self.root.join("bin/dprint"))
+        run(&mut self.dprint_command(operation))
+    }
+
+    /// Builds the local dprint invocation without executing it or checking tool readiness.
+    pub(super) fn dprint_command(&self, operation: &str) -> Command {
+        let mut command = Command::new(self.root.join("bin/dprint"));
+        command
             .args([operation, "--config", "dprint.json"])
-            .env("DPRINT_CACHE_DIR", self.root.join("cache")))
+            .env("DPRINT_CACHE_DIR", self.root.join("cache"));
+        command
     }
 }
 
@@ -355,6 +362,26 @@ mod tests {
         }
         assert!(nightly.contains("imports_granularity = \"Crate\""));
         assert!(nightly.contains("group_imports = \"StdExternalCrate\""));
+    }
+
+    #[test]
+    fn unit_python_formatter_repairs_only_import_order_before_formatting() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../dprint.json")).unwrap();
+        let commands: Vec<_> = config["exec"]["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|command| command["exts"] == serde_json::json!(["py"]))
+            .map(|command| command["command"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "\"${configDir}/.dev-tools/bin/ruff\" check --fix --force-exclude --select=I001 --exit-zero --no-cache --stdin-filename {{{file_path}}} -",
+                "\"${configDir}/.dev-tools/bin/ruff\" format --force-exclude --stdin-filename {{{file_path}}} -",
+            ]
+        );
     }
 
     #[test]

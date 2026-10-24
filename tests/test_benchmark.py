@@ -49,7 +49,7 @@ class OutputWithHitCount(BinaryOutput):
 
 
 class BenchmarkScheduleTests(unittest.TestCase):
-    def test_schedule_retains_observations_under_the_existing_filename(self):
+    def test_schedule_retains_observations_under_the_existing_filename(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory)
             allocation_capture = {"application_allocations": 0, "application_allocated_bytes": 0}
@@ -73,11 +73,132 @@ class BenchmarkScheduleTests(unittest.TestCase):
                 benchmark(evidence)
 
             workload_records = json.loads((evidence / "benchmark.json").read_text())
+
             self.assertEqual(len(workload_records), 18)
             self.assertEqual(daemon.return_value.start.call_count, 4)
             self.assertEqual(daemon.return_value.stop.call_count, 4)
             self.assertEqual(workload_records[-1]["comparison"], "inspection_pair")
             self.assertTrue((evidence / "inspection-True-capture.json").exists())
+
+
+class DaemonLifecycleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.process = Mock()
+        self.process.poll.return_value = None
+        self.log = io.BytesIO(b"startup failed\n")
+        self.addCleanup(self.log.close)
+
+        cleanup = ExitStack()
+        self.addCleanup(cleanup.close)
+        cleanup.enter_context(patch("kuna_tooling.server.unused_port", return_value=12345))
+        cleanup.enter_context(
+            patch("kuna_tooling.server.binary_path", return_value=Path("/fixture/kuna"))
+        )
+        cleanup.enter_context(
+            patch("kuna_tooling.server.tempfile.TemporaryFile", return_value=self.log)
+        )
+        self.spawn = cleanup.enter_context(
+            patch("kuna_tooling.server.subprocess.Popen", return_value=self.process)
+        )
+        self.sleep = cleanup.enter_context(patch("kuna_tooling.server.time.sleep"))
+
+        self.daemon = Daemon(Path("unused"), startup_attempts=2)
+        self.addCleanup(self.daemon.stop, crash=True)
+
+    def test_readiness_poll_budget_is_observer_only(self) -> None:
+        self.assertEqual(Daemon(Path("unused")).startup_attempts, 100)
+        self.daemon.request = Mock(side_effect=ConnectionRefusedError)
+
+        with self.assertRaisesRegex(RuntimeError, "Kuna did not listen"):
+            self.daemon.start()
+
+        self.assertEqual(self.daemon.request.call_count, 2)
+        self.assertEqual(self.sleep.call_count, 2)
+        self.spawn.assert_called_once_with(
+            ["/fixture/kuna", "unused", "12345", "1073741824"],
+            stdout=self.log,
+            stderr=subprocess.STDOUT,
+        )
+        self.assertIs(self.daemon.process, self.process)
+        self.assertIs(self.daemon.log, self.log)
+        self.assertFalse(self.log.closed)
+
+        self.daemon.stop(crash=True)
+
+        self.process.kill.assert_called_once()
+        self.process.wait.assert_called_once_with(timeout=10)
+        self.assertTrue(self.log.closed)
+        self.assertIsNone(self.daemon.process)
+        self.assertIsNone(self.daemon.log)
+
+    def test_startup_exit_keeps_diagnostics_until_caller_cleanup(self) -> None:
+        self.process.poll.return_value = 17
+        self.daemon.request = Mock()
+
+        with self.assertRaisesRegex(RuntimeError, "startup failed"):
+            self.daemon.start()
+
+        self.daemon.request.assert_not_called()
+        self.assertIs(self.daemon.process, self.process)
+        self.assertIs(self.daemon.log, self.log)
+        self.assertFalse(self.log.closed)
+
+    def test_spawn_failure_keeps_log_until_caller_cleanup(self) -> None:
+        self.spawn.side_effect = OSError("spawn failed")
+
+        with self.assertRaisesRegex(OSError, "spawn failed"):
+            self.daemon.start()
+
+        self.assertIsNone(self.daemon.process)
+        self.assertIs(self.daemon.log, self.log)
+        self.assertFalse(self.log.closed)
+
+        self.daemon.stop()
+
+        self.assertTrue(self.log.closed)
+        self.assertIsNone(self.daemon.log)
+
+    def test_stop_reaps_before_releasing_process_and_log(self) -> None:
+        self.daemon.process = self.process
+        self.daemon.log = self.log
+
+        def reap(*, timeout: int) -> int:
+            self.assertEqual(timeout, 10)
+            self.assertIs(self.daemon.process, self.process)
+            self.assertIs(self.daemon.log, self.log)
+            self.assertFalse(self.log.closed)
+            return 0
+
+        self.process.wait.side_effect = reap
+
+        self.daemon.stop()
+
+        self.assertEqual(self.process.method_calls, [call.terminate(), call.wait(timeout=10)])
+        self.assertTrue(self.log.closed)
+        self.assertIsNone(self.daemon.process)
+        self.assertIsNone(self.daemon.log)
+
+    def test_failed_reap_keeps_resources_for_explicit_retry(self) -> None:
+        self.daemon.process = self.process
+        self.daemon.log = self.log
+        self.process.wait.side_effect = [subprocess.TimeoutExpired("kuna", 10), 0]
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.daemon.stop()
+
+        self.assertIs(self.daemon.process, self.process)
+        self.assertIs(self.daemon.log, self.log)
+        self.assertFalse(self.log.closed)
+
+        self.daemon.stop(crash=True)
+
+        self.assertEqual(
+            self.process.method_calls,
+            [call.terminate(), call.wait(timeout=10), call.kill(), call.wait(timeout=10)],
+        )
+        self.assertTrue(self.log.closed)
+        self.assertIsNone(self.daemon.process)
+        self.assertIsNone(self.daemon.log)
 
 
 class InspectionValidationTests(unittest.TestCase):
@@ -100,18 +221,46 @@ class InspectionValidationTests(unittest.TestCase):
 
     def test_core_snapshot_rejects_invalid_byte_counters(self) -> None:
         core = {"reserved_bytes": 0, "stored_bytes": 51, "disk_bytes_max": 1024}
-        for invalid_core in (
-            None,
-            {},
-            {**core, "stored_bytes": "51"},
-            {**core, "stored_bytes": True},
-        ):
+        invalid_cores: list[object] = [None, {}]
+        invalid_values: tuple[object, ...] = (None, True, False, 1.5, "51", [], {})
+        for field in core:
+            invalid_cores.append({name: value for name, value in core.items() if name != field})
+            for invalid_value in invalid_values:
+                invalid_cores.append({**core, field: invalid_value})
+
+        for invalid_core in invalid_cores:
             with self.subTest(core=invalid_core):
                 daemon = Daemon(Path("unused"))
                 daemon.request = Mock(
                     return_value=(200, json.dumps({"core": invalid_core}).encode())
                 )
                 with self.assertRaisesRegex(RuntimeError, "invalid byte counters"):
+                    daemon.snapshot()
+
+    def test_core_snapshot_rejects_missing_or_nonobject_inspection(self) -> None:
+        inspections: tuple[object, ...] = (None, [], {}, {"other": {}})
+        for inspection in inspections:
+            with self.subTest(inspection=inspection):
+                daemon = Daemon(Path("unused"))
+                daemon.request = Mock(return_value=(200, json.dumps(inspection).encode()))
+
+                with self.assertRaisesRegex(RuntimeError, "missing its core snapshot"):
+                    daemon.snapshot()
+
+    def test_core_snapshot_preserves_malformed_json_failure(self) -> None:
+        daemon = Daemon(Path("unused"))
+        daemon.request = Mock(return_value=(200, b'{"core":'))
+
+        with self.assertRaises(json.JSONDecodeError):
+            daemon.snapshot()
+
+    def test_core_snapshot_rejects_http_failure_before_decoding(self) -> None:
+        for status in (404, 503):
+            with self.subTest(status=status):
+                daemon = Daemon(Path("unused"))
+                daemon.request = Mock(return_value=(status, b"not JSON"))
+
+                with self.assertRaisesRegex(RuntimeError, f"inspection returned {status}"):
                     daemon.snapshot()
 
     def test_allocation_capture_preserves_the_full_serialized_record(self) -> None:
@@ -275,7 +424,7 @@ class BenchmarkObserverTests(unittest.TestCase):
             include_inspection=include_inspection,
         )
 
-    def test_invalid_workload_inputs_do_not_issue_requests(self):
+    def test_invalid_workload_inputs_do_not_issue_requests(self) -> None:
         invalid_cases: list[tuple[str, int, int, int | None, type[Exception]]] = [
             ("POST", 2, 1, None, KeyError),
             ("PUT", 0, 1, None, ValueError),
@@ -295,7 +444,7 @@ class BenchmarkObserverTests(unittest.TestCase):
                 workload(0, 0, 64, concurrency, operation_count, method, key_count=key_count)
         self.assertEqual(self.connections, [])
 
-    def test_request_counts_and_hashes_streamed_bytes(self):
+    def test_request_counts_and_hashes_streamed_bytes(self) -> None:
         self.values["/value"] = b"abc"
 
         status, response_body_bytes, response_body_digest = request(0, "GET", "/value", None)
@@ -310,13 +459,15 @@ class BenchmarkObserverTests(unittest.TestCase):
         )
         self.connections[0].close.assert_called_once()
 
-    def test_authenticated_requests_do_not_change_value_validation(self):
+    def test_authenticated_requests_do_not_change_value_validation(self) -> None:
         self.values["/value"] = b"abc"
         headers = {"Authorization": "Basic ephemeral-test-credential"}
+
         request(0, "GET", "/value", None, headers=headers)
+
         self.connections[0].request.assert_called_once_with("GET", "/value", None, headers=headers)
 
-    def test_healthy_downloads_use_distinct_expected_values(self):
+    def test_healthy_downloads_use_distinct_expected_values(self) -> None:
         result = self.run_workload("GET")
         self.assertEqual(result["statuses"], {"200": 2})
         self.assertEqual(len(set(self.values.values())), 2)
@@ -325,7 +476,7 @@ class BenchmarkObserverTests(unittest.TestCase):
         for connection in self.connections:
             connection.close.assert_called_once()
 
-    def test_another_keys_value_is_not_a_success(self):
+    def test_another_keys_value_is_not_a_success(self) -> None:
         def wrong_key(path: str, _body: bytes) -> bytes:
             return next(body for key, body in self.values.items() if key != path)
 
@@ -333,12 +484,12 @@ class BenchmarkObserverTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "download value mismatch"):
             self.run_workload("GET")
 
-    def test_preparation_rejects_unsuccessful_put(self):
+    def test_preparation_rejects_unsuccessful_put(self) -> None:
         self.put_status = 204
         with self.assertRaisesRegex(RuntimeError, "preparation failed"):
             self.run_workload("GET")
 
-    def test_pressure_failures_do_not_count_as_successful_throughput(self):
+    def test_pressure_failures_do_not_count_as_successful_throughput(self) -> None:
         for status in (503, 507):
             with self.subTest(status=status):
                 self.put_status = status
@@ -349,7 +500,7 @@ class BenchmarkObserverTests(unittest.TestCase):
                 self.assertEqual(result["latency_ms"]["success"]["count"], 0)
                 self.assertIsNone(result["latency_ms"]["success"]["p99"])
 
-    def test_errors_misses_and_timeouts_have_separate_latency(self):
+    def test_errors_misses_and_timeouts_have_separate_latency(self) -> None:
         self.put_status = 500
         result = self.run_workload("PUT", pressure=True)
         self.assertEqual(result["latency_ms"]["error"]["count"], 2)
@@ -365,13 +516,13 @@ class BenchmarkObserverTests(unittest.TestCase):
         self.assertEqual(result["latency_ms"]["timeout"]["count"], 2)
         self.assertEqual(result["successful_mib_per_second"], 0)
 
-    def test_rejection_is_not_recorded_as_an_admission(self):
+    def test_rejection_is_not_recorded_as_an_admission(self) -> None:
         self.put_status = 503
         result = self.run_workload("PUT", pressure=True)
         self.assertEqual(result["admitted"], {"confirmed": 0, "unknown": 0})
         self.assertEqual(result["latency_ms"]["rejection"]["count"], 2)
 
-    def test_reuse_reports_independent_cardinality_and_payload_cost(self):
+    def test_reuse_reports_independent_cardinality_and_payload_cost(self) -> None:
         result = workload(0, 0, 64, 1, 6, "GET", key_count=2)
         self.assertEqual(result["offered"], 6)
         self.assertEqual(result["successful"], 6)
@@ -381,7 +532,7 @@ class BenchmarkObserverTests(unittest.TestCase):
         self.assertEqual(result["workload"]["retained_payload_bytes"], 128)
         self.assertEqual(len(self.values), 2)
 
-    def test_direct_client_endpoint_bypasses_proxy(self):
+    def test_direct_client_endpoint_bypasses_proxy(self) -> None:
         suite = ClientSuite.__new__(ClientSuite)
         suite.environment = {}
         suite.proxy = None
@@ -390,7 +541,7 @@ class BenchmarkObserverTests(unittest.TestCase):
             suite.cache_environment()["SCCACHE_WEBDAV_ENDPOINT"], "http://127.0.0.1:12345"
         )
 
-    def test_direct_client_runs_build_checks_without_fault_schedule(self):
+    def test_direct_client_runs_build_checks_without_fault_schedule(self) -> None:
         suite = ClientSuite.__new__(ClientSuite)
         suite.mode = "direct"
         suite.evidence = Path("unused")
@@ -413,7 +564,7 @@ class BenchmarkObserverTests(unittest.TestCase):
         )
         suite.probe.assert_not_called()
 
-    def test_proc_usage_handles_process_names_and_child_cpu(self):
+    def test_proc_usage_handles_process_names_and_child_cpu(self) -> None:
         process_stat_fields = ["0"] * 22
         process_stat_fields[11:15] = ["20", "30", "40", "60"]
         process_stat_line = "123 (name with spaces) " + " ".join(process_stat_fields)
@@ -433,14 +584,14 @@ class BenchmarkObserverTests(unittest.TestCase):
         self.assertEqual(usage["VmRSS_bytes"], 7168)
         self.assertEqual(usage["VmHWM_bytes"], 9216)
 
-    def test_inspection_uses_the_same_request_contract(self):
+    def test_inspection_uses_the_same_request_contract(self) -> None:
         result = self.run_workload("PUT", pressure=True, include_inspection=True)
         self.assertEqual(result["statuses"], {"201": 2})
         self.assertIsNotNone(result["inspection_p99_ms"])
 
 
 class ComparisonObserverTests(unittest.TestCase):
-    def test_redis_config_path_preserves_whitespace_quotes_and_unicode(self):
+    def test_redis_config_path_preserves_whitespace_quotes_and_unicode(self) -> None:
         for path, expected in (
             ("/cache with spaces", '"/cache with spaces"'),
             ('/cache "quoted"\\files', r'"/cache \x22quoted\x22\x5cfiles"'),
@@ -450,32 +601,7 @@ class ComparisonObserverTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(redis_config_path(Path(path)), expected)
 
-    def test_readiness_poll_budget_is_observer_only(self):
-        process = Mock()
-        process.poll.return_value = None
-        log = Mock()
-        with (
-            patch("kuna_tooling.server.unused_port", return_value=12345),
-            patch("kuna_tooling.server.binary_path", return_value=Path("/fixture/kuna")),
-            patch("kuna_tooling.server.tempfile.TemporaryFile", return_value=log),
-            patch("kuna_tooling.server.subprocess.Popen", return_value=process) as spawn,
-            patch("kuna_tooling.server.time.sleep") as sleep,
-        ):
-            self.assertEqual(Daemon(Path("unused")).startup_attempts, 100)
-            daemon = Daemon(Path("unused"), startup_attempts=2)
-            daemon.request = Mock(side_effect=ConnectionRefusedError)
-            with self.assertRaisesRegex(RuntimeError, "Kuna did not listen"):
-                daemon.start()
-            self.assertEqual(daemon.request.call_count, 2)
-            self.assertEqual(sleep.call_count, 2)
-            self.assertEqual(
-                spawn.call_args.args[0], ["/fixture/kuna", "unused", "12345", "1073741824"]
-            )
-            daemon.stop(crash=True)
-        process.kill.assert_called_once()
-        log.close.assert_called_once()
-
-    def test_baseline_shutdown_escalates_and_observes_reaping(self):
+    def test_baseline_shutdown_escalates_and_observes_reaping(self) -> None:
         for reap_fails in (False, True):
             with self.subTest(reap_fails=reap_fails):
                 baseline = Baseline("dufs", Path("unused"), Path("unused"), Path("unused"), 0)
@@ -503,7 +629,7 @@ class ComparisonObserverTests(unittest.TestCase):
                 log.close.assert_called_once()
                 self.assertIsNone(baseline.log)
 
-    def test_trace_checks_complete_values_namespace_and_authentication(self):
+    def test_trace_checks_complete_values_namespace_and_authentication(self) -> None:
         path = "/rust-ci/v1/a/a/a/" + "a" * 64
         upload_event: TraceEvent = {
             "phase": "test",
@@ -542,7 +668,7 @@ class ComparisonObserverTests(unittest.TestCase):
             with self.subTest(record=invalid_download_event), self.assertRaises(RuntimeError):
                 require_trace_values([*records[:-1], invalid_download_event])
 
-    def test_churn_keeps_misses_and_rejections_separate_from_success(self):
+    def test_churn_keeps_misses_and_rejections_separate_from_success(self) -> None:
         def response(
             _port: int, method: str, _path: str, _body: bytes | None, *, headers: dict[str, str]
         ) -> ResponseObservation:
@@ -599,7 +725,7 @@ class ComparisonObserverTests(unittest.TestCase):
         self.assertEqual(result["rejected"]["PUT"], 128)
         self.assertEqual(result["admitted"]["PUT"], {"confirmed": 0, "unknown": 0})
 
-    def test_dufs_resident_count_excludes_collections_and_probe(self):
+    def test_dufs_resident_count_excludes_collections_and_probe(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             collection = root / "rust-ci/v1/a/a/a"
@@ -635,7 +761,7 @@ class ComparisonObserverTests(unittest.TestCase):
         self.assertEqual(snapshot["owned_file_allocated_bytes"], expected_file_allocated_bytes)
         self.assertEqual(snapshot["directory_allocated_bytes"], expected_directory_allocated_bytes)
 
-    def test_comparison_keeps_only_the_socket_outside_deep_storage_paths(self):
+    def test_comparison_keeps_only_the_socket_outside_deep_storage_paths(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             work = root / ("deep-owned-checkout-" * 8)
@@ -656,7 +782,7 @@ class ComparisonObserverTests(unittest.TestCase):
             self.assertEqual(suite.work, work)
             self.assertEqual(suite.environment["SCCACHE_DIR"], str(work / "disk-cache"))
 
-    def test_baseline_credentials_remain_available_after_backend_stops(self):
+    def test_baseline_credentials_remain_available_after_backend_stops(self) -> None:
         suite = ComparisonSuite.__new__(ComparisonSuite)
         suite.kind = "dufs"
         suite.environment = {}
@@ -670,7 +796,7 @@ class ComparisonObserverTests(unittest.TestCase):
 
 
 class HistoryObserverTests(unittest.TestCase):
-    def test_history_separates_real_releases_from_bounded_invalidation(self):
+    def test_history_separates_real_releases_from_bounded_invalidation(self) -> None:
         steps = build_history()
         self.assertEqual(
             [step.revision.version for step in steps[:4]], ["15.0.0", "15.1.0", "15.2.0", "15.0.0"]
@@ -681,7 +807,7 @@ class HistoryObserverTests(unittest.TestCase):
         )
         self.assertEqual(steps[-1], steps[-2])
 
-    def test_workload_uses_client_requests_and_ignores_the_probe(self):
+    def test_workload_uses_client_requests_and_ignores_the_probe(self) -> None:
         key = "a" * 64
         download_event: TraceEvent = {
             "phase": "test",
@@ -716,7 +842,7 @@ class HistoryObserverTests(unittest.TestCase):
             },
         )
 
-    def test_reuse_and_eviction_come_from_independent_key_sets(self):
+    def test_reuse_and_eviction_come_from_independent_key_sets(self) -> None:
         store_before: StoreSnapshot = {
             "objects": {
                 "a": {"body_bytes": 1, "sha256": hashlib.sha256(b"a").hexdigest()},
@@ -739,6 +865,7 @@ class HistoryObserverTests(unittest.TestCase):
             "charged_bytes": 155,
             "allocated_file_bytes": 12288,
         }
+
         observation = history_observation(store_before, store_after, {"a", "c"}, {"a", "b"})
 
         self.assertEqual(observation["first_seen_keys"], 1)
@@ -750,7 +877,7 @@ class HistoryObserverTests(unittest.TestCase):
         self.assertEqual(observation["resident_objects"], 2)
         self.assertEqual(observation["charged_bytes"], 155)
 
-    def test_store_observer_checks_literal_envelopes_and_body_corruption(self):
+    def test_store_observer_checks_literal_envelopes_and_body_corruption(self) -> None:
         digest = bytes.fromhex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         envelope = b"KUNA0001" + (3).to_bytes(8, "little") + digest
         with tempfile.TemporaryDirectory() as directory:
@@ -758,7 +885,9 @@ class HistoryObserverTests(unittest.TestCase):
             (root / ".kuna").write_bytes(b"not an object")
             path = root / ("a" * 64)
             path.write_bytes(envelope + b"abc")
+
             snapshot = store_snapshot(root)
+
             self.assertEqual(snapshot["metadata_records"], 1)
             self.assertEqual(snapshot["charged_bytes"], 51)
             self.assertEqual(
@@ -774,12 +903,12 @@ class HistoryObserverTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "invalid envelope or body"):
                     store_snapshot(root)
 
-    def test_output_control_cannot_be_overridden_by_hit_counters(self):
+    def test_output_control_cannot_be_overridden_by_hit_counters(self) -> None:
         result: OutputWithHitCount = {"binary_sha256": "wrong", "cache_hits": 999999}
         with self.assertRaisesRegex(RuntimeError, "uncached control"):
             require_output(result, "independent-expected")
 
-    def test_successful_build_waits_for_writes_not_unrelated_compile_failures(self):
+    def test_successful_build_waits_for_writes_not_unrelated_compile_failures(self) -> None:
         suite = ClientSuite.__new__(ClientSuite)
         suite.sccache = "sccache"
         suite.evidence = Path("unused")

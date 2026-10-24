@@ -29,7 +29,7 @@ from kuna_tooling.client_reuse import prepare_workers, require_output
 
 
 class ClientWorkerTests(unittest.TestCase):
-    def test_process_observer_matches_the_exact_socket_marker(self):
+    def test_process_observer_matches_the_exact_socket_marker(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             environment_paths: list[Path] = []
@@ -46,7 +46,7 @@ class ClientWorkerTests(unittest.TestCase):
             with patch("kuna_tooling.client.Path.glob", return_value=environment_paths):
                 self.assertEqual(client_processes("/run/owned.sock"), [101])
 
-    def test_process_usage_preserves_cpu_and_optional_memory_fields(self):
+    def test_process_usage_preserves_cpu_and_optional_memory_fields(self) -> None:
         stat_line = "42 (compiler with spaces) " + " ".join(["0"] * 11 + ["100", "50", "30", "20"])
         for status_text, expected_memory_fields in (
             ("Name: compiler\n", {}),
@@ -74,7 +74,7 @@ class ClientWorkerTests(unittest.TestCase):
                     },
                 )
 
-    def test_command_uses_the_selected_source_root(self):
+    def test_command_uses_the_selected_source_root(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source_root = root / "source"
@@ -111,7 +111,7 @@ class ClientWorkerTests(unittest.TestCase):
             self.assertNotEqual(source_root, runtime_root)
             self.assertEqual(result["argv"], ["cargo", "build"])
 
-    def test_worker_cleanup_stops_clients_before_removing_their_sockets(self):
+    def test_worker_cleanup_stops_clients_before_removing_their_sockets(self) -> None:
         socket_present_at_close: list[bool] = []
 
         class CleanupSuite:
@@ -142,7 +142,7 @@ class ClientWorkerTests(unittest.TestCase):
 
 
 class ClientProcedureTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         cleanup = ExitStack()
         self.addCleanup(cleanup.close)
         self.root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
@@ -155,14 +155,14 @@ class ClientProcedureTests(unittest.TestCase):
         ):
             self.suite = ClientSuite(self.root, evidence, mode="direct")
 
-    def test_renamed_client_is_rejected_before_starting_a_daemon(self):
+    def test_renamed_client_is_rejected_before_starting_a_daemon(self) -> None:
         with (
             patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache-candidate"}),
             self.assertRaisesRegex(ValueError, "compiler-wrapper mode"),
         ):
             ClientSuite(self.root, self.suite.evidence)
 
-    def test_client_cleanup_waits_for_the_fixture_owned_process_to_retire(self):
+    def test_client_cleanup_waits_for_the_fixture_owned_process_to_retire(self) -> None:
         self.suite.is_cache_active = True
         self.suite.sccache_pid = 123
         with (
@@ -171,6 +171,7 @@ class ClientProcedureTests(unittest.TestCase):
             patch("kuna_tooling.client.time.sleep") as sleep,
         ):
             self.suite.stop_cache("cleanup")
+
         command.assert_called_once_with(
             [self.suite.sccache, "--stop-server"], "cleanup-stop", timeout_seconds=60
         )
@@ -184,7 +185,7 @@ class ClientProcedureTests(unittest.TestCase):
         self.assertFalse(self.suite.is_cache_active)
         self.assertIsNone(self.suite.sccache_pid)
 
-    def test_client_cleanup_timeout_does_not_claim_process_retirement(self):
+    def test_client_cleanup_timeout_does_not_claim_process_retirement(self) -> None:
         self.suite.is_cache_active = True
         self.suite.sccache_pid = 123
         with (
@@ -194,10 +195,11 @@ class ClientProcedureTests(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "did not retire"),
         ):
             self.suite.stop_cache("cleanup")
+
         self.assertTrue(self.suite.is_cache_active)
         self.assertEqual(self.suite.sccache_pid, 123)
 
-    def test_exited_process_has_unavailable_final_usage_not_zero_measurements(self):
+    def test_exited_process_has_unavailable_final_usage_not_zero_measurements(self) -> None:
         process_counters = {"cpu_seconds": 1, "reaped_children_cpu_seconds": 0}
         self.suite.sccache_pid = 321
         for process_exit_error in (FileNotFoundError(), ProcessLookupError()):
@@ -229,7 +231,7 @@ class ClientProcedureTests(unittest.TestCase):
                 {"unavailable": "process exited before final capture"},
             )
 
-    def test_only_requested_builds_collect_artifact_inventories(self):
+    def test_only_requested_builds_collect_artifact_inventories(self) -> None:
         for collect_artifacts in (False, True):
             with (
                 self.subTest(collect=collect_artifacts),
@@ -255,7 +257,7 @@ class ClientProcedureTests(unittest.TestCase):
                     artifact_inventory.assert_not_called()
                     self.assertNotIn("artifact_manifest", result)
 
-    def test_probe_reference_runs_rustc_without_the_cache(self):
+    def test_probe_reference_runs_rustc_without_the_cache(self) -> None:
         def compile_probe(arguments: list[str], _name: str, **_kwargs: object) -> dict[str, int]:
             self.assertEqual(arguments[0], "rustc")
             self.assertEqual(
@@ -297,7 +299,7 @@ class ClientProcedureTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "cache_probe.d"):
             require_probe_output(missing_manifest, reference)
 
-    def test_invalid_probe_requires_compiler_failure_without_hits_or_artifacts(self):
+    def test_invalid_probe_requires_compiler_failure_without_hits_or_artifacts(self) -> None:
         compiler_failure_result = {
             "exit_code": 1,
             "artifact_sha256": None,
@@ -337,7 +339,7 @@ class ClientProcedureTests(unittest.TestCase):
         ):
             self.suite.qualify_invalid_source()
 
-    def test_statistics_validate_consumed_counters_and_retain_external_fields(self):
+    def test_statistics_validate_consumed_counters_and_retain_external_fields(self) -> None:
         stats = {
             "cache_hits": {"counts": {"Rust": 1}, "external_detail": "retained"},
             "cache_misses": {"counts": {"Rust": 0}},
@@ -355,6 +357,7 @@ class ClientProcedureTests(unittest.TestCase):
 
         with patch("kuna_tooling.client.subprocess.run", return_value=stats_command):
             observed_snapshot = self.suite.stats("valid", {})
+
         self.assertEqual(observed_snapshot, snapshot)
 
         invalid_counters: list[object] = [True, -1, "0", None, 0.5]
@@ -378,7 +381,9 @@ class ClientProcedureTests(unittest.TestCase):
             ):
                 self.suite.stats("invalid", {})
 
-    def test_statistics_keep_successful_write_settlement_separate_from_compile_failure(self):
+    def test_statistics_keep_successful_write_settlement_separate_from_compile_failure(
+        self,
+    ) -> None:
         stats = {
             "cache_hits": {"counts": {"Rust": 0}},
             "cache_misses": {"counts": {"Rust": 1}},
@@ -412,7 +417,7 @@ class ClientProcedureTests(unittest.TestCase):
             self.assertEqual(poll.call_count, 2 if successful_compilation else 1)
             self.assertEqual(wait.call_count, 1 if successful_compilation else 0)
 
-    def test_statistics_reject_missing_or_malformed_nested_counts(self):
+    def test_statistics_reject_missing_or_malformed_nested_counts(self) -> None:
         malformed_snapshots: list[object] = [
             None,
             [],
@@ -433,7 +438,7 @@ class ClientProcedureTests(unittest.TestCase):
 
 
 class HistoryStoreObserverTests(unittest.TestCase):
-    def test_input_record_preserves_the_existing_nested_serialization(self):
+    def test_input_record_preserves_the_existing_nested_serialization(self) -> None:
         build = BuildInput(Revision("release", "commit", "lock digest"), variant=3)
         self.assertEqual(
             build_input_record(build),
@@ -448,7 +453,7 @@ class HistoryStoreObserverTests(unittest.TestCase):
             },
         )
 
-    def test_empty_snapshot_has_no_probe_or_charge(self):
+    def test_empty_snapshot_has_no_probe_or_charge(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(
                 store_snapshot(Path(directory)),
@@ -462,7 +467,7 @@ class HistoryStoreObserverTests(unittest.TestCase):
                 },
             )
 
-    def test_snapshot_reads_independent_envelopes_and_counts_probe_charge(self):
+    def test_snapshot_reads_independent_envelopes_and_counts_probe_charge(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".kuna").write_bytes(b"owned store marker")
@@ -474,6 +479,7 @@ class HistoryStoreObserverTests(unittest.TestCase):
                 (root / name).write_bytes(envelope + body)
 
             snapshot = store_snapshot(root)
+
             self.assertEqual(
                 snapshot["objects"],
                 {
@@ -494,7 +500,7 @@ class HistoryStoreObserverTests(unittest.TestCase):
                 sum((root / name).stat().st_blocks * 512 for name in ("a" * 64, "probe")),
             )
 
-    def test_snapshot_rejects_invalid_envelopes_and_unsettled_files(self):
+    def test_snapshot_rejects_invalid_envelopes_and_unsettled_files(self) -> None:
         body = b"artifact"
         valid_header = struct.pack("<8sQ32s", b"KUNA0001", 8, hashlib.sha256(body).digest())
         for contents in (b"short", valid_header + b"wrong!!!", valid_header + body + b"extra"):
@@ -512,7 +518,7 @@ class HistoryStoreObserverTests(unittest.TestCase):
 
 
 class ArtifactObserverTests(unittest.TestCase):
-    def test_inventory_checks_cached_outputs_not_only_the_executable(self):
+    def test_inventory_checks_cached_outputs_not_only_the_executable(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory)
             dependencies_root = target / "debug/deps"
@@ -541,7 +547,7 @@ class ArtifactObserverTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "libcrate.rmeta"):
                 require_artifacts(artifact_manifest(target), expected_manifest)
 
-    def test_another_workers_output_cannot_supply_the_reference(self):
+    def test_another_workers_output_cannot_supply_the_reference(self) -> None:
         reference: BuildArtifacts = {
             "binary_sha256": "a" * 64,
             "artifact_manifest": {"crate.rlib": "b" * 64},

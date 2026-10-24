@@ -43,7 +43,7 @@ class TraceEvent(RequestEvent, total=False):
 class TraceProxy(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, backend_port: int, trace_path: Path):
+    def __init__(self, backend_port: int, trace_path: Path) -> None:
         # TCPServer calls server_close if binding fails during construction.
         self.stall_release = threading.Event()
         self.stall_thread: threading.Thread | None = None

@@ -123,8 +123,9 @@ in `ruff.toml` and `pyrightconfig.json`.
 ## Formatting and lints
 
 Run `cargo xtask fmt` for canonical formatting. [dprint.json](dprint.json) selects files and uses
-pinned Markdown, Rust and Python formatters. Use sentence-case Markdown headings and let dprint wrap
-prose to 100 columns.
+pinned Markdown, Rust and Python formatters. Python import sorting is included. For other lint
+repairs, run `.dev-tools/bin/ruff check --fix tests` separately and review the diff. Use
+sentence-case Markdown headings and let dprint wrap prose to 100 columns.
 
 [rustfmt-nightly.toml](rustfmt-nightly.toml) sets 100 columns, `Default` small-item heuristics,
 `Crate` import granularity and `StdExternalCrate` import groups. Canonical Rust formatting uses

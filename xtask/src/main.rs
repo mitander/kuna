@@ -161,18 +161,31 @@ fn format(mode: FormatMode) -> Result<(), String> {
     let tools = tools::Tools::local();
     tools.check()?;
 
-    match mode {
-        FormatMode::Check => {
-            run(Command::new(&tools.ruff).args(["check", "tests"]))?;
-            run(Command::new("bash").args(["-n", "tests/setup-client.sh"]))?;
-            run(Command::new("bash").args(["-n", "tests/setup-comparison.sh"]))?;
-            tools.dprint("check")
-        }
-        FormatMode::Write => {
-            run(Command::new(&tools.ruff).args(["check", "--fix", "tests"]))?;
-            tools.dprint("fmt")
-        }
+    for mut command in format_commands(mode, &tools) {
+        run(&mut command)?;
     }
+    Ok(())
+}
+
+fn format_commands(mode: FormatMode, tools: &tools::Tools) -> Vec<Command> {
+    let mut commands = Vec::new();
+    let operation = match mode {
+        FormatMode::Write => "fmt",
+        FormatMode::Check => {
+            let mut lint = Command::new(&tools.ruff);
+            lint.args(["check", "tests"]);
+            commands.push(lint);
+
+            for script in ["tests/setup-client.sh", "tests/setup-comparison.sh"] {
+                let mut syntax = Command::new("bash");
+                syntax.args(["-n", script]);
+                commands.push(syntax);
+            }
+            "check"
+        }
+    };
+    commands.push(tools.dprint_command(operation));
+    commands
 }
 
 fn check_documentation() -> Result<(), String> {
@@ -267,6 +280,45 @@ fn capture_stdout(command: &mut Command) -> Result<String, String> {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_formatter_commands_separate_formatting_from_lint_checks() {
+        for (mode, expected) in [
+            (
+                FormatMode::Write,
+                vec![vec!["dprint", "fmt", "--config", "dprint.json"]],
+            ),
+            (
+                FormatMode::Check,
+                vec![
+                    vec!["ruff", "check", "tests"],
+                    vec!["bash", "-n", "tests/setup-client.sh"],
+                    vec!["bash", "-n", "tests/setup-comparison.sh"],
+                    vec!["dprint", "check", "--config", "dprint.json"],
+                ],
+            ),
+        ] {
+            let commands = format_commands(mode, &tools::Tools::local());
+            let actual: Vec<Vec<&str>> = commands
+                .iter()
+                .map(|command| {
+                    let program = Path::new(command.get_program())
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap();
+                    std::iter::once(program)
+                        .chain(
+                            command
+                                .get_args()
+                                .map(|argument| argument.to_str().unwrap()),
+                        )
+                        .collect()
+                })
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn unit_native_artifact_uses_cargo_path_not_a_default_target() {

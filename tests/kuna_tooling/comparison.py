@@ -150,7 +150,7 @@ def redis_config_path(path: Path) -> str:
 
 
 class Baseline:
-    def __init__(self, kind: str, root: Path, work: Path, evidence: Path, port: int):
+    def __init__(self, kind: str, root: Path, work: Path, evidence: Path, port: int) -> None:
         self.kind = kind
         self.root = root
         self.work = work
@@ -236,7 +236,7 @@ class Baseline:
 class ComparisonSuite(ClientSuite):
     def __init__(
         self, work: Path, evidence: Path, kind: str, socket_root: Path, *, mode: str = "direct"
-    ):
+    ) -> None:
         self.kind = kind
         self.backend_password: str | None = None
         super().__init__(work, evidence, mode=mode)
