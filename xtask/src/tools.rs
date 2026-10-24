@@ -323,6 +323,10 @@ fn verify_checksum(path: &Path, digest: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Test setup and assertions fail by panicking"
+)]
 mod tests {
     use super::*;
 

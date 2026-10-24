@@ -484,6 +484,10 @@ pub(super) fn read_at(file: &File, buffer: &mut [u8], offset_bytes: u64) -> io::
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Test setup and assertions fail by panicking"
+)]
 mod tests {
     use super::*;
 

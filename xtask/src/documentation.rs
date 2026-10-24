@@ -1,8 +1,8 @@
-//! Checks that shared Rust interfaces have documentation, including nested `pub(super)` items.
+//! Checks explicit `pub` declarations, even where private modules limit effective visibility.
 //!
-//! Syn parses source before cfg evaluation and macro expansion. Private helpers are exempt.
-//! Fields, variants and module prose need human review. Re-exports and trait implementations reuse
-//! their original contracts. Rustdoc checks links and APIs visible to the compiler.
+//! Syn parses source before cfg evaluation and macro expansion. Consequential restricted/private
+//! contracts, fields, variants and module prose need human review rather than blanket coverage.
+//! Re-exports and trait implementations reuse original contracts. Rustdoc validates compiled docs.
 
 use std::{fs, path::Path};
 
@@ -122,9 +122,7 @@ impl<'ast> Visit<'ast> for SharedDocumentation {
             Item::TraitAlias(item) => Some((&item.vis, &item.attrs, &item.ident)),
             _ => None,
         };
-        if let Some((visibility, attributes, name)) = declaration
-            && !matches!(visibility, Visibility::Inherited)
-        {
+        if let Some((Visibility::Public(_), attributes, name)) = declaration {
             self.require(attributes, name);
         }
         visit::visit_item(self, item);
@@ -151,21 +149,21 @@ impl<'ast> Visit<'ast> for SharedDocumentation {
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-        if !matches!(item.vis, Visibility::Inherited) {
+        if matches!(item.vis, Visibility::Public(_)) {
             self.require(&item.attrs, &item.sig.ident);
         }
         visit::visit_impl_item_fn(self, item);
     }
 
     fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
-        if !matches!(item.vis, Visibility::Inherited) {
+        if matches!(item.vis, Visibility::Public(_)) {
             self.require(&item.attrs, &item.ident);
         }
         visit::visit_impl_item_const(self, item);
     }
 
     fn visit_impl_item_type(&mut self, item: &'ast syn::ImplItemType) {
-        if !matches!(item.vis, Visibility::Inherited) {
+        if matches!(item.vis, Visibility::Public(_)) {
             self.require(&item.attrs, &item.ident);
         }
         visit::visit_impl_item_type(self, item);
@@ -178,9 +176,7 @@ impl<'ast> Visit<'ast> for SharedDocumentation {
             syn::ForeignItem::Type(item) => Some((&item.vis, &item.attrs, &item.ident)),
             _ => None,
         };
-        if let Some((visibility, attributes, name)) = declaration
-            && !matches!(visibility, Visibility::Inherited)
-        {
+        if let Some((Visibility::Public(_), attributes, name)) = declaration {
             self.require(attributes, name);
         }
         visit::visit_foreign_item(self, item);
@@ -188,7 +184,7 @@ impl<'ast> Visit<'ast> for SharedDocumentation {
 
     fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
         let was_shared_trait = self.is_shared_trait;
-        self.is_shared_trait = !matches!(item.vis, Visibility::Inherited);
+        self.is_shared_trait = matches!(item.vis, Visibility::Public(_));
         self.scope.push(item.ident.to_string());
         visit::visit_item_trait(self, item);
         self.scope.pop();
@@ -209,11 +205,15 @@ impl<'ast> Visit<'ast> for SharedDocumentation {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Test setup and assertions fail by panicking"
+)]
 mod tests {
     use super::*;
 
     #[test]
-    fn unit_shared_documentation_checks_every_explicit_visibility() {
+    fn unit_shared_documentation_checks_pub_without_requiring_restricted_boilerplate() {
         let source = r#"
             mod parent { mod child {
                 pub fn unrestricted() {}
@@ -221,7 +221,10 @@ mod tests {
                 pub(super) async fn parent_visible() {}
                 pub(in crate::parent) const LIMIT: usize = 1;
                 pub(super) struct Record;
-                impl Record { pub(super) fn observe(&self) {} }
+                impl Record {
+                    pub fn observe(&self) {}
+                    pub(super) fn parent_helper(&self) {}
+                }
             }}
             fn root_private_helper() {}
         "#;
@@ -229,11 +232,7 @@ mod tests {
             missing_documentation(source).unwrap(),
             [
                 "parent::child::unrestricted",
-                "parent::child::crate_visible",
-                "parent::child::parent_visible",
-                "parent::child::LIMIT",
-                "parent::child::Record",
-                "parent::child::Record::observe",
+                "parent::child::Record::observe"
             ]
         );
     }
@@ -241,32 +240,73 @@ mod tests {
     #[test]
     fn unit_shared_documentation_checks_shared_types_values_and_associated_items() {
         let source = r#"
-            pub(self) type LocalAlias = usize;
-            pub(crate) static COUNT: usize = 0;
-            pub(super) enum State { Ready }
+            pub type Alias = usize;
+            pub static COUNT: usize = 0;
+            pub enum State { Ready }
             pub union Bits { integer: u64 }
             /// A documented record does not impose comments on every obvious field.
             pub struct Record { pub count: usize }
-            impl Record { pub(super) const LIMIT: usize = 1; }
+            impl Record {
+                pub const LIMIT: usize = 1;
+                pub type Value = usize;
+            }
             unsafe extern "C" { pub fn external_call(); }
         "#;
         assert_eq!(
             missing_documentation(source).unwrap(),
             [
-                "LocalAlias",
+                "Alias",
                 "COUNT",
                 "State",
                 "Bits",
                 "Record::LIMIT",
+                "Record::Value",
                 "external_call",
             ]
         );
     }
 
     #[test]
+    fn unit_shared_documentation_leaves_restricted_contract_selection_to_review() {
+        for visibility in [
+            "pub(crate)",
+            "pub(super)",
+            "pub(self)",
+            "pub(in crate::parent)",
+        ] {
+            let source = format!(
+                r#"
+                    {visibility} fn helper() {{}}
+                    {visibility} type Alias = usize;
+                    {visibility} const LIMIT: usize = 1;
+                    {visibility} static COUNT: usize = 0;
+                    {visibility} struct Record;
+                    {visibility} enum State {{ Ready }}
+                    {visibility} union Bits {{ integer: u64 }}
+                    {visibility} trait Behavior {{
+                        fn invoke(&self);
+                        const LIMIT: usize;
+                        type Value;
+                    }}
+                    impl Record {{
+                        {visibility} fn observe(&self) {{}}
+                        {visibility} const LIMIT: usize = 1;
+                        {visibility} type Value = usize;
+                    }}
+                    unsafe extern "C" {{ {visibility} fn external_call(); }}
+                "#
+            );
+            assert!(
+                missing_documentation(&source).unwrap().is_empty(),
+                "{visibility}"
+            );
+        }
+    }
+
+    #[test]
     fn unit_shared_documentation_requires_text_not_ordinary_or_hidden_comments() {
         for comment in ["", "// prose", "///", "#[doc(hidden)]", "#[doc = \"  \" ]"] {
-            let source = format!("{comment}\npub(super) fn shared() {{}}");
+            let source = format!("{comment}\npub fn shared() {{}}");
             assert_eq!(
                 missing_documentation(&source).unwrap(),
                 ["shared"],
@@ -279,7 +319,7 @@ mod tests {
             "#[doc = \"Caller contract.\"]",
             "#[doc = include_str!(\"contract.md\")]",
         ] {
-            let source = format!("{comment}\npub(super) fn shared() {{}}");
+            let source = format!("{comment}\npub fn shared() {{}}");
             assert!(
                 missing_documentation(&source).unwrap().is_empty(),
                 "{comment}"
@@ -290,14 +330,21 @@ mod tests {
     #[test]
     fn unit_shared_documentation_checks_cfg_branches_and_trait_contracts() {
         let source = r#"
-            #[cfg(test)] pub(super) fn test_seam() {}
+            #[cfg(test)] pub fn test_seam() {}
+            #[cfg(any())] pub fn disabled_branch() {}
             /// Shared behavior.
-            pub(super) trait Behavior {
+            pub trait Behavior {
                 fn invoke(&self);
                 const LIMIT: usize;
                 type Value;
             }
             impl Behavior for Record { fn invoke(&self) {} }
+            pub(crate) trait InternalBehavior {
+                fn helper(&self);
+                const LIMIT: usize;
+                type Value;
+            }
+            pub(self) type LocalAlias = usize;
             struct Record;
             impl Record { fn private_helper(&self) {} }
             pub use other::Documented;
@@ -308,6 +355,7 @@ mod tests {
             missing_documentation(source).unwrap(),
             [
                 "test_seam",
+                "disabled_branch",
                 "Behavior::invoke",
                 "Behavior::LIMIT",
                 "Behavior::Value",

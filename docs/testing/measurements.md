@@ -1,8 +1,6 @@
 # Measurements and experiments
 
-What do the workloads measure, and which comparisons are justified by their results? This reference
-covers build history, HTTP workloads, backend comparisons and measurement interpretation. Use the
-[testing guide](../TESTING.md#required-checks-for-a-change) to choose checks. Its
+Use the [testing guide](../TESTING.md#required-checks-for-a-change) to choose checks. Its
 [Linux preparation](../TESTING.md#run-linux-qualification) and
 [run definitions](../TESTING.md#runs-suites-and-ci-lanes) apply throughout.
 
@@ -21,19 +19,18 @@ cargo xtask experiment comparison-baseline --output .build/baseline-results
 
 `history` includes trace conformance and the complete two-repetition build-history sweep. Allow more
 than twenty minutes on a prepared machine. `bench` measures HTTP workloads. `comparison-all` adds
-Kuna to the backend comparison. For comparison, retained-evidence verification checks only
-completion and source/binary identity, not measurement contents. Its report states that limit.
+Kuna to the backend comparison. Comparison verification checks
+[completion and identity only](#comparison-results).
 
 <a id="build-history-experiment"></a>
 <a id="measure-retention-across-build-history"></a>
 
 ## Build-history retention
 
-Run `cargo xtask experiment history --output DIR` with a new output directory to see how retention
-changes across builds. After the gates and trace conformance, `client_history.py` uses `ClientSuite`
-to build pinned ripgrep 15.0.0, 15.1.0 and 15.2.0, then revisit the oldest revision. Eight unused
-compiler-cfg variants create separate key churn. Revisiting old and new inputs and repeating the
-newest build exposes retained and warm reuse.
+After the gates and trace conformance, `client_history.py` uses `ClientSuite` to build pinned
+ripgrep 15.0.0, 15.1.0 and 15.2.0, then revisit the oldest revision. Eight unused compiler-cfg
+variants create separate key churn. Revisiting old and new inputs and repeating the newest build
+exposes retained and warm reuse.
 
 <a id="run-matched-build-sequences"></a>
 
@@ -108,20 +105,14 @@ swapped keys, streaming, hashing and outcome accounting as part of `ci`.
 <a id="early-competitive-comparison"></a>
 <a id="compare-cache-backends"></a>
 
+<a id="prepare-matched-runs"></a>
+<a id="prepare-the-baseline-and-candidate"></a>
+
 ## Backend comparisons
 
-The comparison measures successful work, latency under pressure, retention, recovery and resource
-costs against stated workloads and budgets. Use it to identify where server resources go and whether
-those costs provide useful cache service. Compare complete workloads rather than isolated latency or
-memory figures.
-
-<a id="prepare-matched-runs"></a>
-
-### Prepare the baseline and candidate
-
-Run the baseline before choosing numerical objectives or inspecting candidate results. As in other
-Linux experiments, preparation runs CI, native checks and exact-binary replay, then prepares pinned
-ripgrep, its compiler/dependencies and released sccache:
+Run the baseline before choosing numerical objectives or inspecting candidate results. Preparation
+runs CI, native checks and exact-binary replay, then prepares pinned ripgrep, its
+compiler/dependencies and released sccache:
 
 ```sh
 cargo xtask experiment comparison-baseline --output .build/comparison-baseline

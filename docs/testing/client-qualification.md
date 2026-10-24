@@ -1,8 +1,5 @@
 # Client qualification
 
-Which released-client behaviors are checked, and which outage guarantees remain unresolved? This
-reference describes the pinned client fixture, worker-root reuse and the outstanding outage trials.
-
 Choose checks with the [testing guide](../TESTING.md#required-checks-for-a-change), then follow its
 [Linux preparation](../TESTING.md#run-linux-qualification) in a fresh owned Linux x86-64 checkout.
 Run xtask commands from the Kuna repository root. The prepared-fixture rerun below uses the ripgrep

@@ -5,6 +5,10 @@
 //! client tests check what the model cannot. Replay records the source and scheduler identities.
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Test setup and assertions fail by panicking"
+)]
 mod reads;
 
 use std::io::{self, Write as _};
@@ -1224,6 +1228,10 @@ fn check_model(
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Test setup and assertions fail by panicking"
+)]
 mod tests {
     use super::*;
 
@@ -1527,6 +1535,7 @@ mod tests {
             publish(&mut state, key_for(0), 3, digest_for(1)).unwrap();
             let old = state.lookup(key_for(0)).unwrap();
             let reader = open_model_read(&mut state, key_for(0)).unwrap().unwrap();
+
             let upload = state.begin_upload(key_for(0), 4).unwrap();
             let private = setup(&mut state, upload).unwrap();
             let job = issue_write(&mut state, upload, private, b"next", 0).unwrap();
@@ -1535,6 +1544,7 @@ mod tests {
             } = complete_write(&mut state, job, false, 0).unwrap();
             assert!(delivered);
             state.seal(upload, digest_for(2)).unwrap();
+
             let job = state.prepare_publication(upload, private).unwrap();
             check_owned_credits(&state.operations(), [0; 4], [1, 0, 0, 0]).unwrap();
             let (_, rejected) = state
@@ -1548,9 +1558,11 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+
             let job = state.prepare_publication(upload, private).unwrap();
             let job = submit_job(&mut state, job).unwrap();
             check_owned_credits(&state.operations(), [0; 4], [0, 1, 0, 0]).unwrap();
+
             state.executing(job.id()).unwrap();
             let mut namespace_version = 1;
             let completion = job.publish(|_, _, _| {
@@ -1559,15 +1571,18 @@ mod tests {
                 }
                 succeeds
             });
+
             // A completed physical effect alone cannot permit conflicting work or return a credit.
             check_owned_credits(&state.operations(), [0; 4], [0, 0, 1, 0]).unwrap();
             let receipt = completion.receipt();
             assert!(state.finished(receipt).unwrap());
             check_owned_credits(&state.operations(), [0; 4], [0, 0, 0, 1]).unwrap();
+
             let mut premature = state.operations();
             premature.awaiting_application = 0;
             premature.available += 1;
             assert!(check_owned_credits(&premature, [0; 4], [0, 0, 0, 1]).is_err());
+
             let before = state.operations();
             assert_eq!(state.operations(), before);
             assert_eq!(
@@ -1589,6 +1604,7 @@ mod tests {
                 ),
                 (52, 51)
             );
+
             let AppliedLifecycle {
                 private,
                 succeeded: observed_success,
@@ -1598,6 +1614,7 @@ mod tests {
             drop(private);
             assert!(!state.finished(receipt).unwrap());
             check_owned_credits(&state.operations(), [0; 4], [0; 4]).unwrap();
+
             assert_eq!(namespace_version, if succeeds { 2 } else { 1 });
             let visible = state.lookup(key_for(0)).unwrap();
             assert_eq!(
@@ -1606,6 +1623,7 @@ mod tests {
             );
             assert_eq!(state.reader(reader.reader()).unwrap().entry(), old);
             assert_eq!(state.inspect(0).stored_bytes, 103);
+
             if !succeeds {
                 let garbage = state
                     .entries()
@@ -1619,6 +1637,7 @@ mod tests {
                 let applied = apply_lifecycle(&mut state, completion).unwrap();
                 assert!(!applied.succeeded);
                 assert_eq!(state.inspect(0).stored_bytes, 103);
+
                 let job = state.prepare_cleanup::<ModelFile>(garbage).unwrap();
                 let job = submit_job(&mut state, job).unwrap();
                 state.executing(job.id()).unwrap();
@@ -1628,11 +1647,13 @@ mod tests {
                 state.apply_lifecycle(completion).unwrap();
                 assert_eq!(state.inspect(0).stored_bytes, 51);
             }
+
             state.close_read(reader).unwrap();
             assert_eq!(
                 state.inspect(0).stored_bytes,
                 if succeeds { 52 } else { 51 }
             );
+
             let reader = open_model_read(&mut state, key_for(0)).unwrap().unwrap();
             state.close_read(reader).unwrap();
             publish(&mut state, key_for(1), 2, digest_for(3)).unwrap();

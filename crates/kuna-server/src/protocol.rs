@@ -223,6 +223,10 @@ fn trim_header_whitespace(mut bytes: &[u8]) -> &[u8] {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Test setup and assertions fail by panicking"
+)]
 mod tests {
     use super::*;
 

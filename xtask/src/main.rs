@@ -25,8 +25,10 @@ fn main() -> ExitCode {
 }
 
 fn execute() -> Result<(), String> {
-    env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
-        .map_err(|error| error.to_string())?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask's manifest directory is a child of the workspace root");
+    env::set_current_dir(root).map_err(|error| error.to_string())?;
 
     let mut arguments = env::args().skip(1);
     let lane = arguments.next().unwrap_or_else(|| "help".into());
@@ -259,6 +261,10 @@ fn capture_stdout(command: &mut Command) -> Result<String, String> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Test setup and assertions fail by panicking"
+)]
 mod tests {
     use super::*;
 

@@ -139,6 +139,10 @@ fn parse_options(arguments: &[String]) -> Result<Options, Box<dyn std::error::Er
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Test setup and assertions fail by panicking"
+)]
 mod tests {
     use super::*;
 

@@ -49,7 +49,7 @@ read-only review. Client, benchmark and exact-artifact changes follow the
 [change-to-check table](docs/TESTING.md#required-checks-for-a-change). Cross-compilation is not
 runtime evidence. Missing required tests or review means the work is incomplete.
 
-`cargo xtask docs-check` checks shared Rust declarations and rustdoc links.
+`cargo xtask docs-check` checks explicit `pub` Rust declarations and rustdoc links.
 [STYLE](STYLE.md#documentation-and-checks) defines the caller-facing documentation contract. Review
 the explanation as well as its presence.
 

@@ -1,8 +1,6 @@
 # Retained evidence
 
-What can a saved results directory establish, and which source does it describe? This reference
-covers verification, source identity and the limits of reading saved observations. Use the
-[testing guide](../TESTING.md#required-checks-for-a-change) to choose checks, and its
+Use the [testing guide](../TESTING.md#required-checks-for-a-change) to choose checks, and its
 [run and suite definitions](../TESTING.md#runs-suites-and-ci-lanes) when interpreting a summary.
 
 <a id="verify-retained-evidence"></a>

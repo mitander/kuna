@@ -890,6 +890,10 @@ fn allocate_pool<T: Default + Clone>(capacity: usize) -> Result<Box<[T]>, Failur
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Test setup and assertions fail by panicking"
+)]
 mod tests {
     use super::*;
 

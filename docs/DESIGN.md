@@ -689,22 +689,14 @@ remain outside the runtime.
 ### Simulation coverage
 
 Simulation runs production Engine/Core transitions against a simpler, independent model of values
-and resources. Production assertions catch impossible internal relationships. After every event, the
-oracle checks values, owners, charges and pending operations without relying on those assertions.
-Keep important fixed schedules and semantic snapshots alongside generated histories. They capture
-behavior, not private pool layout.
+and resources. The oracle must expose ownership defects even when production assertions don't fire.
+[TESTING's simulation contract](TESTING.md#simulation-contract) defines the independent observations
+and fixed-history requirements. Its [coverage inventory](TESTING.md#coverage-by-guarantee) lists the
+operation and fault histories.
 
-The simulator schedules upload setup, private writes, publication, cleanup, read-open and eviction
-through production Engine. Fixed read histories also execute verification and streaming against
-independent byte/digest fixtures. They cover cancellation, late or duplicate notifications,
-partial/error completion and healthy progress. Independent resource owners check credits, buffers,
-pins and namespace fences at coordination boundaries. Fixed histories hold physical open, rename and
-unlink outcomes before application and retain ownership of lost results. This is not evidence of
-real worker scheduling or delivery.
-
-A model cannot supply kernel behavior. If native defects repeatedly escape it, revisit the model's
-boundary instead of adding seeds indefinitely. [TESTING](TESTING.md) describes the histories,
-observers and commands.
+Modeled execution lets tests hold physical outcomes before metadata application, but cannot supply
+kernel behavior or qualify real worker scheduling and delivery. If native defects repeatedly escape
+it, revisit the model's boundary instead of adding seeds indefinitely.
 
 <a id="transport-and-access"></a>
 

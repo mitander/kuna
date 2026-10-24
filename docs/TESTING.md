@@ -1,7 +1,7 @@
 # Testing
 
-Which checks does a change need, and what does passing establish? Start with the table below. Run
-commands from the repository root after [setup](#setup-and-commands).
+Choose checks from the table below. Run commands from the repository root after
+[setup](#setup-and-commands).
 
 <a id="ordinary-completion-and-targeted-lanes"></a>
 
@@ -67,7 +67,7 @@ whole list immediately before it:
 | ---------------------------------- | --------------------------------------------------------------- |
 | `cargo xtask fmt-check`            | Canonical formatting, Python lints and shell syntax             |
 | `cargo xtask python-check`         | Selected Ruff rules and strict Pyright across maintained Python |
-| `cargo xtask docs-check`           | Shared Rust declarations and rustdoc                            |
+| `cargo xtask docs-check`           | Explicit `pub` Rust declarations and rustdoc                    |
 | `cargo xtask unit`                 | The workspace's `unit_` tests                                   |
 | `cargo xtask sim`                  | The server's `sim_` tests                                       |
 | `cargo test --locked -p kuna-core` | Core tests without compiling the server                         |
@@ -79,10 +79,10 @@ through `native`.
 ### Completion commands
 
 `ci` checks canonical formatting, selected Python lints, strict Python types, strict all-target
-workspace Clippy, shared-interface documentation and warning-denying private-item rustdoc. It runs
-units, offline fixture-observer regressions, bounded simulation and release compilation. It opens no
-sockets and runs no clients or benchmarks. `docs-check` checks Rust declarations and rustdoc links,
-not whether prose agrees with the code.
+workspace Clippy, explicit `pub` declaration documentation and warning-denying private-item rustdoc.
+It runs units, offline fixture-observer regressions, bounded simulation and release compilation. It
+opens no sockets and runs no clients or benchmarks. `docs-check` checks Rust declarations and
+rustdoc links, not whether prose agrees with the code.
 
 `native` exercises the built release executable with real files and loopback sockets. It also runs
 ignored adapter tests in an optimized Rust test binary and proxy checks for partial transfers, lost
@@ -224,7 +224,8 @@ owners rather than relying on queue length:
 ### Owned reads and eviction
 
 Fixed histories in `crates/kuna-server/src/simulation/reads.rs` use production Engine operations
-with independent literal bytes, digest vectors and ownership expectations:
+with independent literal bytes, digest vectors and ownership expectations. They execute bounded
+verification and streaming with actual modeled bytes:
 
 - Cancel read-open, verification and streaming in Preparing, Queued, Executing and
   AwaitingApplication. Pins, credits, buffers and fences remain until rollback or application.
@@ -256,11 +257,10 @@ invariant failure, which must propagate unchanged.
 
 ### Publication and crash histories
 
-After each simulated event, the oracle compares values and owners. Fixed histories hold readers
-through replacement, from zero-byte values through the object limit. They compare the old pinned
-content with the new lookup and derive charges independently. Five publication crash boundaries
-check restart against a separately modeled namespace. The cancellation snapshot keeps the cleanup
-charge through slot reuse and late completion.
+Fixed histories hold readers through replacement, from zero-byte values through the object limit.
+They compare the old pinned content with the new lookup and derive charges independently. Five
+publication crash boundaries check restart against a separately modeled namespace. The cancellation
+snapshot keeps the cleanup charge through slot reuse and late completion.
 
 ### Filesystem and descriptor ownership
 
@@ -376,25 +376,22 @@ The simulator must call production Engine coordination and settlement as well as
 is scheduling, RNG, modeled execution and the complete namespace. It must not reproduce Engine's
 operation lifecycle, credit accounting or namespace fences in another coordinator.
 
-The oracle keeps complete values, versioned pins and expected owners, charges and pending
-operations. It doesn't copy production pools or eviction choices. Private writes reach this boundary
-through Engine jobs, owned resources and completions. The driver checks Preparing, Queued, Executing
-and AwaitingApplication credit/buffer owners against independent model jobs and completions.
-Receiving a completion is not enough to make its resources available. The fixed cancellation history
-preserves its reviewed Core semantic snapshot through this path.
+The [operation histories](#coverage-by-guarantee) use owned Engine jobs and completions, not
+synchronous compatibility mutation methods. The random driver's semantic version oracle remains
+independent of the fixed read histories' modeled bytes and digest fixtures.
 
-The independent model also holds namespace and pinned-value expectations. Upload setup, publication,
-cleanup, read-open and eviction pass through owned Engine jobs and completions. Fixed read histories
-also exercise bounded verification and streaming with actual modeled bytes. The random driver's
-semantic version oracle remains independent of these byte/digest fixtures. Both use the maintained
-coordinator, not synchronous compatibility mutation methods. These checks do not qualify real worker
-scheduling, failure, delivery and shutdown.
+The driver checks Preparing, Queued, Executing and AwaitingApplication credit/buffer owners against
+independent model jobs and completions. Receiving a completion is not enough to make its resources
+available. The fixed cancellation history preserves its reviewed Core semantic snapshot through this
+path. These checks do not qualify real worker scheduling, failure, delivery or shutdown.
 
 <a id="check-values-and-resource-owners"></a>
 
 ### Values and resource owners
 
-After every event, derive the following from the oracle's own state:
+The oracle keeps complete values, versioned pins, namespace state and expected owners, charges and
+pending operations, not production pools or eviction choices. After every event, derive the
+following from the oracle's own state:
 
 - One upload owner for each private entry and at most one live value for each key.
 - Matching model pins and Core readers, including generation and stable entry identity.
@@ -433,8 +430,8 @@ overlaps must execute:
 Every semantic counter must be nonzero across the fixed seeds. Healthy-window publications also have
 a separate counter. Publishing in a fault-only interval must not advance it. The seeded test checks
 that distinction with a fault-only interval that really publishes. This counter stays internal,
-outside replay JSON. Negative controls include a same-length wrong value and a Core reader with no
-model pin.
+outside replay JSON. The [observer negative controls](#negative-controls-for-the-observers) check
+wrong values and unowned pins.
 
 <a id="keep-the-progress-assumptions-explicit"></a>
 
