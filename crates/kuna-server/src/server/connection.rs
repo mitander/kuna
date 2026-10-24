@@ -46,7 +46,9 @@ pub(super) enum Phase {
 }
 
 /// Private file, reservation identity and acknowledged write progress.
-/// A failed write can leave bytes that Core hasn't acknowledged. Cancellation keeps the full charge.
+/// Successful prefixes, including those before a write failure, are applied before returning to
+/// this phase. A completion still owned by Engine has not yet advanced these counters.
+/// Cancellation keeps the full charge.
 pub(super) struct Upload {
     pub(super) id: UploadId,
     pub(super) entry: EntryId,
@@ -132,9 +134,10 @@ impl Request {
         Ok(())
     }
 
-    /// Takes the private file for synchronous publication. Apply its physical result before polling,
-    /// inspection or another namespace operation, even on failure.
-    /// Other phases are rejected unchanged. Success leaves empty header state until publication finishes.
+    /// Takes the upload for an owned body-write or publication job. Other phases are rejected
+    /// unchanged. Success leaves empty header state. Restore the returned resources or settle the
+    /// upload before polling or inspection. A namespace result must be applied before other
+    /// namespace work, even on failure.
     pub(super) fn take_upload(&mut self) -> Result<Upload, Error> {
         match mem::replace(&mut self.phase, Phase::Headers { used_bytes: 0 }) {
             Phase::Upload(upload) => Ok(upload),

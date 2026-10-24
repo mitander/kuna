@@ -1,4 +1,9 @@
-//! Contributor commands. Cargo handles compilation and caching. Only `setup` downloads tools.
+//! Contributor command dispatch from the workspace root. Cargo handles compilation and caching.
+//!
+//! Run `cargo xtask help` for commands. `fmt` writes canonical formatting, while `ci` runs the
+//! deterministic completion gate without opening sockets. `native` adds real files and loopback
+//! sockets. Only explicit `setup` installs contributor tools and fetches Cargo dependencies.
+//! Client qualification and evidence commands forward to the maintained Python tooling.
 
 mod documentation;
 mod tools;

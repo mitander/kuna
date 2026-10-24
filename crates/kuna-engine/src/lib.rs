@@ -4,6 +4,37 @@
 //! completion. Cancellation frees the request, not its physical work. A namespace fence spans physical
 //! results and metadata application for owned read-open, publication and eviction. This workspace API
 //! is not a cache SDK. There is no mutable Core escape hatch.
+//!
+//! Construct [`Engine`] before storage recovery or admission. Prepare an owned [`Job`], offer it
+//! through [`Engine::submit`], record [`Engine::executing`] before execution, then pass the returned
+//! completion's [`Receipt`] to [`Engine::finished`]. The operation-specific apply method settles
+//! metadata and returns resources. A rejected submission instead returns the unissued job for retry
+//! or rollback. Dropping a job or completion does not roll back its credit or settle its charge.
+//!
+//! Keep jobs, completions, identities, private files and pinned reads with the Engine that created
+//! or admitted them. Identities are local to an Engine, not globally unique. Executors supply known
+//! physical outcomes. They must not turn a lost or ambiguous result into an observed failure.
+//!
+//! For example, rejection before execution leaves the upload's progress unchanged and allows the
+//! caller to recover its in-memory file without consuming a credit:
+//!
+//! ```
+//! use kuna_core::{Config, Key};
+//! use kuna_engine::{Engine, Limits, PrivateFile, Submission};
+//!
+//! let mut engine = Engine::new(Config::standard(1024), Limits::default())?;
+//! let upload = engine.begin_upload(Key::Probe, 3)?;
+//! let private = PrivateFile::new(Vec::<u8>::new());
+//! let job = engine.prepare_write(upload, private, b"abc").unwrap();
+//! let (_, job) = engine.submit(job, Submission::Rejected).unwrap_err().into_parts();
+//! let private = engine.rollback(job).unwrap();
+//!
+//! // No executor wrote to this modeled file.
+//! assert!(private.file().is_empty());
+//! assert_eq!(engine.upload(upload).unwrap().written_bytes(), 0);
+//! assert_eq!(engine.operations().available, 8);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 #![deny(unsafe_code)]
 
@@ -160,8 +191,10 @@ impl Engine {
     }
 
     /// Claims a credit and fixed buffer, copying offered bytes before returning the owned job.
-    /// Rejects overlapping entry work without changing metadata or taking resources.
-    /// Even an empty body takes a credit until its completion is applied.
+    /// Supply this upload's initialized private file and at most [`TRANSFER_BYTES`] of its remaining
+    /// body. Rejects overlapping entry work, wrong phases, excessive lengths and exhausted pools
+    /// without changing metadata or taking resources. Rejection returns the private file unchanged.
+    /// Even an empty body takes a credit until rollback or completion application.
     pub fn prepare_write<F>(
         &mut self,
         upload: UploadId,

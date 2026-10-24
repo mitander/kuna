@@ -4,6 +4,12 @@
 //! numbers. A handle identifies one use of a record, but doesn't keep its resources alive. Adapters
 //! must settle physical operations before releasing their storage charges. Cancelling a request
 //! doesn't reclaim its storage.
+//!
+//! Construct [`Core`] with validated [`Config`] limits. Uploads follow [`Core::begin_upload`],
+//! sequential [`Core::wrote`] acknowledgments, [`Core::seal`] and publication settlement. Reads pin
+//! a visible version with [`Core::begin_read`] until its descriptor is closed and [`Core::end_read`]
+//! releases the pin. Core checks identities and phases, not whether the reported I/O really happened.
+//! Serving coordinates these obligations through `kuna-engine`, which owns its Core privately.
 
 #![deny(unsafe_code)]
 
@@ -195,7 +201,8 @@ impl UploadDescription {
         self.entry
     }
 
-    /// Counts acknowledged sequential body bytes, excluding pending or failed writes.
+    /// Counts applied sequential body bytes, including successful prefixes before a write failure.
+    /// Pending physical progress is excluded until its completion is applied.
     pub fn written_bytes(self) -> u64 {
         self.written_bytes
     }
@@ -630,8 +637,10 @@ impl Core {
             .map(|upload| upload.describe(handle.slot))
     }
 
-    /// Records one sequential write completion at the given offset. Stale and duplicate notifications
-    /// don't advance a new upload. The caller must still settle the obsolete physical operation.
+    /// Records an actual successful write prefix at the expected body offset, even if a later write
+    /// failed. Returns `Ok(true)` when applied, `Ok(false)` for an obsolete upload or a mismatched
+    /// offset, and an error for a wrong phase or excessive count. The caller must still settle any
+    /// obsolete physical operation. A zero count at the expected offset is accepted without progress.
     pub fn wrote(
         &mut self,
         handle: UploadId,
@@ -678,8 +687,9 @@ impl Core {
         Ok(())
     }
 
-    /// Once publishing starts, disconnection cannot cancel it. The adapter delivers the rename
-    /// result, then applies `published` or `publication_failed` before another namespace operation.
+    /// Moves a sealed, Ready upload into noncancellable Publishing before issuing the rename.
+    /// The adapter holds its namespace boundary until it applies [`Self::published`] or an observed
+    /// [`Self::publication_failed`], even after disconnection. Rejects stale or non-Ready uploads.
     pub fn start_publish(&mut self, handle: UploadId) -> Result<(), Failure> {
         self.advance();
         let upload = self.upload(handle).ok_or(Failure::Stale)?;
@@ -691,7 +701,10 @@ impl Core {
         Ok(())
     }
 
-    /// Apply a successful rename while still holding the adapter's namespace boundary.
+    /// Makes a Publishing upload visible after successful rename, while the adapter still holds its
+    /// namespace boundary. Releases the upload record and converts its reservation to stored bytes.
+    /// Any replaced version stays charged until its last pin ends. Rejects stale or non-Publishing
+    /// uploads without changing ownership.
     pub fn published(&mut self, handle: UploadId) -> Result<(), Failure> {
         self.advance();
         let upload = self.upload(handle).ok_or(Failure::Stale)?;
@@ -782,7 +795,9 @@ impl Core {
         }))
     }
 
-    /// Close the pinned descriptor first. A replaced value remains charged through its last read.
+    /// Releases one active pin after the caller closes its descriptor. The last pin on a replaced
+    /// version also releases that version's charge. Stale identities return [`Failure::Stale`]
+    /// without releasing another reader's pin.
     pub fn end_read(&mut self, handle: ReaderId) -> Result<(), Failure> {
         self.advance();
         let reader = self.readers.get(handle.slot).ok_or(Failure::Stale)?;

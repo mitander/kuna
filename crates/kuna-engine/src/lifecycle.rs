@@ -61,6 +61,10 @@ pub struct AppliedLifecycle<F> {
 impl<F> Job<UploadLifecycle<F>> {
     /// Executes setup. Return any created descriptor even if envelope initialization fails.
     /// A panic or lost result retains the coordinator's credit and storage charge.
+    ///
+    /// # Panics
+    /// Panics unless this is a job from [`Engine::prepare_setup`], or if the callback reports success
+    /// without returning a file. Submit the job and record execution before calling this method.
     pub fn setup(
         mut self,
         create: impl FnOnce(EntryId) -> SetupResult<F>,
@@ -81,6 +85,10 @@ impl<F> Job<UploadLifecycle<F>> {
 
     /// Executes publication against the owned file and immutable sealed facts.
     /// Return false only for an observed failure, never for an unknown rename outcome.
+    ///
+    /// # Panics
+    /// Panics unless this is a job from [`Engine::prepare_publication`]. Submit the job and record
+    /// execution first, so the upload is noncancellable before the callback changes the namespace.
     pub fn publish(
         mut self,
         publish: impl FnOnce(&mut F, EntryId, Value) -> bool,
@@ -104,6 +112,10 @@ impl<F> Job<UploadLifecycle<F>> {
     }
 
     /// Executes private unlink. Confirmed absence counts as success, an unknown outcome does not.
+    ///
+    /// # Panics
+    /// Panics unless this is a job from [`Engine::prepare_cleanup`]. Submit the job and record
+    /// execution before calling this method.
     pub fn cleanup(self, unlink: impl FnOnce(EntryId) -> bool) -> LifecycleCompletion<F> {
         assert_eq!(self.payload.record.kind, UploadKind::Cleanup);
 
@@ -143,8 +155,10 @@ impl Engine {
         })
     }
 
-    /// Claims setup ownership before creating the file. No second operation may own the entry.
-    /// Cancellation after issue keeps the credit and full charge until application and cleanup.
+    /// Claims setup ownership before creating the file. The caller must not already have created
+    /// this upload's private file. Checks zero applied body bytes and rejects pending entry work,
+    /// but cannot detect an earlier settled setup. Cancellation after issue keeps the credit until
+    /// application and the full storage charge until successful cleanup is applied.
     pub fn prepare_setup<F>(
         &mut self,
         upload: UploadId,
@@ -179,7 +193,10 @@ impl Engine {
     }
 
     /// Seals a fully written upload and claims publication plus the namespace fence before issue.
-    /// Rejection returns the descriptor. A sealed upload can retry preparation, but never unknown I/O.
+    /// Supply this upload's private file with all body writes applied. Sealing uses its body digest.
+    /// Rejection returns the descriptor, but credit exhaustion after sealing leaves the upload Ready.
+    /// A Ready upload can retry preparation with the same file. No physical publication is issued
+    /// here, and only accepted submission makes it noncancellable. Never retry unknown publication I/O.
     pub fn prepare_publication<F>(
         &mut self,
         upload: UploadId,
@@ -263,7 +280,8 @@ impl Engine {
     }
 
     /// Rolls back unissued upload work, returning descriptors and releasing its credit/fence.
-    /// Reservations remain owned by the upload until explicit cancellation.
+    /// Setup/publication rollback leaves the upload and its reservation intact until cancellation
+    /// or further work. Cleanup rollback leaves the garbage entry and its charge intact.
     #[expect(
         clippy::result_large_err,
         reason = "Rollback returns rejected resources without allocation"

@@ -11,6 +11,8 @@ use crate::{
 };
 
 /// An operation identity and its exclusively owned execution payload. Jobs cannot be cloned.
+/// Submit, notify, roll back and apply only through the Engine that prepared this job. Dropping it
+/// does not release the Engine's credit, buffer accounting, pin or namespace fence.
 pub struct Job<P> {
     pub(crate) id: OperationId,
     pub(crate) payload: P,
@@ -32,6 +34,7 @@ pub enum Submission<J> {
 }
 
 /// A copyable physical notification, not ownership or authority to release an operation.
+/// Notify only the originating Engine. A receipt cannot replace the owned completion at application.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Receipt {
     pub(crate) id: OperationId,
@@ -227,7 +230,8 @@ impl Engine {
             .ok_or(OperationError::OperationsFull)
     }
 
-    /// Claims the previously checked free slot before transferring a payload to its job.
+    /// Claims a slot returned by `available_operation`, with no intervening claim of that slot.
+    /// The free slot must have a generation below u64::MAX. Transfers its credit to the new job.
     pub(super) fn prepare_operation(&mut self, slot: usize, work: Work) -> OperationId {
         let operation = &mut self.operations[slot];
         operation.generation += 1;
@@ -263,6 +267,9 @@ impl Engine {
     }
 
     /// Releases a validated, rolled-back or fully applied operation and its namespace fence.
+    /// Call only from a validated rollback/application path, after restoring any transfer buffer.
+    /// This does not close descriptors or release read pins. The caller must finish that settlement
+    /// before returning control to the adapter. A physical result alone is not enough to call this.
     pub(super) fn release_operation(&mut self, id: OperationId) {
         self.operations[id.slot].phase = Phase::Free;
         let namespace_owner = match self.namespace {

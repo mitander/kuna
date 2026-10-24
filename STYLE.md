@@ -157,7 +157,19 @@ contracts matter.
 Separate caller obligations from checks the function performs. Use `# Errors`, `# Panics` and
 examples when they add information, not empty sections or duplicated error catalogs. Prefer removing
 a caller-reachable panic. Comments explain invariants, ownership transfers, ordering constraints and
-tradeoffs, not line-by-line narration or edit history.
+tradeoffs, not line-by-line narration or edit history. First consider whether a clearer name, type
+or responsibility group removes the need for a comment. Extract a helper only when it hides a rule
+or mechanism, not merely to move a few ordered statements out of sight.
+
+Put explanatory `//` comments on their own line immediately above the affected code. Reserve
+trailing comments for short, tightly attached value, table or fixture annotations. Safety,
+lifecycle, cleanup and ordering obligations always belong on their own lines. Don't manually align
+comment columns. Use `//!` at the crate or module owner and `///` above the documented item, without
+duplicating the same explanation at the module declaration and in its file.
+
+Crate docs should also show the main usage model, with a compiling example when it helps. Orient the
+maintainer without repeating the README, module tree or roadmap. Thin re-exports and obvious glue
+don't need ceremonial module headers.
 
 `cargo xtask docs-check` enforces declaration coverage with Syn, including cfg-disabled branches but
 not macro expansion. Ordinary comments, empty docs and `#[doc(hidden)]` don't satisfy it. Compiler

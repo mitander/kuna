@@ -36,7 +36,7 @@ pub struct UploadView {
     pub request_id: RequestId,
     /// Private entry retaining the upload's reservation.
     pub entry: EntryId,
-    /// Acknowledged sequential body bytes, excluding pending or failed writes.
+    /// Applied sequential body bytes, including successful prefixes before failure, not pending I/O.
     pub written_bytes: u64,
 }
 

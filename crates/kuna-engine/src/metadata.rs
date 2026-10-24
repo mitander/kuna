@@ -63,6 +63,8 @@ impl Engine {
 
     /// Reserves the full body and envelope before creating storage. Cancelled private entries stay
     /// charged and cannot be reused while issued work remains, even if their upload slot is reusable.
+    /// A held namespace fence returns [`Failure::Busy`], even when no upload owns this key.
+    /// Other admission failures follow [`kuna_core::Core::begin_upload`]. No eviction is attempted.
     pub fn begin_upload(&mut self, key: Key, body_bytes: u64) -> Result<UploadId, Failure> {
         if self.namespace.is_some() {
             return Err(Failure::Busy);
@@ -70,7 +72,9 @@ impl Engine {
         self.core.begin_upload(key, body_bytes)
     }
 
-    /// Records the digest only after all private-write work for this upload has settled.
+    /// Records the supplied body digest after exactly the declared length has been applied.
+    /// Rejects pending entry work with [`Failure::Busy`]. The caller supplies the digest of the
+    /// actual written bytes. This method checks progress and phase but does not hash or publish.
     pub fn seal(&mut self, upload: UploadId, digest: Digest) -> Result<(), Failure> {
         let has_pending_write = self
             .core
@@ -90,7 +94,8 @@ impl Engine {
     }
 
     /// Reports whether no pending operation can still affect this private entry.
-    /// Close returned descriptors before preparing cleanup. This does not establish unlink success.
+    /// Close returned descriptors before preparing cleanup. This does not validate the entry's
+    /// identity or Garbage state, establish descriptor closure, or prove unlink success.
     pub fn can_cleanup(&self, entry: EntryId) -> bool {
         !self.has_pending_entry(entry)
     }

@@ -258,6 +258,9 @@ impl Server {
         Ok(())
     }
 
+    /// Tries admission, then at most one eviction and one retry under reclaimable pressure.
+    /// An impossible empty-store charge never evicts. Other failures after victim selection can
+    /// still discard a value without admitting the upload.
     fn admit_upload(&mut self, key: Key, body_bytes: u64) -> Result<UploadId, Error> {
         match self.engine.begin_upload(key, body_bytes) {
             Ok(upload) => return Ok(upload),
@@ -583,6 +586,9 @@ impl Server {
         Ok(())
     }
 
+    /// Runs the shared submission/notification lifecycle synchronously, retaining the completion
+    /// for operation-specific application by the caller. Success has not released credit or fence.
+    /// Coordination errors are fatal to this server. Do not retry them as ordinary I/O failures.
     fn execute_job<P>(
         &mut self,
         job: Job<P>,
@@ -770,7 +776,7 @@ impl Server {
                 return send(&request.socket, buffer, &mut response.output);
             }
 
-            // Setup is synchronous. Returning to the poll loop before applying its result is a bug.
+            // Create and read-open are synchronous. Apply their results before returning to polling.
             Phase::CreatingUpload(_) | Phase::OpeningRead(_) => return Err(Error::State),
         }
         Ok(ConnectionAction::KeepOpen)

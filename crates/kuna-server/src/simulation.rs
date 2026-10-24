@@ -1,8 +1,11 @@
-//! Deterministic simulation of production Engine private writes and Core, with independent owners.
+//! Deterministic Engine/Core histories checked against independent values and resource owners.
 //!
-//! The model stores complete values by key and pins their versions. It doesn't copy Core's pools or
-//! eviction algorithm. It assumes atomic rename and eventual I/O completion. Native filesystem and
-//! client tests check what the model cannot. Replay records the source and scheduler identities.
+//! The seeded driver tracks complete values by key, pinned versions and pending upload work without
+//! copying Core's pools or eviction algorithm. Its digests identify semantic versions, not actual
+//! modeled body hashes. Fixed read histories in the test-only `reads` module instead verify literal
+//! body bytes and digest vectors. Modeled namespace effects are atomic. These histories do not
+//! qualify native filesystem behavior or real worker delivery, or establish progress under permanently
+//! stalled I/O. Replay records the source and scheduler identities.
 
 #[cfg(test)]
 #[allow(
@@ -371,6 +374,8 @@ fn open_model_read(state: &mut Engine, key: Key) -> Result<Option<PinnedRead<Mod
     Ok(applied.read)
 }
 
+// This driver writes zero-filled bodies but seals with semantic version digests. It checks value
+// identity and ownership, not byte integrity. The fixed read histories use real body digests.
 fn publish(state: &mut Engine, key: Key, body_bytes: u64, digest: Digest) -> Result<(), Error> {
     let upload = state.begin_upload(key, body_bytes)?;
     let mut private = setup(state, upload)?;
@@ -640,8 +645,9 @@ pub(super) struct RunResult {
     published_count: u32,
     semantic_coverage: SemanticCoverage,
 
+    // Internal progress assertion, deliberately excluded from the versioned replay output.
     #[serde(skip)]
-    healthy_published_count: u32, // not included in the versioned replay output
+    healthy_published_count: u32,
 }
 
 fn value_digest(value: Value) -> Digest {

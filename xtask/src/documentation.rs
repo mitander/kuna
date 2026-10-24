@@ -19,7 +19,8 @@ struct SharedDocumentation {
 }
 
 /// Checks product, build-script and xtask declarations for rustdoc without expanding macros.
-/// Reports source locations for missing or empty literal docs and source that can't be read or parsed.
+/// Reports declaration scope paths for missing or empty literal docs, prefixed by the source file.
+/// Unreadable or unparseable source is an error. This does not assess whether prose is correct.
 pub(super) fn check(root: &Path) -> Result<(), String> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(root.join("crates")).map_err(|error| error.to_string())? {
@@ -92,7 +93,8 @@ fn has_documentation(attributes: &[Attribute]) -> bool {
             Expr::Lit(expression) => {
                 matches!(&expression.lit, Lit::Str(text) if !text.value().trim().is_empty())
             }
-            Expr::Macro(_) => true, // leave rustdoc macro expansion to the compiler
+            // Only rustdoc can validate documentation supplied by macro expansion.
+            Expr::Macro(_) => true,
             _ => false,
         }
     })
