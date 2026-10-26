@@ -17,6 +17,8 @@ def source_paths(root: Path) -> list[str]:
         "ruff.toml",
         "pyrightconfig.json",
         ".cargo/config.toml",
+        ".cargo/mutants.toml",
+        ".coveragerc",
         "xtask/Cargo.toml",
         "xtask/dprint-exec.json",
     ]

@@ -202,9 +202,14 @@ cargo xtask fmt
 cargo xtask ci
 ```
 
-For file or socket changes, also run `cargo xtask native`. The
-[testing guide](docs/TESTING.md#required-checks-for-a-change) explains which checks a change needs
-and what passing establishes.
+For file or socket changes, also run `cargo xtask native`. On Linux, optional coverage uses
+`cargo xtask setup coverage` followed by `cargo xtask coverage`. Open the printed HTML report paths
+to see which code the tests execute. The [coverage reference](docs/TESTING.md#inspect-test-coverage)
+explains its scopes and collection checks. The optional
+[mutation check](docs/TESTING.md#challenge-accounting-and-ownership-tests) challenges selected
+accounting and ownership assertions. The
+[testing guide](docs/TESTING.md#required-checks-for-a-change) selects completion checks and explains
+what passing establishes.
 
 To inspect the simulator's fixed cancellation history, stop it when the late completion arrives:
 
@@ -216,9 +221,10 @@ Check `stale_accepted: false` and a written position of zero on the replacement 
 [full history](docs/TESTING.md#a-cancellation-history-you-can-stop) explains why the old write still
 needs settlement after cancellation and which coordination paths the simulator currently covers.
 
-Hosted CI runs ordinary and native checks on Linux and macOS. The longer Linux qualification lanes
-are [opt-in](docs/TESTING.md#hosted-ci), selected by a tip subject beginning with `qualify:` or a
-manual workflow run. A green ordinary run isn't a qualification result.
+Hosted CI runs ordinary and native checks on Linux and macOS. Linux coverage is a separate, manually
+dispatched workflow. The longer Linux qualification lanes are [opt-in](docs/TESTING.md#hosted-ci),
+selected by a tip subject beginning with `qualify:` or a manual workflow run. A green ordinary run
+isn't a qualification result.
 
 ## Documentation
 

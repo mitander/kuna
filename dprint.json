@@ -48,6 +48,7 @@
     "ruff.toml",
     "pyrightconfig.json",
     ".cargo/config.toml",
+    ".cargo/mutants.toml",
     "dprint.json"
   ],
   "plugins": [

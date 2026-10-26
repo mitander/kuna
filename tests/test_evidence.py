@@ -49,6 +49,8 @@ class EvidenceTests(unittest.TestCase):
                 "dprint.json",
                 "ruff.toml",
                 ".cargo/config.toml",
+                ".cargo/mutants.toml",
+                ".coveragerc",
                 "xtask/Cargo.toml",
                 "xtask/dprint-exec.json",
                 "crates/kuna-server/Cargo.toml",
@@ -727,7 +729,7 @@ class EvidenceTests(unittest.TestCase):
                 result = self.verify(lane)
 
                 self.assertEqual(result["evidence"], "consistent")
-                self.assertEqual(result["source_files"], 16)
+                self.assertEqual(result["source_files"], 18)
                 self.assertEqual(result["binary_sha256"], self.binary_sha256)
                 self.assertEqual(result["queue_outcome"], "not_verified")
                 self.assertEqual(result["benchmark_windows"], 18 if lane in ("all", "bench") else 0)

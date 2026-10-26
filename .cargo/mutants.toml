@@ -1,0 +1,12 @@
+# Mutate only charge transfer, last-reader release, credit retirement and fence release.
+examine_globs = ["crates/kuna-core/src/lib.rs", "crates/kuna-engine/src/operation.rs"]
+examine_re = [
+  '\bCore::(discard_upload|end_read)\b',
+  '\bEngine::(available_operation|release_operation)\b',
+]
+# Include server simulation in every invocation, including 25.3.1's unmutated baseline.
+test_package = ["kuna-core", "kuna-engine"]
+additional_cargo_args = ["--offline", "--locked", "--package=kuna-server"]
+profile = "release"
+gitignore = true
+output = ".build"

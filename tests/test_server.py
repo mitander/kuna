@@ -84,6 +84,35 @@ class NativeServerTests(unittest.TestCase):
             finally:
                 response.close()
 
+    def test_failed_publication_releases_charge_and_allows_healthy_retry(self) -> None:
+        # A directory at the destination forces the real rename to fail, including as root.
+        # This is a test-owned fault, not support for external writers in a live store.
+        destination = self.root / self.key
+        destination.mkdir()
+        before = json.loads(self.daemon.request("GET", "/_inspect")[1])
+
+        self.assertEqual(
+            self.daemon.request("PUT", self.path, b"not published"),
+            (507, b"publication failed\n"),
+        )
+        after = json.loads(self.daemon.request("GET", "/_inspect")[1])
+        self.assertEqual(after["io_failure_count"], before["io_failure_count"] + 1)
+        self.assertEqual(after["last_io_failure"], "Io")
+        self.assertEqual(after["core"]["reserved_bytes"], 0)
+        cleanup_deadline = time.monotonic() + 2
+        while self.daemon.snapshot()["stored_bytes"] != 0:
+            if time.monotonic() >= cleanup_deadline:
+                self.fail("failed publication kept its garbage charge")
+            time.sleep(0.01)
+        self.assertTrue(destination.is_dir())
+        self.assertEqual({path.name for path in self.root.iterdir()}, {".kuna", self.key})
+
+        destination.rmdir()
+        self.assertEqual(self.daemon.request("PUT", self.path, b"healthy retry")[0], 201)
+        self.assertEqual(self.daemon.request("GET", self.path), (200, b"healthy retry"))
+        # The literal charge is a 48-byte envelope plus the 13-byte value.
+        self.assertEqual(self.daemon.snapshot()["stored_bytes"], 61)
+
     def test_same_key_uploads_conflict_until_publication(self) -> None:
         old_value = b"old complete value"
         replacement_body = b"replacement" * 16384

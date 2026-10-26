@@ -105,7 +105,7 @@ jobs:
     needs: [check, selection, qualification]
     runs-on: ubuntu-24.04
     steps:
-      - name: Require fast checks and any requested qualification to pass
+      - name: Require checks and any requested qualification to pass
         env:
           CHECK_RESULT: ${{ needs.check.result }}
           SELECTION_RESULT: ${{ needs.selection.result }}

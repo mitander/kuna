@@ -14,6 +14,12 @@ const RUFF_VERSION: &str = "0.16.6";
 const EXEC_VERSION: &str = "0.8.0";
 const PYRIGHT_VERSION: &str = "1.1.411";
 const PYRIGHT_SHA256: &str = "bd5c488fc20fa237a944279bf32cae2f986cf10d5d5d9e8705819859daeb2f4a";
+const LLVM_COV_VERSION: &str = "0.9.1";
+// 27.1 ignores function filters for struct-field deletions. Keep this scope exact without a fork.
+const MUTANTS_VERSION: &str = "25.3.1";
+const COVERAGE_VERSION: &str = "7.16.0"; // requires python 3.10 or above
+const COVERAGE_SHA256: &str = "245f7de6d023a5bba375dbec9f2e0869bfa26ac0cc639bbb7b4c814884000b73";
+const COVERAGE_URL: &str = "https://files.pythonhosted.org/packages/b1/5a/234e8fadf85c3cc48cb31c247b9e8e0c7f06ece80f5b29f9b8c241f9da4c/coverage-7.16.0-py3-none-any.whl";
 
 struct HostTools {
     architecture: &'static str,
@@ -22,6 +28,7 @@ struct HostTools {
     dprint_sha256: &'static str,
     ruff_sha256: &'static str,
     exec_sha256: &'static str,
+    llvm_cov_sha256: &'static str,
 }
 
 const HOST_TOOLS: [HostTools; 4] = [
@@ -32,6 +39,7 @@ const HOST_TOOLS: [HostTools; 4] = [
         dprint_sha256: "5612c587a34dfbbda37162d46755f9e8c6a4efba7950920b2a308ea84ce0886a",
         ruff_sha256: "0696335ef16615d8c7445ad438750eb0f55b3da6f153df21265a7c6d5750254f",
         exec_sha256: "63d1b8ce91de1a8c28f0452bd99e31afed2d9e97f82263cc48f50e76b4cf24ef",
+        llvm_cov_sha256: "b3f68e625481fed9b16444174f3fa5ebcdbde4a1878803a35eabe2dcefcdc41a",
     },
     HostTools {
         architecture: "aarch64",
@@ -40,6 +48,7 @@ const HOST_TOOLS: [HostTools; 4] = [
         dprint_sha256: "03fd8908f9b418bdc4701347ff0527a59d1c08db2bc09a9f5d8101eb711e7fe2",
         ruff_sha256: "3c1b99f65b8bf2df64ff099ee072e11b4652813e2c164ec875a26fc9e99be88f",
         exec_sha256: "5466142ea72e1ba4485468a4d79542444bf1b4b1c7084c45de7464ef4b2a56bc",
+        llvm_cov_sha256: "abf5f13c1520f8756d2192bfaaeadb0208f5b7eaa8cadc15bf847befa42b7360",
     },
     HostTools {
         architecture: "x86_64",
@@ -48,6 +57,7 @@ const HOST_TOOLS: [HostTools; 4] = [
         dprint_sha256: "551fd5b0ce32a83682f6aaa425317db54402451a0ab66b46c0e11e17900f7db8",
         ruff_sha256: "87cce7e591603efa979be9044ac00835638a5d9052947070b6e2e7c0cdb21940",
         exec_sha256: "b690ac15fdeaa870f6927553e426daaa4b09223be39d95b2b67d6f6f098e2201",
+        llvm_cov_sha256: "ddf949b82a63017441ea76aa068bdd7e2dde8055f47cd3ef736fdbbd633bc33e",
     },
     HostTools {
         architecture: "aarch64",
@@ -56,6 +66,7 @@ const HOST_TOOLS: [HostTools; 4] = [
         dprint_sha256: "b495103be1c01ba097449d73af3d76bbcef3deb291b87e9b7db6e8d12d497ef6",
         ruff_sha256: "77513748c833b435b82453ba20e07db808ef6c5121945ede80a6cf21bee468a4",
         exec_sha256: "f05acbb0f0fa4cdab2b9df752c6df4db98fff28b56e8c9abe4757554c9607b94",
+        llvm_cov_sha256: "7e821a6c90c0884f79f759f5d9be50799ade67bb82515186d922f26032ef43b8",
     },
 ];
 const PLUGINS: [(&str, &str); 3] = [
@@ -133,6 +144,65 @@ impl Tools {
         ]))
         .map_err(|error| format!("{error}\nRun cargo xtask setup."))?;
         Ok(())
+    }
+
+    /// Checks coverage tools and the active compiler's LLVM tools without downloading anything.
+    /// Ordinary checks have no instrumentation dependency and use `check` instead.
+    pub(super) fn check_coverage(&self) -> Result<(), String> {
+        coverage_supported()?;
+        let version = capture_stdout(
+            Command::new(self.root.join("bin/cargo-llvm-cov")).args(["llvm-cov", "--version"]),
+        )
+        .map_err(|error| format!("{error}\nRun cargo xtask setup coverage."))?;
+        if version != format!("cargo-llvm-cov {LLVM_COV_VERSION}") {
+            return Err(format!(
+                "unexpected coverage tool: {version}. Run cargo xtask setup coverage."
+            ));
+        }
+        let host = host_tools(env::consts::ARCH, env::consts::OS)?;
+        verify_checksum(
+            &self.root.join("cargo-llvm-cov.tar.gz"),
+            host.llvm_cov_sha256,
+        )
+        .and_then(|()| verify_checksum(&self.root.join("coverage.whl"), COVERAGE_SHA256))
+        .map_err(|error| format!("{error}\nRun cargo xtask setup coverage."))?;
+        let version = capture_stdout(
+            Command::new("python3")
+                .args(["-c", "import coverage; print(coverage.__version__)"])
+                .env("PYTHONPATH", self.root.join("coverage"))
+                .env("PYTHONDONTWRITEBYTECODE", "1"),
+        )
+        .map_err(|error| format!("{error}\nRun cargo xtask setup coverage."))?;
+        if version != COVERAGE_VERSION {
+            return Err(format!(
+                "unexpected coverage.py: {version}. Run cargo xtask setup coverage."
+            ));
+        }
+
+        let target_libdir =
+            capture_stdout(Command::new("rustc").args(["--print", "target-libdir"]))?;
+        let llvm_bin = Path::new(&target_libdir)
+            .parent()
+            .ok_or("rustc reported no target library parent")?
+            .join("bin");
+        for tool in ["llvm-cov", "llvm-profdata"] {
+            capture_stdout(Command::new(llvm_bin.join(tool)).arg("--version"))
+                .map_err(|error| format!("{error}\nRun cargo xtask setup coverage."))?;
+        }
+        Ok(())
+    }
+
+    /// Returns the pinned mutation tool, or setup instructions. Does not install anything.
+    pub(super) fn mutants(&self) -> Result<PathBuf, String> {
+        let path = self.root.join("bin/cargo-mutants");
+        let version = capture_stdout(Command::new(&path).args(["mutants", "--version"]))
+            .map_err(|error| format!("{error}\nRun cargo xtask setup mutants."))?;
+        if version != format!("cargo-mutants {MUTANTS_VERSION}") {
+            return Err(format!(
+                "unexpected mutation tool: {version}. Run cargo xtask setup mutants."
+            ));
+        }
+        Ok(path)
     }
 
     fn pyright_command(&self) -> Command {
@@ -290,6 +360,57 @@ pub(super) fn setup() -> Result<(), String> {
     tools.dprint("output-file-paths")
 }
 
+fn coverage_supported() -> Result<(), String> {
+    if env::consts::OS != "linux" {
+        return Err("coverage currently requires Linux".into());
+    }
+    Ok(())
+}
+
+/// Installs optional Linux coverage tools without preparing ordinary formatter or lint tools.
+/// Downloads checksum-pinned archives and adds LLVM tools to the checkout's compiler.
+pub(super) fn setup_coverage() -> Result<(), String> {
+    coverage_supported()?;
+    let host = host_tools(env::consts::ARCH, env::consts::OS)?;
+    let target = host.target;
+    let tools = Tools::local();
+    fs::create_dir_all(tools.root.join("bin")).map_err(|error| error.to_string())?;
+    run(Command::new("rustup").args(["component", "add", "llvm-tools-preview"]))?;
+    let llvm_cov_archive = tools.root.join("cargo-llvm-cov.tar.gz");
+    download_verified(
+        &format!(
+            "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v{LLVM_COV_VERSION}/cargo-llvm-cov-{target}.tar.gz"
+        ),
+        &llvm_cov_archive,
+        host.llvm_cov_sha256,
+    )?;
+    run(Command::new("tar")
+        .arg("-xzf")
+        .arg(&llvm_cov_archive)
+        .arg("-C")
+        .arg(tools.root.join("bin"))
+        .arg("cargo-llvm-cov"))?;
+    let coverage_archive = tools.root.join("coverage.whl");
+    download_verified(COVERAGE_URL, &coverage_archive, COVERAGE_SHA256)?;
+    run(Command::new("python3")
+        .args(["-m", "zipfile", "-e"])
+        .arg(&coverage_archive)
+        .arg(tools.root.join("coverage")))?;
+    tools.check_coverage()
+}
+
+/// Builds the optional mutation tool with its published lockfile and the checkout's compiler.
+/// Keeping this separate avoids compiling a manual-only tool in every ordinary CI setup.
+/// Cargo verifies registry checksums. No shell or global executable installation is changed.
+pub(super) fn setup_mutants() -> Result<(), String> {
+    let tools = Tools::local();
+    run(Command::new("cargo")
+        .args(["install", "--locked", "--version", MUTANTS_VERSION, "--root"])
+        .arg(&tools.root)
+        .arg("cargo-mutants"))?;
+    tools.mutants().map(|_| ())
+}
+
 fn download_verified(url: &str, path: &Path, digest: &str) -> Result<(), String> {
     if path.is_file() && verify_checksum(path, digest).is_ok() {
         return Ok(());
@@ -410,6 +531,8 @@ mod tests {
         let missing = env::temp_dir().join(format!("kuna-absent-tools-{}", std::process::id()));
         assert!(!missing.exists());
         assert!(Tools::at(&missing).check().is_err());
+        assert!(Tools::at(&missing).check_coverage().is_err());
+        assert!(Tools::at(&missing).mutants().is_err());
         assert!(!missing.exists());
     }
 
@@ -450,12 +573,12 @@ mod tests {
 
     #[test]
     fn unit_pins_cover_each_host() {
-        let host_digests = HOST_TOOLS
-            .iter()
-            .flat_map(|host| [host.dprint_sha256, host.ruff_sha256, host.exec_sha256]);
+        let host_digests = HOST_TOOLS.iter().flat_map(|host| {
+            [host.dprint_sha256, host.ruff_sha256, host.exec_sha256, host.llvm_cov_sha256]
+        });
         for digest in host_digests
             .chain(PLUGINS.map(|(_, digest)| digest))
-            .chain([PYRIGHT_SHA256])
+            .chain([PYRIGHT_SHA256, COVERAGE_SHA256])
         {
             assert_eq!(digest.len(), 64);
             assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));

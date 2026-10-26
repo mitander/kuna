@@ -1,0 +1,10 @@
+[run]
+branch = True
+relative_files = True
+source = tests
+
+[report]
+omit = tests/test_*.py
+
+[html]
+title = Kuna Python tooling coverage

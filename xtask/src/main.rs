@@ -41,17 +41,20 @@ fn execute() -> Result<(), String> {
     if !lane_arguments.is_empty()
         && !matches!(
             lane.as_str(),
-            "explore" | "qualify" | "experiment" | "verify"
+            "explore" | "qualify" | "experiment" | "verify" | "coverage" | "setup" | "mutants"
         )
     {
         return Err(format!("{lane} does not accept arguments"));
     }
 
     match lane.as_str() {
-        "setup" => {
+        "setup" if lane_arguments == ["mutants"] => tools::setup_mutants(),
+        "setup" if lane_arguments == ["coverage"] => tools::setup_coverage(),
+        "setup" if lane_arguments.is_empty() => {
             tools::setup()?;
             cargo(&["fetch", "--locked"])
         }
+        "setup" => Err("setup accepts only the optional 'coverage' or 'mutants' selection".into()),
         "fmt" => format(FormatMode::Write),
         "fmt-check" => format(FormatMode::Check),
         "docs-check" => check_documentation(),
@@ -75,9 +78,13 @@ fn execute() -> Result<(), String> {
                 "warnings",
             ])?;
             check_documentation()?;
-            for pattern in
-                ["test_linux.py", "test_benchmark.py", "test_evidence.py", "test_client.py"]
-            {
+            for pattern in [
+                "test_linux.py",
+                "test_benchmark.py",
+                "test_evidence.py",
+                "test_client.py",
+                "test_coverage.py",
+            ] {
                 run(Command::new("python3")
                     .args(["-m", "unittest", "discover", "-s", "tests", "-p", pattern])
                     .env("PYTHONDONTWRITEBYTECODE", "1"))?;
@@ -129,6 +136,22 @@ fn execute() -> Result<(), String> {
             );
             run(&mut command)
         }
+        "mutants" => {
+            if !lane_arguments.is_empty() && lane_arguments != ["--list"] {
+                return Err(
+                    "mutants accepts only --list. Edit .cargo/mutants.toml to change scope".into(),
+                );
+            }
+            let tool = tools::Tools::local().mutants()?;
+            run(&mut mutation_command(&tool, &lane_arguments))
+        }
+        "coverage" => {
+            tools::Tools::local().check_coverage()?;
+            run(Command::new("python3")
+                .args(["tests/tooling.py", "coverage"])
+                .args(&lane_arguments)
+                .env("PYTHONDONTWRITEBYTECODE", "1"))
+        }
         "qualify" | "experiment" | "verify" => run(Command::new("python3")
             .arg("tests/tooling.py")
             .arg(&lane)
@@ -136,12 +159,23 @@ fn execute() -> Result<(), String> {
             .env("PYTHONDONTWRITEBYTECODE", "1")),
         "help" => {
             eprintln!(
-                "cargo xtask <setup|fmt|fmt-check|python-check|docs-check|ci|unit|sim|native|explore [OPTIONS]|qualify [client reuse] --output DIR|experiment SUITE --output DIR|verify DIR --expect [SUITES] [--source-root ROOT]>"
+                "cargo xtask <setup [coverage|mutants]|fmt|fmt-check|python-check|docs-check|ci|unit|sim|native|mutants [--list]|coverage [--output DIR]|explore [OPTIONS]|qualify [client reuse] --output DIR|experiment SUITE --output DIR|verify DIR --expect [SUITES] [--source-root ROOT]>"
             );
             Ok(())
         }
         _ => Err(format!("unknown lane: {lane}")),
     }
+}
+
+fn mutation_command(tool: &Path, arguments: &[String]) -> Command {
+    let mut command = Command::new(tool);
+    command
+        .args(["mutants", "--package", "kuna-core", "--package", "kuna-engine", "--no-shuffle"])
+        .args(arguments)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .env_remove("CARGO_TARGET_DIR");
+    command
 }
 
 fn format(mode: FormatMode) -> Result<(), String> {
@@ -267,6 +301,32 @@ fn capture_stdout(command: &mut Command) -> Result<String, String> {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_mutation_command_selects_core_and_engine_without_reusing_build_outputs() {
+        let command = mutation_command(Path::new("local/cargo-mutants"), &["--list".into()]);
+        assert_eq!(command.get_program(), "local/cargo-mutants");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "mutants",
+                "--package",
+                "kuna-core",
+                "--package",
+                "kuna-engine",
+                "--no-shuffle",
+                "--list"
+            ]
+        );
+        assert_eq!(
+            command.get_envs().collect::<Vec<_>>(),
+            [
+                ("CARGO_NET_OFFLINE".as_ref(), Some("true".as_ref())),
+                ("CARGO_TARGET_DIR".as_ref(), None),
+                ("RUSTUP_AUTO_INSTALL".as_ref(), Some("0".as_ref())),
+            ]
+        );
+    }
 
     #[test]
     fn unit_formatter_commands_separate_formatting_from_lint_checks() {

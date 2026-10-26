@@ -10,6 +10,7 @@ Choose checks from the table below. Run commands from the repository root after
 | Change                                                               | Required checks                                                                                                                                                    |
 | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Ordinary code or documentation                                       | `cargo xtask ci`                                                                                                                                                   |
+| Mutation selection or command                                        | `ci` and `cargo xtask mutants`                                                                                                                                     |
 | File/socket work or cross-cutting runtime behavior                   | `cargo xtask ci` and `cargo xtask native`                                                                                                                          |
 | Client procedures, benchmark workloads or exact-artifact behavior    | `ci`, `native` and the applicable Linux qualification or experiment run                                                                                            |
 | Retained-evidence verifier, its offline tests and documentation only | `ci` and the changed verifier against matching completed results. See [verifier-only changes](testing/evidence.md#verifier-only-changes).                          |
@@ -42,7 +43,8 @@ verification can establish separately from the observed command or CI outcome.
 ## Prepare a checkout
 
 Have Python 3.10+ and Node.js 22+ on `PATH`. Node runs the checksum-pinned local Pyright package.
-You don't need npm or an installed Python package.
+You don't need npm or globally installed Python packages. The fixtures use only the Python standard
+library. Optional measurement tools have separate setup commands below.
 
 ```sh
 cargo fetch --locked
@@ -93,12 +95,116 @@ Cargo artifact messages locate the `kuna` executable from `kuna-server`, even wi
 directory. The path is saved in `.build/binary-path`. Python launchers use `KUNA_BINARY` or that
 file rather than assuming the executable is `target/release/kuna`.
 
+## Inspect test coverage
+
+Coverage is an optional Linux diagnostic, not a required push/PR check. Prepare its tools
+explicitly, then run the existing tests with measurement enabled:
+
+```sh
+cargo xtask setup coverage
+cargo xtask coverage
+```
+
+Ordinary `setup` doesn't install LLVM tools, cargo-llvm-cov or coverage.py. Coverage setup installs
+only those tools into the pinned compiler and `.dev-tools`. macOS profiling is not supported.
+
+Open the printed Rust and Python HTML paths under `.build/coverage/run-*`. Each invocation keeps a
+new report directory. To choose its location, supply a new or empty directory:
+
+```sh
+cargo xtask coverage --output .build/coverage-report
+```
+
+The runner uses the pinned cargo-llvm-cov and coverage.py from coverage setup, plus the pinned
+compiler's LLVM tools. It runs offline, opens only test-owned loopback sockets and doesn't run
+released clients or benchmarks. Instrumented builds live in `.build/coverage-target`, regardless of
+an ordinary `CARGO_TARGET_DIR`. The command neither overwrites `.build/binary-path` nor supplies an
+executable for qualification. It holds a lock against another coverage run and rejects source
+changes during collection. Ordinary `ci` and `native` remain required checks on uninstrumented
+inputs.
+
+### Read the reports
+
+There is one HTML report per language:
+
+- **Rust** (`rust/html/index.html`): Core, Engine, serving, simulation/replay and xtask, using
+  workspace units, simulation, ignored native adapter tests and Python executable tests.
+- **Python tooling** (`python/html/index.html`): statement and branch coverage from every
+  `tests/test_*.py` suite, including offline evidence observers and executable/proxy tests. Python
+  subprocesses aren't separately traced, so code exercised only in a child can still appear
+  unexecuted.
+
+Rust reports include line and region execution, not nightly-only branch or doctest coverage. Totals
+include inline test bodies. Dedicated native-test files and test-only adapter faults are excluded.
+Python reports exclude `test_*.py` bodies but include unexecuted maintained tooling modules. The
+runner retains Python JSON and parser-counter exports for its collection checks, not additional
+presentation formats. There is no combined percentage or minimum score.
+
+`summary.json` records status, phase commands/logs/timings, source-manifest digest and the
+instrumented binary digest. `source-sha256.txt` binds the report to its inputs. Missing expected
+data or reports, a failed test or changed source makes the command fail. A report shows where code
+executed, not whether its assertions detect a bug. Investigate uncovered high-risk paths rather than
+raising a score with tests that assert nothing.
+
+### Check coverage from killed servers
+
+The executable tests keep their existing termination and crash behavior. LLVM continuously maps
+profile counters to a file, so collection doesn't require a graceful exit or a production profiling
+endpoint. Linux uses runtime counter relocation. This setting applies only to instrumented builds.
+
+Before reporting success, two controls use the existing process fixture to upload and read literal
+bytes, then terminate the real server with SIGTERM or SIGKILL. The runner independently merges each
+PID's profile and requires executed lines in the production HTTP parser. An existing profile full of
+zero counters is not success. Each test family's profiles must also contain executed unit,
+simulation, native-test or protocol functions as appropriate, so an empty test filter can't pass
+through allocator activity alone. `collection.json`, the individual probe exports and per-family
+profiles retain these observations. Changes to the compiler or profiling tools must preserve these
+controls. They validate profile collection, not storage durability.
+
+When changing collection or setup, exercise `ci`, `native` and Linux `coverage` against the finished
+inputs.
+
+## Challenge accounting and ownership tests
+
+Mutation testing is an opt-in check, separate from ordinary CI. Install the pinned tool once,
+preview its selected mutations, then run them:
+
+```sh
+cargo xtask setup mutants
+cargo xtask mutants --list
+cargo xtask mutants
+```
+
+Setup builds cargo-mutants with its published lockfile into `.dev-tools`, using the pinned compiler.
+The check runs offline in a disposable source copy, not the editing checkout. It uses release units
+from Core/Engine and the server's simulation observers. Ignored native tests and Python/client
+workloads are not part of this check.
+
+[.cargo/mutants.toml](../.cargo/mutants.toml) intentionally selects only cancellation charge
+transfer, last-reader release, retired-credit rejection and namespace-fence release. Review `--list`
+when changing that selection. The command doesn't accept arbitrary scope or in-place overrides.
+
+Read `.build/mutants.out/missed.txt` and the tool's `outcomes.json` and per-mutation logs.
+Cargo-mutants keeps the previous output as `mutants.out.old`, replacing any older copy. A surviving
+mutation is a lead to investigate, not automatically a bug or permission to exclude it. Strengthen
+the owning assertions when observable incorrect behavior survives. Passing establishes only that the
+selected generated mistakes were detected, not exhaustive correctness. Uncompilable mutations are
+inconclusive, and timeouts need separate inspection. Inspect representative caught failures too: a
+production assertion detecting corruption and an independent oracle observing wrong ownership or
+values provide different evidence.
+
 <a id="request-and-interpret-hosted-ci"></a>
 
 ## Hosted CI
 
 The [Checks workflow](../.github/workflows/check.yml) runs on pushes and pull requests. A local
-commit doesn't start it. Every workflow run checks `ci` and `native` on Ubuntu and macOS.
+commit doesn't start it. Every Checks workflow run checks `ci` and `native` on Ubuntu and macOS.
+
+The separate [Optional coverage workflow](../.github/workflows/coverage.yml) runs only through
+manual **Run workflow** dispatch. It runs Linux coverage without requesting qualification or
+becoming a prerequisite for ordinary checks. Reports and failure logs are retained for seven days as
+`coverage-linux-ATTEMPT`. Download the artifact and open `rust/html/index.html` or
+`python/html/index.html`. No external coverage service or upload credential is required.
 
 <a id="select-the-long-linux-lanes"></a>
 
@@ -137,8 +243,8 @@ nor another job's binary substitutes for that work.
 ### Required checks and artifacts
 
 `Required checks` fails when ordinary checks or selection fail, or when requested qualification is
-missing or unsuccessful. It accepts a qualification skip when none was requested. An ordinary green
-run therefore says nothing about the longer lanes.
+missing or unsuccessful. It has no coverage dependency. It accepts a qualification skip when none
+was requested. An ordinary green run therefore says nothing about the longer lanes.
 
 When a change requires Linux evidence, run the required checks against the source you will merge.
 Complete them before merging or claiming qualification. Later source changes need another request.

@@ -1,0 +1,31 @@
+name: Optional coverage
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  coverage:
+    name: Coverage reports (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: cargo fetch --locked
+      - run: cargo xtask setup coverage
+      - run: cargo xtask coverage --output "$RUNNER_TEMP/coverage"
+      - name: Retain coverage reports and failure logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-linux-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/coverage
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 7

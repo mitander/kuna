@@ -61,6 +61,11 @@ def main(arguments: list[str] | None = None) -> int:
 
         return verify_main(arguments[1:])
 
+    if arguments and arguments[0] == "coverage":
+        from kuna_tooling.coverage_run import main as coverage_main
+
+        return coverage_main(arguments[1:])
+
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)
     qualify = commands.add_parser("qualify", help="common checks and selected conformance suites")
@@ -74,6 +79,7 @@ def main(arguments: list[str] | None = None) -> int:
     )
     experiment.add_argument("--output", required=True, type=Path)
     commands.add_parser("verify", help="verify retained evidence without executing it")
+    commands.add_parser("coverage", help="measure tests with isolated builds and retained reports")
 
     args = parser.parse_args(arguments)
     selected_suites: list[str] = args.suites if args.operation == "qualify" else [args.suite]
