@@ -420,11 +420,11 @@ class EvidenceTests(unittest.TestCase):
                 self.json(
                     prefix + f"step-{index:02}-store.json",
                     {
-                        "objects": dict[str, object](),
+                        "objects": {"0" * 64: {"body_bytes": 7, "sha256": "a" * 64}},
                         "probe": None,
-                        "metadata_records": 0,
-                        "body_bytes": 0,
-                        "charged_bytes": 0,
+                        "metadata_records": 1,
+                        "body_bytes": 7,
+                        "charged_bytes": 55,
                     },
                 )
 
@@ -1245,6 +1245,34 @@ class EvidenceTests(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 self.verify("bench")
+
+    def test_history_store_rejects_invalid_object_identities_and_accounting(self) -> None:
+        self.lane("history")
+        self.assertEqual(self.verify("history")["evidence"], "consistent")
+        name = "history/reference/step-00-store.json"
+        original = self.read_record(name)
+        key = "0" * 64
+        value = object_record(object_record(original["objects"])[key])
+        corruptions: list[tuple[str, object, str]] = [
+            ("objects", {"invalid": value}, "invalid SHA-256 identity"),
+            (
+                "objects",
+                {key: {**value, "sha256": "invalid"}},
+                "invalid SHA-256 identity",
+            ),
+            ("objects", {"f" * 64: value}, "history store has unobserved keys"),
+            ("objects", {key: {**value, "body_bytes": -1}}, "invalid observation count"),
+            ("charged_bytes", 54, "history independent storage bounds differ"),
+            ("metadata_records", 0, "history independent storage bounds differ"),
+        ]
+        for field, corrupted, message in corruptions:
+            with self.subTest(field=field, corrupted=corrupted):
+                self.json(name, {**original, field: corrupted})
+                with self.assertRaisesRegex(ValueError, message):
+                    self.verify("history")
+
+        self.json(name, original)
+        self.assertEqual(self.verify("history")["evidence"], "consistent")
 
     def test_history_marker_cannot_replace_matched_uncached_controls(self) -> None:
         self.lane("history")

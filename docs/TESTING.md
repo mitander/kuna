@@ -127,18 +127,19 @@ inputs.
 
 There is one HTML report per language:
 
-- **Rust** (`rust/html/index.html`): Core, Engine, serving, simulation/replay and xtask, using
-  workspace units, simulation, ignored native adapter tests and Python executable tests.
+- **Rust runtime** (`rust/html/index.html`): Core, Engine and serving, exercised by workspace units,
+  simulation, ignored native adapter tests and Python executable tests. The report excludes xtask,
+  simulation/replay sources and dedicated test files. Their execution of runtime code still counts.
 - **Python tooling** (`python/html/index.html`): statement and branch coverage from every
   `tests/test_*.py` suite, including offline evidence observers and executable/proxy tests. Python
   subprocesses aren't separately traced, so code exercised only in a child can still appear
   unexecuted.
 
 Rust reports include line and region execution, not nightly-only branch or doctest coverage. Totals
-include inline test bodies. Dedicated native-test files and test-only adapter faults are excluded.
-Python reports exclude `test_*.py` bodies but include unexecuted maintained tooling modules. The
-runner retains Python JSON and parser-counter exports for its collection checks, not additional
-presentation formats. There is no combined percentage or minimum score.
+still include inline test bodies and shared runtime/command dispatch files. Test-only adapter faults
+are excluded. Python reports exclude `test_*.py` bodies but include unexecuted maintained tooling
+modules. The runner retains Python JSON and parser-counter exports for its collection checks, not
+additional presentation formats. There is no combined percentage or minimum score.
 
 `summary.json` records status, phase commands/logs/timings, source-manifest digest and the
 instrumented binary digest. `source-sha256.txt` binds the report to its inputs. Missing expected

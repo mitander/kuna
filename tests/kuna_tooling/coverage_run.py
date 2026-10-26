@@ -369,8 +369,9 @@ class CoverageRun:
                 "report",
                 "--release",
                 "--ignore-filename-regex",
+                # Measure runtime sources, including their execution through simulation/tests.
                 # LLVM's default test-file filter doesn't exclude children of native_tests/.
-                r"/native_tests/|/files/faults\.rs$",
+                r"/xtask/|/simulation(\.rs$|/)|/replay\.rs$|/native_tests/|/files/faults\.rs$",
                 "--html",
                 "--output-dir",
                 str(rust),

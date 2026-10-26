@@ -254,6 +254,63 @@ fn native_enumeration_errors_never_claim_empty_or_finish_recovery() {
 
 #[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
+fn native_creation_failure_keeps_charge_until_cleanup_and_allows_retry() {
+    let mut fixture = Fixture::new(148);
+    let (mut connection, _peer) = connected_pair();
+
+    // Block the first entry's private name before creation, even when tests run as root.
+    // The literal name makes a lost fault schedule fail at the response assertion below.
+    let blocker = fixture.directory.0.join(".upload-0-1");
+    fs::create_dir(&blocker).unwrap();
+    fixture
+        .server
+        .begin_upload(
+            connection.request.as_mut().unwrap(),
+            &mut connection.buffer,
+            key(),
+            100,
+            b"",
+        )
+        .unwrap();
+
+    let Phase::Response(response) = &connection.request.as_ref().unwrap().phase else {
+        panic!("creation failure must produce an HTTP response");
+    };
+    assert_eq!(
+        &connection.buffer[..response.output.used_bytes],
+        b"HTTP/1.1 507 Result\r\nContent-Length: 21\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nfile creation failed\n"
+    );
+    assert!(matches!(&response.retained, Owner::None));
+    assert_eq!(fixture.server.io_failure_count, 1);
+    assert_eq!(fixture.server.last_io_failure, Some("Io"));
+    assert!(fixture.server.engine.lookup(key()).is_none());
+    let failed = fixture.server.engine.inspect(0);
+    // A 100-byte reservation plus the independently specified 48-byte envelope remains charged.
+    assert_eq!((failed.reserved_bytes, failed.stored_bytes), (0, 148));
+    assert!(blocker.is_dir());
+    assert_eq!(fs::read_dir(&fixture.directory.0).unwrap().count(), 2);
+
+    fixture.server.close_connection(&mut connection).unwrap();
+    fixture.server.cleanup_step().unwrap();
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 148);
+    assert_eq!(fixture.server.io_failure_count, 2);
+    assert!(blocker.is_dir());
+
+    fs::remove_dir(&blocker).unwrap();
+    fixture.server.cleanup_step().unwrap();
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 0);
+    assert_eq!(fs::read_dir(&fixture.directory.0).unwrap().count(), 1);
+
+    fixture.put(b"new");
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 51);
+    assert_eq!(
+        &fs::read(fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
+        b"new"
+    );
+}
+
+#[test]
+#[ignore = "real filesystem and sockets: cargo xtask native"]
 fn native_initial_envelope_failure_keeps_file_and_charge_until_cleanup() {
     for prefix_bytes in [0, 7] {
         let mut fixture = Fixture::new(148);

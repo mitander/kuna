@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -131,6 +132,31 @@ class CoverageTests(unittest.TestCase):
             for key, value in parent.items():
                 self.assertEqual(os.environ[key], value)
         self.assertFalse((self.root / ".build/binary-path").exists())
+
+    def test_rust_report_excludes_tooling_without_excluding_runtime_observations(self) -> None:
+        run = CoverageRun(self.root, self.output)
+        with patch.object(run, "command") as command, self.assertRaises(FileNotFoundError):
+            run.reports()
+        arguments = command.call_args_list[0].args[1]
+        pattern = re.compile(arguments[arguments.index("--ignore-filename-regex") + 1])
+        for path in (
+            "xtask/src/main.rs",
+            "crates/kuna-server/src/simulation.rs",
+            "crates/kuna-server/src/simulation/reads.rs",
+            "crates/kuna-server/src/replay.rs",
+            "crates/kuna-server/src/server/native_tests/reads.rs",
+            "crates/kuna-server/src/files/faults.rs",
+        ):
+            with self.subTest(excluded=path):
+                self.assertIsNotNone(pattern.search("/checkout/" + path))
+        for path in (
+            "crates/kuna-core/src/lib.rs",
+            "crates/kuna-engine/src/read.rs",
+            "crates/kuna-server/src/server.rs",
+            "crates/kuna-server/src/files.rs",
+        ):
+            with self.subTest(included=path):
+                self.assertIsNone(pattern.search("/checkout/" + path))
 
     def test_missing_html_report_fails_collection(self) -> None:
         run = CoverageRun(self.root, self.output)

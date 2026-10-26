@@ -281,3 +281,106 @@ fn native_buffer_pressure_rejects_verification_without_losing_pins() {
     assert_eq!(fixture.server.engine.readers().count(), 0);
     fixture.put(b"healthy");
 }
+
+#[test]
+#[ignore = "real filesystem and sockets: cargo xtask native"]
+fn native_stream_buffer_exhaustion_retains_file_and_retired_charge_until_close() {
+    let mut fixture = Fixture::new(4096);
+    fixture.server.engine = Engine::new(
+        fixture.server.engine.config(),
+        Limits { operations_max: 2, buffers_max: 1 },
+    )
+    .unwrap();
+    let old = fixture.put(b"old");
+    let path = fixture.directory.0.join("a".repeat(64));
+    let old_metadata = fs::metadata(&path).unwrap();
+    let (mut connection, mut peer) = connected_pair();
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    fixture
+        .server
+        .begin_read(
+            connection.request.as_mut().unwrap(),
+            &mut connection.buffer,
+            key(),
+        )
+        .unwrap();
+    fixture
+        .server
+        .step_connection(
+            &mut connection,
+            PollFlags::empty(),
+            &[None; CONNECTION_COUNT],
+        )
+        .unwrap();
+    for _ in 0..16 {
+        let Phase::Send(download) = &connection.request.as_ref().unwrap().phase else {
+            panic!("verification must prepare a download");
+        };
+        if download.output.sent_bytes == download.output.used_bytes {
+            break;
+        }
+        fixture
+            .server
+            .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT])
+            .unwrap();
+    }
+    let Phase::Send(download) = &connection.request.as_ref().unwrap().phase else {
+        panic!("headers must leave the download owned by the connection");
+    };
+    assert_eq!(download.output.sent_bytes, download.output.used_bytes);
+    let reader = download.read.reader();
+
+    // Exhaust the buffer only after verification and headers, before the first body chunk.
+    let read = fixture.open_read();
+    let held_verification = fixture.server.engine.prepare_verification(read).unwrap();
+    assert!(matches!(
+        fixture
+            .server
+            .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT],),
+        Err(Error::Io)
+    ));
+    let Phase::Send(download) = &connection.request.as_ref().unwrap().phase else {
+        panic!("stream preparation failure must restore the download owner");
+    };
+    assert_eq!(download.read.reader(), reader);
+    assert_eq!(download.read.streamed_bytes(), 0);
+    let file = download.read.file().unwrap();
+    let metadata = file.metadata().unwrap();
+    assert_eq!(
+        (metadata.dev(), metadata.ino()),
+        (old_metadata.dev(), old_metadata.ino())
+    );
+    let mut body = [0; 3];
+    file.read_exact_at(&mut body, 48).unwrap();
+    assert_eq!(&body, b"old");
+
+    let read = fixture
+        .server
+        .engine
+        .rollback_read(held_verification)
+        .unwrap()
+        .unwrap();
+    fixture.put(b"newer");
+    assert_eq!(
+        fixture.server.engine.entry(old).unwrap().state(),
+        EntryState::Retired
+    );
+    assert_eq!(fixture.server.engine.entry(old).unwrap().reader_count(), 2);
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 104);
+    fixture.server.close_connection(&mut connection).unwrap();
+    let mut received = Vec::new();
+    peer.read_to_end(&mut received).unwrap();
+    assert_eq!(
+        received,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"
+    );
+    assert_eq!(fixture.server.engine.entry(old).unwrap().reader_count(), 1);
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 104);
+
+    fixture.server.engine.close_read(read).unwrap();
+    assert!(fixture.server.engine.entry(old).is_none());
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 53);
+    assert_eq!(&fs::read(path).unwrap()[48..], b"newer");
+    fixture.put(b"healthy");
+}

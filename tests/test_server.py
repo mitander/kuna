@@ -271,6 +271,33 @@ class NativeServerTests(unittest.TestCase):
         self.assertEqual(self.daemon.request_raw(oversized)[0], 413)
         self.assertEqual(self.daemon.snapshot()["reserved_bytes"], 0)
 
+    def test_request_prefix_and_collection_body_limits_preserve_cached_values(self) -> None:
+        self.assertEqual(self.daemon.request("PUT", self.path, b"retained")[0], 201)
+        before = self.daemon.snapshot()
+        files_before = {path.name: path.read_bytes() for path in self.root.iterdir()}
+
+        # Fill the independently specified 8 KiB request-prefix buffer without ending the head.
+        prefix = f"PUT {self.path} HTTP/1.1\r\nContent-Length: 100\r\nX-Pad: ".encode()
+        full_head = prefix + b"x" * (8192 - len(prefix))
+        requests = [
+            (full_head, 431),
+            (
+                b"PROPFIND /rust-ci/v1/ HTTP/1.1\r\nDepth: 0\r\nContent-Length: 1025\r\n\r\n",
+                413,
+            ),
+        ]
+        for request, expected_status in requests:
+            with self.subTest(expected_status=expected_status):
+                self.assertEqual(self.daemon.request_raw(request), (expected_status, b""))
+                self.assertEqual(self.daemon.snapshot(), before)
+                self.assertEqual(
+                    {path.name: path.read_bytes() for path in self.root.iterdir()}, files_before
+                )
+
+        self.assertEqual(self.daemon.request("GET", self.path), (200, b"retained"))
+        self.assertEqual(self.daemon.request("PUT", self.path, b"healthy retry")[0], 201)
+        self.assertEqual(self.daemon.request("GET", self.path), (200, b"healthy retry"))
+
     def test_impossible_upload_preserves_values_before_pressure_eviction(self) -> None:
         self.daemon.stop()
         self.daemon = Daemon(self.root, disk_bytes_max=104, entries_max=4)
