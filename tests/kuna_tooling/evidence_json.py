@@ -1,6 +1,24 @@
 """Validate only the JSON shapes consumed by retained-evidence checks, not acceptance schemas."""
 
+import re
 from typing import TypeGuard
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(value: object) -> str:
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        raise ValueError("invalid SHA-256 identity")
+    return value
+
+
+def count(value: object) -> int:
+    if type(value) is not int or not 0 <= value <= 2**63 - 1:
+        raise ValueError("invalid observation count")
+    return value
 
 
 def _is_mapping(value: object) -> TypeGuard[dict[object, object]]:

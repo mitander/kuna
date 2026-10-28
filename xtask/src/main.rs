@@ -82,6 +82,7 @@ fn execute() -> Result<(), String> {
                 "test_linux.py",
                 "test_benchmark.py",
                 "test_evidence.py",
+                "test_*_evidence.py",
                 "test_client.py",
                 "test_coverage.py",
             ] {

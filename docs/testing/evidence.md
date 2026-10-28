@@ -38,14 +38,22 @@ The verifier checks these parts of the saved run:
 
 - **Run and inputs:** the exact phase inventory and logs, complete source-path inventory and SHA-256
   of local inputs.
-- **Executable and replay:** the executable against both retained digests, successful equal bounded
-  replays, and supported schemas and bookmarks.
+- **Executable and replay:** the executable against both retained digests, equal bounded captures
+  marked passed, and a supported bookmark with the requested seed, event prefix and debug stage. The
+  bookmark's source identity must match the selected product inputs, and its compiler and target
+  identities must be present.
 - **Client:** measurement/configuration identities, uncached output controls, warm hits, invalid
   compilation and recorded interruption, repair and fallback.
 - **Benchmark:** repetition/window inventories, workload controls, outcomes, healthy progress, page
   advice and the inspection pair.
-- **History:** each step's inputs, workload and output, store bounds and enough distinct offered
-  keys to create metadata pressure. Each output must match its own input's control.
+- **History:** canonical build records matched to the configured inputs and shared reference
+  workloads, store bounds and enough distinct offered keys to create metadata pressure. Each output
+  must match its own input's control.
+
+Rust's simulation tests own semantic expectations, including the fixed cancellation snapshot. The
+saved-file verifier does not interpret simulation results or Core debug-page layouts. This keeps
+internal diagnostic changes from creating a second semantic checker in Python. Equal captures still
+include all diagnostic bytes, even fields the verifier does not interpret.
 
 Backend-comparison verification is retired along with its commands. Use the matching source
 revision's verifier for historical comparison results. See the
@@ -58,6 +66,8 @@ revision's verifier for historical comparison results. See the
 For an older run, point `--source-root /path/to/tested-checkout` at matching inputs. Their contents
 must match, including which paths exist. A different Git HEAD is acceptable if those inputs are
 identical. Qualification remains specific to the tested inputs, not automatically to later commits.
+A matching source root does not add support for older inventory rules or result layouts. Use the
+producer revision's verifier when those differ.
 
 Replay identity covers every product package's source, manifest/build script, the workspace
 manifest/lockfile, Cargo configuration and formatter/lint configuration hashed by the server build
@@ -65,8 +75,12 @@ script. Linux evidence also includes maintained fixtures, xtask, the local exec-
 and Python type-check configuration. Paths are workspace-relative, independent of checkout and Cargo
 target directories.
 
-To read the original lane format, use `cargo xtask verify DIR --lane LANE`. `--lane` reads retained
-formats. It neither runs a CI lane nor replaces `--expect` for assembled runs. `--run-id` and
+The current verifier accepts schema-version-2 assembled runs only. Original lane-format results
+remain historical evidence. Verify them with the verifier and source inputs from their matching
+source revision, using that revision's documented command. Do not convert retained files to satisfy
+the current verifier. This keeps old orchestration formats out of current acceptance checks. History
+additionally uses its own
+[versioned observation layout](measurements.md#retention-records-and-limits). `--run-id` and
 `--source-id` check labels, not content or execution success.
 
 <a id="know-what-the-saved-records-cannot-prove"></a>
@@ -99,7 +113,11 @@ The reader enforces these budgets:
 | Phase logs            | Remaining root budget, without parsing contents |
 
 Filesystem calls have no hard wall-clock deadline. Invalid or incomplete evidence exits nonzero,
-without modifying the directory. Offline negative controls in `tests/test_evidence.py` run in `ci`.
+without modifying the directory. `evidence_files.py` owns these reads independently of capability
+acceptance. Offline reader checks in `tests/test_files_evidence.py` and capability corruption checks
+in `tests/test_*_evidence.py` run in `ci`. `tests/test_evidence.py` keeps public assembled-path,
+identity and suite-isolation checks. Synthetic fixtures do not import producer orchestration or
+acceptance predicates.
 
 <a id="verifier-only-completion"></a>
 <a id="validate-a-verifier-only-change"></a>

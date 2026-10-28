@@ -637,9 +637,17 @@ writing and measurement identities without importing workload scenarios. History
 modules own their experiments. `history_inputs.py` describes the revision/churn sequence for both
 execution and independent acceptance, without producer logic or expected outcomes.
 
-`verify_evidence.py` reads bounded retained evidence and specifies acceptance independently.
-`test_evidence.py` checks file safety, identities, capability observations and assembled selection.
-`source.py` owns the shared source inventory.
+`evidence_files.py` owns bounded stationary reads. `evidence_identity.py` binds source, executable,
+measurement and replay identities. Capability-specific acceptance lives in `client_evidence.py`,
+`reuse_evidence.py`, `history_evidence.py` and `benchmark_evidence.py`, without importing producers.
+`verify_evidence.py` composes these checks and independently specifies the assembled phase
+inventory. The matching `test_*_evidence.py` files exercise each acceptance owner using separate
+synthetic fixtures. Each capability supplies explicit record-writer functions over the shared
+source/identity test fixture. `test_evidence.py` calls those writers directly to assemble selection
+and neighboring-suite isolation cases, without capability fixture inheritance.
+`test_files_evidence.py` checks the reader without workload fixtures. `ci` collects these offline
+tests explicitly, while coverage's existing `test_*.py` discovery includes them too. `source.py`
+owns the shared source inventory.
 
 Dispatch must not supply expected responses or success criteria. Scenarios select their measurements
 and workloads. Retain each raw observation once and derive summaries from it. The
