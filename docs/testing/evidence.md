@@ -47,9 +47,9 @@ The verifier checks these parts of the saved run:
 - **History:** each step's inputs, workload and output, store bounds and enough distinct offered
   keys to create metadata pressure. Each output must match its own input's control.
 
-For backend comparisons, verification checks completion and source/binary identity only. It reports
-`completion_and_identity_only`, not verification of the retained measurement records. See the
-[comparison methodology](measurements.md#comparison-results) before interpreting those results.
+Backend-comparison verification is retired along with its commands. Use the matching source
+revision's verifier for historical comparison results. See the
+[retired comparison scope](measurements.md#backend-comparisons).
 
 <a id="match-the-tested-source-inputs"></a>
 

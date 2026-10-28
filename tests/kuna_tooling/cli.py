@@ -74,9 +74,7 @@ def main(arguments: list[str] | None = None) -> int:
     )
     qualify.add_argument("--output", required=True, type=Path)
     experiment = commands.add_parser("experiment", help="common checks and one complete experiment")
-    experiment.add_argument(
-        "suite", choices=("history", "bench", "comparison-baseline", "comparison-all")
-    )
+    experiment.add_argument("suite", choices=("history", "bench"))
     experiment.add_argument("--output", required=True, type=Path)
     commands.add_parser("verify", help="verify retained evidence without executing it")
     commands.add_parser("coverage", help="measure tests with isolated builds and retained reports")

@@ -233,8 +233,6 @@ class QualificationRun:
 
     def suite(self, name: str, fixture: Path) -> None:
         suite_evidence_root = self.artifacts / name
-        fixture_scripts_root = self.root / "tests"
-
         if name in ("client", "history"):
             self.phase(
                 f"{name}-trace",
@@ -281,34 +279,6 @@ class QualificationRun:
                 "benchmark",
                 [sys.executable, "-m", "kuna_tooling.benchmark"],
                 evidence=suite_evidence_root,
-            )
-        elif name in ("comparison-baseline", "comparison-all"):
-            self.phase(
-                "comparison-prepare",
-                ["bash", str(fixture_scripts_root / "setup-comparison.sh")],
-                cwd=fixture,
-                evidence=suite_evidence_root,
-                client=True,
-            )
-            client_tools_root = fixture / ".cache-client-tools"
-            self.environment.update(
-                DUFS_BINARY=str(client_tools_root / "dufs"),
-                REDIS_BINARY=str(client_tools_root / "redis-8.10.2/src/redis-server"),
-                REDIS_CLI_BINARY=str(client_tools_root / "redis-8.10.2/src/redis-cli"),
-            )
-
-            self.phase(
-                "comparison",
-                [
-                    sys.executable,
-                    "-m",
-                    "kuna_tooling.comparison",
-                    "--phase",
-                    name.removeprefix("comparison-"),
-                ],
-                cwd=fixture,
-                evidence=suite_evidence_root / "comparison",
-                client=True,
             )
 
     def verify(self) -> None:

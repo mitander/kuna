@@ -72,12 +72,6 @@ class SuiteReport(TypedDict):
     queue_outcome: Literal["not_verified"]
 
 
-class ComparisonReport(TypedDict):
-    """Comparison measurements are outside the retained verifier's current checks."""
-
-    evidence: Literal["completion_and_identity_only"]
-
-
 class LaneReport(CommonReport, SuiteReport):
     """Original single-lane verification result."""
 
@@ -86,7 +80,7 @@ class AssembledReport(CommonReport):
     """Ordered selected-suite observations and shared retained identities."""
 
     evidence: Literal["consistent"]
-    suites: dict[str, SuiteReport | ComparisonReport]
+    suites: dict[str, SuiteReport]
     queue_outcome: Literal["not_verified"]
 
 
@@ -1214,8 +1208,6 @@ def verify_assembled_data(
         "reuse": ["reuse-workers", "reuse-direct"],
         "history": ["history-trace", "history-sweep"],
         "bench": ["benchmark"],
-        "comparison-baseline": ["comparison-prepare", "comparison"],
-        "comparison-all": ["comparison-prepare", "comparison"],
     }
     require(all(suite in suite_phases for suite in suite_names), "unknown suite")
     require(
@@ -1232,35 +1224,14 @@ def verify_assembled_data(
     files = EvidenceFiles(artifacts)
     common_report = verify_run_files(files, source_root, summary, expected_phases)
 
-    suite_observations: dict[str, SuiteReport | ComparisonReport] = {}
+    suite_observations: dict[str, SuiteReport] = {}
     for suite in suite_names:
-        suite_files = EvidenceFiles(artifacts / suite)
-        if suite.startswith("comparison-"):
-            configuration = measurement(
-                suite_files,
-                "comparison/identity.json",
-                common_report["binary_sha256"],
-                digest(summary["source_manifest_sha256"]),
-            )
-            comparison_phase = suite.removeprefix("comparison-")
-            require(
-                configuration["phase"] == comparison_phase and configuration["repetitions"] == 3,
-                "comparison configuration differs",
-            )
-
-            completion = suite_files.completed("comparison/comparison-completed.json")
-            require(
-                completion["phase"] == comparison_phase and completion["repetitions"] == 3,
-                "comparison completion differs",
-            )
-            suite_observations[suite] = {"evidence": "completion_and_identity_only"}
-        else:
-            suite_observations[suite] = verify_suite(
-                suite_files,
-                suite,
-                common_report["binary_sha256"],
-                digest(summary["source_manifest_sha256"]),
-            )
+        suite_observations[suite] = verify_suite(
+            EvidenceFiles(artifacts / suite),
+            suite,
+            common_report["binary_sha256"],
+            digest(summary["source_manifest_sha256"]),
+        )
 
     return AssembledReport(
         evidence="consistent",

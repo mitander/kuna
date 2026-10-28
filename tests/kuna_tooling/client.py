@@ -33,7 +33,7 @@ from kuna_tooling.client_records import (
     UnavailableProcessUsage,
     is_statistics_snapshot,
 )
-from kuna_tooling.server import Backend, Daemon, binary_path, unused_port
+from kuna_tooling.server import Daemon, binary_path, unused_port
 from kuna_tooling.trace_proxy import TraceProxy
 
 BUILD_JOBS = 4
@@ -193,7 +193,7 @@ class ClientSuite:
         (work / "sccache.toml").write_text("")
 
         self.backend_port = unused_port()
-        self.daemon: Backend | None = None
+        self.daemon: Daemon | None = None
         self.is_cache_active = False
 
         self.proxy: TraceProxy | None = None
@@ -650,8 +650,8 @@ class ClientSuite:
         return probe_result
 
     def capture(self, name: str) -> None:
-        if not isinstance(self.daemon, Daemon):
-            raise RuntimeError("diagnostic capture requires a Kuna backend")
+        if self.daemon is None:
+            raise RuntimeError("diagnostic capture requires a running backend")
         status, body = self.daemon.request("GET", "/_inspect")
         if status != 200:
             raise RuntimeError("diagnostic capture failed")
@@ -687,7 +687,7 @@ class ClientSuite:
         if interrupted_probe["stats"]["stats"]["cache_write_errors"] != 1:
             raise RuntimeError("interruption did not produce the expected client write failure")
 
-        if self.proxy is None or not isinstance(self.daemon, Daemon):
+        if self.proxy is None or self.daemon is None:
             raise RuntimeError("trace conformance requires a proxy and Kuna backend")
         upload_faults = [record for record in self.proxy.records if record.get("fault")]
         if len(upload_faults) != 1:

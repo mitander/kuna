@@ -111,12 +111,10 @@ def _is_allocation_capture(value: object) -> TypeGuard[AllocationCapture]:
     )
 
 
-def request(
-    port: int, method: str, path: str, body: bytes | None, *, headers: dict[str, str] | None = None
-) -> ResponseObservation:
+def request(port: int, method: str, path: str, body: bytes | None) -> ResponseObservation:
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     try:
-        connection.request(method, path, body, headers=headers or {})
+        connection.request(method, path, body)
         response = connection.getresponse()
 
         response_body_bytes = 0
@@ -143,7 +141,6 @@ def workload(
     include_inspection: bool = False,
     key_count: int | None = None,
     cold_pages_root: Path | None = None,
-    headers: dict[str, str] | None = None,
 ) -> WorkloadResult:
     if method not in SUCCESS_STATUS:
         raise KeyError(method)
@@ -164,7 +161,7 @@ def workload(
 
     if method == "GET":
         for path, payload in payloads.items():
-            response = request(port, "PUT", path, payload, headers=headers)
+            response = request(port, "PUT", path, payload)
             if response.status != SUCCESS_STATUS["PUT"]:
                 raise RuntimeError("benchmark preparation failed")
 
@@ -190,9 +187,7 @@ def workload(
     def operation(path: str) -> tuple[float, int | None, str, float | None]:
         request_started_at_seconds = time.monotonic()
         try:
-            response = request(
-                port, method, path, payloads[path] if method == "PUT" else None, headers=headers
-            )
+            response = request(port, method, path, payloads[path] if method == "PUT" else None)
         except TimeoutError:
             status, outcome = None, "timeout"
         except (OSError, http.client.HTTPException):

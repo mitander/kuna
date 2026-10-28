@@ -73,27 +73,21 @@ class ProxyFaultScheduleTests(unittest.TestCase):
 
     def test_fault_waits_for_its_method_and_skips_the_startup_probe(self) -> None:
         # Fault selection itself owns no sockets; the native cases below exercise transport.
-        for fault, method in (
-            ("interrupted-get", "GET"),
-            ("stalled-get", "GET"),
-            ("interrupted-put", "PUT"),
-            ("lost-put-reply", "PUT"),
-        ):
-            with self.subTest(fault=fault):
-                proxy = TraceProxy.__new__(TraceProxy)
-                proxy.lock = threading.Lock()
-                proxy.fault = fault
-                proxy.fault_seen = threading.Event()
+        proxy = TraceProxy.__new__(TraceProxy)
+        proxy.lock = threading.Lock()
+        proxy.fault = "stalled-get"
+        proxy.fault_seen = threading.Event()
 
-                self.assertIsNone(proxy.take_fault(method, "/rust-ci/v1/.sccache_check"))
-                self.assertIsNone(proxy.take_fault("HEAD", "/rust-ci/v1/a/b/c/key"))
-                self.assertEqual(proxy.fault, fault)
-                self.assertFalse(proxy.fault_seen.is_set())
+        self.assertIsNone(proxy.take_fault("GET", "/rust-ci/v1/.sccache_check"))
+        self.assertIsNone(proxy.take_fault("HEAD", "/rust-ci/v1/a/b/c/key"))
+        self.assertIsNone(proxy.take_fault("PUT", "/rust-ci/v1/a/b/c/key"))
+        self.assertEqual(proxy.fault, "stalled-get")
+        self.assertFalse(proxy.fault_seen.is_set())
 
-                self.assertEqual(proxy.take_fault(method, "/rust-ci/v1/a/b/c/key"), fault)
-                self.assertIsNone(proxy.fault)
-                self.assertTrue(proxy.fault_seen.is_set())
-                self.assertIsNone(proxy.take_fault(method, "/rust-ci/v1/a/b/c/key"))
+        self.assertEqual(proxy.take_fault("GET", "/rust-ci/v1/a/b/c/key"), "stalled-get")
+        self.assertIsNone(proxy.fault)
+        self.assertTrue(proxy.fault_seen.is_set())
+        self.assertIsNone(proxy.take_fault("GET", "/rust-ci/v1/a/b/c/key"))
 
 
 class TraceProxyTests(unittest.TestCase):
@@ -145,6 +139,24 @@ class TraceProxyTests(unittest.TestCase):
         self.assertEqual(event["auth_scheme"], "Bearer")
         self.assertNotIn("synthetic-test-value", json.dumps(event))
 
+    def test_records_complete_downloads_without_changing_the_value(self) -> None:
+        connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=5)
+        try:
+            connection.request("GET", "/prefix/a/b/c/key")
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            body = response.read()
+        finally:
+            connection.close()
+
+        expected_body = b"independent complete backend value" * 4
+        self.assertEqual(body, expected_body)
+        self.assertTrue(self.backend.received_get.is_set())
+        event = self.recorded_event()
+        self.assertEqual(event.get("status"), 200)
+        self.assertEqual(event.get("response_bytes"), len(expected_body))
+        self.assertEqual(event.get("response_sha256"), hashlib.sha256(expected_body).hexdigest())
+
     def test_stalled_lookup_sends_nothing_until_cleanup_and_retires_its_handler(self) -> None:
         self.proxy.fault = "stalled-get"
         with socket.create_connection(
@@ -170,48 +182,6 @@ class TraceProxyTests(unittest.TestCase):
         self.assertEqual(event.get("response_bytes"), 0)
         self.assertEqual(event.get("fault"), "stalled-get")
         self.assertFalse(self.backend.received_get.is_set())
-
-    def test_lost_reply_is_after_an_observed_complete_backend_publication(self) -> None:
-        self.proxy.fault = "lost-put-reply"
-        connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=5)
-        try:
-            connection.request("PUT", "/prefix/a/b/c/key", b"complete publication")
-            with self.assertRaises(http.client.RemoteDisconnected):
-                connection.getresponse()
-        finally:
-            connection.close()
-
-        self.assertTrue(self.backend.finished.wait(5))
-        self.assertEqual(self.backend.received, b"complete publication")
-
-        event = self.recorded_event()
-        assert "status" in event and "downstream_status" in event
-        self.assertEqual(event["status"], 201)
-        self.assertIsNone(event["downstream_status"])
-        self.assertTrue(self.proxy.fault_seen.is_set())
-        self.assertIsNone(self.proxy.fault)
-
-    def test_interrupted_get_has_a_complete_upstream_and_a_partial_downstream(self) -> None:
-        self.proxy.fault = "interrupted-get"
-        connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=5)
-        try:
-            connection.request("GET", "/prefix/a/b/c/key")
-            response = connection.getresponse()
-            self.assertEqual(response.status, 200)
-            with self.assertRaises(http.client.IncompleteRead) as interrupted:
-                response.read()
-        finally:
-            connection.close()
-
-        expected_body = b"independent complete backend value" * 4
-        self.assertEqual(interrupted.exception.partial, expected_body[: len(expected_body) // 2])
-
-        event = self.recorded_event()
-        assert "response_sha256" in event and "response_bytes" in event
-        assert "forwarded_response_bytes" in event
-        self.assertEqual(event["response_sha256"], hashlib.sha256(expected_body).hexdigest())
-        self.assertEqual(event["response_bytes"], len(expected_body))
-        self.assertEqual(event["forwarded_response_bytes"], len(expected_body) // 2)
 
     def test_interrupt_reaches_backend_as_partial_declared_body(self) -> None:
         self.proxy.should_interrupt_next_put = True

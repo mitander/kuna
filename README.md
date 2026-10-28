@@ -232,7 +232,8 @@ isn't a qualification result.
 - [Testing](docs/TESTING.md): change-to-check selection, CI, test boundaries and simulation.
 - [Client qualification](docs/testing/client-qualification.md): released clients, worker roots and
   outage trials.
-- [Measurements](docs/testing/measurements.md): experiments, backend comparisons and interpretation.
+- [Measurements](docs/testing/measurements.md): HTTP workloads, build-history retention and
+  interpretation.
 - [Retained evidence](docs/testing/evidence.md): saved-file verification, source identity and
   limits.
 - [Style](STYLE.md): conventions and examples for expressing responsibilities in code.

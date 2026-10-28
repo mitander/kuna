@@ -1,8 +1,8 @@
 """Loopback-only HTTP trace proxy for a disposable client test.
 
 This is measurement tooling, not a cache server. It buffers bodies and adds latency.
-Only selected non-secret headers are recorded. Faults interrupt transfers, lose a
-PUT reply or hold one runtime lookup without responding until fixture cleanup.
+Only selected non-secret headers are recorded. Faults interrupt uploads or hold
+one runtime lookup without responding until fixture cleanup.
 """
 
 import hashlib
@@ -34,9 +34,7 @@ class TraceEvent(RequestEvent, total=False):
     response_bytes: int
     response_sha256: str
     response_headers: dict[str, str | None]
-    downstream_status: int | None
     response_xml: str
-    forwarded_response_bytes: int
     error: str
 
 
@@ -62,17 +60,11 @@ class TraceProxy(http.server.ThreadingHTTPServer):
     def take_fault(self, method: str, path: str) -> str | None:
         with self.lock:
             fault = self.fault
-            is_probe = path.endswith(".sccache_check")
-            is_fault_match = not is_probe and (
-                (fault in {"interrupted-get", "stalled-get"} and method == "GET")
-                or (fault in {"interrupted-put", "lost-put-reply"} and method == "PUT")
-            )
-            if not is_fault_match:
+            if fault != "stalled-get" or method != "GET" or path.endswith(".sccache_check"):
                 return None
 
             self.fault = None
-            if fault == "stalled-get":
-                self.stall_thread = threading.current_thread()
+            self.stall_thread = threading.current_thread()
             self.fault_seen.set()
             return fault
 
@@ -160,7 +152,7 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
 
-            if should_interrupt_put or fault == "interrupted-put":
+            if should_interrupt_put:
                 upstream.putrequest(self.command, self.path)
                 for key, value in upstream_headers.items():
                     upstream.putheader(key, value)
@@ -199,12 +191,6 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
                 },
             )
 
-            if fault == "lost-put-reply":
-                event.update(downstream_status=None, response_bytes=0)
-                self.close_connection = True
-                self.connection.shutdown(socket.SHUT_RDWR)
-                return
-
             # Retain collection XML, not binary cache payloads.
             if self.command == "PROPFIND":
                 event["response_xml"] = upstream_body.decode("utf-8", errors="replace")
@@ -218,14 +204,7 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
 
             if self.command != "HEAD":
-                if fault == "interrupted-get":
-                    partial_downstream_body = upstream_body[: max(1, len(upstream_body) // 2)]
-                    self.wfile.write(partial_downstream_body)
-                    self.wfile.flush()
-                    event["forwarded_response_bytes"] = len(partial_downstream_body)
-                    self.connection.shutdown(socket.SHUT_RDWR)
-                else:
-                    self.wfile.write(upstream_body)
+                self.wfile.write(upstream_body)
             self.close_connection = True
         except (OSError, http.client.HTTPException) as error:
             event.update(status=502, error=type(error).__name__, response_bytes=0)

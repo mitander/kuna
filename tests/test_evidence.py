@@ -605,29 +605,18 @@ class EvidenceTests(unittest.TestCase):
         if any(suite != "bench" for suite in suites):
             phase_names += ["client-clone", "client-identity", "client-prepare"]
         for suite in suites:
-            if suite.startswith("comparison-"):
-                self.identity(
-                    suite + "/comparison/identity.json", {"phase": suite[11:], "repetitions": 3}
-                )
-                self.json(
-                    suite + "/comparison/comparison-completed.json",
-                    {"completed": True, "phase": suite[11:], "repetitions": 3},
-                )
-            else:
-                parent_artifacts = self.artifacts
-                self.artifacts = parent_artifacts / suite
-                self.artifacts.mkdir(exist_ok=True)
-                try:
-                    self.lane(suite)
-                finally:
-                    self.artifacts = parent_artifacts
+            parent_artifacts = self.artifacts
+            self.artifacts = parent_artifacts / suite
+            self.artifacts.mkdir(exist_ok=True)
+            try:
+                self.lane(suite)
+            finally:
+                self.artifacts = parent_artifacts
             phase_names += {
                 "client": ["client-trace", "client-direct"],
                 "reuse": ["reuse-workers", "reuse-direct"],
                 "bench": ["benchmark"],
                 "history": ["history-trace", "history-sweep"],
-                "comparison-baseline": ["comparison-prepare", "comparison"],
-                "comparison-all": ["comparison-prepare", "comparison"],
             }[suite]
 
         summary["phases"] = [
@@ -646,8 +635,6 @@ class EvidenceTests(unittest.TestCase):
             ["reuse", "client"],
             ["bench"],
             ["history"],
-            ["comparison-baseline"],
-            ["comparison-all"],
         ):
             with self.subTest(suites=suites):
                 self.assembled(suites)
@@ -661,11 +648,6 @@ class EvidenceTests(unittest.TestCase):
                     reuse_report = result["suites"]["reuse"]
                     assert reuse_report["evidence"] == "consistent"
                     self.assertEqual(reuse_report["reuse_workers"], 2)
-                if suites and suites[0].startswith("comparison-"):
-                    self.assertEqual(
-                        result["suites"][suites[0]]["evidence"],
-                        "completion_and_identity_only",
-                    )
 
         self.assembled(["client"])
         with self.assertRaisesRegex(ValueError, "unsupported run schema"):

@@ -18,7 +18,6 @@ from typing import TypedDict
 
 from kuna_tooling.client import ClientSuite, measurement_identity, write_json
 from kuna_tooling.client_records import BinaryOutput, CachedBuildResult
-from kuna_tooling.server import Daemon
 from kuna_tooling.trace_proxy import TraceEvent
 
 METADATA_ENTRIES_MAX = 256
@@ -297,8 +296,8 @@ def measure_history(
 
     try:
         suite.start_backend(evidence.name, capacity_bytes=quota_bytes)
-        if not isinstance(suite.daemon, Daemon):
-            raise RuntimeError("history storage observation requires a Kuna backend")
+        if suite.daemon is None:
+            raise RuntimeError("history storage observation requires a running backend")
         cache_root = suite.daemon.root
         store_before = store_snapshot(cache_root)
 

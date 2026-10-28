@@ -32,14 +32,6 @@ from kuna_tooling.client_history import (
     store_snapshot,
 )
 from kuna_tooling.client_records import BinaryOutput, StatisticsSnapshot
-from kuna_tooling.comparison import (
-    Baseline,
-    ComparisonSuite,
-    churn_window,
-    file_store,
-    redis_config_path,
-    require_trace_values,
-)
 from kuna_tooling.server import Daemon
 from kuna_tooling.trace_proxy import TraceEvent
 
@@ -382,7 +374,7 @@ class BenchmarkObserverTests(unittest.TestCase):
         connection = Mock()
         request_arguments: tuple[str, str, bytes | None] | None = None
 
-        def send(method: str, path: str, body: bytes | None, *, headers: dict[str, str]) -> None:
+        def send(method: str, path: str, body: bytes | None) -> None:
             nonlocal request_arguments
             request_arguments = method, path, body
 
@@ -458,14 +450,6 @@ class BenchmarkObserverTests(unittest.TestCase):
             all(call.args == (65536,) for call in self.responses[0].read.call_args_list)
         )
         self.connections[0].close.assert_called_once()
-
-    def test_authenticated_requests_do_not_change_value_validation(self) -> None:
-        self.values["/value"] = b"abc"
-        headers = {"Authorization": "Basic ephemeral-test-credential"}
-
-        request(0, "GET", "/value", None, headers=headers)
-
-        self.connections[0].request.assert_called_once_with("GET", "/value", None, headers=headers)
 
     def test_healthy_downloads_use_distinct_expected_values(self) -> None:
         result = self.run_workload("GET")
@@ -588,211 +572,6 @@ class BenchmarkObserverTests(unittest.TestCase):
         result = self.run_workload("PUT", pressure=True, include_inspection=True)
         self.assertEqual(result["statuses"], {"201": 2})
         self.assertIsNotNone(result["inspection_p99_ms"])
-
-
-class ComparisonObserverTests(unittest.TestCase):
-    def test_redis_config_path_preserves_whitespace_quotes_and_unicode(self) -> None:
-        for path, expected in (
-            ("/cache with spaces", '"/cache with spaces"'),
-            ('/cache "quoted"\\files', r'"/cache \x22quoted\x22\x5cfiles"'),
-            ("/cache\n# literal\t\x01\x0c\x7f", r'"/cache\x0a# literal\x09\x01\x0c\x7f"'),
-            ("/cache/å", '"/cache/å"'),
-        ):
-            with self.subTest(path=path):
-                self.assertEqual(redis_config_path(Path(path)), expected)
-
-    def test_baseline_shutdown_escalates_and_observes_reaping(self) -> None:
-        for reap_fails in (False, True):
-            with self.subTest(reap_fails=reap_fails):
-                baseline = Baseline("dufs", Path("unused"), Path("unused"), Path("unused"), 0)
-                process = Mock()
-                process.wait.side_effect = [
-                    subprocess.TimeoutExpired("owned baseline", 10),
-                    subprocess.TimeoutExpired("owned baseline", 10) if reap_fails else 0,
-                ]
-                log = Mock()
-                baseline.process = process
-                baseline.log = log
-
-                if reap_fails:
-                    with self.assertRaises(subprocess.TimeoutExpired):
-                        baseline.stop()
-                    self.assertIs(baseline.process, process)
-                else:
-                    baseline.stop()
-                    self.assertIsNone(baseline.process)
-
-                self.assertEqual(
-                    process.method_calls,
-                    [call.terminate(), call.wait(timeout=10), call.kill(), call.wait(timeout=10)],
-                )
-                log.close.assert_called_once()
-                self.assertIsNone(baseline.log)
-
-    def test_trace_checks_complete_values_namespace_and_authentication(self) -> None:
-        path = "/rust-ci/v1/a/a/a/" + "a" * 64
-        upload_event: TraceEvent = {
-            "phase": "test",
-            "time": 0.0,
-            "headers": {},
-            "method": "PUT",
-            "path": path,
-            "status": 201,
-            "auth_scheme": "Basic",
-            "request_bytes": 3,
-            "request_sha256": "expected-digest",
-        }
-        download_event: TraceEvent = {
-            **upload_event,
-            "method": "GET",
-            "status": 200,
-            "request_bytes": 0,
-            "request_sha256": hashlib.sha256(b"").hexdigest(),
-            "response_bytes": 3,
-            "response_sha256": "expected-digest",
-        }
-        records: list[TraceEvent] = [
-            {**download_event, "method": "PROPFIND", "path": "/rust-ci/v1", "status": 207},
-            upload_event,
-            *[download_event] * 33,
-        ]
-        self.assertEqual(require_trace_values(records)["checked_gets"], 33)
-
-        invalid_download_events: list[TraceEvent] = [
-            {**download_event, "response_sha256": "wrong-same-length-value"},
-            {**download_event, "response_bytes": 2},
-            {**download_event, "auth_scheme": ""},
-            {**download_event, "path": "/wrong/a/a/a/" + "a" * 64},
-        ]
-        for invalid_download_event in invalid_download_events:
-            with self.subTest(record=invalid_download_event), self.assertRaises(RuntimeError):
-                require_trace_values([*records[:-1], invalid_download_event])
-
-    def test_churn_keeps_misses_and_rejections_separate_from_success(self) -> None:
-        def response(
-            _port: int, method: str, _path: str, _body: bytes | None, *, headers: dict[str, str]
-        ) -> ResponseObservation:
-            status = 404 if method == "GET" else 201
-            return ResponseObservation(status, 0, hashlib.sha256(b"").digest())
-
-        clock = itertools.count()
-        with (
-            patch("kuna_tooling.comparison.request", side_effect=response),
-            patch(
-                "kuna_tooling.comparison.process_usage",
-                return_value={"cpu_seconds": 0.0, "reaped_children_cpu_seconds": 0.0},
-            ),
-            patch("kuna_tooling.comparison.time.monotonic", side_effect=lambda: next(clock)),
-            patch("kuna_tooling.comparison.concurrent.futures.ThreadPoolExecutor") as executor,
-        ):
-            executor.return_value.__enter__.return_value.map.side_effect = map
-            result = churn_window(0, 0, {})
-
-        self.assertEqual(result["offered"], {"GET": 128, "PUT": 128})
-        self.assertEqual(result["latency_ms"]["GET"]["miss"]["count"], 128)
-        self.assertEqual(result["latency_ms"]["GET"]["success"]["count"], 0)
-        self.assertEqual(result["successful_per_second"]["GET"], 0)
-        self.assertEqual(result["retention"], {"success": 0, "miss": 240})
-        self.assertEqual(result["latency_ms"]["PUT"]["success"]["count"], 128)
-        self.assertEqual(result["admitted"]["GET"], {"confirmed": 0, "unknown": 128})
-
-        put_count = 0
-
-        def reject_churn(
-            port: int, method: str, path: str, body: bytes | None, *, headers: dict[str, str]
-        ) -> ResponseObservation:
-            nonlocal put_count
-            if method == "PUT":
-                put_count += 1
-                if put_count > 240:
-                    return ResponseObservation(503, 0, hashlib.sha256(b"").digest())
-            return response(port, method, path, body, headers=headers)
-
-        with (
-            patch("kuna_tooling.comparison.request", side_effect=reject_churn),
-            patch(
-                "kuna_tooling.comparison.process_usage",
-                return_value={"cpu_seconds": 0.0, "reaped_children_cpu_seconds": 0.0},
-            ),
-            patch("kuna_tooling.comparison.time.monotonic", side_effect=lambda: next(clock)),
-            patch("kuna_tooling.comparison.concurrent.futures.ThreadPoolExecutor") as executor,
-        ):
-            executor.return_value.__enter__.return_value.map.side_effect = map
-            result = churn_window(0, 0, {})
-
-        self.assertEqual(result["successful"]["PUT"], 0)
-        self.assertEqual(result["successful_per_second"]["PUT"], 0)
-        self.assertEqual(result["rejected"]["PUT"], 128)
-        self.assertEqual(result["admitted"]["PUT"], {"confirmed": 0, "unknown": 0})
-
-    def test_dufs_resident_count_excludes_collections_and_probe(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            collection = root / "rust-ci/v1/a/a/a"
-            collection.mkdir(parents=True)
-            (collection / ("a" * 64)).write_bytes(b"abc")
-            (root / "rust-ci/v1/.sccache_check").write_bytes(b"")
-
-            snapshot = file_store(root, "dufs")
-
-            expected_file_allocated_bytes = (
-                (collection / ("a" * 64)).stat().st_blocks
-                + (root / "rust-ci/v1/.sccache_check").stat().st_blocks
-            ) * 512
-            directories = [
-                root,
-                *(
-                    root / prefix
-                    for prefix in (
-                        "rust-ci",
-                        "rust-ci/v1",
-                        "rust-ci/v1/a",
-                        "rust-ci/v1/a/a",
-                        "rust-ci/v1/a/a/a",
-                    )
-                ),
-            ]
-            expected_directory_allocated_bytes = sum(
-                path.stat().st_blocks * 512 for path in directories
-            )
-
-        self.assertEqual(snapshot["objects"], {"a" * 64: {"body_bytes": 3}})
-        self.assertEqual(snapshot["body_bytes"], 3)
-        self.assertEqual(snapshot["owned_file_allocated_bytes"], expected_file_allocated_bytes)
-        self.assertEqual(snapshot["directory_allocated_bytes"], expected_directory_allocated_bytes)
-
-    def test_comparison_keeps_only_the_socket_outside_deep_storage_paths(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            work = root / ("deep-owned-checkout-" * 8)
-            work.mkdir()
-            with (
-                patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}),
-                patch("kuna_tooling.client.unused_port", return_value=0),
-                patch(
-                    "socket.socket",
-                    side_effect=AssertionError("comparison path observer must not open sockets"),
-                ) as socket_constructor,
-            ):
-                suite = ComparisonSuite(work, root, "dufs", Path("/tmp/owned-socket"))
-            socket_constructor.assert_not_called()
-            self.assertEqual(
-                suite.environment["SCCACHE_SERVER_UDS"], "/tmp/owned-socket/sccache.sock"
-            )
-            self.assertEqual(suite.work, work)
-            self.assertEqual(suite.environment["SCCACHE_DIR"], str(work / "disk-cache"))
-
-    def test_baseline_credentials_remain_available_after_backend_stops(self) -> None:
-        suite = ComparisonSuite.__new__(ComparisonSuite)
-        suite.kind = "dufs"
-        suite.environment = {}
-        suite.backend_port = 12345
-        suite.proxy = None
-        suite.daemon = None
-        suite.backend_password = "ephemeral-test-credential"
-        self.assertEqual(
-            suite.cache_environment()["SCCACHE_WEBDAV_PASSWORD"], "ephemeral-test-credential"
-        )
 
 
 class HistoryObserverTests(unittest.TestCase):

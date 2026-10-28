@@ -37,9 +37,9 @@ Trace mode also exercises failures that direct timing leaves out:
 - An interrupted upload must stay invisible, then permit repair and a later hit.
 - An absent backend must produce the expected runtime fallback and startup rejection.
 
-Trace, Dufs comparison and reuse share `ClientSuite`'s small compiler-probe procedure. Successful
-probe outputs, including dep-info, must match a worker-local uncached reference. Each caller keeps
-its own backend-specific fault schedule.
+Trace and reuse share `ClientSuite`'s small compiler-probe procedure. Successful probe outputs,
+including dep-info, must match a worker-local uncached reference. Trace mode owns its explicit fault
+schedule.
 
 Direct runs retain the build/output checks but omit those fault schedules. The `client` suite runs
 trace mode first, then three matched direct repetitions, each with a fresh cache. Passing these
@@ -81,8 +81,8 @@ Each cached rlib, metadata and dependency-info file must match that worker's unc
 Every executable also needs an independent search-output check. Valid population and warm probe
 controls run before invalid-source rejection.
 
-Only this suite collects and compares full Cargo artifact inventories. Client, history and
-comparison runs keep executable hashes and search-output controls without those inventories.
+Only this suite collects and compares full Cargo artifact inventories. Client and history runs keep
+executable hashes and search-output controls without those inventories.
 
 <a id="do-not-infer-portable-keys-from-identical-sources"></a>
 

@@ -197,11 +197,9 @@ fn format_commands(mode: FormatMode, tools: &tools::Tools) -> Vec<Command> {
             lint.args(["check", "tests"]);
             commands.push(lint);
 
-            for script in ["tests/setup-client.sh", "tests/setup-comparison.sh"] {
-                let mut syntax = Command::new("bash");
-                syntax.args(["-n", script]);
-                commands.push(syntax);
-            }
+            let mut syntax = Command::new("bash");
+            syntax.args(["-n", "tests/setup-client.sh"]);
+            commands.push(syntax);
             "check"
         }
     };
@@ -340,7 +338,6 @@ mod tests {
                 vec![
                     vec!["ruff", "check", "tests"],
                     vec!["bash", "-n", "tests/setup-client.sh"],
-                    vec!["bash", "-n", "tests/setup-comparison.sh"],
                     vec!["dprint", "check", "--config", "dprint.json"],
                 ],
             ),

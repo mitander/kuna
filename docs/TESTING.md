@@ -219,7 +219,7 @@ engine: clarify worker names
 qualify: change engine write ordering
 ```
 
-The first subject selects ordinary checks. The second adds all four Linux qualification lanes.
+The first subject selects ordinary checks. The second adds all three Linux qualification lanes.
 `qualify:` is an explicit exception to component-oriented subjects, not a release or breaking-change
 declaration. Selection is case-sensitive and reads only the tip subject. Commit bodies and earlier
 commits in the push don't count. For a tag, it reads the tagged commit's subject.
@@ -233,11 +233,11 @@ still uses GitHub's normal PR merge checkout, so the result covers the proposed 
 Manual **Run workflow** dispatch requests full qualification for its selected ref without another
 commit or special subject.
 
-After both ordinary-check jobs pass, requested qualification starts four independent Ubuntu jobs:
-client/reuse, history, benchmark and backend comparison. They run in parallel, each from a fresh
-checkout. Each uses the maintained `qualify` or `experiment` command and explicitly verifies its
-retained evidence. Every lane prepares and checks its own retained executable. Neither a cached pass
-nor another job's binary substitutes for that work.
+After both ordinary-check jobs pass, requested qualification starts three independent Ubuntu jobs:
+client/reuse, history and benchmark. They run in parallel, each from a fresh checkout. Each uses the
+maintained `qualify` or `experiment` command and explicitly verifies its retained evidence. Every
+lane prepares and checks its own retained executable. Neither a cached pass nor another job's binary
+substitutes for that work.
 
 <a id="interpret-required-checks-and-artifacts"></a>
 
@@ -290,7 +290,7 @@ checks must also run at this boundary. Those worker tests are not current covera
 [implementation and qualification status](DESIGN.md#implementation-and-qualification-status).
 
 Python observes released clients, executable/deployment boundaries, retained artifacts and
-comparisons. Prefer the smallest test owner that can establish the guarantee. A property library is
+measurements. Prefer the smallest test owner that can establish the guarantee. A property library is
 useful when it improves history generation or failure reduction.
 
 Retain raw qualification observations once and derive summaries from them. Expected answers must be
@@ -611,9 +611,9 @@ xtask forwards to `tests/tooling.py`. Shell setup scripts provision pinned tools
 not scenarios.
 
 `server.py` supplies the reusable loopback process fixture outside executable tests. Client and
-proxy modules own external processes and explicit fault schedules. History, benchmark and comparison
-modules own their experiments. `verify_evidence.py` reads bounded retained evidence and specifies
-acceptance independently. `source.py` owns the shared source inventory.
+proxy modules own external processes and explicit fault schedules. History and benchmark modules own
+their experiments. `verify_evidence.py` reads bounded retained evidence and specifies acceptance
+independently. `source.py` owns the shared source inventory.
 
 Dispatch must not supply expected responses or success criteria. Keep measurement with the scenario
 fixture. History files repeat build records, and orchestration leaves those records in their
@@ -674,7 +674,7 @@ describe the tested profile, output controls and unresolved fallback limit.
 
 [Build-history retention](testing/measurements.md#build-history-retention),
 [HTTP workloads](testing/measurements.md#http-workloads),
-[backend comparisons](testing/measurements.md#backend-comparisons) and
+[retired backend comparisons](testing/measurements.md#backend-comparisons) and
 [measurement interpretation](testing/measurements.md#measurement-interpretation) explain workloads,
 budgets, timing and the limits of each result.
 

@@ -53,8 +53,6 @@ class QualificationRunTests(unittest.TestCase):
             ),
             (["bench"], ["benchmark"]),
             (["history"], ["history-trace", "history-sweep"]),
-            (["comparison-baseline"], ["comparison-prepare", "comparison"]),
-            (["comparison-all"], ["comparison-prepare", "comparison"]),
         ]
         for index, (suites, selected_phases) in enumerate(cases):
             with self.subTest(suites=suites):
@@ -112,10 +110,6 @@ class QualificationRunTests(unittest.TestCase):
                 for name in selected_phases:
                     if name == "benchmark":
                         expected_output = artifacts / "bench"
-                    elif name.startswith("comparison"):
-                        expected_output = artifacts / suites[0]
-                        if name == "comparison":
-                            expected_output /= "comparison"
                     else:
                         suite = name.split("-", 1)[0]
                         expected_output = artifacts / suite
@@ -127,18 +121,16 @@ class QualificationRunTests(unittest.TestCase):
                     self.assertEqual(call.kwargs["env"]["KUNA_ARTIFACT_DIR"], str(expected_output))
                     self.assertEqual(call.kwargs["env"]["KUNA_BINARY"], str(artifacts / "kuna"))
                     self.assertEqual(call.kwargs["env"]["PYTHONPATH"], str(self.root / "tests"))
-                    if name != "comparison-prepare":
-                        module = {
-                            "client-trace": "client",
-                            "client-direct": "client",
-                            "reuse-workers": "client_reuse",
-                            "reuse-direct": "client",
-                            "history-trace": "client",
-                            "history-sweep": "client_history",
-                            "benchmark": "benchmark",
-                            "comparison": "comparison",
-                        }[name]
-                        self.assertEqual(call.args[0][1:3], ["-m", "kuna_tooling." + module])
+                    module = {
+                        "client-trace": "client",
+                        "client-direct": "client",
+                        "reuse-workers": "client_reuse",
+                        "reuse-direct": "client",
+                        "history-trace": "client",
+                        "history-sweep": "client_history",
+                        "benchmark": "benchmark",
+                    }[name]
+                    self.assertEqual(call.args[0][1:3], ["-m", "kuna_tooling." + module])
                     self.assertEqual(
                         call.kwargs["env"]["KUNA_SOURCE_MANIFEST"],
                         str(artifacts / "source-sha256.txt"),
@@ -311,6 +303,8 @@ class QualificationRunTests(unittest.TestCase):
         for arguments in (
             ["qualify", "history", "--output", "out"],
             ["qualify", "client", "client", "--output", "out"],
+            ["experiment", "comparison-baseline", "--output", "out"],
+            ["experiment", "comparison-all", "--output", "out"],
         ):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                 main(arguments)

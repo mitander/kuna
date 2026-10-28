@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import BinaryIO, Protocol, TypedDict, TypeGuard
+from typing import BinaryIO, TypedDict, TypeGuard
 
 
 class CoreSnapshot(TypedDict):
@@ -30,17 +30,6 @@ class _CoreInspection(TypedDict):
 
 def _is_core_inspection(value: object) -> TypeGuard[_CoreInspection]:
     return isinstance(value, dict) and "core" in value
-
-
-class Backend(Protocol):
-    """Process lifecycle shared by the Kuna and comparison fixtures."""
-
-    root: Path
-    process: subprocess.Popen[bytes] | None
-
-    def start(self) -> None: ...
-
-    def stop(self, *, crash: bool = False) -> None: ...
 
 
 def binary_path() -> Path:

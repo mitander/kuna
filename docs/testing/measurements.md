@@ -14,13 +14,10 @@ repository root. Each experiment runs the common checks once, then its full work
 ```sh
 cargo xtask experiment history --output .build/history-results
 cargo xtask experiment bench --output .build/bench-results
-cargo xtask experiment comparison-baseline --output .build/baseline-results
 ```
 
 `history` includes trace conformance and the complete two-repetition build-history sweep. Allow more
-than twenty minutes on a prepared machine. `bench` measures HTTP workloads. `comparison-all` adds
-Kuna to the backend comparison. Comparison verification checks
-[completion and identity only](#comparison-results).
+than twenty minutes on a prepared machine. `bench` measures HTTP workloads.
 
 <a id="build-history-experiment"></a>
 <a id="measure-retention-across-build-history"></a>
@@ -107,118 +104,29 @@ swapped keys, streaming, hashing and outcome accounting as part of `ci`.
 
 <a id="prepare-matched-runs"></a>
 <a id="prepare-the-baseline-and-candidate"></a>
+<a id="understand-the-reference-backends"></a>
+<a id="run-the-measured-workloads"></a>
+<a id="keep-budgets-and-guarantees-attached-to-results"></a>
+<a id="read-the-result-files"></a>
+<a id="comparison-results"></a>
+<a id="reference-backends-and-integrity-checks"></a>
+<a id="comparison-workloads"></a>
+<a id="budget-and-guarantee-differences"></a>
+<a id="comparison-criteria-and-limits"></a>
+<a id="choose-criteria-before-judging-a-candidate"></a>
 
 ## Backend comparisons
 
-Run the baseline before choosing numerical objectives or inspecting candidate results. Preparation
-runs CI, native checks and exact-binary replay, then prepares pinned ripgrep, its
-compiler/dependencies and released sccache:
+Backend-comparison commands and qualification are retired. Maintaining the Dufs and Redis profiles,
+including their provisioning, authentication and lifecycle checks, is outside the current tooling
+scope. HTTP and build-history measurements remain maintained development tools. They do not replace
+the comparison's exploratory large-resident, mixed-churn or restart measurements.
 
-```sh
-cargo xtask experiment comparison-baseline --output .build/comparison-baseline
-```
-
-For the matched candidate run, use a fresh owned checkout and artifact directory and replace
-`comparison-baseline` with `comparison-all`. Setup downloads tools locally and builds Redis with the
-host C compiler and `make`. It never installs a service.
-
-Use local ext4 storage. Temporary stores live in the prepared checkout, not `/tmp`, which may be
-tmpfs. Only the sccache socket uses a short temporary runtime path to fit Linux's Unix-socket name
-limit. Every listener binds loopback. Generated Dufs and Redis credentials stay out of retained
-configuration and traces.
-
-<a id="understand-the-reference-backends"></a>
-
-### Reference backends and integrity checks
-
-`kuna_tooling.comparison` shares `ClientSuite`, the transfer observer and independent compiler
-output controls. The reference profiles are:
-
-- Released Dufs 0.47.0.
-- Redis 8.10.2 with `maxmemory 64mb`, `allkeys-lru`, the libc allocator and persistence disabled.
-- Worker-local sccache with a 1-GiB budget.
-- No cache.
-
-Setup pins archive digests and keeps executable digests and binaries. Stock nginx DAV lacks
-PROPFIND, so it cannot substitute for this client. A DAV extension would need separate
-qualification. Rclone supplies historical evidence, not a current matched result.
-
-Before direct timing, the Dufs trace checks Basic authentication, probe/fanout paths, collection
-requests and complete GET values against observed uploads. It also requires 33 warm compiler hits,
-restart, invalid-source rejection and one-probe runtime fallback/startup absence. Separate
-interrupted-upload and stored-byte-corruption checks expose the baseline's integrity contract. They
-don't establish a whole-build outage bound.
-
-<a id="run-the-measured-workloads"></a>
-
-### Comparison workloads
-
-Direct comparison uses two allowed CPUs and three repetitions. The second reverses backend build
-order. Within each repetition, uncached control and population/warm builds share one worker/target
-path. Every cached executable must match its own uncached hash and search-output check. Before
-timing, the fixture checks Redis configuration paths containing whitespace, quotes, escapes and
-Unicode against the running server. Direct timing has no trace proxy.
-
-HTTP exploration measures:
-
-- 1,024 and 16,384 resident 4-KiB objects, with explicit Kuna entry capacity and a 1-GiB logical
-  budget. These are exploratory counts, not a supported team-capacity claim.
-- GET/PUT of 4 KiB, 1 MiB and 8 MiB at concurrency 1/8, with owned-file DONTNEED advice. Every
-  offered healthy transfer operation must succeed, including complete expected GET values.
-- A 240-object, 64-KiB initial set, then 128 new PUTs interleaved with 128 GETs in batches of eight.
-  Kuna has a 16-MiB logical budget and 512 entry slots, making bytes rather than tiny metadata
-  capacity the source of pressure. Post-window GETs measure retention without server counters.
-- Populated process RSS and high-water memory, server/client CPU, body bytes and allocated blocks.
-- Killed-process restart time through process stop/start and a verified retained GET. This isn't a
-  cold-page measurement.
-
-Scale/recovery observers allow 3,000 readiness polls, about 30 seconds plus I/O waits. That is an
-observer bound, not a change to the server deadline or a selected performance target. Completed
-windows stay recorded even if restart fails.
-
-<a id="keep-budgets-and-guarantees-attached-to-results"></a>
-
-### Budget and guarantee differences
-
-Dufs has no integrated quota or eviction, so churn can grow its store beyond 16 MiB and retain more
-values. That isn't equal-budget efficiency. A cleanup process would have costs of its own. Redis's
-memory budget isn't a file-cache disk budget, and this no-persistence profile loses data on restart.
-Dufs also lacks Kuna's verification-before-200 pass.
-
-Keep those differences beside the timings. Any future deployed comparison must include the required
-proxy and cleanup processes.
-
-<a id="read-the-result-files"></a>
-
-### Comparison results
-
-Look under `comparison/` for `identity.json`, `dufs-qualification/qualification.json`,
-`build-N/*/results.json`, `dufs/repeat-N/resident-COUNT.json`, `dufs/repeat-N/churn.json` and the
-corresponding Kuna paths. Windows retain separate success, miss, rejection, error and timeout
-latencies. `comparison/comparison-completed.json` records selected phase and repetition counts.
-Require actual command success, the completion record and a passed run summary.
-
-A passing run means the measurements and value checks completed. It doesn't establish a comparative
-win. No overall speed or resource advantage over existing backends has been demonstrated. For this
-suite, the retained-evidence verifier checks completion and source/binary identity only. It reports
-`completion_and_identity_only`, not verification of the retained measurement records.
-
-<a id="choose-criteria-before-judging-a-candidate"></a>
-
-### Comparison criteria and limits
-
-Choose workloads, resource budgets, numerical objectives and regression limits from baseline
-observations before judging a candidate. Include successful work, read/write tail latency, useful
-retention, recovery and resource use. Reconsider the scorecard when the workload changes materially.
-
-RSS excludes page cache and the client. Identity records describe cgroup and mount conditions, not a
-per-server RAM cap. Closed-loop Python, hashing and thread costs, two allowed CPUs and short windows
-limit throughput and tail interpretation. HTTP hits and same-root compiler hit counts prove neither
-fresh-worker reuse nor seconds saved.
-
-These source-built loopback runs don't time or qualify the installed first-run journey. The
-[adoption target](../TESTING.md#first-verified-reuse) includes downloading and configuring the
-service.
+Historical results retain their original meaning. Use their matching source revision's commands and
+verifier without converting the saved files. A completed comparison established that its
+measurements and value checks ran, not an overall speed or resource advantage for Kuna. Future
+comparisons need current backend profiles and explicitly chosen workloads, budgets and acceptance
+criteria.
 
 <a id="reading-measurements"></a>
 <a id="interpret-timing-and-memory-measurements"></a>
