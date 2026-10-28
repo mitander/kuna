@@ -12,6 +12,8 @@ from typing import BinaryIO
 from unittest.mock import patch
 
 from kuna_tooling.cli import main
+from kuna_tooling.history_inputs import Revision
+from kuna_tooling.ripgrep_profile import PreparedRipgrep, prepare_revisions
 from kuna_tooling.run import QualificationRun, RunSummary
 
 
@@ -139,6 +141,13 @@ class QualificationRunTests(unittest.TestCase):
                         self.assertEqual(call.kwargs["cwd"], self.root / ".build/client-fixture")
                         self.assertEqual(call.kwargs["env"]["RUSTUP_TOOLCHAIN"], "1.98.0")
                         self.assertEqual(call.kwargs["env"]["CARGO_BUILD_JOBS"], "4")
+                        self.assertEqual(
+                            call.kwargs["env"]["SCCACHE_BINARY"],
+                            str(
+                                self.root
+                                / ".build/client-fixture/.cache-client-tools/sccache-v0.18.0-x86_64-unknown-linux-musl/sccache"
+                            ),
+                        )
                 for name, repetitions in [
                     ("client-direct", "3"),
                     ("reuse-direct", "1"),
@@ -151,6 +160,39 @@ class QualificationRunTests(unittest.TestCase):
                         by_name["client-prepare"].args[0],
                         ["bash", str(self.root / "tests/setup-client.sh")],
                     )
+
+    def test_suites_consume_prepared_roots_and_environment_without_leaking_to_bench(self) -> None:
+        run = QualificationRun(self.root, self.artifacts, ["client", "bench"])
+        profile = PreparedRipgrep(
+            self.root / "selected-source",
+            {"SCCACHE_BINARY": "/selected/sccache", "PROFILE_MARKER": "prepared"},
+        )
+        with (
+            patch.object(run, "identify_source"),
+            patch("kuna_tooling.run.subprocess.run", side_effect=self.fake_command) as commands,
+            patch("kuna_tooling.run.prepare_ripgrep", return_value=profile) as prepare,
+            patch("kuna_tooling.verify_evidence.verify_assembled_data", return_value={}),
+        ):
+            run.execute()
+
+        prepare.assert_called_once_with(self.root, self.artifacts, run.phase)
+        by_name = dict(
+            zip(
+                [phase["name"] for phase in run.summary["phases"]],
+                commands.call_args_list,
+                strict=True,
+            )
+        )
+        for name in ("client-trace", "client-direct"):
+            self.assertEqual(by_name[name].kwargs["cwd"], self.root / "selected-source")
+            self.assertEqual(by_name[name].kwargs["env"]["SCCACHE_BINARY"], "/selected/sccache")
+            self.assertEqual(by_name[name].kwargs["env"]["PROFILE_MARKER"], "prepared")
+            self.assertEqual(
+                by_name[name].kwargs["env"]["KUNA_BINARY"], str(self.artifacts / "kuna")
+            )
+        self.assertEqual(by_name["benchmark"].kwargs["cwd"], self.root)
+        self.assertNotIn("PROFILE_MARKER", by_name["benchmark"].kwargs["env"])
+        self.assertNotIn("PROFILE_MARKER", run.environment)
 
     def test_source_manifest_includes_imported_tooling(self) -> None:
         root = Path(__file__).resolve().parent.parent
@@ -189,6 +231,13 @@ class QualificationRunTests(unittest.TestCase):
                 "tests/kuna_tooling/run.py",
                 "tests/kuna_tooling/server.py",
                 "tests/kuna_tooling/client_history.py",
+                "tests/kuna_tooling/client_command.py",
+                "tests/kuna_tooling/sccache.py",
+                "tests/kuna_tooling/client_fixture.py",
+                "tests/kuna_tooling/compiler_probe.py",
+                "tests/kuna_tooling/ripgrep.py",
+                "tests/kuna_tooling/ripgrep_profile.py",
+                "tests/kuna_tooling/measurement.py",
                 "tests/kuna_tooling/verify_evidence.py",
             }.issubset(source_input_paths)
         )
@@ -206,6 +255,8 @@ class QualificationRunTests(unittest.TestCase):
     def test_failure_stops_run_and_retains_evidence(self) -> None:
         for failing_phase in (
             "ci",
+            "client-identity",
+            "client-prepare",
             "client-trace",
             "reuse-workers",
             "verify",
@@ -335,9 +386,78 @@ class QualificationRunTests(unittest.TestCase):
             patch("kuna_tooling.run.subprocess.run", side_effect=self.fake_command),
             self.assertRaisesRegex(RuntimeError, "client fixture already exists"),
         ):
-            run.prepare()
+            run.execute()
 
         self.assertEqual((fixture / "marker").read_text(), "owned elsewhere")
+
+
+class ProfilePreparationTests(unittest.TestCase):
+    def test_history_preparation_uses_the_selected_root_for_every_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "selected-source"
+            evidence = root / "evidence"
+            source.mkdir()
+            evidence.mkdir()
+            (source / "Cargo.lock").write_bytes(b"selected lockfile")
+            lockfile_sha256 = hashlib.sha256(b"selected lockfile").hexdigest()
+            revisions = [
+                Revision("a", "commit-a", lockfile_sha256),
+                Revision("b", "commit-b", lockfile_sha256),
+            ]
+            with patch("kuna_tooling.ripgrep_profile.subprocess.run") as commands:
+                prepare_revisions(source, evidence, revisions)
+
+            self.assertEqual(
+                [call.args[0] for call in commands.call_args_list],
+                [
+                    ["git", "diff", "--exit-code"],
+                    ["git", "diff", "--cached", "--exit-code"],
+                    ["git", "fetch", "--quiet", "--depth", "1", "origin", "commit-a"],
+                    ["git", "checkout", "--quiet", "--detach", "commit-a"],
+                    ["cargo", "fetch", "--locked"],
+                    ["git", "fetch", "--quiet", "--depth", "1", "origin", "commit-b"],
+                    ["git", "checkout", "--quiet", "--detach", "commit-b"],
+                    ["cargo", "fetch", "--locked"],
+                ],
+            )
+            self.assertTrue(
+                all(
+                    call.kwargs["cwd"] == source and call.kwargs["check"]
+                    for call in commands.call_args_list
+                )
+            )
+            self.assertEqual(
+                {path.name for path in evidence.iterdir()}, {"fetch-a.log", "fetch-b.log"}
+            )
+
+    def test_history_preparation_stops_before_fetching_dependencies_for_wrong_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            evidence = root / "evidence"
+            source.mkdir()
+            evidence.mkdir()
+            (source / "Cargo.lock").write_bytes(b"wrong input")
+            revisions = [Revision("a", "commit-a", "a" * 64)]
+            with (
+                patch("kuna_tooling.ripgrep_profile.subprocess.run") as commands,
+                self.assertRaisesRegex(RuntimeError, "lockfile identity differs"),
+            ):
+                prepare_revisions(source, evidence, revisions)
+            self.assertEqual(len(commands.call_args_list), 4)
+            self.assertFalse(any(call.args[0][0] == "cargo" for call in commands.call_args_list))
+            self.assertEqual((source / "Cargo.lock").read_bytes(), b"wrong input")
+
+            with (
+                patch(
+                    "kuna_tooling.ripgrep_profile.subprocess.run",
+                    side_effect=subprocess.CalledProcessError(1, ["git", "diff"]),
+                ) as commands,
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                prepare_revisions(source, evidence, revisions)
+            commands.assert_called_once_with(["git", "diff", "--exit-code"], cwd=source, check=True)
 
 
 if __name__ == "__main__":

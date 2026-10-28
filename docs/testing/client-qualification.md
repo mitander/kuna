@@ -21,6 +21,11 @@ The fixture uses its own Cargo workspace, temporary cache, targets and loopback 
 neither changes Kuna's Cargo files nor installs a service. This is source-built, loopback
 qualification, not qualification of an installed remote service.
 
+Transient commands run in separate process sessions. A timeout or interrupted observation kills the
+command's process group and allows up to ten seconds to reap the direct child. The separately
+managed sccache daemon still has explicit shutdown and retirement checks. A failed command aborts
+the run instead of retrying a compiler against the same outputs.
+
 <a id="choose-trace-or-direct-mode"></a>
 
 ### Trace and direct modes
@@ -34,12 +39,16 @@ Trace mode also exercises failures that direct timing leaves out:
 
 - Invalid compilation must report E0425, without cache hits or compiled outputs. Rustc may still
   emit dep-info.
-- An interrupted upload must stay invisible, then permit repair and a later hit.
+- An interrupted upload must stay invisible, then permit repair and a later hit. Client write
+  failure can precede backend retirement. Before the single repair attempt, conformance observes
+  private-file cleanup within a two-second conformance bound. It does not retry a compiler against
+  existing outputs.
 - An absent backend must produce the expected runtime fallback and startup rejection.
 
-Trace and reuse share `ClientSuite`'s small compiler-probe procedure. Successful probe outputs,
-including dep-info, must match a worker-local uncached reference. Trace mode owns its explicit fault
-schedule.
+Trace, reuse and the lookup diagnostic compose `CompilerProbe` from `compiler_probe.py`. Successful
+probe outputs, including dep-info, must match a worker-local uncached reference. The probe does not
+load ripgrep or client conformance. `ClientSuite` owns trace mode's explicit fault schedule and
+arranges faults after client startup.
 
 Direct runs retain the build/output checks but omit those fault schedules. The `client` suite runs
 trace mode first, then three matched direct repetitions, each with a fresh cache. Passing these
@@ -68,10 +77,11 @@ To exercise two independent worker roots, choose a new artifact directory and ru
 cargo xtask qualify reuse --output .build/client-reuse
 ```
 
-`kuna_tooling.client_reuse` uses `ClientSuite` to prepare `a/ripgrep` and `b/ripgrep` under
-`.build/client-workers`. Each root has separate targets, client configuration, sockets, statistics
-and an uncached reference. A populates the shared cache before B attempts reuse. Both roots must
-retain 33 same-root warm hits.
+`kuna_tooling.client_reuse` prepares `a/ripgrep` and `b/ripgrep` under `.build/client-workers`. Each
+worker composes a `ClientFixture`, `RipgrepWorkload` and `CompilerProbe` without borrowing client
+conformance. Each root has separate targets, client configuration, sockets, statistics and an
+uncached reference. A populates the shared cache before B attempts reuse. Both roots must retain 33
+same-root warm hits.
 
 <a id="compare-each-worker-with-its-own-reference"></a>
 

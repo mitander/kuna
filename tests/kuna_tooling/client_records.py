@@ -2,32 +2,7 @@
 
 from typing import Literal, TypedDict, TypeGuard
 
-
-class ProcessCpuUsage(TypedDict):
-    cpu_seconds: float
-    reaped_children_cpu_seconds: float
-
-
-class ProcessUsage(ProcessCpuUsage, total=False):
-    VmRSS_bytes: int
-    VmHWM_bytes: int
-    RssAnon_bytes: int
-    RssFile_bytes: int
-
-
-class ProcessWindowUsage(ProcessUsage):
-    window_cpu_seconds: float
-    cpu_cores_used: float
-    window_reaped_children_cpu_seconds: float
-
-
-class UnavailableProcessUsage(TypedDict):
-    unavailable: str
-
-
-class ProcessTreeMemory(TypedDict):
-    rss_bytes: int
-    process_count: int
+from kuna_tooling.measurement import BinaryOutput, ProcessWindowUsage, UnavailableProcessUsage
 
 
 class ClientTreeObservation(TypedDict):
@@ -82,10 +57,6 @@ class StatisticsSnapshot(TypedDict):
     stats: CacheStatistics
 
 
-class BinaryOutput(TypedDict):
-    binary_sha256: str
-
-
 class BuildArtifacts(BinaryOutput, total=False):
     artifact_manifest: dict[str, str]
 
@@ -120,17 +91,6 @@ class ProbeResult(ProbeObservation, total=False):
 
 class CachedProbeResult(ProbeObservation):
     stats: StatisticsSnapshot
-
-
-class MeasurementIdentity(TypedDict):
-    binary_sha256: str
-    source_manifest_sha256: str
-    configuration: object
-    configuration_sha256: str
-    cpu_affinity: list[int]
-    cpu_policy: dict[str, str]
-    mounts: str
-    page_cache: str
 
 
 def _is_mapping(value: object) -> TypeGuard[dict[object, object]]:

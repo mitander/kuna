@@ -16,6 +16,8 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Literal, TypedDict
 
+from kuna_tooling.ripgrep_profile import PreparedRipgrep
+from kuna_tooling.ripgrep_profile import prepare as prepare_ripgrep
 from kuna_tooling.source import source_paths
 
 
@@ -105,19 +107,17 @@ class QualificationRun:
         cwd: Path | None = None,
         output: str | None = None,
         evidence: Path | None = None,
-        client: bool = False,
+        environment: dict[str, str] | None = None,
     ) -> None:
         phase_record: PhaseRecord = {"name": name, "log": f"{name}.log", "status": "running"}
         self.summary["phases"].append(phase_record)
         print(f"+ {name}: {' '.join(command)}. Log: {phase_record['log']}", flush=True)
 
         with self.observe(name, phase_record), ExitStack() as opened_files:
-            environment = dict(self.environment)
+            command_environment = {**self.environment, **(environment or {})}
             if evidence is not None:
                 evidence.mkdir(parents=True, exist_ok=True)
-                environment["KUNA_ARTIFACT_DIR"] = str(evidence)
-            if client:
-                environment.update(RUSTUP_TOOLCHAIN="1.98.0", CARGO_BUILD_JOBS="4")
+                command_environment["KUNA_ARTIFACT_DIR"] = str(evidence)
 
             phase_log = opened_files.enter_context(
                 (self.artifacts / phase_record["log"]).open("wb")
@@ -130,7 +130,7 @@ class QualificationRun:
             subprocess.run(
                 command,
                 cwd=cwd or self.root,
-                env=environment,
+                env=command_environment,
                 stdout=stdout_capture,
                 stderr=phase_log,
                 check=True,
@@ -145,7 +145,7 @@ class QualificationRun:
         self.summary["source_manifest_sha256"] = hashlib.sha256(manifest.encode()).hexdigest()
         self.save()
 
-    def prepare(self) -> Path:
+    def prepare(self) -> None:
         self.identify_source()
         self.phase("bootstrap", ["cargo", "fetch", "--locked"])
         self.phase("setup", ["cargo", "xtask", "setup"])
@@ -191,55 +191,19 @@ class QualificationRun:
         )
         shutil.copyfile(self.artifacts / "versions.log", self.artifacts / "versions.txt")
 
-        client_fixture_root = self.root / ".build/client-fixture"
-        if any(suite != "bench" for suite in self.summary["suites"]):
-            if client_fixture_root.exists():
-                raise RuntimeError("client fixture already exists, use a fresh owned checkout")
-            self.phase(
-                "client-clone",
-                [
-                    "git",
-                    "clone",
-                    "--quiet",
-                    "--depth",
-                    "1",
-                    "--branch",
-                    "15.2.0",
-                    "https://github.com/BurntSushi/ripgrep.git",
-                    str(client_fixture_root),
-                ],
-            )
-            self.phase(
-                "client-identity",
-                [
-                    "sh",
-                    "-ec",
-                    'test "$(git rev-parse HEAD)" = e89fff89ac9af12e8d4ce9d5fd07beb408ca730f; printf "%s  Cargo.lock\\n" 7a7d39cda8a03930e578f1dbb724e055771901842eca239e03b01e19da946a64 | sha256sum --check',
-                ],
-                cwd=client_fixture_root,
-            )
-            self.phase(
-                "client-prepare",
-                ["bash", str(self.root / "tests/setup-client.sh")],
-                cwd=client_fixture_root,
-                evidence=self.artifacts,
-                client=True,
-            )
-            self.environment["SCCACHE_BINARY"] = str(
-                client_fixture_root
-                / ".cache-client-tools/sccache-v0.18.0-x86_64-unknown-linux-musl/sccache"
-            )
-        return client_fixture_root
-
-    def suite(self, name: str, fixture: Path) -> None:
+    def suite(self, name: str, profile: PreparedRipgrep | None) -> None:
+        if name != "bench" and profile is None:
+            raise RuntimeError(f"{name} requires a prepared workload profile")
+        source_root = profile.source_root if profile else None
+        environment = profile.environment if profile else None
         suite_evidence_root = self.artifacts / name
         if name in ("client", "history"):
             self.phase(
                 f"{name}-trace",
                 [sys.executable, "-m", "kuna_tooling.client", "--mode", "trace"],
-                cwd=fixture,
+                cwd=source_root,
                 evidence=suite_evidence_root,
-                client=True,
+                environment=environment,
             )
 
         if name in ("client", "reuse"):
@@ -247,9 +211,9 @@ class QualificationRun:
                 self.phase(
                     "reuse-workers",
                     [sys.executable, "-m", "kuna_tooling.client_reuse"],
-                    cwd=fixture,
+                    cwd=source_root,
                     evidence=suite_evidence_root,
-                    client=True,
+                    environment=environment,
                 )
             self.phase(
                 f"{name}-direct",
@@ -262,17 +226,17 @@ class QualificationRun:
                     "--repetitions",
                     "3" if name == "client" else "1",
                 ],
-                cwd=fixture,
+                cwd=source_root,
                 evidence=suite_evidence_root / "direct",
-                client=True,
+                environment=environment,
             )
         elif name == "history":
             self.phase(
                 "history-sweep",
                 [sys.executable, "-m", "kuna_tooling.client_history", "--repetitions", "2"],
-                cwd=fixture,
+                cwd=source_root,
                 evidence=suite_evidence_root / "history",
-                client=True,
+                environment=environment,
             )
         elif name == "bench":
             self.phase(
@@ -293,10 +257,14 @@ class QualificationRun:
             (self.artifacts / "verification.json").write_text(json.dumps(result, indent=2) + "\n")
 
     def execute(self) -> None:
-        client_fixture_root = self.prepare()
-
+        self.prepare()
+        profile = (
+            prepare_ripgrep(self.root, self.artifacts, self.phase)
+            if any(suite != "bench" for suite in self.summary["suites"])
+            else None
+        )
         for suite_name in self.summary["suites"]:
-            self.suite(suite_name, client_fixture_root)
+            self.suite(suite_name, profile)
 
         self.verify()
         self.summary["status"] = "passed"

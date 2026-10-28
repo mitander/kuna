@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from kuna_tooling.client_fixture import ClientFixture
 from kuna_tooling.trace_proxy import TraceEvent, TraceProxy
 
 
@@ -202,6 +203,38 @@ class TraceProxyTests(unittest.TestCase):
         assert "forwarded_bytes" in event and "status" in event
         self.assertEqual(event["forwarded_bytes"], 64)
         self.assertIsNone(event["status"])
+
+    def test_client_fixture_routes_to_the_backend_selected_before_proxy_startup(self) -> None:
+        root = Path(self.directory.name) / "client"
+        root.mkdir()
+        evidence = root / "evidence"
+        evidence.mkdir()
+        with (
+            patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}),
+            patch(
+                "kuna_tooling.client_fixture.unused_port",
+                side_effect=AssertionError("unexpected backend allocation"),
+            ),
+        ):
+            fixture = ClientFixture(root, evidence, backend_port=self.backend.server_port)
+        self.addCleanup(fixture.close)
+        self.assertEqual(fixture.backend_port, self.backend.server_port)
+        proxy = fixture.proxy
+        self.assertIsNotNone(proxy)
+        if proxy is None:
+            self.fail("trace fixture has no proxy")
+        self.assertEqual(proxy.backend_port, self.backend.server_port)
+
+        connection = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=5)
+        try:
+            connection.request("PUT", "/selected-backend", b"independent routing control")
+            response = connection.getresponse()
+            self.assertEqual(response.status, 201)
+            response.read()
+        finally:
+            connection.close()
+        self.assertTrue(self.backend.finished.wait(5))
+        self.assertEqual(self.backend.received, b"independent routing control")
 
 
 if __name__ == "__main__":

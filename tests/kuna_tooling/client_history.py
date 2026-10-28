@@ -6,101 +6,40 @@ matched byte quotas, checking outputs against uncached builds. Product limits st
 
 import argparse
 import hashlib
+import json
 import os
 import re
-import subprocess
 import tempfile
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict
 
-from kuna_tooling.client import ClientSuite, measurement_identity, write_json
-from kuna_tooling.client_records import BinaryOutput, CachedBuildResult
+from kuna_tooling.client_fixture import ClientFixture
+from kuna_tooling.history_inputs import (
+    METADATA_ENTRIES_MAX,
+    QUOTAS_BYTES,
+    REVISIONS,
+    BuildInput,
+    build_history,
+)
+from kuna_tooling.measurement import (
+    StoredObject,
+    StoreSnapshot,
+    measurement_identity,
+    require_output,
+    store_snapshot,
+    write_json,
+)
+from kuna_tooling.ripgrep import RipgrepWorkload
+from kuna_tooling.ripgrep_profile import prepare_revisions, select_revision
 from kuna_tooling.trace_proxy import TraceEvent
 
-METADATA_ENTRIES_MAX = 256
-QUOTAS_BYTES = (1024 * 1048576, 16 * 1048576)
 OBJECT_NAME = re.compile(r"[0-9a-f]{64}")
 
 
-@dataclass(frozen=True)
-class Revision:
-    version: str
-    commit: str
-    lockfile_sha256: str
-
-
-REVISIONS = (
-    Revision(
-        "15.0.0",
-        "3a612f88b805e14aef45bfa43e25a54abc6297fc",
-        "257bfa1eeacfa4d8222e2c50f9d2f8d15ef07e96adee46eaa87839f3b6cfa3b4",
-    ),
-    Revision(
-        "15.1.0",
-        "af60c2de9d85e7f3d81c78601669468cf02dabab",
-        "658928bef2455826a883322110547971bb4cf20302cbc79d554149dae27e18a8",
-    ),
-    Revision(
-        "15.2.0",
-        "e89fff89ac9af12e8d4ce9d5fd07beb408ca730f",
-        "7a7d39cda8a03930e578f1dbb724e055771901842eca239e03b01e19da946a64",
-    ),
-)
-
-
-@dataclass(frozen=True)
-class BuildInput:
-    revision: Revision
-    variant: int = 0
-
-    @property
-    def name(self) -> str:
-        return f"{self.revision.version}-variant-{self.variant}"
-
-    @property
-    def rustflags(self) -> str:
-        # Unused cfg flags force new cache keys. They don't represent ordinary source changes.
-        return f"--cfg=kuna_history_{self.variant}" if self.variant else ""
-
-
-def build_history() -> list[BuildInput]:
-    releases = [BuildInput(revision) for revision in REVISIONS]
-    churn = [BuildInput(REVISIONS[-1], variant) for variant in range(1, 9)]
-    return [*releases, releases[0], *churn, releases[0], releases[-1], releases[-1]]
-
-
-def select_input(suite: ClientSuite, build: BuildInput) -> None:
-    subprocess.run(["git", "checkout", "--quiet", "--detach", build.revision.commit], check=True)
-    lockfile_digest = hashlib.sha256(Path("Cargo.lock").read_bytes()).hexdigest()
-    if lockfile_digest != build.revision.lockfile_sha256:
-        raise RuntimeError("history fixture lockfile identity differs")
-
-    suite.environment["RUSTFLAGS"] = build.rustflags
-
-
-def prepare_revisions(evidence: Path) -> None:
-    # The Linux runner owns this fresh fixture. Refuse tracked edits instead of overwriting them.
-    subprocess.run(["git", "diff", "--exit-code"], check=True)
-    subprocess.run(["git", "diff", "--cached", "--exit-code"], check=True)
-
-    for revision in REVISIONS:
-        with (evidence / f"fetch-{revision.version}.log").open("wb") as log:
-            subprocess.run(
-                ["git", "fetch", "--quiet", "--depth", "1", "origin", revision.commit],
-                stdout=log,
-                stderr=log,
-                check=True,
-            )
-            subprocess.run(["git", "checkout", "--quiet", "--detach", revision.commit], check=True)
-            if (
-                hashlib.sha256(Path("Cargo.lock").read_bytes()).hexdigest()
-                != revision.lockfile_sha256
-            ):
-                raise RuntimeError("history fixture lockfile identity differs")
-            subprocess.run(["cargo", "fetch", "--locked"], stdout=log, stderr=log, check=True)
+def select_input(source_root: Path, build: BuildInput) -> None:
+    select_revision(source_root, build.revision)
 
 
 class RevisionRecord(TypedDict):
@@ -127,24 +66,10 @@ def build_input_record(build: BuildInput) -> BuildInputRecord:
     }
 
 
-class StoredObject(TypedDict):
-    body_bytes: int
-    sha256: str
-
-
 class ObservedWorkload(TypedDict):
     offered_keys: list[str]
     uploads: dict[str, StoredObject]
     get_statuses: dict[str, int]
-
-
-class StoreSnapshot(TypedDict):
-    objects: dict[str, StoredObject]
-    probe: StoredObject | None
-    metadata_records: int
-    body_bytes: int
-    charged_bytes: int
-    allocated_file_bytes: int
 
 
 class HistoryObservation(TypedDict):
@@ -161,19 +86,12 @@ class HistoryObservation(TypedDict):
     allocated_file_bytes: int
 
 
-class HistoryCacheObservation(HistoryObservation):
-    cache_hits: int
-    cache_misses: int
-    cache_write_errors: int
-
-
-class HistoryBuildResult(CachedBuildResult):
-    input: BuildInputRecord
-    history: HistoryCacheObservation
-
-
 class HistoryStep(TypedDict):
-    result: HistoryBuildResult
+    build: str
+    store: StoreSnapshot
+
+
+class TracedHistoryStep(HistoryStep):
     workload: ObservedWorkload
 
 
@@ -203,57 +121,6 @@ def observed_workload(records: Sequence[TraceEvent]) -> ObservedWorkload:
     return {"offered_keys": sorted(offered_keys), "uploads": uploads, "get_statuses": get_statuses}
 
 
-def store_snapshot(root: Path) -> StoreSnapshot:
-    objects: dict[str, StoredObject] = {}
-    probe: StoredObject | None = None
-    file_allocated_bytes = 0
-
-    for path in sorted(root.iterdir()):
-        if path.name == ".kuna":
-            continue
-        if path.name != "probe" and OBJECT_NAME.fullmatch(path.name) is None:
-            raise RuntimeError("history store has unsettled or unexpected files")
-
-        with path.open("rb") as source:
-            envelope_header = source.read(48)
-            if len(envelope_header) != 48:
-                raise RuntimeError("history store has a short envelope")
-
-            envelope_magic = envelope_header[:8]
-            body_bytes = int.from_bytes(envelope_header[8:16], "little")
-            expected_digest = envelope_header[16:]
-            body_digest = hashlib.sha256()
-            received_body_bytes = 0
-            while block := source.read(65536):
-                received_body_bytes += len(block)
-                body_digest.update(block)
-
-        if (
-            envelope_magic != b"KUNA0001"
-            or body_bytes != received_body_bytes
-            or body_digest.digest() != expected_digest
-        ):
-            raise RuntimeError("history store has an invalid envelope or body")
-
-        file_metadata = path.stat()
-        file_allocated_bytes += file_metadata.st_blocks * 512
-        stored_object: StoredObject = {"body_bytes": body_bytes, "sha256": body_digest.hexdigest()}
-        if path.name == "probe":
-            probe = stored_object
-        else:
-            objects[path.name] = stored_object
-
-    stored_objects = [*objects.values(), *([probe] if probe is not None else [])]
-    return {
-        "objects": objects,
-        "probe": probe,
-        "metadata_records": len(stored_objects),
-        "body_bytes": sum(stored_object["body_bytes"] for stored_object in stored_objects),
-        "charged_bytes": sum(stored_object["body_bytes"] + 48 for stored_object in stored_objects),
-        "allocated_file_bytes": file_allocated_bytes,
-    }
-
-
 def history_observation(
     before: StoreSnapshot, after: StoreSnapshot, offered: set[str], seen: set[str]
 ) -> HistoryObservation:
@@ -274,11 +141,6 @@ def history_observation(
     }
 
 
-def require_output(result: BinaryOutput, expected_sha256: str) -> None:
-    if result["binary_sha256"] != expected_sha256:
-        raise RuntimeError("history compiler output differs from the uncached control")
-
-
 def measure_history(
     work: Path,
     evidence: Path,
@@ -288,29 +150,34 @@ def measure_history(
     mode: str,
     quota_bytes: int,
     reference: list[ObservedWorkload] | None = None,
-) -> list[HistoryStep]:
+) -> list[ObservedWorkload]:
+    """Retain run-specific observations and return trace workloads for matched direct runs."""
     evidence.mkdir()
-    suite = ClientSuite(work, evidence, mode=mode)
-    history_steps: list[HistoryStep] = []
+    fixture = ClientFixture(work, evidence, mode=mode)
+    ripgrep = RipgrepWorkload(fixture)
+    history_steps: list[HistoryStep | TracedHistoryStep] = []
+    traced_workloads: list[ObservedWorkload] = []
     seen_keys: set[str] = set()
 
     try:
-        suite.start_backend(evidence.name, capacity_bytes=quota_bytes)
-        if suite.daemon is None:
+        fixture.start_backend(evidence.name, capacity_bytes=quota_bytes)
+        if fixture.daemon is None:
             raise RuntimeError("history storage observation requires a running backend")
-        cache_root = suite.daemon.root
+        cache_root = fixture.daemon.root
         store_before = store_snapshot(cache_root)
 
         for step_index, build_input in enumerate(steps):
             build_name = f"step-{step_index:02}-{build_input.name}"
-            select_input(suite, build_input)
+            select_input(fixture.source_root, build_input)
 
-            build_result = suite.build(build_name, expected_hits=None)
+            build_result = ripgrep.build(
+                build_name, expected_hits=None, rustflags=build_input.rustflags
+            )
             require_output(build_result, controls[build_input.name])
 
             cache_counters = build_result["stats"]["stats"]
             if mode == "trace":
-                proxy = suite.proxy
+                proxy = fixture.proxy
                 if proxy is None:
                     raise RuntimeError("history trace requires a proxy")
                 if cache_counters["cache_write_errors"]:
@@ -358,37 +225,44 @@ def measure_history(
             if not set(store_after["objects"]) <= known_keys:
                 raise RuntimeError("direct cache keys differ from the matched trace workload")
 
-            history_result: HistoryBuildResult = {
-                **build_result,
-                "input": build_input_record(build_input),
-                "history": {
-                    **history_observation(
-                        store_before, store_after, set(workload["offered_keys"]), seen_keys
-                    ),
-                    "cache_hits": sum(cache_counters["cache_hits"]["counts"].values()),
-                    "cache_misses": sum(cache_counters["cache_misses"]["counts"].values()),
-                    "cache_write_errors": cache_counters["cache_write_errors"],
-                },
+            # The workload already retained the build in results.json. Store only this run's
+            # namespace observations here. Direct runs use the reference trace's workload.
+            history_step: HistoryStep | TracedHistoryStep = {
+                "build": build_name,
+                "store": store_after,
             }
-            history_steps.append({"result": history_result, "workload": workload})
-            write_json(evidence / f"step-{step_index:02}-store.json", store_after)
+            if mode == "trace":
+                history_step = {**history_step, "workload": workload}
+                traced_workloads.append(workload)
+            history_steps.append(history_step)
             write_json(evidence / "history.json", history_steps)
+
+            cache_hit_count = sum(cache_counters["cache_hits"]["counts"].values())
+            cache_miss_count = sum(cache_counters["cache_misses"]["counts"].values())
+            summary = {
+                **history_observation(
+                    store_before, store_after, set(workload["offered_keys"]), seen_keys
+                ),
+                "cache_hits": cache_hit_count,
+                "cache_misses": cache_miss_count,
+                "cache_write_errors": cache_counters["cache_write_errors"],
+            }
+            print(build_name, json.dumps(summary, sort_keys=True), flush=True)
+
+            if step_index == len(steps) - 1 and (mode == "trace" or quota_bytes == QUOTAS_BYTES[0]):
+                if cache_miss_count or not cache_hit_count:
+                    raise RuntimeError("roomy history did not regain healthy warm hits")
 
             seen_keys = known_keys
             store_before = store_after
-
-        if mode == "trace" or quota_bytes == QUOTAS_BYTES[0]:
-            final_history = history_steps[-1]["result"]["history"]
-            if final_history["cache_misses"] or not final_history["cache_hits"]:
-                raise RuntimeError("roomy history did not regain healthy warm hits")
 
         write_json(
             evidence / "history-completed.json",
             {"completed": True, "mode": mode, "quota_bytes": quota_bytes},
         )
-        return history_steps
+        return traced_workloads
     finally:
-        suite.close()
+        fixture.close()
 
 
 def run(evidence: Path, repetitions: int) -> None:
@@ -405,24 +279,25 @@ def run(evidence: Path, repetitions: int) -> None:
         ).hexdigest(),
     }
     write_json(evidence / "history-identity.json", measurement_identity(evidence, configuration))
-    prepare_revisions(evidence)
+    prepare_revisions(Path.cwd().resolve(), evidence, REVISIONS)
 
     with tempfile.TemporaryDirectory(prefix="kuna-history-") as directory:
         work = Path(directory)
         control_evidence = evidence / "controls"
         control_evidence.mkdir()
-        control_suite = ClientSuite(work, control_evidence, mode="direct")
+        control_fixture = ClientFixture(work, control_evidence, mode="direct")
+        control_workload = RipgrepWorkload(control_fixture)
         control_digests: dict[str, str] = {}
         try:
             for build in dict.fromkeys(build_inputs):
-                select_input(control_suite, build)
-                control_result = control_suite.build(build.name, cached=False)
+                select_input(control_fixture.source_root, build)
+                control_result = control_workload.build(
+                    build.name, cached=False, rustflags=build.rustflags
+                )
                 control_digests[build.name] = control_result["binary_sha256"]
         finally:
-            control_suite.close()
-        write_json(evidence / "uncached-controls.json", control_digests)
-
-        reference_steps = measure_history(
+            control_fixture.close()
+        reference_workloads = measure_history(
             work,
             evidence / "reference",
             build_inputs,
@@ -430,7 +305,6 @@ def run(evidence: Path, repetitions: int) -> None:
             mode="trace",
             quota_bytes=QUOTAS_BYTES[0],
         )
-        reference_workloads = [step["workload"] for step in reference_steps]
         distinct_offered_keys = {
             key for workload in reference_workloads for key in workload["offered_keys"]
         }
@@ -453,6 +327,7 @@ def run(evidence: Path, repetitions: int) -> None:
     write_json(
         evidence / "history-completed.json",
         {
+            "schema_version": 1,
             "completed": True,
             "repetitions": repetitions,
             "distinct_keys": len(distinct_offered_keys),

@@ -10,8 +10,7 @@ import time
 from pathlib import Path
 from typing import NamedTuple, TypedDict, TypeGuard
 
-from kuna_tooling.client import measurement_identity, process_usage, write_json
-from kuna_tooling.client_records import ProcessUsage
+from kuna_tooling.measurement import ProcessUsage, measurement_identity, process_usage, write_json
 from kuna_tooling.server import Daemon, object_path
 
 SUCCESS_STATUS = {"GET": 200, "PUT": 201}

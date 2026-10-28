@@ -4,11 +4,14 @@ import hashlib
 import io
 import itertools
 import json
+import os
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
@@ -22,16 +25,16 @@ from kuna_tooling.benchmark import (
     response_outcome,
     workload,
 )
-from kuna_tooling.client import ClientSuite, process_usage
+from kuna_tooling.client import ClientSuite
+from kuna_tooling.client_fixture import ClientFixture
 from kuna_tooling.client_history import (
-    StoreSnapshot,
+    ObservedWorkload,
     build_history,
     history_observation,
+    measure_history,
     observed_workload,
-    require_output,
-    store_snapshot,
 )
-from kuna_tooling.client_records import BinaryOutput, StatisticsSnapshot
+from kuna_tooling.measurement import BinaryOutput, StoreSnapshot, require_output, store_snapshot
 from kuna_tooling.server import Daemon
 from kuna_tooling.trace_proxy import TraceEvent
 
@@ -41,6 +44,21 @@ class OutputWithHitCount(BinaryOutput):
 
 
 class BenchmarkScheduleTests(unittest.TestCase):
+    def test_http_measurements_do_not_load_client_scenarios(self) -> None:
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; import kuna_tooling.benchmark; "
+                "unexpected = {'kuna_tooling.client', 'kuna_tooling.client_history', "
+                "'kuna_tooling.trace_proxy'} & sys.modules.keys(); "
+                "raise SystemExit(str(unexpected) if unexpected else 0)",
+            ],
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent)},
+            capture_output=True,
+            check=True,
+        )
+
     def test_schedule_retains_observations_under_the_existing_filename(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory)
@@ -517,56 +535,120 @@ class BenchmarkObserverTests(unittest.TestCase):
         self.assertEqual(len(self.values), 2)
 
     def test_direct_client_endpoint_bypasses_proxy(self) -> None:
-        suite = ClientSuite.__new__(ClientSuite)
-        suite.environment = {}
-        suite.proxy = None
-        suite.backend_port = 12345
-        self.assertEqual(
-            suite.cache_environment()["SCCACHE_WEBDAV_ENDPOINT"], "http://127.0.0.1:12345"
-        )
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}),
+                patch(
+                    "kuna_tooling.client_fixture.unused_port",
+                    side_effect=AssertionError("unexpected destination allocation"),
+                ),
+            ):
+                fixture = ClientFixture(
+                    Path(directory), Path(directory), mode="direct", backend_port=12345
+                )
+            try:
+                self.assertEqual(
+                    fixture.cache_environment()["SCCACHE_WEBDAV_ENDPOINT"], "http://127.0.0.1:12345"
+                )
+            finally:
+                fixture.close()
 
     def test_direct_client_runs_build_checks_without_fault_schedule(self) -> None:
         suite = ClientSuite.__new__(ClientSuite)
-        suite.mode = "direct"
-        suite.evidence = Path("unused")
-        suite.results = [{"binary_sha256": "independent-expected-binary"}]
-        suite.start_backend = Mock()
-        suite.stop_backend = Mock()
-        suite.build = Mock()
+        suite.fixture = Mock(
+            mode="direct",
+            evidence=Path("unused"),
+            results=[{"binary_sha256": "independent-expected-binary"}],
+        )
+        suite.workload = Mock()
         suite.capture = Mock()
-        suite.probe = Mock(side_effect=AssertionError("direct mode must not run faults"))
+        suite.probe = Mock()
+        suite.probe.reference.side_effect = AssertionError("direct mode must not run faults")
 
         with patch("kuna_tooling.client.write_json") as write:
             suite.run()
 
         self.assertEqual(
-            [call.args[0] for call in suite.build.call_args_list],
+            [call.args[0] for call in suite.workload.build.call_args_list],
             ["uncached-clean", "populate", "warm", "crash-restart", "empty-restart"],
         )
         write.assert_called_once_with(
             Path("unused/client-completed.json"), {"completed": True, "mode": "direct"}
         )
-        suite.probe.assert_not_called()
+        suite.probe.reference.assert_not_called()
 
-    def test_proc_usage_handles_process_names_and_child_cpu(self) -> None:
-        process_stat_fields = ["0"] * 22
-        process_stat_fields[11:15] = ["20", "30", "40", "60"]
-        process_stat_line = "123 (name with spaces) " + " ".join(process_stat_fields)
+    def test_trace_faults_follow_startup_and_leave_probe_mechanisms_fault_free(self) -> None:
+        fixture = Mock(
+            mode="trace",
+            evidence=Path("unused"),
+            results=[{"binary_sha256": "independent-expected-binary"}],
+        )
+        fixture.proxy.records = [{"fault": "interrupted_upstream_put", "path": "/incomplete"}]
+        fixture.proxy.should_interrupt_next_put = False
+        fixture.daemon.request.return_value = (404, b"")
+        fixture.daemon.root.glob.return_value = []
+        fixture.session.command.return_value = {"exit_code": 1}
+        suite = ClientSuite.__new__(ClientSuite)
+        suite.fixture = fixture
+        suite.workload = Mock()
+        suite.probe = Mock()
+        suite.capture = Mock()
+        suite.probe.reference.return_value = {"artifact_sha256": "a" * 64, "artifact_manifest": {}}
+        suite.probe.compiler_settings.return_value = {
+            "CARGO_TARGET_DIR": "/fixture/target",
+            "CARGO_INCREMENTAL": "0",
+        }
+        events: list[str] = []
 
-        with (
-            patch(
-                "kuna_tooling.client.Path.read_text",
-                side_effect=[process_stat_line, "VmRSS: 7 kB\nVmHWM: 9 kB\n"],
-            ),
-            patch("kuna_tooling.client.os.sysconf", return_value=100),
-        ):
-            usage = process_usage(123)
+        def start(phase: str, *, overrides: dict[str, str]) -> dict[str, str]:
+            self.assertEqual(
+                overrides, {"CARGO_TARGET_DIR": "/fixture/target", "CARGO_INCREMENTAL": "0"}
+            )
+            self.assertFalse(fixture.proxy.should_interrupt_next_put)
+            events.append("start-" + phase)
+            return {"started": phase}
 
-        self.assertEqual(usage["cpu_seconds"], 0.5)
-        self.assertEqual(usage["reaped_children_cpu_seconds"], 1.0)
-        assert "VmRSS_bytes" in usage and "VmHWM_bytes" in usage
-        self.assertEqual(usage["VmRSS_bytes"], 7168)
-        self.assertEqual(usage["VmHWM_bytes"], 9216)
+        def compile_probe(name: str, **kwargs: object) -> dict[str, object]:
+            events.append("compile-" + name)
+            if name in {"interrupted", "unavailable-runtime"}:
+                self.assertEqual(kwargs, {"environment": {"started": name}})
+            else:
+                self.assertEqual(kwargs, {})
+            self.assertEqual(fixture.proxy.should_interrupt_next_put, name == "interrupted")
+            return {
+                "artifact_sha256": "a" * 64,
+                "artifact_manifest": {},
+                "stats": {
+                    "stats": {
+                        "cache_write_errors": int(name == "interrupted"),
+                        "cache_hits": {"counts": {"Rust": int(name == "probe-warm")}},
+                    }
+                },
+            }
+
+        fixture.start_cache.side_effect = start
+        fixture.stop_backend.side_effect = lambda: events.append("backend-stopped")
+        suite.probe.run.side_effect = compile_probe
+        suite.probe.qualify_invalid_source.side_effect = lambda: events.append("invalid-source")
+        with patch("kuna_tooling.client.write_json"):
+            suite.run()
+
+        self.assertEqual(
+            events,
+            [
+                "backend-stopped",
+                "backend-stopped",
+                "start-interrupted",
+                "compile-interrupted",
+                "compile-repaired",
+                "compile-probe-warm",
+                "invalid-source",
+                "start-unavailable-runtime",
+                "backend-stopped",
+                "compile-unavailable-runtime",
+            ],
+        )
+        fixture.daemon.request.assert_called_once_with("GET", "/incomplete")
 
     def test_inspection_uses_the_same_request_contract(self) -> None:
         result = self.run_workload("PUT", pressure=True, include_inspection=True)
@@ -575,6 +657,112 @@ class BenchmarkObserverTests(unittest.TestCase):
 
 
 class HistoryObserverTests(unittest.TestCase):
+    def test_history_retains_raw_builds_stores_and_reference_workloads_once(self) -> None:
+        build_input = build_history()[0]
+        build_name = f"step-00-{build_input.name}"
+        key = "a" * 64
+        expected_workload: ObservedWorkload = {
+            "offered_keys": [key],
+            "uploads": {},
+            "get_statuses": {"200": 1},
+        }
+        for mode in ("trace", "direct"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                cache_root = root / "cache"
+                cache_root.mkdir()
+                evidence = root / "observations"
+                with patch("kuna_tooling.server.unused_port", return_value=12345):
+                    daemon = Daemon(cache_root)
+                suite = Mock(daemon=daemon)
+                suite.proxy = Mock(
+                    lock=threading.Lock(),
+                    records=[
+                        {
+                            "phase": build_name,
+                            "method": "GET",
+                            "path": f"/rust-ci/v1/a/a/a/{key}",
+                            "status": 200,
+                        }
+                    ],
+                )
+
+                def build(
+                    name: str,
+                    *,
+                    expected_hits: int | None,
+                    rustflags: str,
+                    mode: str = mode,
+                    evidence: Path = evidence,
+                    cache_root: Path = cache_root,
+                ) -> dict[str, object]:
+                    self.assertIsNone(expected_hits)
+                    self.assertEqual(rustflags, "")
+                    body = b"abc"
+                    (cache_root / key).write_bytes(
+                        b"KUNA0001"
+                        + (3).to_bytes(8, "little")
+                        + hashlib.sha256(body).digest()
+                        + body
+                    )
+                    result: dict[str, object] = {
+                        "name": name,
+                        "mode": mode,
+                        "binary_sha256": "b" * 64,
+                        "stats": {
+                            "stats": {
+                                "cache_hits": {"counts": {"Rust": 1}},
+                                "cache_misses": {"counts": {"Rust": 0}},
+                                "cache_writes": 0,
+                                "cache_write_errors": 0,
+                            }
+                        },
+                    }
+                    # Model the existing client's persistence boundary, not history's serializer.
+                    (evidence / "results.json").write_text(json.dumps([result]))
+                    return result
+
+                suite.build.side_effect = build
+                with (
+                    patch("kuna_tooling.client_history.ClientFixture", return_value=suite),
+                    patch("kuna_tooling.client_history.RipgrepWorkload", return_value=suite),
+                    patch("kuna_tooling.client_history.select_input"),
+                    redirect_stdout(io.StringIO()) as output,
+                ):
+                    workloads = measure_history(
+                        root,
+                        evidence,
+                        [build_input],
+                        {build_input.name: "b" * 64},
+                        mode=mode,
+                        quota_bytes=1073741824,
+                        reference=[expected_workload],
+                    )
+
+                records = json.loads((evidence / "history.json").read_text())
+                self.assertEqual(len(records), 1)
+                self.assertEqual(records[0]["build"], build_name)
+                self.assertEqual(
+                    set(records[0]),
+                    {"build", "store", "workload"} if mode == "trace" else {"build", "store"},
+                )
+                self.assertEqual(records[0]["store"]["charged_bytes"], 51)
+                self.assertEqual(
+                    records[0]["store"]["objects"][key]["sha256"],
+                    hashlib.sha256(b"abc").hexdigest(),
+                )
+                if mode == "trace":
+                    self.assertEqual(records[0]["workload"], expected_workload)
+                self.assertEqual(workloads, [expected_workload] if mode == "trace" else [])
+                self.assertFalse(list(evidence.glob("step-*-store.json")))
+                self.assertEqual(
+                    json.loads((evidence / "results.json").read_text())[0]["binary_sha256"],
+                    "b" * 64,
+                )
+                summary = json.loads(output.getvalue().split(" ", 1)[1])
+                self.assertEqual((summary["first_seen_keys"], summary["cache_hits"]), (1, 1))
+                suite.close.assert_called_once()
+
     def test_history_separates_real_releases_from_bounded_invalidation(self) -> None:
         steps = build_history()
         self.assertEqual(
@@ -686,39 +874,6 @@ class HistoryObserverTests(unittest.TestCase):
         result: OutputWithHitCount = {"binary_sha256": "wrong", "cache_hits": 999999}
         with self.assertRaisesRegex(RuntimeError, "uncached control"):
             require_output(result, "independent-expected")
-
-    def test_successful_build_waits_for_writes_not_unrelated_compile_failures(self) -> None:
-        suite = ClientSuite.__new__(ClientSuite)
-        suite.sccache = "sccache"
-        suite.evidence = Path("unused")
-        pending: StatisticsSnapshot = {
-            "stats": {
-                "cache_hits": {"counts": {"Rust": 0}},
-                "cache_misses": {"counts": {"Rust": 1}},
-                "cache_writes": 0,
-                "cache_write_errors": 0,
-                "compile_fails": 1,
-                "non_cacheable_compilations": 0,
-                "requests_not_cacheable": 0,
-                "not_cached": {},
-            }
-        }
-        settled: StatisticsSnapshot = {"stats": {**pending["stats"], "cache_writes": 1}}
-        responses = [Mock(stdout=json.dumps(value)) for value in (pending, settled)]
-
-        with (
-            patch("kuna_tooling.client.subprocess.run", side_effect=responses) as command,
-            patch("kuna_tooling.client.write_json"),
-            patch("kuna_tooling.client.time.sleep"),
-        ):
-            self.assertEqual(suite.stats("build", {}, successful_compilation=True), settled)
-            self.assertEqual(command.call_count, 2)
-
-        with (
-            patch("kuna_tooling.client.subprocess.run", return_value=responses[0]),
-            patch("kuna_tooling.client.write_json"),
-        ):
-            self.assertEqual(suite.stats("invalid-source", {}), pending)
 
 
 if __name__ == "__main__":

@@ -41,18 +41,29 @@ MiB, reversing quota order on the second repetition. The server keeps its defaul
 
 ### Retention records and limits
 
-`history.json` follows first-seen/reused keys, requested resident keys, namespace losses, retained
-bytes, hits, write failures and build time. Filesystem observations run outside timing. Because they
-read bodies, they warm pages between steps.
+Read each run's `results.json` for build times, client statistics and executable hashes. Its
+`history.json` links each build name to the independently observed store snapshot. Only the
+reference trace retains a workload description for each step. Direct runs reuse that description in
+the configured input order instead of saving another copy. Uncached output controls live in
+`controls/results.json`.
 
+The sweep derives first-seen/reused keys, requested resident keys, namespace losses and retained
+bytes from these observations. It prints those summaries alongside cache hits, misses and write
+errors. In an assembled run, they appear in `history-sweep.log`. The verifier reads the canonical
+records, not the printed summaries. Build results, per-step inputs and cache statistics are not
+embedded again in history records. Shared inputs remain in `history-identity.json`.
+
+Filesystem observations run outside timing. Because they read bodies, they warm pages between steps.
 Offered keys include unsuccessful probes, and metadata counts include the startup probe. A
 before/after namespace comparison doesn't count every eviction that occurred during a build. The
 synthetic churn isn't an estimate of ordinary team activity.
 
 Every build must match its own uncached control. A valid envelope alone says nothing about compiler
-correctness. `history/history-completed.json` appears only when all controls and runs pass. The
-experiment distinguishes retention loss from failed writes for this history. It doesn't predict
-arbitrary fresh-worker hit rates or production latency tails.
+correctness. `history/history-completed.json` appears only when all controls and runs pass. Its
+`schema_version: 1` identifies this observation layout. Older history results need their matching
+source revision's verifier, without converting the retained files. The experiment distinguishes
+retention loss from failed writes for this history. It doesn't predict arbitrary fresh-worker hit
+rates or production latency tails.
 
 <a id="benchmark-workloads-and-outcomes"></a>
 <a id="measure-http-workloads"></a>

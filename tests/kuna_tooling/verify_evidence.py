@@ -16,11 +16,6 @@ from pathlib import Path
 from typing import BinaryIO, Literal, TypedDict
 
 sys.dont_write_bytecode = True
-from kuna_tooling.client_history import (  # noqa: E402
-    METADATA_ENTRIES_MAX,
-    QUOTAS_BYTES,
-    build_history,
-)
 from kuna_tooling.evidence_json import (  # noqa: E402
     array,
     number,
@@ -29,6 +24,11 @@ from kuna_tooling.evidence_json import (  # noqa: E402
 )
 from kuna_tooling.evidence_json import (  # noqa: E402
     records as object_records,
+)
+from kuna_tooling.history_inputs import (  # noqa: E402
+    METADATA_ENTRIES_MAX,
+    QUOTAS_BYTES,
+    build_history,
 )
 from kuna_tooling.source import ROOT, source_paths  # noqa: E402
 
@@ -722,28 +722,26 @@ def verify_history(files: EvidenceFiles, configuration: Mapping[str, object]) ->
         and configuration["metadata_entries"] == METADATA_ENTRIES_MAX,
         "history workload controls differ",
     )
-
     marker = files.completed("history/history-completed.json")
+    require(
+        type(marker.get("schema_version")) is int and marker["schema_version"] == 1,
+        "unsupported history schema; verify historical evidence with its matching source revision",
+    )
     require(marker["repetitions"] == repetition_count, "history repetition count differs")
-
-    control_digests = files.json("history/uncached-controls.json")
     control_names = {
         f"{object_record(item['revision'])['version']}-variant-{item['variant']}"
         for item in history_inputs
     }
-    require(set(control_digests) == control_names, "history uncached control inventory differs")
     control_results = files.records("history/controls/results.json")
     require(
         len(control_results) == len(control_names)
         and {item["name"] for item in control_results} == control_names,
         "incomplete uncached history outputs",
     )
+    control_digests: dict[str, str] = {}
     for result in control_results:
-        require(
-            result["exit_code"] == 0
-            and digest(result["binary_sha256"]) == digest(control_digests[text(result["name"])]),
-            "uncached history output differs",
-        )
+        require(result["exit_code"] == 0, "uncached history output failed")
+        control_digests[text(result["name"])] = digest(result["binary_sha256"])
 
     history_runs = [("reference", "trace", QUOTAS_BYTES[0])]
     history_runs.extend(
@@ -759,23 +757,31 @@ def verify_history(files: EvidenceFiles, configuration: Mapping[str, object]) ->
             completion["mode"] == mode and completion["quota_bytes"] == quota_bytes,
             "history completion controls differ",
         )
-
         steps = files.records(prefix + "history.json")
-        require(len(steps) == len(history_inputs), "incomplete history steps")
+        build_results = files.records(prefix + "results.json")
+        require(len(steps) == len(build_results) == len(history_inputs), "incomplete history steps")
         if reference_steps is None:
             reference_steps = steps
         seen_keys: set[str] = set()
-        for index, (step, expected_input) in enumerate(zip(steps, history_inputs, strict=True)):
-            result = object_record(step["result"])
+        for index, (step, result, expected_input) in enumerate(
+            zip(steps, build_results, history_inputs, strict=True)
+        ):
+            require(
+                set(step)
+                == ({"build", "store", "workload"} if mode == "trace" else {"build", "store"}),
+                "history observation fields differ",
+            )
             key = f"{object_record(expected_input['revision'])['version']}-variant-{expected_input['variant']}"
             require(
-                result["input"] == expected_input
-                and result["mode"] == mode
+                step["build"] == result["name"] == f"step-{index:02}-{key}",
+                "history build inventory differs",
+            )
+            require(
+                result["mode"] == mode
                 and result["exit_code"] == 0
                 and digest(result["binary_sha256"]) == control_digests[key],
                 "history output differs from uncached control",
             )
-
             statistics = client_statistics(result)
             miss_counts = client_counts(statistics, "cache_misses")
             raw_counters = {
@@ -783,37 +789,17 @@ def verify_history(files: EvidenceFiles, configuration: Mapping[str, object]) ->
                 "cache_misses": sum(count(value) for value in miss_counts.values()),
                 "cache_write_errors": count(statistics["cache_write_errors"]),
             }
-            require(
-                all(
-                    count(object_record(result["history"])[counter]) == value
-                    for counter, value in raw_counters.items()
-                ),
-                "history summary counters differ from raw statistics",
-            )
             if mode == "trace":
                 require(
-                    raw_counters["cache_write_errors"] == 0,
-                    "history reference has write errors",
+                    raw_counters["cache_write_errors"] == 0, "history reference has write errors"
                 )
-
-            require(
-                step["workload"] == reference_steps[index]["workload"],
-                "history workloads are not matched",
-            )
-            offered_keys = array(object_record(step["workload"])["offered_keys"])
-            require(
-                len(offered_keys) <= FILES_MAX,
-                "invalid history offered keys",
-            )
+            # Direct runs share the reference's offered workload, not a second retained copy.
+            offered_keys = array(object_record(reference_steps[index]["workload"])["offered_keys"])
+            require(len(offered_keys) <= FILES_MAX, "invalid history offered keys")
             seen_keys.update(digest(key) for key in offered_keys)
-
-            store_snapshot = files.json(prefix + f"step-{index:02}-store.json")
+            store_snapshot = object_record(step["store"])
             stored_objects = object_record(store_snapshot["objects"])
-            require(
-                len(stored_objects) <= METADATA_ENTRIES_MAX,
-                "invalid history store inventory",
-            )
-
+            require(len(stored_objects) <= METADATA_ENTRIES_MAX, "invalid history store inventory")
             stored_values = list(stored_objects.values()) + (
                 [store_snapshot["probe"]] if store_snapshot["probe"] is not None else []
             )
@@ -821,11 +807,9 @@ def verify_history(files: EvidenceFiles, configuration: Mapping[str, object]) ->
                 value = object_record(raw_value)
                 digest(object_name)
                 digest(value["sha256"])
-
             stored_body_bytes = sum(
                 count(object_record(value)["body_bytes"]) for value in stored_values
             )
-
             require(set(stored_objects) <= seen_keys, "history store has unobserved keys")
             require(
                 count(store_snapshot["metadata_records"])
@@ -844,7 +828,6 @@ def verify_history(files: EvidenceFiles, configuration: Mapping[str, object]) ->
                     raw_counters["cache_hits"] > 0 and raw_counters["cache_misses"] == 0,
                     "history did not regain warm hits",
                 )
-
     if reference_steps is None:
         raise ValueError("missing history reference")
     distinct_keys = {

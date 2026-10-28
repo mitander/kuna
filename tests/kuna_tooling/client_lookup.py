@@ -16,34 +16,40 @@ import threading
 import time
 from pathlib import Path
 
-from kuna_tooling.client import ClientSuite, require_probe_output, write_json
+from kuna_tooling.client_fixture import ClientFixture
+from kuna_tooling.compiler_probe import CompilerProbe, require_probe_output
+from kuna_tooling.measurement import write_json
 
 STALL_WATCHDOG_SECONDS = 90
 
 
 def run(evidence: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="kuna-lookup-") as directory:
-        suite = ClientSuite(Path(directory), evidence)
+        suite = ClientFixture(Path(directory), evidence, skip_cache_check=True)
+        probe = CompilerProbe(suite)
         watchdog: threading.Timer | None = None
         try:
             proxy = suite.proxy
             if proxy is None:
                 raise RuntimeError("lookup experiment requires its trace fixture")
-            suite.environment["SCCACHE_SKIP_CACHE_CHECK"] = "1"
 
-            reference = suite.probe_reference()
+            reference = probe.reference()
             write_json(
                 evidence / "identity.json",
                 {
-                    "sccache_sha256": hashlib.sha256(Path(suite.sccache).read_bytes()).hexdigest(),
+                    "sccache_sha256": hashlib.sha256(
+                        Path(suite.session.binary).read_bytes()
+                    ).hexdigest(),
                     "sccache_version": subprocess.check_output(
-                        [suite.sccache, "--version"], text=True, timeout=10
+                        [suite.session.binary, "--version"], text=True, timeout=10
                     ).strip(),
                     "rustc": subprocess.check_output(["rustc", "-vV"], text=True, timeout=10),
                     "probe_source": (suite.work / "probe.rs").read_text(),
                     "cache_environment": {
                         name: value
-                        for name, value in suite.cache_environment().items()
+                        for name, value in suite.cache_environment(
+                            probe.compiler_settings()
+                        ).items()
                         if name.startswith("SCCACHE_")
                     },
                     "scope": "compiler command only; excludes daemon startup and retirement",
@@ -66,7 +72,7 @@ def run(evidence: Path) -> None:
                     proxy.fault = "stalled-get"
                     watchdog = threading.Timer(STALL_WATCHDOG_SECONDS, release_stalled_request)
                     watchdog.start()
-                result = suite.probe(name)
+                result = probe.run(name)
                 if watchdog is not None:
                     watchdog.cancel()
                     watchdog.join()

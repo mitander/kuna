@@ -87,9 +87,10 @@ opens no sockets and runs no clients or benchmarks. `docs-check` checks Rust dec
 rustdoc links, not whether prose agrees with the code.
 
 `native` exercises the built release executable with real files and loopback sockets. It also runs
-ignored adapter tests in an optimized Rust test binary and proxy checks for partial transfers, lost
-replies and credential redaction. Tests own their storage and listeners. Report the command, tested
-source/artifact and result. A workflow definition is not evidence that it ran.
+ignored adapter tests in an optimized Rust test binary, maintained trace-proxy checks for partial
+uploads, complete downloads, credential redaction and response-free lookup stalls. Tests own their
+storage and listeners. Report the command, tested source/artifact and result. A workflow definition
+is not evidence that it ran.
 
 Cargo artifact messages locate the `kuna` executable from `kuna-server`, even with a custom target
 directory. The path is saved in `.build/binary-path`. Python launchers use `KUNA_BINARY` or that
@@ -606,18 +607,41 @@ that report. `KUNA_RUN_ID` and `KUNA_SOURCE_ID` are optional unverified caller l
 ### Tooling responsibilities
 
 The standard-library package `tests/kuna_tooling/` holds the maintained tools. `run.py` prepares
-runs, selects suites, isolates output roots and reports phases. `cli.py` parses developer commands.
-xtask forwards to `tests/tooling.py`. Shell setup scripts provision pinned tools and dependencies,
-not scenarios.
+runs, selects suites, isolates output roots and reports phases. `ripgrep_profile.py` owns client
+profile preparation, including source revisions, lockfile checks, tool pins and fixture paths.
+History selects its revision/churn sequence, while the profile prepares and validates each selected
+revision using an explicit source root, not the coordinator's current directory. Execution receives
+its prepared source root and environment explicitly. Common coordination does not infer a workload's
+checkout layout or compiler version. `cli.py` parses developer commands. xtask forwards to
+`tests/tooling.py`. Shell setup scripts provision pinned tools and dependencies, not scenarios.
 
-`server.py` supplies the reusable loopback process fixture outside executable tests. Client and
-proxy modules own external processes and explicit fault schedules. History and benchmark modules own
-their experiments. `verify_evidence.py` reads bounded retained evidence and specifies acceptance
-independently. `source.py` owns the shared source inventory.
+`server.py` supplies the reusable loopback process fixture outside executable tests.
+`client_command.py` owns transient client command sessions, process-window sampling and group
+retirement on failure. `sccache.py` owns the concrete client environment, socket-based process
+identity, write settlement and daemon retirement. Neither imports workload scenarios. This keeps
+command cancellation separate from stopping the longer-lived client daemon, without requiring a
+workload coordinator to obtain those mechanisms. `client_fixture.py` composes those owners with
+loopback resources and command records. Callers choose the backend destination and client socket
+before startup. Both reuse workers receive the same backend destination during construction, rather
+than changing a fixture and its proxy separately. Session configuration stays fixed while each build
+or probe receives its own compiler-environment copy. History passes its selected Rust flags per
+build, so a variant cannot change the next operation's baseline. `ripgrep.py` owns Cargo builds and
+independent search-output controls. `compiler_probe.py` owns the tiny Rust probe and can run without
+ripgrep or client conformance. Client conformance, reuse, history and lookup compose only the
+workloads they use. Scenarios own fault ordering rather than embedding it in a workload.
+`measurement.py` owns shared resource, store and compiler-output observations, JSON writing and
+measurement identities without importing workload scenarios. History and benchmark modules own their
+experiments. `history_inputs.py` describes the revision/churn sequence for both execution and
+independent acceptance, without producer logic or expected outcomes.
 
-Dispatch must not supply expected responses or success criteria. Keep measurement with the scenario
-fixture. History files repeat build records, and orchestration leaves those records in their
-original form instead of normalizing them.
+`verify_evidence.py` reads bounded retained evidence and specifies acceptance independently.
+`test_evidence.py` checks file safety, identities, capability observations and assembled selection.
+`source.py` owns the shared source inventory.
+
+Dispatch must not supply expected responses or success criteria. Scenarios select their measurements
+and workloads. Retain each raw observation once and derive summaries from it. The
+[history layout](testing/measurements.md#retention-records-and-limits) keeps build results separate
+from store observations and shared reference workloads.
 
 ## Testing references
 

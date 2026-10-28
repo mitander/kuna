@@ -2,33 +2,75 @@
 
 import hashlib
 import json
+import os
+import signal
 import struct
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
+from collections.abc import Mapping
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from kuna_tooling.client import (
-    ClientSuite,
-    artifact_manifest,
-    client_processes,
-    process_usage,
-    require_artifacts,
-    require_probe_output,
-)
-from kuna_tooling.client_history import (
-    BuildInput,
-    Revision,
-    build_input_record,
-    store_snapshot,
-)
+from kuna_tooling.client import ClientSuite
+from kuna_tooling.client_command import ClientCommands
+from kuna_tooling.client_fixture import ClientFixture
+from kuna_tooling.client_history import build_input_record
 from kuna_tooling.client_records import BuildArtifacts
 from kuna_tooling.client_reuse import prepare_workers, require_output
+from kuna_tooling.compiler_probe import CompilerProbe, require_probe_output
+from kuna_tooling.history_inputs import BuildInput, Revision
+from kuna_tooling.measurement import process_usage, require_artifacts, store_snapshot
+from kuna_tooling.ripgrep import RipgrepWorkload, artifact_manifest
+from kuna_tooling.sccache import SccacheSession, client_processes
 
 
 class ClientWorkerTests(unittest.TestCase):
+    def test_lookup_and_probe_run_without_loading_ripgrep_or_conformance(self) -> None:
+        program = """
+import os
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+from kuna_tooling import client_lookup
+from kuna_tooling.client_fixture import ClientFixture
+from kuna_tooling.compiler_probe import CompilerProbe
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    with patch.dict(os.environ, {"SCCACHE_BINARY": "/fixture/sccache"}), patch(
+        "kuna_tooling.client_fixture.unused_port", return_value=12345
+    ):
+        fixture = ClientFixture(root, root, mode="direct")
+    def compile(arguments, name, **kwargs):
+        if arguments[0] != "rustc":
+            raise RuntimeError("uncached probe did not use rustc")
+        output = Path(arguments[-1])
+        (output / "libcache_probe.rlib").write_bytes(b"archive")
+        (output / "cache_probe.d").write_bytes(b"dependencies")
+        return {"exit_code": 0}
+    with patch.object(fixture.session, "command", side_effect=compile):
+        reference = CompilerProbe(fixture).reference()
+    if set(reference["artifact_manifest"]) != {"libcache_probe.rlib", "cache_probe.d"}:
+        raise RuntimeError("probe lost an output")
+    fixture.close()
+if {"kuna_tooling.client", "kuna_tooling.ripgrep"} & sys.modules.keys():
+    raise RuntimeError("probe or lookup loaded a workload scenario")
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", program],
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent)},
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_process_observer_matches_the_exact_socket_marker(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -43,7 +85,7 @@ class ClientWorkerTests(unittest.TestCase):
                 path.write_bytes(environment_bytes)
                 environment_paths.append(path)
 
-            with patch("kuna_tooling.client.Path.glob", return_value=environment_paths):
+            with patch("kuna_tooling.sccache.Path.glob", return_value=environment_paths):
                 self.assertEqual(client_processes("/run/owned.sock"), [101])
 
     def test_process_usage_preserves_cpu_and_optional_memory_fields(self) -> None:
@@ -62,8 +104,10 @@ class ClientWorkerTests(unittest.TestCase):
         ):
             with (
                 self.subTest(status=status_text),
-                patch("kuna_tooling.client.Path.read_text", side_effect=[stat_line, status_text]),
-                patch("kuna_tooling.client.os.sysconf", return_value=100),
+                patch(
+                    "kuna_tooling.measurement.Path.read_text", side_effect=[stat_line, status_text]
+                ),
+                patch("kuna_tooling.measurement.os.sysconf", return_value=100),
             ):
                 self.assertEqual(
                     process_usage(42),
@@ -86,41 +130,61 @@ class ClientWorkerTests(unittest.TestCase):
 
             with (
                 patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}),
-                patch("kuna_tooling.client.unused_port", return_value=12345),
+                patch("kuna_tooling.client_fixture.unused_port", return_value=12345),
             ):
-                suite = ClientSuite(runtime_root, evidence, mode="direct", source_root=source_root)
+                suite = ClientFixture(
+                    runtime_root, evidence, mode="direct", source_root=source_root
+                )
+                workload = RipgrepWorkload(suite)
 
             process_counters = {"cpu_seconds": 0, "reaped_children_cpu_seconds": 0}
             with (
-                patch("kuna_tooling.client.process_usage", return_value=process_counters),
+                patch("kuna_tooling.client_command.process_usage", return_value=process_counters),
                 patch(
-                    "kuna_tooling.client.process_tree_memory",
+                    "kuna_tooling.client_command.process_tree_memory",
                     return_value={"rss_bytes": 0, "process_count": 0},
                 ),
-                patch("kuna_tooling.client.subprocess.Popen") as popen,
+                patch("kuna_tooling.client_command.subprocess.Popen") as popen,
             ):
-                process = popen.return_value.__enter__.return_value
+                process = popen.return_value
                 process.pid = 123
                 process.returncode = 0
                 process.wait.return_value = 0
-                result = suite.command(["cargo", "build"], "selected-root")
+                result = suite.session.command(
+                    ["cargo", "build"],
+                    "selected-root",
+                    environment=suite.session.environment(workload.compiler_settings()),
+                )
 
             self.assertEqual(result["exit_code"], 0)
             self.assertEqual(popen.call_args.kwargs["cwd"], source_root.resolve())
-            self.assertEqual(suite.environment["CARGO_TARGET_DIR"], str(runtime_root / "target"))
+            self.assertEqual(
+                popen.call_args.kwargs["env"]["CARGO_TARGET_DIR"], str(runtime_root / "target")
+            )
             self.assertNotEqual(source_root, runtime_root)
             self.assertEqual(result["argv"], ["cargo", "build"])
 
     def test_worker_cleanup_stops_clients_before_removing_their_sockets(self) -> None:
         socket_present_at_close: list[bool] = []
 
+        constructed_ports: list[int] = []
+        constructed_sockets: list[Path] = []
+
         class CleanupSuite:
-            def __init__(self, *_args: object, **_kwargs: object) -> None:
-                self.environment: dict[str, str] = {}
+            def __init__(
+                self,
+                *_args: object,
+                socket_path: Path,
+                backend_port: int | None,
+                **_kwargs: object,
+            ) -> None:
+                self.socket_path = socket_path
+                self.backend_port = backend_port if backend_port is not None else 12345
+                constructed_ports.append(self.backend_port)
+                constructed_sockets.append(socket_path)
 
             def close(self) -> None:
-                socket_root = Path(self.environment["SCCACHE_SERVER_UDS"]).parent
-                socket_present_at_close.append(socket_root.is_dir())
+                socket_present_at_close.append(self.socket_path.parent.is_dir())
 
         def clone(arguments: list[str], **_kwargs: object) -> None:
             Path(arguments[-1]).mkdir()
@@ -130,7 +194,7 @@ class ClientWorkerTests(unittest.TestCase):
             evidence = root / "evidence"
             evidence.mkdir()
             with (
-                patch("kuna_tooling.client_reuse.ClientSuite", side_effect=CleanupSuite),
+                patch("kuna_tooling.client_reuse.ClientFixture", side_effect=CleanupSuite),
                 patch("kuna_tooling.client_reuse.subprocess.run", side_effect=clone),
                 self.assertRaisesRegex(RuntimeError, "fixture interruption"),
                 ExitStack() as cleanup,
@@ -139,6 +203,160 @@ class ClientWorkerTests(unittest.TestCase):
                 raise RuntimeError("fixture interruption")
 
         self.assertEqual(socket_present_at_close, [True, True])
+        self.assertEqual(constructed_ports, [12345, 12345])
+        self.assertEqual(len(set(constructed_sockets)), 2)
+
+
+class CommandLifecycleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        cleanup = ExitStack()
+        self.addCleanup(cleanup.close)
+        self.root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+        commands = ClientCommands(self.root, self.root, mode="direct")
+        with patch.dict(os.environ, {"SCCACHE_BINARY": "/fixture/sccache"}):
+            self.session = SccacheSession(self.root, commands)
+
+        # Only Linux resource sampling is substituted. Processes, sessions, signals and
+        # reaping are real on both native CI platforms.
+        cleanup.enter_context(
+            patch(
+                "kuna_tooling.client_command.process_usage",
+                return_value={"cpu_seconds": 0, "reaped_children_cpu_seconds": 0},
+            )
+        )
+
+    def stop_process(self, pid: int) -> None:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def require_stopped(self, pid: int) -> None:
+        deadline = time.monotonic() + 5
+        while True:
+            observation = subprocess.run(
+                ["ps", "-o", "stat=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            self.assertIn(observation.returncode, (0, 1))
+            self.assertEqual(observation.stderr, "")
+            state = observation.stdout.strip()
+            # Only a direct child can be reaped here. An orphaned zombie is stopped,
+            # but its new parent controls reaping.
+            if not state or state.startswith("Z"):
+                return
+            if time.monotonic() >= deadline:
+                self.fail(f"command-owned process {pid} is still running: {state}")
+            time.sleep(0.01)
+
+    def test_timeout_and_interruption_stop_the_command_tree_not_the_managed_daemon(self) -> None:
+        daemon = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(daemon.wait, timeout=5)
+        self.addCleanup(daemon.kill)
+        self.session.pid = daemon.pid
+
+        program = (
+            "import os, pathlib, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', "
+            "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+            "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()} {child.pid}')\n"
+            "time.sleep(30)\n"
+        )
+        for index, interruption in enumerate(
+            (None, RuntimeError("sampling failed"), KeyboardInterrupt())
+        ):
+            with self.subTest(interruption=type(interruption).__name__):
+                pid_record = self.root / f"processes-{index}"
+                pids: list[int] = []
+
+                def observe(
+                    _roots: list[int],
+                    *,
+                    pids: list[int] = pids,
+                    pid_record: Path = pid_record,
+                    interruption: BaseException | None = interruption,
+                ) -> dict[str, int]:
+                    if not pids:
+                        deadline = time.monotonic() + 5
+                        while not pid_record.exists() or not pid_record.read_text():
+                            if time.monotonic() >= deadline:
+                                self.fail("command probe did not start")
+                            time.sleep(0.01)
+                        pids.extend(map(int, pid_record.read_text().split()))
+                        for pid in pids:
+                            self.addCleanup(self.stop_process, pid)
+                        self.assertEqual(os.getsid(pids[0]), pids[0])
+                        self.assertNotEqual(os.getpgid(daemon.pid), pids[0])
+                    if interruption is not None:
+                        raise interruption
+                    return {"rss_bytes": 0, "process_count": 0}
+
+                with (
+                    patch("kuna_tooling.client_command.process_tree_memory", side_effect=observe),
+                    self.assertRaises(
+                        type(interruption)
+                        if interruption is not None
+                        else subprocess.TimeoutExpired
+                    ),
+                ):
+                    self.session.command(
+                        [sys.executable, "-c", program, str(pid_record)],
+                        f"interrupted-{index}",
+                        timeout_seconds=1,
+                    )
+
+                self.assertEqual(len(pids), 2)
+                for pid in pids:
+                    self.require_stopped(pid)
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(pids[0], os.WNOHANG)
+                self.assertIsNone(daemon.poll())
+                self.assertEqual(self.session.pid, daemon.pid)
+
+    def test_command_snapshots_external_pids_and_samples_the_separate_client_tree(self) -> None:
+        self.session.commands.observed_pids = {"fixture_proxy": 101, "server": 202}
+        self.session.pid = 303
+        counters = {"cpu_seconds": 0, "reaped_children_cpu_seconds": 0}
+        observed_roots: list[list[int]] = []
+
+        def sample(roots: list[int]) -> dict[str, int]:
+            observed_roots.append(roots)
+            self.session.commands.observed_pids["server"] = 404
+            return {"rss_bytes": 17, "process_count": 3}
+
+        with (
+            patch("kuna_tooling.client_command.process_usage", return_value=counters) as usage,
+            patch("kuna_tooling.client_command.process_tree_memory", side_effect=sample),
+            patch("kuna_tooling.client_command.subprocess.Popen") as popen,
+        ):
+            process = popen.return_value
+            process.pid, process.returncode = 123, 0
+            process.wait.return_value = 0
+            result = self.session.command(["compiler"], "attributed")
+
+        self.assertEqual([call.args[0] for call in usage.call_args_list], [101, 202, 303] * 2)
+        self.assertEqual(observed_roots, [[123, 303]])
+        self.assertEqual(set(result["processes"]), {"fixture_proxy", "server", "sccache"})
+        self.assertEqual(result["client_tree"]["sampled_peak_rss_bytes"], 17)
+        self.assertEqual(result["client_tree"]["peak_process_count"], 3)
+        self.assertEqual(result["client_tree"]["samples"], 1)
+
+    def test_healthy_command_finishes_in_its_own_session(self) -> None:
+        with patch(
+            "kuna_tooling.client_command.process_tree_memory",
+            return_value={"rss_bytes": 0, "process_count": 0},
+        ):
+            result = self.session.command(
+                [sys.executable, "-c", "import os; print(os.getpid(), os.getsid(0))"], "healthy"
+            )
+        pid, session = map(int, (self.root / "healthy.log").read_text().split())
+        self.assertEqual(pid, session)
+        self.assertEqual(result["exit_code"], 0)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
 
 
 class ClientProcedureTests(unittest.TestCase):
@@ -149,64 +367,262 @@ class ClientProcedureTests(unittest.TestCase):
         evidence = self.root / "evidence"
         evidence.mkdir()
 
+        # Mock failures can print command environments. Keep credentials out while exercising
+        # inherited Cargo settings that each operation must override without changing the baseline.
+        cleanup.enter_context(
+            patch.dict(os.environ, {"CARGO_TARGET_DIR": "/fixture/inherited-target"}, clear=True)
+        )
         with (
             patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}),
-            patch("kuna_tooling.client.unused_port", return_value=12345),
+            patch("kuna_tooling.client_fixture.unused_port", return_value=12345),
         ):
-            self.suite = ClientSuite(self.root, evidence, mode="direct")
+            self.suite = ClientFixture(self.root, evidence, mode="direct")
+        self.workload = RipgrepWorkload(self.suite)
+        self.probe = CompilerProbe(self.suite)
+        self.session = self.suite.session
+
+    def test_repair_waits_for_physical_retirement_not_just_client_failure(self) -> None:
+        private_upload = self.root / ".upload-interrupted"
+        private_upload.write_bytes(b"partial compiler archive")
+        self.suite.daemon = Mock(root=self.root)
+        conformance = ClientSuite(self.suite)
+
+        def retire(_seconds: float) -> None:
+            self.assertTrue(private_upload.is_file())
+            private_upload.unlink()
+
+        with patch("kuna_tooling.client.time.sleep", side_effect=retire) as wait:
+            conformance.wait_for_interrupted_upload()
+        wait.assert_called_once_with(0.01)
+        self.assertFalse(private_upload.exists())
+
+        private_upload.write_bytes(b"still owned")
+        with (
+            patch("kuna_tooling.client.time.monotonic", side_effect=[10, 12]),
+            self.assertRaisesRegex(RuntimeError, "did not retire before repair"),
+        ):
+            conformance.wait_for_interrupted_upload()
+        self.assertEqual(private_upload.read_bytes(), b"still owned")
 
     def test_renamed_client_is_rejected_before_starting_a_daemon(self) -> None:
         with (
             patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache-candidate"}),
             self.assertRaisesRegex(ValueError, "compiler-wrapper mode"),
         ):
-            ClientSuite(self.root, self.suite.evidence)
+            ClientFixture(self.root, self.suite.evidence)
+
+    def test_conflicting_proxy_destination_is_rejected_before_session_acquisition(self) -> None:
+        proxy = Mock(backend_port=12345)
+        with (
+            patch("kuna_tooling.client_fixture.SccacheSession") as session,
+            self.assertRaisesRegex(ValueError, "backend destination differ"),
+        ):
+            ClientFixture(self.root, self.suite.evidence, proxy=proxy, backend_port=54321)
+        session.assert_not_called()
+        proxy.server_close.assert_not_called()
+
+    def test_session_configuration_is_fixed_before_start_and_survives_returned_copy_mutation(
+        self,
+    ) -> None:
+        socket_path = self.root / "selected-socket"
+        with patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}):
+            session = SccacheSession(
+                self.root, self.suite.commands, socket_path=socket_path, skip_cache_check=True
+            )
+        snapshot = session.environment()
+        snapshot["SCCACHE_SERVER_UDS"] = "/different/socket"
+        snapshot["RUSTFLAGS"] = "leaked"
+        self.assertEqual(session.environment()["SCCACHE_SERVER_UDS"], str(socket_path))
+        self.assertEqual(session.environment()["SCCACHE_SKIP_CACHE_CHECK"], "1")
+        # Failed assertions must not print inherited credentials with the whole environment.
+        self.assertFalse("RUSTFLAGS" in session.environment())
+
+        with (
+            patch.object(session, "command") as command,
+            patch("kuna_tooling.sccache.client_processes", side_effect=[[321], []]) as processes,
+        ):
+            environment = session.start(
+                "variant", "http://127.0.0.1:12345", overrides={"RUSTFLAGS": "--cfg=selected"}
+            )
+            self.assertEqual(environment["SCCACHE_SERVER_UDS"], str(socket_path))
+            self.assertEqual(environment["RUSTFLAGS"], "--cfg=selected")
+            environment["SCCACHE_SERVER_UDS"] = "/different/socket"
+            session.stop("cleanup")
+
+        self.assertEqual(
+            [call.args for call in processes.call_args_list], [(str(socket_path),)] * 2
+        )
+        self.assertEqual(
+            command.call_args_list[-1].args, (["/fixture/sccache", "--stop-server"], "cleanup-stop")
+        )
+        self.assertFalse("RUSTFLAGS" in session.environment())
+        self.assertFalse(session.is_active)
+
+    def test_operation_overrides_cannot_change_owned_client_configuration(self) -> None:
+        for name in ("SCCACHE_SERVER_UDS", "SCCACHE_CONF", "SCCACHE_WEBDAV_ENDPOINT"):
+            with (
+                self.subTest(name=name),
+                patch.object(self.session, "command") as command,
+                self.assertRaisesRegex(ValueError, "session construction"),
+            ):
+                self.session.start("invalid", "http://127.0.0.1:12345", overrides={name: "wrong"})
+            command.assert_not_called()
+            self.assertFalse(self.session.is_active)
+
+    def test_build_settings_are_explicit_and_do_not_leak_into_the_next_build_or_probe(self) -> None:
+        with (
+            patch.object(
+                self.session,
+                "command",
+                return_value={"seconds": 1, "command_children_cpu_seconds": 0, "processes": {}},
+            ) as command,
+            patch.object(self.workload, "verify_binary", return_value="a" * 64),
+            patch.object(self.suite, "save_result"),
+        ):
+            self.workload.build("variant", cached=False, rustflags="--cfg=selected")
+            self.workload.build("baseline", cached=False)
+        environments = [call.kwargs["environment"] for call in command.call_args_list]
+        self.assertEqual(environments[0]["RUSTFLAGS"], "--cfg=selected")
+        self.assertFalse("RUSTFLAGS" in environments[1])
+        for environment in environments:
+            self.assertEqual(environment["CARGO_TARGET_DIR"], str(self.root / "target"))
+            self.assertEqual(environment["CARGO_INCREMENTAL"], "0")
+        self.assertFalse("RUSTFLAGS" in self.session.environment(self.probe.compiler_settings()))
+        self.assertEqual(
+            self.session.environment().get("CARGO_TARGET_DIR"), os.environ.get("CARGO_TARGET_DIR")
+        )
+
+    def test_session_start_uses_its_endpoint_and_observes_its_socket(self) -> None:
+        with (
+            patch.object(self.session, "command") as command,
+            patch("kuna_tooling.sccache.client_processes", return_value=[321]) as processes,
+        ):
+            environment = self.session.start("populate", "http://127.0.0.1:12345")
+
+        self.assertEqual(environment["SCCACHE_WEBDAV_ENDPOINT"], "http://127.0.0.1:12345")
+        self.assertEqual(environment["SCCACHE_WEBDAV_KEY_PREFIX"], "rust-ci/v1")
+        command.assert_called_once_with(
+            ["/fixture/sccache", "--start-server"], "populate-start", environment=environment
+        )
+        processes.assert_called_once_with(self.session.environment()["SCCACHE_SERVER_UDS"])
+        self.assertEqual(self.session.pid, 321)
+        self.assertTrue(self.session.is_active)
+        self.assertFalse("SCCACHE_WEBDAV_ENDPOINT" in self.session.environment())
+
+    def test_failed_command_assertion_does_not_capture_inherited_credentials(self) -> None:
+        original_start = SccacheSession.start
+
+        def duplicate_start(
+            session: SccacheSession,
+            phase: str,
+            endpoint: str,
+            *,
+            overrides: Mapping[str, str] | None = None,
+        ) -> dict[str, str]:
+            environment = original_start(session, phase, endpoint, overrides=overrides)
+            session.command(
+                [session.binary, "--start-server"], phase + "-duplicate", environment=environment
+            )
+            return environment
+
+        # Exercise the real assertion's failure rendering with a fake secret only. The nested
+        # fixture must exclude it before command arguments can reach mock diagnostics.
+        with (
+            patch.dict(os.environ, {"KUNA_TEST_SECRET": "synthetic-sensitive-value"}, clear=True),
+            patch.object(SccacheSession, "start", duplicate_start),
+        ):
+            result = unittest.TestResult()
+            ClientProcedureTests(
+                "test_session_start_uses_its_endpoint_and_observes_its_socket"
+            ).run(result)
+
+        self.assertEqual(len(result.failures), 1)
+        self.assertEqual(result.errors, [])
+        diagnostics = result.failures[0][1]
+        self.assertIn("SCCACHE_SERVER_UDS", diagnostics)
+        self.assertIn("CARGO_TARGET_DIR", diagnostics)
+        self.assertNotIn("KUNA_TEST_SECRET", diagnostics)
+        self.assertNotIn("synthetic-sensitive-value", diagnostics)
+
+    def test_unobservable_started_session_still_requires_cleanup(self) -> None:
+        with (
+            patch.object(self.session, "command"),
+            patch("kuna_tooling.sccache.client_processes", return_value=[]),
+            self.assertRaisesRegex(RuntimeError, "cannot observe"),
+        ):
+            self.session.start("populate", "http://127.0.0.1:12345")
+
+        self.assertTrue(self.session.is_active)
+        self.assertIsNone(self.session.pid)
+        with (
+            patch.object(self.session, "command") as command,
+            patch("kuna_tooling.sccache.client_processes", return_value=[]),
+        ):
+            self.session.stop("cleanup")
+        command.assert_called_once_with(
+            ["/fixture/sccache", "--stop-server"], "cleanup-stop", timeout_seconds=60
+        )
+        self.assertFalse(self.session.is_active)
+
+    def test_failed_stop_keeps_session_ownership_and_still_closes_the_fixture(self) -> None:
+        self.session.is_active = True
+        self.session.pid = 321
+        with (
+            patch.object(self.session, "command", side_effect=RuntimeError("stop failed")),
+            patch.object(self.suite, "stop_backend") as stop_backend,
+            self.assertRaisesRegex(RuntimeError, "stop failed"),
+        ):
+            self.suite.close()
+
+        stop_backend.assert_called_once_with()
+        self.assertTrue(self.session.is_active)
+        self.assertEqual(self.session.pid, 321)
 
     def test_client_cleanup_waits_for_the_fixture_owned_process_to_retire(self) -> None:
-        self.suite.is_cache_active = True
-        self.suite.sccache_pid = 123
+        self.session.is_active = True
+        self.session.pid = 123
         with (
-            patch.object(self.suite, "command") as command,
-            patch("kuna_tooling.client.client_processes", side_effect=[[123], []]) as processes,
-            patch("kuna_tooling.client.time.sleep") as sleep,
+            patch.object(self.session, "command") as command,
+            patch("kuna_tooling.sccache.client_processes", side_effect=[[123], []]) as processes,
+            patch("kuna_tooling.sccache.time.sleep") as sleep,
         ):
-            self.suite.stop_cache("cleanup")
+            self.session.stop("cleanup")
 
         command.assert_called_once_with(
-            [self.suite.sccache, "--stop-server"], "cleanup-stop", timeout_seconds=60
+            [self.session.binary, "--stop-server"], "cleanup-stop", timeout_seconds=60
         )
         self.assertTrue(
             all(
-                call.args == (self.suite.environment["SCCACHE_SERVER_UDS"],)
+                call.args == (self.session.environment()["SCCACHE_SERVER_UDS"],)
                 for call in processes.call_args_list
             )
         )
         sleep.assert_called_once_with(0.01)
-        self.assertFalse(self.suite.is_cache_active)
-        self.assertIsNone(self.suite.sccache_pid)
+        self.assertFalse(self.session.is_active)
+        self.assertIsNone(self.session.pid)
 
     def test_client_cleanup_timeout_does_not_claim_process_retirement(self) -> None:
-        self.suite.is_cache_active = True
-        self.suite.sccache_pid = 123
+        self.session.is_active = True
+        self.session.pid = 123
         with (
-            patch.object(self.suite, "command"),
-            patch("kuna_tooling.client.client_processes", return_value=[123]),
-            patch("kuna_tooling.client.time.monotonic", side_effect=[10, 71]),
+            patch.object(self.session, "command"),
+            patch("kuna_tooling.sccache.client_processes", return_value=[123]),
+            patch("kuna_tooling.sccache.time.monotonic", side_effect=[10, 71]),
             self.assertRaisesRegex(RuntimeError, "did not retire"),
         ):
-            self.suite.stop_cache("cleanup")
+            self.session.stop("cleanup")
 
-        self.assertTrue(self.suite.is_cache_active)
-        self.assertEqual(self.suite.sccache_pid, 123)
+        self.assertTrue(self.session.is_active)
+        self.assertEqual(self.session.pid, 123)
 
     def test_exited_process_has_unavailable_final_usage_not_zero_measurements(self) -> None:
         process_counters = {"cpu_seconds": 1, "reaped_children_cpu_seconds": 0}
-        self.suite.sccache_pid = 321
+        self.session.pid = 321
         for process_exit_error in (FileNotFoundError(), ProcessLookupError()):
             with (
                 self.subTest(error=type(process_exit_error).__name__),
                 patch(
-                    "kuna_tooling.client.process_usage",
+                    "kuna_tooling.client_command.process_usage",
                     side_effect=[
                         process_counters,
                         process_counters,
@@ -215,15 +631,15 @@ class ClientProcedureTests(unittest.TestCase):
                     ],
                 ),
                 patch(
-                    "kuna_tooling.client.process_tree_memory",
+                    "kuna_tooling.client_command.process_tree_memory",
                     return_value={"rss_bytes": 0, "process_count": 0},
                 ),
-                patch("kuna_tooling.client.subprocess.Popen") as popen,
+                patch("kuna_tooling.client_command.subprocess.Popen") as popen,
             ):
-                process = popen.return_value.__enter__.return_value
+                process = popen.return_value
                 process.pid, process.returncode = 123, 0
                 process.wait.return_value = 0
-                result = self.suite.command(["sccache", "--stop-server"], "stop")
+                result = self.session.command(["sccache", "--stop-server"], "stop")
 
             self.assertEqual(result["exit_code"], 0)
             self.assertEqual(
@@ -236,16 +652,18 @@ class ClientProcedureTests(unittest.TestCase):
             with (
                 self.subTest(collect=collect_artifacts),
                 patch.object(
-                    self.suite,
+                    self.session,
                     "command",
                     return_value={"seconds": 1, "command_children_cpu_seconds": 0, "processes": {}},
                 ),
-                patch.object(self.suite, "verify_binary", return_value="a" * 64) as verify_binary,
+                patch.object(
+                    self.workload, "verify_binary", return_value="a" * 64
+                ) as verify_binary,
                 patch(
-                    "kuna_tooling.client.artifact_manifest", return_value={"crate.rlib": "b" * 64}
+                    "kuna_tooling.ripgrep.artifact_manifest", return_value={"crate.rlib": "b" * 64}
                 ) as artifact_inventory,
             ):
-                result = self.suite.build(
+                result = self.workload.build(
                     "control", cached=False, collect_artifacts=collect_artifacts
                 )
 
@@ -274,10 +692,10 @@ class ClientProcedureTests(unittest.TestCase):
             return {"exit_code": 0}
 
         with (
-            patch.object(self.suite, "command", side_effect=compile_probe),
+            patch.object(self.session, "command", side_effect=compile_probe),
             patch.object(self.suite, "start_cache") as start_cache,
         ):
-            reference = self.suite.probe_reference()
+            reference = self.probe.reference()
 
         start_cache.assert_not_called()
         self.assertEqual(
@@ -309,8 +727,8 @@ class ClientProcedureTests(unittest.TestCase):
         compiler_log = self.suite.evidence / "invalid-source.log"
         compiler_log.write_text("error[E0425]: cannot find value")
 
-        with patch.object(self.suite, "probe", return_value=compiler_failure_result) as probe:
-            self.suite.qualify_invalid_source()
+        with patch.object(self.probe, "run", return_value=compiler_failure_result) as probe:
+            self.probe.qualify_invalid_source()
         probe.assert_called_once_with("invalid-source", expect_success=False)
         self.assertEqual(
             (self.root / "probe.rs").read_text(), "pub fn cached_value() -> u32 { 42 }\n"
@@ -326,18 +744,18 @@ class ClientProcedureTests(unittest.TestCase):
             with (
                 self.subTest(changes=result_changes),
                 patch.object(
-                    self.suite, "probe", return_value=compiler_failure_result | result_changes
+                    self.probe, "run", return_value=compiler_failure_result | result_changes
                 ),
                 self.assertRaisesRegex(RuntimeError, "independent compiler failure"),
             ):
-                self.suite.qualify_invalid_source()
+                self.probe.qualify_invalid_source()
 
         compiler_log.write_text("backend unavailable, not a compiler diagnostic")
         with (
-            patch.object(self.suite, "probe", return_value=compiler_failure_result),
+            patch.object(self.probe, "run", return_value=compiler_failure_result),
             self.assertRaisesRegex(RuntimeError, "independent compiler failure"),
         ):
-            self.suite.qualify_invalid_source()
+            self.probe.qualify_invalid_source()
 
     def test_statistics_validate_consumed_counters_and_retain_external_fields(self) -> None:
         stats = {
@@ -355,8 +773,8 @@ class ClientProcedureTests(unittest.TestCase):
             ["sccache", "--show-stats"], 0, stdout=json.dumps(snapshot).encode()
         )
 
-        with patch("kuna_tooling.client.subprocess.run", return_value=stats_command):
-            observed_snapshot = self.suite.stats("valid", {})
+        with patch("kuna_tooling.sccache.subprocess.run", return_value=stats_command):
+            observed_snapshot = self.session.stats("valid", {})
 
         self.assertEqual(observed_snapshot, snapshot)
 
@@ -376,10 +794,10 @@ class ClientProcedureTests(unittest.TestCase):
             stats_command.stdout = json.dumps({**snapshot, "stats": invalid}).encode()
             with (
                 self.subTest(stats=invalid),
-                patch("kuna_tooling.client.subprocess.run", return_value=stats_command),
+                patch("kuna_tooling.sccache.subprocess.run", return_value=stats_command),
                 self.assertRaisesRegex(RuntimeError, "invalid sccache statistics"),
             ):
-                self.suite.stats("invalid", {})
+                self.session.stats("invalid", {})
 
     def test_statistics_keep_successful_write_settlement_separate_from_compile_failure(
         self,
@@ -404,10 +822,10 @@ class ClientProcedureTests(unittest.TestCase):
 
             with (
                 self.subTest(successful_compilation=successful_compilation),
-                patch("kuna_tooling.client.subprocess.run", side_effect=responses) as poll,
-                patch("kuna_tooling.client.time.sleep") as wait,
+                patch("kuna_tooling.sccache.subprocess.run", side_effect=responses) as poll,
+                patch("kuna_tooling.sccache.time.sleep") as wait,
             ):
-                observed_snapshot = self.suite.stats(
+                observed_snapshot = self.session.stats(
                     "settlement", {}, successful_compilation=successful_compilation
                 )
 
@@ -431,10 +849,10 @@ class ClientProcedureTests(unittest.TestCase):
             )
             with (
                 self.subTest(snapshot=snapshot),
-                patch("kuna_tooling.client.subprocess.run", return_value=completed),
+                patch("kuna_tooling.sccache.subprocess.run", return_value=completed),
                 self.assertRaisesRegex(RuntimeError, "invalid sccache statistics"),
             ):
-                self.suite.stats("invalid", {})
+                self.session.stats("invalid", {})
 
 
 class HistoryStoreObserverTests(unittest.TestCase):
