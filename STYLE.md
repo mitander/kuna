@@ -74,7 +74,15 @@ Capacity exhaustion, invalid input, disconnect and I/O failure are operating con
 observable outcome or follow the documented cache-loss policy. Assertions protect internal
 invariants after validation and handled failures. A necessary production `expect` must explain its
 invariant, not disguise an operating failure. Don't translate invariant failures into ordinary
-capacity rejections.
+capacity rejections. Essential bounded guards must remain active in release builds. Keep expensive
+whole-state audits in simulation or explicit verification unless their serving cost is justified.
+
+Check resource arithmetic, allocation layouts and integer conversions. Keep release overflow checks
+enabled and generations nonwrapping. Use fixed-width external identities and byte quantities, with
+checked conversions to `usize` at indexing boundaries. Name the owner, maximum and purpose of any
+steady-state allocation exception. DESIGN owns the
+[resource and confidence obligations](docs/DESIGN.md#confidence-disciplines-in-rust), including
+physical settlement that Rust moves or destructors alone cannot prove.
 
 ### Unsafe code
 

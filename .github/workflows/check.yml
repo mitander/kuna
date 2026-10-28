@@ -49,8 +49,39 @@ jobs:
           node-version: '22'
       - run: cargo fetch --locked
       - run: cargo xtask setup
-      - run: cargo xtask ci
-      - run: cargo xtask native
+      - name: Run deterministic checks
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p .build/check-logs
+          cargo xtask ci 2>&1 | tee .build/check-logs/ci.log
+      - name: Capture an exact-source replay
+        shell: bash
+        run: |
+          cargo xtask explore -- --seed 7 --events 1000 \
+            > .build/check-logs/replay.json 2> .build/check-logs/replay.stderr
+      - name: Run native checks
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo xtask native 2>&1 | tee .build/check-logs/native.log
+      - name: Bound failure artifacts
+        if: failure()
+        shell: bash
+        run: |
+          mkdir -p .build/check-failure
+          for file in .build/check-logs/*; do
+            test -f "$file" || continue
+            tail -c 1048576 "$file" > ".build/check-failure/${file##*/}"
+          done
+      - name: Retain ordinary-check failure evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: check-failure-${{ matrix.os }}-${{ github.run_attempt }}
+          path: .build/check-failure
+          if-no-files-found: warn
+          retention-days: 7
 
   qualification:
     name: Linux qualification (${{ matrix.suite }})

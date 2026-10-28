@@ -1,5 +1,65 @@
 # Design
 
+Kuna is a deliberately engineered SSD build-cache backend for controlled sccache fleets. Its central
+design thesis is that a full cache should remain useful, resource-accountable and understandable as
+builds change.
+
+We choose this direction because it supports a coherent system with explicit ownership, bounded
+resources and simulation-driven development. Those engineering goals are worthwhile independently of
+competitive differentiation. Kuna's potential practical advantage is sustained build value within a
+fixed allocation, predictable operation and clear failure diagnosis. That advantage has not been
+established against suitable alternatives.
+
+V1 will complete and qualify this operating model. Comparative evidence determines which claims we
+can make about preferring Kuna, not whether the project is worth building. Rust remains the V1
+implementation language. The existing safe ownership boundary is useful; a language change is not
+needed to pursue explicit allocation, direct control flow or deterministic coordination.
+
+## Decision status
+
+Decision status and evidence scope answer different questions. A chosen direction may have
+unimplemented requirements and an unproven benefit. An existing guarantee names an implemented
+contract under its stated assumptions; it does not qualify an installed remote deployment.
+
+| Status               | Meaning in this design                                                                                                                                                  |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Chosen direction     | Narrow sccache backend, controlled CI workflow, ordinary files on local SSD, useful full-cache operation and Rust for V1.                                               |
+| Design commitment    | Explicit ownership, accountable resource lifetimes, one metadata owner, bounded work and resources, production coordination under simulation, independent expectations. |
+| Existing guarantee   | Complete publication, full replacement reservations, pinned-reader accounting and verification before HTTP 200, within the implementation and evidence scope below.     |
+| Proposed mechanism   | Per-key fences, CLOCK, a capped-bucket index, resumable reclamation and recovery without eagerly hashing every body. These are candidates, not frozen requirements.     |
+| Qualification target | Host size, cache capacity, entry count, worker/buffer budgets and the supported installed route. Numbers require named workload evidence.                               |
+| Unproven claim       | Better builds, lower cost, easier operation or lower maintenance than an acceptable incumbent.                                                                          |
+
+### Accepted costs
+
+- We accept temporary replacement overhead and full reservations to keep ownership honest.
+- We retain verification before HTTP 200 despite hashing and a second read through the bytes.
+- We prefer one metadata owner until evidence justifies distributing that responsibility.
+- We permit cache loss rather than acquire database durability, replication or consensus duties.
+- We leave compiler keys with sccache rather than promise reuse the backend cannot create.
+- We accept bounded rejection under pressure; fast rejection alone does not establish usefulness.
+
+### Useful at capacity
+
+The design must explain the following observable behavior before choosing its mechanisms. These are
+V1 requirements; the implementation status below identifies what is still missing.
+
+| Requirement             | Required observation and limit                                                                                                                                                                                                                                                                                                   |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Progress under pressure | Eligible reads, already-reserved uploads, settlement and cleanup receive bounded owner turns. Unrelated keys can progress when their required execution resources are available; a conflict on one key must not itself serialize all keys. This does not promise progress when every worker or required resource is unavailable. |
+| Explain admission       | Distinguish byte capacity, entry/identity capacity, reader pins, cleanup obligations, same-key conflicts and execution capacity. Report the binding cause without exposing keys or payloads.                                                                                                                                     |
+| Several victims         | An admission attempt can reclaim several eligible values through bounded turns and total attempt work. It cannot monopolize the owner or lose its claimed capacity to competing admissions. It may reject or expire after evictions; it is not a rollback transaction or a promise to find every possible packing.               |
+| Inspect saturation      | While the owner can run, protected operator work has reserved admission, response storage and turn time independent of data slots and disk credits. A blocked diagnostic consumer must not block the owner. An external probe reports a wedged owner; it cannot make it run.                                                     |
+| Conditional cleanup     | Once new arrivals and injected faults stop, all outstanding obligations must eventually settle under fair scheduling, returning I/O, delivered/applied outcomes, retiring readers and eventually successful cleanup. Permanent I/O or unlink failure retains ownership and charges; elapsed time is not proof of reclamation.    |
+| Honest bounds           | Logical charges are not physical disk usage, and owned pools are not RSS. State filesystem, allocator, stack, dependency, proxy, kernel and page-cache costs separately.                                                                                                                                                         |
+
+Safety must hold even when progress assumptions fail. Qualification must also show useful reuse and
+admission on representative churn, not only compliance with resource equations. Per-key fencing is
+one candidate for unrelated-key progress; a different mechanism is acceptable if it preserves
+same-key ordering through physical outcome application and meets the same observations.
+
+### Visibility and physical ownership
+
 A client is reading a cached result when another starts replacing it. The writer disconnects halfway
 through. The first reader still has its file open, and the unfinished replacement still occupies
 space. What should the next GET see? Which bytes can the cache safely stop counting?
@@ -27,7 +87,7 @@ architecture still needs both code and observations.
 | Real workers                 | Planned. Real disk execution remains synchronous.                                                                                                     | Actual startup, failure, disconnect, completion-delivery and shutdown checks are outstanding.                                                                                                 |
 | Protected remote service     | TLS/authentication, protected operator access and service installation are not implemented.                                                           | Proxy, permissions and the assembled installed client/operator journey remain unqualified.                                                                                                    |
 
-The mechanisms below describe current behavior or identify selected but unimplemented paths.
+The mechanisms below distinguish current behavior, adopted obligations and replaceable candidates.
 [TESTING](TESTING.md) explains what each observation establishes. [README](../README.md) covers
 running the current server.
 
@@ -185,6 +245,8 @@ measurements and independent qualification. It isn't just a faster implementatio
 
 ### Admission and eviction
 
+**Current implementation.**
+
 Lookup scans the entry array. Before selecting an eviction victim, admission rejects a
 body-plus-envelope charge larger than the total configured logical byte budget. Eviction cannot make
 that upload fit even in an empty store, so it must not discard useful values. Core owns this budget
@@ -206,11 +268,26 @@ A bounded scan is not necessarily a cheap scan. Measure useful admissions and re
 intended entry count, as well as work per request. Fast rejection isn't the goal. An index or
 another eviction policy needs evidence of where this one falls short and bounds on its own costs.
 
+**Proposed mechanisms.** A resumable pressure-admission owner could claim the required pending-key
+record, reclaim several victims over bounded turns and reserve the complete upload before body work.
+Competing admissions must not steal reclaimed capacity. Each attempt needs a total work and time
+bound as well as a per-turn bound. Serializing such attempts is a candidate simplicity tradeoff, not
+a throughput requirement.
+
+CLOCK is an initial retention candidate, not an adopted eviction requirement. A startup-sized
+capped-bucket index is a candidate response to linear lookup cost, not a requirement to invent a
+container. It would need exact full-key comparisons, explicit collision rejection, a claimed pending
+record before destructive eviction, accounted recovery overflow and measured costs. Compare
+retention using actual object sizes, pins, replacement and build outcomes. Select one mechanism
+against the capacity requirements; do not add a policy framework merely to retain experiments.
+
 <a id="metadata-and-disk-work"></a>
 
 <a id="coordinate-disk-work-through-one-metadata-owner"></a>
 
 ## Coordination and resource ownership
+
+**Design commitments.**
 
 Core decides visibility and logical charges using entry, upload and reader pools allocated at
 startup. Its transitions don't allocate, call the OS, read a clock or generate randomness. The
@@ -219,6 +296,51 @@ adapter supplies external facts, and one owner applies transitions in order.
 That owner makes physical outcomes and metadata updates easier to order, but also concentrates
 metadata work. If it saturates a CPU while disk and network sit idle, the design needs another look.
 A work bound limits cost per operation. It doesn't establish sufficient throughput.
+
+### Confidence disciplines in Rust
+
+Adopt the applicable discipline from
+[TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/0450c32b2c3c3ab6114f3402cc601341cc8192aa/docs/TIGER_STYLE.md)
+and TigerBeetle's
+[simulation design](https://github.com/tigerbeetle/tigerbeetle/blob/0450c32b2c3c3ab6114f3402cc601341cc8192aa/docs/internals/vopr.md).
+These are Kuna design commitments, not claims that every runtime path already satisfies them.
+
+- Name each lifecycle invariant, its fault assumptions and an independent violating observation
+  before changing it. A balanced accounting total alone cannot detect the wrong value or owner.
+- Keep essential bounded safety checks active in production. Use assertions or fatal invariant
+  errors for internal contradictions after validation, not for malformed input, capacity,
+  disconnects, stale notifications or filesystem errors. Put expensive whole-state audits in
+  simulation or explicit verification unless their serving cost is justified.
+- Check resource arithmetic and conversions explicitly, retain release overflow checks and never
+  wrap generations. Saturating diagnostics must not silently invalidate an ordering or snapshot
+  identity claim. Use fixed-width external identities and byte quantities with checked conversions
+  to Rust slice indices.
+- Preallocate the owned steady-state envelope. Every scan, queue, capture and retry policy has a
+  limit; longer work needs an explicit continuation. Name the owner, maximum and reason for each
+  allocation exception. Audit measured allocation and failure paths rather than claim that the
+  complete process, dependencies or operating system never allocate.
+- Move owned jobs and completions across the executor boundary. A copied receipt does not carry
+  settlement authority. Rust moves prevent duplication but do not prove settlement: dropped jobs,
+  lost completions and implicit descriptor destruction still need an accounted outcome.
+- Stop serving on an internal contradiction rather than translate it into a miss or success. Unknown
+  physical outcomes retain obligations. Recovery or a proven settlement path must resolve them; a
+  deadline, panic or disappeared request cannot invent that evidence.
+- Exercise production coordination under modeled effects with independent expected bytes,
+  generations, pins and charges. Preserve targeted histories and varied inputs. After faults stop, a
+  healthy suffix tests conditional progress; permanent faults still test safety.
+
+The fault model precedes its generator. Define partial progress, delayed outcomes and legal
+completion orders; distinguish environmental failure from an executor violating its own contract.
+Challenge the checker with wrong-byte, wrong-generation, early-release and lost-completion negative
+controls. Native worker/filesystem and installed-client observations remain necessary. More seeds
+cannot repair a model that excludes the failing behavior.
+
+Keep safe Rust and the small allocator-measurement exception described in
+[STYLE](../STYLE.md#unsafe-code). Prefer concrete state, bounded records and direct transitions
+where they clarify ownership. Maintained parsing, hashing and OS dependencies can remove more risk
+than replacements. Do not import assertion-density quotas, function-length quotas, a zero-dependency
+rule, a Zig rewrite, direct I/O, consensus or TigerBeetle's storage architecture without a Kuna
+requirement. Local code-expression rules remain in STYLE.
 
 <a id="selected-coordinator-boundary"></a>
 
@@ -288,6 +410,12 @@ without wider visibility or mutable pool exposure.
 
 ### Namespace fences
 
+**Existing mechanism:** the current fence is global. **Design commitment:** conflicting namespace
+work remains ordered through metadata application. **Proposed mechanism:** bounded per-key fences
+could let unrelated work proceed without sharing mutable metadata, provided workers and credits
+remain available. Same-key ordering, victim eligibility and unknown-outcome retention must survive
+any replacement of the global fence.
+
 An owned rename can finish before the coordinator applies its completion. Opening the new filename
 against old metadata in that interval could give a reader the wrong file. The coordinator therefore
 fences read-open, publication and eviction until both the filesystem result and metadata transition
@@ -322,9 +450,9 @@ and charge, while an unapplied successful unlink keeps its charge and fence.
 
 ### Operation credits and buffers
 
-The selected workers share a bounded queue. Its receiver mutex protects dequeue only, never I/O or a
-Core transition. Separate round-robin queues could leave work behind a stuck worker while another
-worker has nothing to do.
+The proposed fixed workers share a bounded queue. Its receiver mutex protects dequeue only, never
+I/O or a Core transition. Separate round-robin queues could leave work behind a stuck worker while
+another worker has nothing to do.
 
 Taking a job out of the queue doesn't return its operation credit. The job still exists, and its
 completion may later wait for the coordinator. For Q credits, every operation must remain in the
@@ -335,7 +463,7 @@ available + retired + preparing + queued + executing + awaiting_application = Q
 ```
 
 Buffers have a separate bound because not every operation needs one. Queue occupancy alone misses
-both running jobs and unapplied completions. The selected starting budgets are:
+both running jobs and unapplied completions. The starting qualification targets are:
 
 | Resource          |      Count | What it bounds                                                 |
 | ----------------- | ---------: | -------------------------------------------------------------- |
@@ -365,20 +493,30 @@ application. Partial reads retain actual progress even on error. EOF or failure 
 closes the stream rather than completing it successfully. An error response can retain a failed
 read's file and pin until connection close.
 
-Cancelling pending read work suppresses delivery, not settlement. Application closes the returned
-file before releasing the pin, including a retired version replaced while its read was pending. Idle
-read closure also goes through Engine. Operation/buffer pressure produces bounded rejection or
-deferred cleanup, not an invariant failure. The synchronous executor does not qualify a future
-concurrent queue or worker scheduler.
+Cancelling pending read work suppresses delivery, not settlement. In the current synchronous
+implementation, application closes the returned file before releasing the pin, including a retired
+version replaced while its read was pending. The concurrent design must execute potentially blocking
+close off-owner and retain the pin until the owner applies its outcome. Idle read closure also goes
+through Engine. Operation/buffer pressure produces bounded rejection or deferred cleanup, not an
+invariant failure. The synchronous executor does not qualify a future concurrent queue or worker
+scheduler.
 
 <a id="drain-and-join-the-selected-workers"></a>
 
 ### Worker shutdown
 
-The selected shutdown order is to stop admission, drain and apply outcomes, then join the workers.
-That works only if issued filesystem calls return. Safe Rust and `join` cannot cancel a permanently
-blocked syscall. Startup, panic, disconnect, completion delivery and shutdown still need tests with
-actual workers.
+**Design commitment; concurrent implementation remains outstanding.** Stop admission, drain and
+apply outcomes, then join the workers. That works only if issued filesystem calls return. Safe Rust
+and `join` cannot cancel a permanently blocked syscall. Startup, panic, disconnect, completion
+delivery and shutdown still need tests with actual workers.
+
+Every accepted job needs reserved return capacity so an occupied submission queue cannot deadlock
+the owner that must drain outcomes. Queue occupancy alone cannot establish this. Descriptor close
+also belongs in the executor ownership analysis: cancellation or an error-path `File` drop must not
+silently put blocking store work back on the owner. Closing precedes releasing the corresponding
+pin. Keep the store lock until every worker filesystem owner retires or the whole process ends;
+owner unwind or a supervisor's kill request alone does not prove retirement. The exact close-job,
+return-queue and worker-failure mechanisms remain proposals to qualify.
 
 <a id="vocabulary"></a>
 
@@ -437,6 +575,8 @@ it.
 
 ### Startup recovery
 
+**Current implementation:** recovery verifies retained bodies eagerly.
+
 Recovery inspects at most `2 * entries_max + uploads_max + 3` directory records. It removes
 recognized private files, verifies complete ones and rebuilds metadata through Core's
 admission/publication transitions. A bad envelope or digest turns the value into a miss. Recognized
@@ -446,6 +586,19 @@ startup.
 [`rustix::fs::Dir`](https://docs.rs/rustix/latest/rustix/fs/struct.Dir.html) reports enumeration
 errors as results, so a failed read cannot look like the end of the directory. Startup recovery may
 allocate within the record bound.
+
+**Proposed mechanism:** bounded structural recovery could validate ownership, names, file type,
+envelopes and lengths, rebuild all charges, and defer body hashes until GET. Verification before 200
+would remain. This changes readiness to safe service with validation on access, not a completed
+scrub. Unread corrupt bodies may consume capacity until read or eviction.
+
+This proposal depends on generation-specific corruption retirement, which is not current runtime
+behavior. Proven-corrupt A must become unservable without deleting B if B replaced it during
+verification; its charge remains until physical owners settle. A transient I/O failure is not proof
+of corrupt bytes. Recovery must account for every recognized file it retains, including index
+capacity or collision overflow; discard recognized excess under the cache-loss policy or refuse
+startup. Unknown ownership never authorizes deletion. Retain eager recovery unless the alternative
+meets these requirements and shows a worthwhile readiness benefit.
 
 <a id="separate-process-crashes-from-power-loss"></a>
 
@@ -579,18 +732,33 @@ M_heap_pools = E * sizeof(Entry) + U * sizeof(Upload) + R * sizeof(Read)
 
 <a id="account-for-the-selected-worker-memory-costs"></a>
 
-### Selected worker memory costs
+<a id="selected-worker-memory-costs"></a>
 
-The selected worker design moves transfer storage into bounded operation buffers and adds worker
-stacks. With C data connections, T buffers, Q credits and W workers, the budget becomes:
+### Worker memory qualification model
+
+**Design commitment:** count every simultaneous owner. **Qualification target:** the first worker
+candidate retains the current bounded connection output copy and adds queues and worker stacks. With
+C data connections, T operation buffers, Q credits and W workers, count:
 
 ```text
-M = Core pools + C * (Connection + header_bytes)
-  + T * transfer_bytes + Q * Operation + W * configured_stack_bytes
+M_owned = Core pools + index/policy records
+        + C * (connection records + header_bytes + output_bytes)
+        + T * (buffer-slot records + transfer_bytes) + Q * operation records
+        + submission/return storage + operator storage + W * configured_stack_bytes
 ```
 
-T/Q count preparing, queued, issued and completion-pending owners. Operator admission has its own
-bounded budget. Worker stacks and runtime overhead still need measurement.
+Count embedded fields once. T/Q count preparing, queued, issued and completion-pending owners.
+Sixteen 64 KiB connection outputs cost 1 MiB; eight operation buffers cost another 512 KiB.
+Returning a read completion can free its operation buffer while unsent bytes remain in the
+connection copy. Removing that copy is a separate proposal requiring explicit ownership until socket
+completion or close. Host RAM, cache size, entry count and W/Q/T remain qualification targets, not
+universal minimums or optimal constants. Operator admission has its own bounded budget. Worker
+stacks and runtime overhead still need measurement.
+
+One starting profile to qualify is a 2-vCPU, 2-GiB host with 32 GiB of logical cache on local ext4
+SSD and 65,536 entry slots. These are candidate settings, not measured minimums, optimal values or
+supported capacity. Select or revise them from actual runner reuse, object sizes and churn before
+judging full-cache service.
 
 The Rust allocation meter totals allocation calls and requested bytes over time, including library
 and runtime startup and recovery. It doesn't measure live heap, allocator bookkeeping, libc, stacks,
@@ -684,6 +852,44 @@ RNG, filesystem, pending-I/O and scheduler state.
 Production HTTP offers no fault injection, mutation control or rollback. Human and agent tools
 remain outside the runtime.
 
+### Driving, observing and judging
+
+**Design commitment:** share useful operations and factual vocabulary without sharing correctness
+authority.
+
+| Responsibility | Authority and boundary                                                                                                                                                                                                                     |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Driving        | Production Engine coordinates legitimate operations. A disposable native driver owns its child, store, sockets and deadlines; modeled execution controls legal outcomes and virtual time. Neither gets arbitrary mutable Core access.      |
+| Observing      | Bounded immutable inspection reports applied state. Native observations establish actual bytes, descriptor behavior and process/listener/store retirement. A driver success receipt is not independent retirement evidence.                |
+| Judging        | Independent expectations decide whether bytes, generations, charges and lifetimes are correct. Sharing transport records or configuration must not import the producer's acceptance predicate, serializer assumptions or eviction choices. |
+
+### Tooling replacement policy
+
+**Adopted maintenance policy:** a complete Rust migration is not V1's purpose or release gate.
+Reduce unsupported experiment/evidence obligations before translating them. A migration earns its
+place by replacing a complete responsibility, retiring its old owner and preserving independent
+observations. Additional Rust coverage, more modules or passing dual implementations do not prove
+lower maintenance cost.
+
+The current Python tooling separates transient command ownership from sccache daemon retirement,
+keeps compiler settings local to each operation and composes independent capability acceptance.
+History retains each build observation once and derives summaries from raw statistics. These are
+implemented responsibilities, not a required file decomposition or proof of lower maintenance cost.
+The old backend-comparison campaign and its evidence format are retired. Historical results still
+need their producing source and verifier.
+
+Separate Rust verifier and disposable-driver trials did not replace a maintained responsibility. The
+verifier trial exposed typed-decoding acceptance differences. A held-reader driver scenario did not
+replace the executable lane, post-header truncation checks, arbitrary process descendants or sccache
+daemon ownership. These remain experiment conclusions, not shipped features.
+
+A candidate next replacement is the complete executable-test lane using direct driver operations
+with a thin CLI. Preserve malformed HTTP, startup/store protection, locking, corruption, cleanup,
+post-header EOF and independently checked redaction and retirement. Keep other Python consumers'
+process support until they are actually replaced. Exact decoder behavior and raw negative fixtures
+remain part of evidence acceptance. Evaluate a second realistic change across owners before claiming
+simplification; do not retain permanent dual verifiers as the destination.
+
 <a id="check-the-simulator-at-its-real-boundary"></a>
 
 ### Simulation coverage
@@ -764,6 +970,19 @@ cancel a permanently blocked syscall.
 <a id="the-first-operating-profile"></a>
 
 ## Client reuse and outage limits
+
+### Three evidence responsibilities
+
+| Evidence                                | Question and consequence                                                                                                                                                                                                           |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Correctness and operating qualification | Does the exact supported installed route uphold publication, ownership, resource, access and progress guarantees under the stated fault assumptions? These are release requirements; simulation alone cannot qualify the assembly. |
+| Workflow feasibility                    | Do the actual runners obtain useful reuse, and does the whole-build outage allowance hold? Failure can invalidate a supported profile even when the backend is correct.                                                            |
+| Comparative preference                  | Does Kuna produce materially better outcomes than an acceptable incumbent under matched constraints? This governs recommendations and positioning, not the project's value or the correctness contract.                            |
+
+Comparative effect-size thresholds, workloads and cost tradeoffs belong in a named experiment plan,
+not this architectural specification. A tie with a simpler incumbent limits the preference claim; it
+does not reverse the chosen engineering direction. The whole-build outage allowance below is a
+separate adopted operating-policy commitment and must not be quietly weakened to pass a comparison.
 
 <a id="keep-worker-local-artifact-references"></a>
 

@@ -3,11 +3,18 @@
 //! These schedules deliberately hold physical results before application. The random driver keeps
 //! its semantic version oracle, while these fixtures exercise actual verification and stream bytes.
 
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 
-use kuna_engine::{AppliedRead, PinnedRead, ReadFailure, ReadJob};
+use kuna_core::{Digest, EntryState};
+use kuna_engine::{
+    AppliedRead, Engine, OpenResult, PinnedRead, PrivateFile, ReadFailure, ReadJob, Submission,
+    inspection::EngineSnapshot,
+};
 
-use super::*;
+use super::{
+    operations::{digest_for, finish_publication, key_for, setup, submit_job},
+    *,
+};
 
 // Published SHA-256("abc") vector, not the production hasher or a Core accounting helper.
 const ABC_DIGEST: Digest = [

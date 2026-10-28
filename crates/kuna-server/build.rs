@@ -85,6 +85,16 @@ fn main() {
         "cargo:rustc-env=KUNA_TARGET={}",
         env::var("TARGET").expect("Cargo supplies TARGET")
     );
+    for (identity, variable) in [
+        ("KUNA_BUILD_PROFILE", "PROFILE"),
+        ("KUNA_OPT_LEVEL", "OPT_LEVEL"),
+        ("KUNA_RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"),
+    ] {
+        println!(
+            "cargo:rustc-env={identity}={}",
+            env::var(variable).unwrap_or_default()
+        );
+    }
 }
 
 fn collect_source_paths(

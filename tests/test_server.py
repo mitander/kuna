@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import json
 import os
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -14,6 +15,54 @@ import xml.etree.ElementTree as xml
 from pathlib import Path
 
 from kuna_tooling.server import CoreSnapshot, Daemon, binary_path, object_path, unused_port
+
+
+class ReplayEvidenceTests(unittest.TestCase):
+    def test_reproduction_binds_a_stationary_artifact_file_and_requested_history(self) -> None:
+        directory = tempfile.TemporaryDirectory(prefix="kuna-replay-artifact-")
+        self.addCleanup(directory.cleanup)
+        executable = Path(directory.name) / "kuna"
+        shutil.copyfile(binary_path(), executable)
+        executable.chmod(0o500)
+        expected_sha256 = hashlib.sha256(executable.read_bytes()).hexdigest()
+        result = subprocess.run(
+            [str(executable), "explore", "--seed", "19", "--events", "37"],
+            capture_output=True,
+            timeout=10,
+            check=True,
+        )
+        record = json.loads(result.stderr)
+        capture = json.loads(result.stdout)
+        bookmark = capture["bookmark"]
+
+        self.assertEqual(record["kind"], "simulation-reproduction")
+        self.assertEqual(record["schema_version"], 1)
+        self.assertEqual(record["executable_file_sha256"], expected_sha256)
+        self.assertEqual(record["executable_file_assumption"], "unchanged_since_launch")
+        self.assertEqual(hashlib.sha256(executable.read_bytes()).hexdigest(), expected_sha256)
+        self.assertEqual(record["seed"], 19)
+        self.assertEqual(record["event_prefix"], 37)
+        self.assertEqual(
+            record["config"],
+            {
+                "disk_bytes_max": 512,
+                "entries_max": 4,
+                "uploads_max": 2,
+                "readers_max": 2,
+            },
+        )
+        self.assertEqual((record["operations_max"], record["buffers_max"]), (4, 4))
+        self.assertEqual(record["initial_state"], "two_complete_values_v1")
+        self.assertEqual(record["scheduler_version"], 4)
+        for field in ("source_sha256", "compiler_version", "target", "seed", "event_prefix"):
+            self.assertEqual(record[field], bookmark[field])
+        self.assertRegex(record["source_sha256"], r"^[0-9a-f]{64}$")
+        self.assertTrue(record["build_profile"])
+        self.assertIn(record["optimization_level"], ("0", "1", "2", "3", "s", "z"))
+        self.assertIsInstance(record["rustflags"], str)
+        self.assertIsInstance(record["debug_assertions"], bool)
+        self.assertEqual(capture["status"], "passed")
+        self.assertEqual(bookmark["schema_version"], 2)
 
 
 class NativeServerTests(unittest.TestCase):

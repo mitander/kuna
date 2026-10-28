@@ -21,6 +21,12 @@ A required check or review that hasn't completed leaves the work incomplete. Dur
 a focused check that can expose the defect, then finish with the required checks above. Check that a
 test filter actually ran tests.
 
+Separate the [three evidence responsibilities](DESIGN.md#three-evidence-responsibilities).
+Correctness and operating qualification are mandatory for a supported release. Actual-runner reuse
+and whole-build outage behavior establish workflow feasibility. Comparative preference is a
+separately selected experiment, not a release gate. A completed experiment can yield an unfavorable
+comparison. Neither result waives correctness, access, lifecycle or the whole-build outage policy.
+
 ## Runs, suites and CI lanes
 
 The Linux tooling uses three distinct terms:
@@ -200,7 +206,12 @@ values provide different evidence.
 ## Hosted CI
 
 The [Checks workflow](../.github/workflows/check.yml) runs on pushes and pull requests. A local
-commit doesn't start it. Every Checks workflow run checks `ci` and `native` on Ubuntu and macOS.
+commit doesn't start it. Every Checks workflow run checks `ci` and `native` on Ubuntu and macOS,
+with a release-executable replay between them. On failure, each ordinary-check job retains the last
+1 MiB of each available combined check log, replay stderr and replay JSON for seven days as
+`check-failure-OS-ATTEMPT`. The replay reproduction record is written before seeded execution,
+including before an assertion panic. An early setup failure may leave only workflow logs. Preserve
+the full workflow log when a retained tail is insufficient.
 
 The separate [Optional coverage workflow](../.github/workflows/coverage.yml) runs only through
 manual **Run workflow** dispatch. It runs Linux coverage without requesting qualification or
@@ -257,7 +268,11 @@ requirements.
 Requested Linux jobs retain results and failure logs for seven days under
 `linux-qualification-SUITE-ATTEMPT`. A failure before results exist still has workflow logs. A new
 run on the same ref cancels superseded pipelines. Opt-in selects whether the full lanes run, not
-smaller versions of their workloads.
+smaller versions of their workloads. The retired backend-comparison campaign is not selected. Future
+comparisons need their own explicit workload, budget and invocation rather than joining the required
+release gate. Current hosted lanes are source-built loopback checks, not installed-service
+qualification. Request the applicable client or installed proof explicitly when the change table or
+release profile requires it; do not infer it from ordinary green CI.
 
 <a id="what-the-tests-observe"></a>
 <a id="choose-the-right-test-boundary"></a>
@@ -274,8 +289,12 @@ The main observation points are:
 
 - Inline `unit_` tests check parsing, arithmetic, capacity/generation edges, literal encodings and
   buffer limits.
-- [simulation.rs](../crates/kuna-server/src/simulation.rs) exercises production Engine private-write
-  coordination/settlement and Core transitions against independent value/resource expectations.
+- [simulation.rs](../crates/kuna-server/src/simulation.rs) owns shared simulation contracts.
+  [seeded.rs](../crates/kuna-server/src/simulation/seeded.rs) schedules production Engine/Core
+  transitions against its independent value/resource oracle.
+  [debug.rs](../crates/kuna-server/src/simulation/debug.rs) owns the fixed cancellation walkthrough.
+  [operations.rs](../crates/kuna-server/src/simulation/operations.rs) drives modeled Engine jobs,
+  with fixed operation regressions in its test module.
 - [native_tests.rs](../crates/kuna-server/src/server/native_tests.rs) uses ignored `native_` tests
   to observe real files and resources with controlled syscall outcomes.
 - [test_server.py](../tests/test_server.py) observes the executable, sockets, wire responses and
@@ -456,8 +475,24 @@ source-owned SplitMix64 with an FNV semantic signature. It includes owned upload
 the shared namespace fence, which changes which scheduled operations can proceed. Refactors must
 preserve operation choice order, coverage bits and RNG draw order.
 
-On failure, the runner emits a bookmark and exits nonzero. Save stdout and stderr, not just the
-seed. Invalid arguments or output failure can prevent a complete capture. For a longer history:
+Before seeded execution, both the CLI and seeded tests flush a `simulation-reproduction` JSON record
+to stderr. It includes source SHA-256, an executable file digest, compiler, target, build profile,
+optimization level, encoded Rust flags, debug-assertion setting, model/operation limits, initial
+state, scheduler version, seed and requested event prefix. The record survives a later assertion
+panic without changing scheduler choices or the final stdout capture format. A file-read or output
+failure prevents execution.
+
+Run from an owned, stationary artifact. Do not rebuild, overwrite or replace its executable file
+from process launch through replay. `executable_file_sha256` hashes the file at `current_exe()` and
+is cached per process. The record names this caller obligation as
+`executable_file_assumption: "unchanged_since_launch"`. It does not establish the loaded-image
+identity if the pathname was replaced, including on macOS. The executable test uses its own copy,
+checks the digest before launch and after exit, and never modifies that copy during execution.
+
+A returned simulation error also produces a failed stdout capture and nonzero exit. A panic can
+prevent that final capture. Save both stdout and stderr, not just the seed, and retain the matching
+source and executable. Invalid arguments or output failure can prevent a complete record. For a
+longer history:
 
 ```sh
 cargo xtask explore -- --seed 19 --events 100000 > replay-19.json
@@ -467,6 +502,12 @@ The defaults are `--seed 1 --events 1000 --debug-stage complete`. Flags can appe
 Repeated or unknown flags, missing values and event counts above one million are rejected. A capture
 is a record for replay from the beginning. It contains neither enough state to restore the simulator
 nor a way to roll back a live process.
+
+To locate a failure, rerun the recorded source, executable and seed with shorter `--events`
+prefixes. Narrow the passing/failing boundary, then inspect adjacent prefixes and preserve the
+important history as a fixed regression at its owning boundary. A general history shrinker needs a
+demonstrated case that prefix replay cannot resolve. Do not silently change the scheduler or
+regenerate an expected snapshot to make a failure disappear.
 
 <a id="keep-the-expected-snapshot-independent"></a>
 
@@ -534,6 +575,11 @@ overlaps must execute:
 - Replacement with a pinned reader.
 - Metadata exhaustion.
 - Failed write after a partial write.
+
+Keep this fixed set in routine CI. Longer campaigns are opt-in or separately budgeted. When release
+guards or overflow behavior change, also exercise a short declared seed set with the optimized
+executable, for example seeds 0, 7 and 19 at 1,000 events using `cargo xtask explore`. Preserve each
+run's stdout and stderr. Coverage and targeted mutation remain diagnostics without percentage gates.
 
 Every semantic counter must be nonzero across the fixed seeds. Healthy-window publications also have
 a separate counter. Publishing in a fault-only interval must not advance it. The seeded test checks
@@ -784,3 +830,15 @@ Keep the limits relevant to a result attached to that result:
   compiler-visible paths.
 
 Report what ran and what it establishes. Missing required evidence leaves the work incomplete.
+
+## Bound an investigation
+
+Before another research session, name the question, the decision it could change, the smallest
+experiment that distinguishes the alternatives and its closing condition. Reuse existing observation
+owners. Preserve unfavorable results and stop expanding a matrix after a decisive failure until its
+implication is understood.
+
+Library selection belongs to the implementation boundary that would consume it. Compare the smallest
+maintained option with the existing solution for resource bounds, lifetime/failure semantics,
+deterministic control and responsibilities removed. A broad package survey, a larger Rust percentage
+or more passing seeds is not an outcome by itself.
