@@ -1,8 +1,8 @@
 """Loopback-only HTTP trace proxy for a disposable client test.
 
 This is measurement tooling, not a cache server. It buffers bodies and adds latency.
-Only selected non-secret headers are recorded. Faults interrupt uploads or hold
-one runtime lookup without responding until fixture cleanup.
+Only selected non-secret headers are recorded. Its maintained fault interrupts
+an upload. Investigations own any additional request policy and handler lifetime.
 """
 
 import hashlib
@@ -42,39 +42,15 @@ class TraceProxy(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, backend_port: int, trace_path: Path) -> None:
-        # TCPServer calls server_close if binding fails during construction.
-        self.stall_release = threading.Event()
-        self.stall_thread: threading.Thread | None = None
         super().__init__(("127.0.0.1", 0), TraceHandler)
         self.backend_port = backend_port
         self.trace_path = trace_path
 
         self.phase = "setup"
         self.should_interrupt_next_put = False
-        self.fault: str | None = None
-        self.fault_seen = threading.Event()
 
         self.lock = threading.Lock()
         self.records: list[TraceEvent] = []
-
-    def take_fault(self, method: str, path: str) -> str | None:
-        with self.lock:
-            fault = self.fault
-            if fault != "stalled-get" or method != "GET" or path.endswith(".sccache_check"):
-                return None
-
-            self.fault = None
-            self.stall_thread = threading.current_thread()
-            self.fault_seen.set()
-            return fault
-
-    def server_close(self) -> None:
-        self.stall_release.set()
-        super().server_close()
-        if self.stall_thread is not None:
-            self.stall_thread.join(timeout=5)
-            if self.stall_thread.is_alive():
-                raise RuntimeError("stalled proxy handler did not retire")
 
     def record(self, event: TraceEvent) -> None:
         with self.lock:
@@ -89,7 +65,8 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         pass
 
-    def handle_request(self) -> None:
+    def read_request(self) -> tuple[bytes, TraceEvent] | None:
+        """Read a length-framed request and capture only non-secret observations."""
         proxy = self.server
         if not isinstance(proxy, TraceProxy):
             raise RuntimeError("trace handler requires its owning proxy")
@@ -97,7 +74,7 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
         declared_body_bytes = int(self.headers.get("Content-Length", "0"))
         if self.headers.get("Transfer-Encoding"):
             self.send_error(501, "client fixture requires Content-Length")
-            return
+            return None
 
         request_body = self.rfile.read(declared_body_bytes)
 
@@ -124,6 +101,18 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
             "auth_scheme": self.headers.get("Authorization", "").split(" ")[0],
         }
 
+        return request_body, event
+
+    def handle_request(self) -> None:
+        request = self.read_request()
+        if request is not None:
+            self.forward_request(*request)
+
+    def forward_request(self, request_body: bytes, event: TraceEvent) -> None:
+        """Forward and record one parsed request, including maintained upload interruption."""
+        proxy = self.server
+        if not isinstance(proxy, TraceProxy):
+            raise RuntimeError("trace handler requires its owning proxy")
         upstream = http.client.HTTPConnection("127.0.0.1", proxy.backend_port, timeout=20)
         upstream_headers = {
             key: value
@@ -141,17 +130,7 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
             if should_interrupt_put:
                 proxy.should_interrupt_next_put = False
 
-        fault = proxy.take_fault(self.command, self.path)
-        if fault is not None:
-            event["fault"] = fault
-
         try:
-            if fault == "stalled-get":
-                proxy.stall_release.wait()
-                event.update(status=None, forwarded_bytes=0, response_bytes=0)
-                self.close_connection = True
-                return
-
             if should_interrupt_put:
                 upstream.putrequest(self.command, self.path)
                 for key, value in upstream_headers.items():

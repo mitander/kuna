@@ -111,9 +111,12 @@ fn execute() -> Result<(), String> {
                 "--",
                 "--ignored",
             ])?;
-            run(Command::new("python3")
-                .args(["-m", "unittest", "discover", "-s", "tests", "-p", "test_trace_proxy.py"])
-                .env("PYTHONDONTWRITEBYTECODE", "1"))
+            for pattern in ["test_trace_proxy.py", "test_lookup_proxy.py"] {
+                run(Command::new("python3")
+                    .args(["-m", "unittest", "discover", "-s", "tests", "-p", pattern])
+                    .env("PYTHONDONTWRITEBYTECODE", "1"))?;
+            }
+            Ok(())
         }
         "explore" => {
             let mut command = Command::new("cargo");

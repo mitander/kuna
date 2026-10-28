@@ -88,9 +88,9 @@ rustdoc links, not whether prose agrees with the code.
 
 `native` exercises the built release executable with real files and loopback sockets. It also runs
 ignored adapter tests in an optimized Rust test binary, maintained trace-proxy checks for partial
-uploads, complete downloads, credential redaction and response-free lookup stalls. Tests own their
-storage and listeners. Report the command, tested source/artifact and result. A workflow definition
-is not evidence that it ran.
+uploads, complete downloads and credential redaction, and the lookup investigation's transport
+checks. Tests own their storage and listeners. Report the command, tested source/artifact and
+result. A workflow definition is not evidence that it ran.
 
 Cargo artifact messages locate the `kuna` executable from `kuna-server`, even with a custom target
 directory. The path is saved in `.build/binary-path`. Python launchers use `KUNA_BINARY` or that
@@ -629,10 +629,13 @@ build, so a variant cannot change the next operation's baseline. `ripgrep.py` ow
 independent search-output controls. `compiler_probe.py` owns the tiny Rust probe and can run without
 ripgrep or client conformance. Client conformance, reuse, history and lookup compose only the
 workloads they use. Scenarios own fault ordering rather than embedding it in a workload.
-`measurement.py` owns shared resource, store and compiler-output observations, JSON writing and
-measurement identities without importing workload scenarios. History and benchmark modules own their
-experiments. `history_inputs.py` describes the revision/churn sequence for both execution and
-independent acceptance, without producer logic or expected outcomes.
+`lookup_proxy.py` belongs only to the lookup investigation. It reuses trace transport and redacted
+request observations, but owns stall arming, release and handler retirement. The shared proxy has no
+lookup-stall policy. Native checks collect `test_trace_proxy.py` and `test_lookup_proxy.py`
+separately. `measurement.py` owns shared resource, store and compiler-output observations, JSON
+writing and measurement identities without importing workload scenarios. History and benchmark
+modules own their experiments. `history_inputs.py` describes the revision/churn sequence for both
+execution and independent acceptance, without producer logic or expected outcomes.
 
 `verify_evidence.py` reads bounded retained evidence and specifies acceptance independently.
 `test_evidence.py` checks file safety, identities, capability observations and assembled selection.

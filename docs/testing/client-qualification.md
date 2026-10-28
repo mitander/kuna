@@ -183,6 +183,12 @@ settings. `http.jsonl` records the external fault. Successful artifacts, includi
 match the uncached reference. Daemon startup and retirement are outside these command timings. This
 experiment does not establish the five-second whole-build allowance.
 
+The investigation owns its response-free fixture in `lookup_proxy.py` and the watchdog lifecycle in
+`client_lookup.py`. The shared trace proxy retains only transport, redacted observations and its
+maintained interrupted-upload control. Removing the investigation does not require deleting stall
+policy from that shared owner. `test_lookup_proxy.py` observes the stall over real transport and
+handler retirement, while `test_client.py` checks that watchdog assistance fails.
+
 The fault normally stays held until cleanup. A 90-second watchdog releases it only as a fixture
 safeguard. That assistance produces `watchdog-release.json` and fails the experiment instead of
 claiming unassisted fallback. Require command success and `observations-completed.json`.

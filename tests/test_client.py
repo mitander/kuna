@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from collections.abc import Mapping
@@ -19,6 +20,7 @@ from kuna_tooling.client import ClientSuite
 from kuna_tooling.client_command import ClientCommands
 from kuna_tooling.client_fixture import ClientFixture
 from kuna_tooling.client_history import build_input_record
+from kuna_tooling.client_lookup import run as lookup_run
 from kuna_tooling.client_records import BuildArtifacts
 from kuna_tooling.client_reuse import prepare_workers, require_output
 from kuna_tooling.compiler_probe import CompilerProbe, require_probe_output
@@ -853,6 +855,66 @@ class ClientProcedureTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "invalid sccache statistics"),
             ):
                 self.session.stats("invalid", {})
+
+
+class LookupDiagnosticTests(unittest.TestCase):
+    def test_watchdog_assistance_fails_even_when_probe_artifacts_match(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "sccache"
+            binary.write_bytes(b"client identity")
+            proxy = Mock(stall_release=threading.Event())
+            fixture = Mock(work=root)
+            fixture.session.binary = str(binary)
+            fixture.cache_environment.return_value = {}
+            probe = Mock()
+            reference: dict[str, object] = {
+                "artifact_sha256": "a" * 64,
+                "artifact_manifest": {"libcache_probe.rlib": "a" * 64},
+                "seconds": 1.0,
+            }
+
+            def prepare_reference() -> dict[str, object]:
+                (root / "probe.rs").write_text("pub fn cached_value() -> u32 { 42 }\n")
+                return reference
+
+            def compile_probe(name: str) -> dict[str, object]:
+                if name == "stalled-lookup":
+                    self.assertTrue(proxy.stall_release.wait(5))
+                return reference
+
+            probe.reference.side_effect = prepare_reference
+            probe.run.side_effect = compile_probe
+            with (
+                patch("kuna_tooling.client_lookup.unused_port", return_value=12345),
+                patch("kuna_tooling.client_lookup.LookupProxy", return_value=proxy),
+                patch("kuna_tooling.client_lookup.ClientFixture", return_value=fixture),
+                patch("kuna_tooling.client_lookup.CompilerProbe", return_value=probe),
+                patch("kuna_tooling.client_lookup.subprocess.check_output", return_value="tool"),
+                patch("kuna_tooling.client_lookup.STALL_WATCHDOG_SECONDS", 0.01),
+                self.assertRaisesRegex(RuntimeError, "watchdog assistance"),
+            ):
+                lookup_run(root)
+
+            self.assertTrue((root / "watchdog-release.json").is_file())
+            self.assertFalse((root / "observations-completed.json").exists())
+            fixture.close.assert_called_once_with()
+            proxy.server_close.assert_called_once_with()
+
+    def test_fixture_construction_failure_closes_the_investigation_proxy(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            proxy = Mock()
+            with (
+                patch("kuna_tooling.client_lookup.unused_port", return_value=12345),
+                patch("kuna_tooling.client_lookup.LookupProxy", return_value=proxy),
+                patch(
+                    "kuna_tooling.client_lookup.ClientFixture",
+                    side_effect=RuntimeError("fixture construction failed"),
+                ),
+                self.assertRaisesRegex(RuntimeError, "fixture construction failed"),
+            ):
+                lookup_run(Path(directory))
+            proxy.server_close.assert_called_once_with()
 
 
 class HistoryStoreObserverTests(unittest.TestCase):
