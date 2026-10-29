@@ -3,13 +3,19 @@
 //! These tests own temporary files and loopback sockets. The deterministic gate skips them.
 //! Run them with `cargo xtask native`. Tests inject only syscall outcomes, not Core policy,
 //! recovery or request order. The Python fixture checks external HTTP and client behavior.
+//!
+//! Helpers prepare ordinary starting state or observe resources. Each scenario keeps its fault
+//! scope, held results, application and cleanup order explicit.
 
 mod reads;
 
 use std::{
     fs,
     net::Shutdown,
-    os::unix::fs::{FileExt as _, MetadataExt as _},
+    os::{
+        fd::AsRawFd as _,
+        unix::fs::{FileExt as _, MetadataExt as _},
+    },
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -30,6 +36,50 @@ struct OwnedDirectory(PathBuf);
 struct Fixture {
     server: Server,
     directory: OwnedDirectory,
+}
+
+/// Observes a descriptor without retaining it. An external hard link prevents inode reuse from
+/// disguising a leaked or closed descriptor, including after replacement or private unlink.
+struct DescriptorObservation {
+    path: PathBuf,
+    identity: (u64, u64),
+    _inode: OwnedDirectory,
+}
+
+impl DescriptorObservation {
+    fn new(file: &fs::File, named_path: &std::path::Path) -> Self {
+        let inode = OwnedDirectory::new();
+        fs::hard_link(named_path, inode.0.join("observed")).unwrap();
+        let path = PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd()));
+        let metadata = fs::metadata(&path).unwrap();
+        Self {
+            path,
+            identity: (metadata.dev(), metadata.ino()),
+            _inode: inode,
+        }
+    }
+
+    fn identity(&self) -> Option<(u64, u64)> {
+        fs::metadata(&self.path)
+            .ok()
+            .map(|file| (file.dev(), file.ino()))
+    }
+
+    fn assert_open(&self) {
+        assert_eq!(
+            self.identity(),
+            Some(self.identity),
+            "original descriptor must remain open"
+        );
+    }
+
+    fn assert_closed(&self) {
+        assert_ne!(
+            self.identity(),
+            Some(self.identity),
+            "original descriptor must be closed"
+        );
+    }
 }
 
 impl OwnedDirectory {
@@ -79,6 +129,97 @@ impl Fixture {
         }
     }
 
+    fn begin_upload(
+        &mut self,
+        connection: &mut Connection,
+        body_bytes: u64,
+        initial_body: &[u8],
+    ) -> Result<(), Error> {
+        self.server.begin_upload(
+            connection.request.as_mut().unwrap(),
+            &mut connection.buffer,
+            key(),
+            body_bytes,
+            initial_body,
+        )
+    }
+
+    fn begin_read(&mut self, connection: &mut Connection) {
+        self.server
+            .begin_read(
+                connection.request.as_mut().unwrap(),
+                &mut connection.buffer,
+                key(),
+            )
+            .unwrap();
+    }
+
+    fn private_path(&self, entry: EntryId) -> PathBuf {
+        self.directory
+            .0
+            .join(format!(".upload-{}-{}", entry.slot(), entry.generation()))
+    }
+
+    fn assert_charges(&self, reserved_bytes: u64, stored_bytes: u64) {
+        let observed = self.server.engine.inspect(0);
+        assert_eq!(
+            (observed.reserved_bytes, observed.stored_bytes),
+            (reserved_bytes, stored_bytes)
+        );
+    }
+
+    fn assert_namespace_fenced(&mut self) {
+        assert_eq!(
+            self.server.engine.prepare_read::<fs::File>(key()).err(),
+            Some(OperationError::Core(Failure::Busy))
+        );
+        assert_eq!(
+            self.server.engine.prepare_eviction(4).err(),
+            Some(OperationError::Core(Failure::Busy))
+        );
+        assert_eq!(
+            self.server.engine.begin_upload(Key::Probe, 1),
+            Err(Failure::Busy)
+        );
+    }
+
+    /// Prepares a complete body through ordinary Engine setup/write jobs, without sealing or
+    /// publishing. Fault tests for those earlier phases must drive them explicitly instead.
+    fn written_upload(&mut self, body: &[u8]) -> (UploadId, PrivateFile<fs::File>) {
+        let upload = self
+            .server
+            .engine
+            .begin_upload(key(), body.len() as u64)
+            .unwrap();
+        let job = self.server.engine.prepare_setup(upload).unwrap();
+        let completion = self
+            .server
+            .execute_job(job, |job, storage| {
+                job.setup(|entry| {
+                    let mut private = PrivateFile::new(storage.create(entry).unwrap());
+                    let succeeded = files::write_initial_envelope(private.file_mut()).is_ok();
+                    SetupResult { private: Some(private), succeeded }
+                })
+            })
+            .unwrap();
+        let setup = self.server.engine.apply_lifecycle(completion).unwrap();
+        assert!(setup.succeeded && setup.delivered);
+        let job = self
+            .server
+            .engine
+            .prepare_write(upload, setup.private.unwrap(), body)
+            .unwrap();
+        let completion = self
+            .server
+            .execute_job(job, |job, _| job.execute(files::write_private))
+            .unwrap();
+        let written = self.server.engine.apply(completion).unwrap();
+        assert!(written.delivered);
+        assert_eq!(written.outcome.written_bytes(), body.len());
+        assert_eq!(written.outcome.failure(), None);
+        (upload, written.private)
+    }
+
     fn open_read(&mut self) -> kuna_engine::PinnedRead<fs::File> {
         let job = self.server.engine.prepare_read(key()).unwrap().unwrap();
 
@@ -98,20 +239,30 @@ impl Fixture {
 
     fn put(&mut self, body: &[u8]) -> EntryId {
         let (mut connection, _peer) = connected_pair();
-        self.server
-            .begin_upload(
-                connection.request.as_mut().unwrap(),
-                &mut connection.buffer,
-                key(),
-                body.len() as u64,
-                body,
-            )
+        self.begin_upload(&mut connection, body.len() as u64, body)
             .unwrap();
         assert!(connection.buffer.starts_with(b"HTTP/1.1 201 "));
         let entry = self.server.engine.lookup(key()).unwrap();
+        let stored = fs::read(self.directory.0.join("a".repeat(64))).unwrap();
+        assert_eq!(stored.len(), 48 + body.len());
+        assert_eq!(&stored[48..], body);
         self.server.close_connection(&mut connection).unwrap();
         entry
     }
+}
+
+// Accept and start an ordinary owned job. Execution, notification and application stay with the
+// scenario so observations can stop independently at each boundary.
+fn issue_job<P>(engine: &mut Engine, job: Job<P>) -> Job<P> {
+    let mut queued = None;
+    let id = engine
+        .submit(job, |job| {
+            queued = Some(job);
+            Submission::Accepted
+        })
+        .unwrap();
+    engine.executing(id).unwrap();
+    queued.unwrap()
 }
 
 fn key() -> Key {
@@ -126,6 +277,30 @@ fn connected_pair() -> (Connection, TcpStream) {
     let mut connection = Connection::new();
     connection.request = Some(Request::new(socket, REQUEST_LIFETIME_MS));
     (connection, peer)
+}
+
+#[test]
+#[ignore = "real filesystem: cargo xtask native"]
+fn native_descriptor_observer_rejects_false_closure_and_wrong_file() {
+    let directory = OwnedDirectory::new();
+    let path = directory.0.join("original");
+    let other_path = directory.0.join("other");
+    fs::write(&path, b"same").unwrap();
+    fs::write(&other_path, b"same").unwrap();
+    let file = fs::File::open(&path).unwrap();
+    let other = fs::File::open(other_path).unwrap();
+    let mut observation = DescriptorObservation::new(&file, &path);
+    observation.assert_open();
+    assert!(std::panic::catch_unwind(|| observation.assert_closed()).is_err());
+
+    // Existence, length and bytes all agree. Only descriptor identity exposes this substitution.
+    let original_path = observation.path.clone();
+    observation.path = PathBuf::from(format!("/dev/fd/{}", other.as_raw_fd()));
+    assert!(std::panic::catch_unwind(|| observation.assert_open()).is_err());
+    observation.path = original_path;
+    drop(file);
+    fs::remove_file(path).unwrap();
+    observation.assert_closed();
 }
 
 #[test]
@@ -262,16 +437,7 @@ fn native_creation_failure_keeps_charge_until_cleanup_and_allows_retry() {
     // The literal name makes a lost fault schedule fail at the response assertion below.
     let blocker = fixture.directory.0.join(".upload-0-1");
     fs::create_dir(&blocker).unwrap();
-    fixture
-        .server
-        .begin_upload(
-            connection.request.as_mut().unwrap(),
-            &mut connection.buffer,
-            key(),
-            100,
-            b"",
-        )
-        .unwrap();
+    fixture.begin_upload(&mut connection, 100, b"").unwrap();
 
     let Phase::Response(response) = &connection.request.as_ref().unwrap().phase else {
         panic!("creation failure must produce an HTTP response");
@@ -284,9 +450,8 @@ fn native_creation_failure_keeps_charge_until_cleanup_and_allows_retry() {
     assert_eq!(fixture.server.io_failure_count, 1);
     assert_eq!(fixture.server.last_io_failure, Some("Io"));
     assert!(fixture.server.engine.lookup(key()).is_none());
-    let failed = fixture.server.engine.inspect(0);
     // A 100-byte reservation plus the independently specified 48-byte envelope remains charged.
-    assert_eq!((failed.reserved_bytes, failed.stored_bytes), (0, 148));
+    fixture.assert_charges(0, 148);
     assert!(blocker.is_dir());
     assert_eq!(fs::read_dir(&fixture.directory.0).unwrap().count(), 2);
 
@@ -303,10 +468,6 @@ fn native_creation_failure_keeps_charge_until_cleanup_and_allows_retry() {
 
     fixture.put(b"new");
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 51);
-    assert_eq!(
-        &fs::read(fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
-        b"new"
-    );
 }
 
 #[test]
@@ -322,13 +483,7 @@ fn native_initial_envelope_failure_keeps_file_and_charge_until_cleanup() {
             ..Faults::default()
         });
 
-        let result = fixture.server.begin_upload(
-            connection.request.as_mut().unwrap(),
-            &mut connection.buffer,
-            key(),
-            100,
-            b"",
-        );
+        let result = fixture.begin_upload(&mut connection, 100, b"");
         assert!(matches!(result, Err(Error::Io)));
         let private: Vec<_> = fs::read_dir(&fixture.directory.0)
             .unwrap()
@@ -350,12 +505,10 @@ fn native_initial_envelope_failure_keeps_file_and_charge_until_cleanup() {
             connection.request.as_ref().unwrap().phase,
             Phase::Headers { .. }
         ));
-        let applied = fixture.server.engine.inspect(0);
-        assert_eq!((applied.reserved_bytes, applied.stored_bytes), (0, 148));
+        fixture.assert_charges(0, 148);
 
         fixture.server.close_connection(&mut connection).unwrap();
-        let cancelled = fixture.server.engine.inspect(0);
-        assert_eq!((cancelled.reserved_bytes, cancelled.stored_bytes), (0, 148));
+        fixture.assert_charges(0, 148);
         assert!(private[0].exists());
         assert_eq!(connection.request_prefix.as_ptr(), request_prefix_pointer);
         assert_eq!(connection.buffer.as_ptr(), transfer_buffer_pointer);
@@ -364,10 +517,6 @@ fn native_initial_envelope_failure_keeps_file_and_charge_until_cleanup() {
         assert!(!private[0].exists());
         assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 0);
         fixture.put(b"new");
-        assert_eq!(
-            fs::read(fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
-            *b"new"
-        );
     }
 }
 
@@ -382,13 +531,7 @@ fn native_private_body_partial_error_applies_progress_before_cancel_and_cleanup(
                 private_write_bytes_before_failure: Some(prefix_bytes),
                 ..Faults::default()
             });
-            let result = fixture.server.begin_upload(
-                connection.request.as_mut().unwrap(),
-                &mut connection.buffer,
-                key(),
-                8,
-                b"abcdefgh",
-            );
+            let result = fixture.begin_upload(&mut connection, 8, b"abcdefgh");
             assert!(matches!(result, Err(Error::Io)));
             let Phase::Upload(upload) = &connection.request.as_ref().unwrap().phase else {
                 panic!("the request must own its returned descriptor after write failure");
@@ -407,11 +550,7 @@ fn native_private_body_partial_error_applies_progress_before_cancel_and_cleanup(
                 upload.file.file().metadata().unwrap().len(),
                 48 + prefix_bytes as u64
             );
-            let private = fixture.directory.0.join(format!(
-                ".upload-{}-{}",
-                upload.entry.slot(),
-                upload.entry.generation()
-            ));
+            let private = fixture.private_path(upload.entry);
             assert_eq!(
                 &fs::read(private).unwrap()[48..],
                 &b"abcdefgh"[..prefix_bytes]
@@ -424,10 +563,223 @@ fn native_private_body_partial_error_applies_progress_before_cancel_and_cleanup(
         fixture.server.cleanup_step().unwrap();
         assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 0);
         fixture.put(b"healthy");
-        assert_eq!(
-            &fs::read(fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
-            b"healthy"
-        );
+    }
+}
+
+// Independently specified KUNA0001 envelope for b"abcdefgh", including its SHA-256 vector.
+// Do not derive this expectation from the production encoder or upload hash state.
+const COMPLETE_ENVELOPE: [u8; 48] = [
+    75, 85, 78, 65, 48, 48, 48, 49, 8, 0, 0, 0, 0, 0, 0, 0, 156, 86, 204, 81, 179, 116, 195, 186,
+    24, 146, 16, 213, 182, 212, 191, 87, 121, 13, 53, 28, 150, 196, 124, 2, 25, 14, 207, 30, 67, 6,
+    53, 171,
+];
+
+#[test]
+#[ignore = "real filesystem and sockets: cargo xtask native"]
+fn native_publication_errors_preserve_old_value_and_charge_until_cleanup_retry() {
+    for final_prefix in [Some(0), Some(17), Some(47), None] {
+        let mut fixture = Fixture::new(4096);
+        let old = fixture.put(b"old");
+        let visible = fixture.directory.0.join("a".repeat(64));
+        let old_bytes = fs::read(&visible).unwrap();
+        let old_metadata = fs::metadata(&visible).unwrap();
+        let (mut connection, _peer) = connected_pair();
+        fixture.begin_upload(&mut connection, 8, b"abc").unwrap();
+        let Phase::Upload(upload) = &connection.request.as_ref().unwrap().phase else {
+            panic!("the incomplete upload must own its private descriptor");
+        };
+        let entry = upload.entry;
+        let upload_id = upload.id;
+        let private = fixture.private_path(entry);
+        let descriptor = DescriptorObservation::new(upload.file.file(), &private);
+        let mut expected = vec![0; 48];
+        expected[..8].copy_from_slice(b"KUNA0001");
+        expected.extend_from_slice(b"abcdefgh");
+        let prefix_bytes = final_prefix.unwrap_or(48);
+        expected[..prefix_bytes].copy_from_slice(&COMPLETE_ENVELOPE[..prefix_bytes]);
+
+        {
+            let _fault = faults::install(Faults {
+                final_envelope_prefix_bytes: final_prefix,
+                should_fail_rename: final_prefix.is_none(),
+                should_fail_private_unlink: true,
+                ..Faults::default()
+            });
+            connection.buffer[..5].copy_from_slice(b"defgh");
+            fixture
+                .server
+                .write_upload_chunk(
+                    connection.request.as_mut().unwrap(),
+                    &mut connection.buffer,
+                    5,
+                )
+                .unwrap();
+            let Phase::Response(response) = &connection.request.as_ref().unwrap().phase else {
+                panic!("publication failure must produce an HTTP response");
+            };
+            assert_eq!(
+                &connection.buffer[..response.output.used_bytes],
+                b"HTTP/1.1 507 Result\r\nContent-Length: 19\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\npublication failed\n"
+            );
+            assert!(matches!(response.retained, Owner::None));
+            assert_eq!(response.transferred_bytes, 8);
+            assert!(fixture.server.engine.upload(upload_id).is_none());
+            assert_eq!(
+                fixture.server.engine.entry(entry).unwrap().state(),
+                EntryState::Garbage
+            );
+            // Old value (3 + 48) and failed full replacement (8 + 48), not just its prefix.
+            fixture.assert_charges(0, 107);
+            assert_eq!(fixture.server.engine.lookup(key()), Some(old));
+            assert_eq!(fs::read(&visible).unwrap(), old_bytes);
+            assert_eq!(fs::metadata(&visible).unwrap().ino(), old_metadata.ino());
+            assert_eq!(fs::read(&private).unwrap(), expected);
+            assert_eq!(fs::metadata(&private).unwrap().len(), 56);
+            descriptor.assert_closed();
+            assert_eq!(fixture.server.io_failure_count, 1);
+            assert_eq!(fixture.server.engine.operations().available, 8);
+            let read = fixture.open_read();
+            let mut bytes = [0; 3];
+            read.file().unwrap().read_exact_at(&mut bytes, 48).unwrap();
+            assert_eq!(&bytes, b"old");
+            fixture.server.engine.close_read(read).unwrap();
+
+            fixture.server.close_connection(&mut connection).unwrap();
+            fixture.server.cleanup_step().unwrap();
+            assert_eq!(fixture.server.io_failure_count, 2);
+            assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 107);
+            assert_eq!(fs::read(&private).unwrap(), expected);
+            assert_eq!(fs::read_dir(&fixture.directory.0).unwrap().count(), 3);
+        }
+
+        fixture.server.cleanup_step().unwrap();
+        assert!(!private.exists());
+        assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 51);
+        assert_eq!(fixture.server.engine.lookup(key()), Some(old));
+        fixture.put(b"healthy");
+        fixture.assert_charges(0, 55);
+        assert_eq!(fs::read_dir(&fixture.directory.0).unwrap().count(), 2);
+    }
+}
+
+#[test]
+#[ignore = "real filesystem and sockets: cargo xtask native"]
+fn native_rename_completion_retains_namespace_and_descriptors_until_application() {
+    for succeeds in [false, true] {
+        let mut fixture = Fixture::new(4096);
+        let old = fixture.put(b"old");
+        let reader = fixture.open_read();
+        let (upload, file) = fixture.written_upload(b"abcdefgh");
+        let entry = fixture.server.engine.upload(upload).unwrap().entry();
+        let private = fixture.private_path(entry);
+        let descriptor = DescriptorObservation::new(file.file(), &private);
+        let visible = fixture.directory.0.join("a".repeat(64));
+        let job = fixture
+            .server
+            .engine
+            .prepare_publication(upload, file)
+            .unwrap();
+        let job = issue_job(&mut fixture.server.engine, job);
+        let completion = {
+            let _fault = faults::install(Faults {
+                should_fail_rename: !succeeds,
+                ..Faults::default()
+            });
+            job.publish(|file, entry, value| {
+                fixture.server.storage.publish(file, entry, value).is_ok()
+            })
+        };
+        let published_path = if succeeds { &visible } else { &private };
+        let bytes = fs::read(published_path).unwrap();
+        assert_eq!(&bytes[..48], &COMPLETE_ENVELOPE);
+        assert_eq!(&bytes[48..], b"abcdefgh");
+        assert_eq!(private.exists(), !succeeds);
+        let receipt = completion.receipt();
+
+        // Inspect both before notification and while awaiting application. Neither physical
+        // success nor a known failure may release the fence, descriptor or reservation early.
+        for notified in [false, true] {
+            descriptor.assert_open();
+            fixture.assert_namespace_fenced();
+            fixture.assert_charges(56, 51);
+            assert_eq!(fixture.server.engine.lookup(key()), Some(old));
+            let operations = fixture.server.engine.operations();
+            assert_eq!(operations.executing, usize::from(!notified));
+            assert_eq!(operations.awaiting_application, usize::from(notified));
+            assert_eq!((operations.available, operations.buffers_available), (7, 8));
+            let mut old_bytes = [0; 3];
+            reader
+                .file()
+                .unwrap()
+                .read_exact_at(&mut old_bytes, 48)
+                .unwrap();
+            assert_eq!(&old_bytes, b"old");
+            assert_ne!(
+                reader.file().unwrap().metadata().unwrap().ino(),
+                fs::metadata(published_path).unwrap().ino()
+            );
+            if !succeeds {
+                assert_eq!(&fs::read(&visible).unwrap()[48..], b"old");
+                fixture.server.cleanup_step().unwrap();
+                assert!(private.exists());
+            }
+            assert_eq!(fixture.server.engine.finished(receipt).unwrap(), !notified);
+        }
+
+        let applied = fixture.server.engine.apply_lifecycle(completion).unwrap();
+        assert_eq!(applied.succeeded, succeeds);
+        assert!(applied.delivered);
+        let returned = applied.private.unwrap();
+        descriptor.assert_open();
+        // Compare fstat to the pathname, not macOS /dev/fd's synthetic device number.
+        let held = returned.file().metadata().unwrap();
+        let named = fs::metadata(published_path).unwrap();
+        assert_eq!((held.dev(), held.ino()), (named.dev(), named.ino()));
+        assert!(fixture.server.engine.upload(upload).is_none());
+        fixture.assert_charges(0, 107);
+        assert_eq!(fixture.server.engine.operations().available, 8);
+        let current = fixture.open_read();
+        let current_entry = fixture
+            .server
+            .engine
+            .reader(current.reader())
+            .unwrap()
+            .entry();
+        drop(returned);
+        descriptor.assert_closed();
+
+        if succeeds {
+            assert_eq!(current_entry, entry);
+            assert_eq!(
+                fixture.server.engine.entry(old).unwrap().state(),
+                EntryState::Retired
+            );
+            fixture.server.engine.close_read(current).unwrap();
+            fixture.server.engine.close_read(reader).unwrap();
+            fixture.assert_charges(0, 56);
+        } else {
+            assert_eq!(current_entry, old);
+            assert_eq!(
+                fixture.server.engine.entry(entry).unwrap().state(),
+                EntryState::Garbage
+            );
+            fixture.server.engine.close_read(current).unwrap();
+            fixture.server.engine.close_read(reader).unwrap();
+            {
+                let _fault = faults::install(Faults {
+                    should_fail_private_unlink: true,
+                    ..Faults::default()
+                });
+                fixture.server.cleanup_step().unwrap();
+                assert_eq!(fs::metadata(&private).unwrap().len(), 56);
+                fixture.assert_charges(0, 107);
+            }
+            fixture.server.cleanup_step().unwrap();
+            assert!(!private.exists());
+            fixture.assert_charges(0, 51);
+        }
+        fixture.put(b"healthy");
+        fixture.assert_charges(0, 55);
     }
 }
 
@@ -444,24 +796,12 @@ fn native_cancelled_owned_write_settles_before_cleanup_after_slot_reuse() {
         .engine
         .prepare_write(old, PrivateFile::new(file), b"body")
         .unwrap();
-    let mut queued = None;
-    let operation = fixture
-        .server
-        .engine
-        .submit(job, |job| {
-            queued = Some(job);
-            Submission::Accepted
-        })
-        .unwrap();
-    fixture.server.engine.executing(operation).unwrap();
+    let job = issue_job(&mut fixture.server.engine, job);
     fixture.server.engine.cancel_upload(old).unwrap();
     let replacement = fixture.server.engine.begin_upload(Key::Probe, 4).unwrap();
     assert_eq!(old.slot(), replacement.slot());
     assert_ne!(old.generation(), replacement.generation());
-    let path = fixture
-        .directory
-        .0
-        .join(format!(".upload-{}-{}", entry.slot(), entry.generation()));
+    let path = fixture.private_path(entry);
     fixture.server.cleanup_step().unwrap();
     assert!(path.is_file());
     assert_eq!(
@@ -474,7 +814,7 @@ fn native_cancelled_owned_write_settles_before_cleanup_after_slot_reuse() {
     );
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 52);
 
-    let completion = queued.unwrap().execute(files::write_private);
+    let completion = job.execute(files::write_private);
     let receipt = completion.receipt();
     assert!(fixture.server.engine.finished(receipt).unwrap());
     fixture.server.cleanup_step().unwrap();
@@ -519,29 +859,17 @@ fn native_owned_setup_and_unlink_retain_descriptors_and_charges_until_applicatio
         .engine
         .prepare_setup::<std::fs::File>(upload)
         .unwrap();
-    let mut queued = None;
-    let id = fixture
-        .server
-        .engine
-        .submit(job, |job| {
-            queued = Some(job);
-            Submission::Accepted
-        })
-        .unwrap();
-    fixture.server.engine.executing(id).unwrap();
+    let job = issue_job(&mut fixture.server.engine, job);
     let _fault = faults::install(Faults {
         initial_envelope_prefix_bytes: Some(7),
         ..Faults::default()
     });
-    let completion = queued.unwrap().setup(|entry| {
+    let completion = job.setup(|entry| {
         let mut file = PrivateFile::new(fixture.server.storage.create(entry).unwrap());
         let success = files::write_initial_envelope(file.file_mut()).is_ok();
         SetupResult { private: Some(file), succeeded: success }
     });
-    let path = fixture
-        .directory
-        .0
-        .join(format!(".upload-{}-{}", entry.slot(), entry.generation()));
+    let path = fixture.private_path(entry);
     assert_eq!(fs::metadata(&path).unwrap().len(), 7);
     fixture.server.engine.cancel_upload(upload).unwrap();
     let replacement = fixture.server.engine.begin_upload(Key::Probe, 4).unwrap();
@@ -573,19 +901,8 @@ fn native_owned_setup_and_unlink_retain_descriptors_and_charges_until_applicatio
         .engine
         .prepare_cleanup::<std::fs::File>(entry)
         .unwrap();
-    let mut queued = None;
-    let id = fixture
-        .server
-        .engine
-        .submit(job, |job| {
-            queued = Some(job);
-            Submission::Accepted
-        })
-        .unwrap();
-    fixture.server.engine.executing(id).unwrap();
-    let completion = queued
-        .unwrap()
-        .cleanup(|entry| fixture.server.storage.remove_private(entry).is_ok());
+    let job = issue_job(&mut fixture.server.engine, job);
+    let completion = job.cleanup(|entry| fixture.server.storage.remove_private(entry).is_ok());
     assert!(!path.exists());
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 56);
     assert!(
@@ -605,131 +922,10 @@ fn native_owned_setup_and_unlink_retain_descriptors_and_charges_until_applicatio
 
 #[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
-fn native_rename_completion_holds_namespace_fence_and_old_reader_until_application() {
-    let mut fixture = Fixture::new(4096);
-    let old = fixture.put(b"old");
-    let reader = fixture.open_read();
-    let old_file = reader.file().unwrap();
-    let upload = fixture.server.engine.begin_upload(key(), 4).unwrap();
-    let setup = fixture.server.engine.prepare_setup(upload).unwrap();
-    let completion = fixture
-        .server
-        .execute_job(setup, |job, storage| {
-            job.setup(|entry| {
-                let mut file = PrivateFile::new(storage.create(entry).unwrap());
-                let success = files::write_initial_envelope(file.file_mut()).is_ok();
-                SetupResult { private: Some(file), succeeded: success }
-            })
-        })
-        .unwrap();
-    let applied = fixture.server.engine.apply_lifecycle(completion).unwrap();
-    assert!(applied.succeeded);
-    let job = fixture
-        .server
-        .engine
-        .prepare_write(upload, applied.private.unwrap(), b"next")
-        .unwrap();
-    let mut queued = None;
-    let id = fixture
-        .server
-        .engine
-        .submit(job, |job| {
-            queued = Some(job);
-            Submission::Accepted
-        })
-        .unwrap();
-    fixture.server.engine.executing(id).unwrap();
-    let completion = queued.unwrap().execute(files::write_private);
-    fixture
-        .server
-        .engine
-        .finished(completion.receipt())
-        .unwrap();
-    let AppliedWrite { private: file, .. } = fixture.server.engine.apply(completion).unwrap();
-    let job = fixture
-        .server
-        .engine
-        .prepare_publication(upload, file)
-        .unwrap();
-    let mut queued = None;
-    let id = fixture
-        .server
-        .engine
-        .submit(job, |job| {
-            queued = Some(job);
-            Submission::Accepted
-        })
-        .unwrap();
-    fixture.server.engine.executing(id).unwrap();
-    let completion = queued
-        .unwrap()
-        .publish(|file, entry, value| fixture.server.storage.publish(file, entry, value).is_ok());
-    let path = fixture.directory.0.join("a".repeat(64));
-    assert_eq!(&fs::read(&path).unwrap()[48..], b"next");
-    assert_ne!(
-        old_file.metadata().unwrap().ino(),
-        fs::metadata(&path).unwrap().ino()
-    );
-    let mut bytes = [0; 3];
-    old_file.read_exact_at(&mut bytes, 48).unwrap();
-    assert_eq!(&bytes, b"old");
-    for _ in 0..2 {
-        assert_eq!(
-            fixture.server.engine.prepare_read::<fs::File>(key()).err(),
-            Some(OperationError::Core(Failure::Busy))
-        );
-        assert_eq!(
-            fixture.server.engine.prepare_eviction(4).err(),
-            Some(OperationError::Core(Failure::Busy))
-        );
-        assert_eq!(fixture.server.engine.lookup(key()), Some(old));
-        assert_eq!(fixture.server.engine.inspect(0).reserved_bytes, 52);
-        fixture
-            .server
-            .engine
-            .finished(completion.receipt())
-            .unwrap();
-    }
-    let AppliedLifecycle { private: file, succeeded: success, .. } =
-        fixture.server.engine.apply_lifecycle(completion).unwrap();
-    assert!(success);
-    drop(file);
-    assert_eq!(
-        fixture.server.engine.entry(old).unwrap().state(),
-        EntryState::Retired
-    );
-    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 103);
-    let new_reader = fixture.open_read();
-    assert_ne!(
-        fixture
-            .server
-            .engine
-            .reader(new_reader.reader())
-            .unwrap()
-            .entry(),
-        old
-    );
-    fixture.server.engine.close_read(new_reader).unwrap();
-    fixture.server.engine.close_read(reader).unwrap();
-    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 52);
-    fixture.put(b"healthy");
-}
-
-#[test]
-#[ignore = "real filesystem and sockets: cargo xtask native"]
 fn native_failed_private_unlink_retains_charge_and_blocks_admission_until_retry() {
     let mut fixture = Fixture::new(148);
     let (mut connection, _peer) = connected_pair();
-    fixture
-        .server
-        .begin_upload(
-            connection.request.as_mut().unwrap(),
-            &mut connection.buffer,
-            key(),
-            100,
-            b"part",
-        )
-        .unwrap();
+    fixture.begin_upload(&mut connection, 100, b"part").unwrap();
     fixture.server.close_connection(&mut connection).unwrap();
 
     {
@@ -738,23 +934,13 @@ fn native_failed_private_unlink_retains_charge_and_blocks_admission_until_retry(
             ..Faults::default()
         });
         fixture.server.cleanup_step().unwrap();
-        let cancelled = fixture.server.engine.inspect(0);
-        assert_eq!((cancelled.reserved_bytes, cancelled.stored_bytes), (0, 148));
+        fixture.assert_charges(0, 148);
         assert_eq!(fixture.server.io_failure_count, 1);
         assert_eq!(fixture.server.last_io_failure, Some("Io"));
         assert_eq!(fs::read_dir(&fixture.directory.0).unwrap().count(), 2);
 
         let (mut rejected, _peer) = connected_pair();
-        fixture
-            .server
-            .begin_upload(
-                rejected.request.as_mut().unwrap(),
-                &mut rejected.buffer,
-                key(),
-                1,
-                b"x",
-            )
-            .unwrap();
+        fixture.begin_upload(&mut rejected, 1, b"x").unwrap();
         assert!(rejected.buffer.starts_with(b"HTTP/1.1 507 "));
         assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 148);
         fixture.server.close_connection(&mut rejected).unwrap();
@@ -805,14 +991,7 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
             _ => Some((fs::metadata(&path).unwrap(), fs::read(&path).unwrap())),
         };
         let (mut connection, _peer) = connected_pair();
-        fixture
-            .server
-            .begin_read(
-                connection.request.as_mut().unwrap(),
-                &mut connection.buffer,
-                key(),
-            )
-            .unwrap();
+        fixture.begin_read(&mut connection);
         if matches!(connection.request.as_ref().unwrap().phase, Phase::Verify(_)) {
             fixture
                 .server

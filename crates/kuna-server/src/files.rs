@@ -302,15 +302,24 @@ impl Files {
         value: Value,
     ) -> Result<(), Error> {
         file.seek(SeekFrom::Start(0))?;
-        file.write_all(&encode_envelope(value.body_bytes(), value.digest()))?;
+        let envelope = encode_envelope(value.body_bytes(), value.digest());
+        #[cfg(test)]
+        if let Some(prefix_bytes) = faults::take_final_envelope_prefix() {
+            file.write_all(&envelope[..prefix_bytes])?;
+            return Err(Error::Io);
+        }
+        file.write_all(&envelope)?;
 
         let mut private = [0; PRIVATE_NAME_BYTES_MAX];
         let mut name = [0; KEY_NAME_BYTES];
+        let name = key_name(value.key(), &mut name)?;
+        #[cfg(test)]
+        let name = faults::rename_destination(name);
         fs::renameat(
             &self.root,
             private_name(entry.slot(), entry.generation(), &mut private)?,
             &self.root,
-            key_name(value.key(), &mut name)?,
+            name,
         )?;
         Ok(())
     }

@@ -1,9 +1,9 @@
 //! Injected syscall failures for the current native test thread, with no production controls.
 //!
-//! Injects enumeration, envelope/body-write and cleanup failures while using real files and
-//! directory iteration. A guard restores previous settings even if an assertion panics.
+//! Injects enumeration, envelope/body-write, rename and cleanup failures while using real files
+//! and directory iteration. A guard restores previous settings even if an assertion panics.
 
-use std::cell::Cell;
+use std::{cell::Cell, ffi::CStr};
 
 use kuna_core::ENVELOPE_BYTES;
 
@@ -14,6 +14,8 @@ pub(crate) struct Faults {
     pub(crate) enumeration_calls_before_failure: Option<usize>,
     pub(crate) initial_envelope_prefix_bytes: Option<usize>,
     pub(crate) private_write_bytes_before_failure: Option<usize>,
+    pub(crate) final_envelope_prefix_bytes: Option<usize>,
+    pub(crate) should_fail_rename: bool,
     pub(crate) should_fail_private_unlink: bool,
 }
 
@@ -22,6 +24,8 @@ thread_local! {
         enumeration_calls_before_failure: None,
         initial_envelope_prefix_bytes: None,
         private_write_bytes_before_failure: None,
+        final_envelope_prefix_bytes: None,
+        should_fail_rename: false,
         should_fail_private_unlink: false,
     }) };
 }
@@ -30,9 +34,12 @@ thread_local! {
 pub(crate) struct FaultGuard(Faults);
 
 /// Injects thread-local test failures until the returned guard drops. Production is unaffected.
-/// Panics if the failed initial write would leave a complete envelope instead of a partial prefix.
+/// Panics if either failed envelope write would write a complete envelope instead of a prefix.
 pub(crate) fn install(faults: Faults) -> FaultGuard {
-    if let Some(prefix_bytes) = faults.initial_envelope_prefix_bytes {
+    for prefix_bytes in [faults.initial_envelope_prefix_bytes, faults.final_envelope_prefix_bytes]
+        .into_iter()
+        .flatten()
+    {
         assert!(
             prefix_bytes < ENVELOPE_BYTES as usize,
             "the injected write must leave an incomplete envelope"
@@ -72,6 +79,24 @@ pub(crate) fn private_write_completed(written_bytes: usize) {
         *remaining -= written_bytes;
     }
     ACTIVE.set(faults);
+}
+
+/// Takes the final-envelope prefix once. The adapter writes it before returning a known error.
+pub(crate) fn take_final_envelope_prefix() -> Option<usize> {
+    let mut faults = ACTIVE.get();
+    let prefix = faults.final_envelope_prefix_bytes.take();
+    ACTIVE.set(faults);
+    prefix
+}
+
+/// Redirects rename to the store directory itself to obtain a real syscall failure, even as root.
+/// The private source and original value name remain untouched on this known failure.
+pub(crate) fn rename_destination(name: &CStr) -> &CStr {
+    if ACTIVE.get().should_fail_rename {
+        c"."
+    } else {
+        name
+    }
 }
 
 /// Returns whether private-file cleanup should keep failing in this test scope.

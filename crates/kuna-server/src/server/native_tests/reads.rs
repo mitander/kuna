@@ -1,20 +1,6 @@
 //! Real-file observations at held read-open, verification and victim-unlink boundaries.
 
-use std::os::fd::AsRawFd as _;
-
 use super::*;
-
-fn issue_job<P>(engine: &mut Engine, job: Job<P>) -> Job<P> {
-    let mut queued = None;
-    let id = engine
-        .submit(job, |job| {
-            queued = Some(job);
-            Submission::Accepted
-        })
-        .unwrap();
-    engine.executing(id).unwrap();
-    queued.unwrap()
-}
 
 #[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
@@ -26,14 +12,7 @@ fn native_owned_read_keeps_open_fence_and_cancelled_verification_descriptor_unti
     let job = issue_job(&mut fixture.server.engine, job);
 
     let completion = job.open(|value| fixture.server.storage.open_value(value));
-    assert_eq!(
-        fixture.server.engine.begin_upload(Key::Probe, 1),
-        Err(Failure::Busy)
-    );
-    assert_eq!(
-        fixture.server.engine.prepare_eviction(4).err(),
-        Some(OperationError::Core(Failure::Busy))
-    );
+    fixture.assert_namespace_fenced();
     assert_eq!(fixture.server.engine.operations().available, 7);
     assert_eq!(fixture.server.engine.operations().buffers_available, 8);
     fixture
@@ -41,10 +20,7 @@ fn native_owned_read_keeps_open_fence_and_cancelled_verification_descriptor_unti
         .engine
         .finished(completion.receipt())
         .unwrap();
-    assert_eq!(
-        fixture.server.engine.prepare_read::<fs::File>(key()).err(),
-        Some(OperationError::Core(Failure::Busy))
-    );
+    fixture.assert_namespace_fenced();
 
     let read = fixture
         .server
@@ -53,24 +29,16 @@ fn native_owned_read_keeps_open_fence_and_cancelled_verification_descriptor_unti
         .unwrap()
         .read
         .unwrap();
-    let descriptor_path = PathBuf::from(format!("/dev/fd/{}", read.file().unwrap().as_raw_fd()));
-    let original = fs::metadata(&descriptor_path).unwrap();
-    // Other native tests can reuse a closed descriptor number. An observer-owned link outside the
-    // store keeps the original inode allocated, preventing a reused descriptor from matching it.
-    let observer_directory = OwnedDirectory::new();
-    fs::hard_link(
-        fixture.directory.0.join("a".repeat(64)),
-        observer_directory.0.join("original"),
-    )
-    .unwrap();
+    let original = read.file().unwrap().metadata().unwrap();
+    let descriptor = DescriptorObservation::new(
+        read.file().unwrap(),
+        &fixture.directory.0.join("a".repeat(64)),
+    );
 
     fixture.put(b"next");
     let named = fs::metadata(fixture.directory.0.join("a".repeat(64))).unwrap();
     assert_ne!(original.ino(), named.ino());
-    assert_eq!(
-        fs::metadata(&descriptor_path).unwrap().ino(),
-        original.ino()
-    );
+    descriptor.assert_open();
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 103);
 
     let job = fixture.server.engine.prepare_verification(read).unwrap();
@@ -80,8 +48,7 @@ fn native_owned_read_keeps_open_fence_and_cancelled_verification_descriptor_unti
     let receipt = completion.receipt();
     fixture.server.engine.cancel_read(reader).unwrap();
     fixture.server.engine.finished(receipt).unwrap();
-    let held = fs::metadata(&descriptor_path).unwrap();
-    assert_eq!((held.dev(), held.ino()), (original.dev(), original.ino()));
+    descriptor.assert_open();
     assert_eq!(
         fixture
             .server
@@ -101,10 +68,7 @@ fn native_owned_read_keeps_open_fence_and_cancelled_verification_descriptor_unti
     assert!(applied.read.is_none());
     assert_eq!(applied.outcome.read_bytes(), 3);
     assert_eq!(applied.outcome.failure(), None);
-    let remaining = fs::metadata(&descriptor_path)
-        .ok()
-        .map(|file| (file.dev(), file.ino()));
-    assert_ne!(remaining, Some((original.dev(), original.ino())));
+    descriptor.assert_closed();
     assert!(fixture.server.engine.entry(old_entry).is_none());
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 52);
     assert_eq!(fixture.server.engine.operations().buffers_available, 8);
@@ -195,29 +159,13 @@ fn native_operation_pressure_rejects_requests_and_defers_cleanup() {
         .unwrap();
 
     let (mut connection, _peer) = connected_pair();
-    fixture
-        .server
-        .begin_read(
-            connection.request.as_mut().unwrap(),
-            &mut connection.buffer,
-            key(),
-        )
-        .unwrap();
+    fixture.begin_read(&mut connection);
     assert!(connection.buffer.starts_with(b"HTTP/1.1 503 "));
     assert_eq!(fixture.server.engine.readers().count(), 0);
     fixture.server.close_connection(&mut connection).unwrap();
 
     let (mut connection, _peer) = connected_pair();
-    fixture
-        .server
-        .begin_upload(
-            connection.request.as_mut().unwrap(),
-            &mut connection.buffer,
-            key(),
-            1,
-            b"x",
-        )
-        .unwrap();
+    fixture.begin_upload(&mut connection, 1, b"x").unwrap();
     assert!(connection.buffer.starts_with(b"HTTP/1.1 507 "));
     fixture.server.close_connection(&mut connection).unwrap();
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 100);
@@ -250,14 +198,7 @@ fn native_buffer_pressure_rejects_verification_without_losing_pins() {
     let held_verification = fixture.server.engine.prepare_verification(read).unwrap();
 
     let (mut connection, _peer) = connected_pair();
-    fixture
-        .server
-        .begin_read(
-            connection.request.as_mut().unwrap(),
-            &mut connection.buffer,
-            key(),
-        )
-        .unwrap();
+    fixture.begin_read(&mut connection);
     fixture
         .server
         .step_connection(
@@ -297,14 +238,7 @@ fn native_stream_buffer_exhaustion_retains_file_and_retired_charge_until_close()
     let (mut connection, mut peer) = connected_pair();
     peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
         .unwrap();
-    fixture
-        .server
-        .begin_read(
-            connection.request.as_mut().unwrap(),
-            &mut connection.buffer,
-            key(),
-        )
-        .unwrap();
+    fixture.begin_read(&mut connection);
     fixture
         .server
         .step_connection(
