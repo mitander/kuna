@@ -31,6 +31,7 @@ class ClientFixture:
         backend_port: int | None = None,
         socket_path: Path | None = None,
         skip_cache_check: bool = False,
+        read_timeout_seconds: int | None = None,
     ) -> None:
         """Own the supplied proxy after construction succeeds, including its serving thread.
 
@@ -46,7 +47,11 @@ class ClientFixture:
         self.evidence = evidence
         self.commands = ClientCommands(self.source_root, evidence, mode=mode)
         self.session = SccacheSession(
-            work, self.commands, socket_path=socket_path, skip_cache_check=skip_cache_check
+            work,
+            self.commands,
+            socket_path=socket_path,
+            skip_cache_check=skip_cache_check,
+            read_timeout_seconds=read_timeout_seconds,
         )
         if proxy is not None:
             self._backend_port = proxy.backend_port

@@ -21,6 +21,8 @@ from kuna_tooling.client_command import ClientCommands
 from kuna_tooling.client_fixture import ClientFixture
 from kuna_tooling.client_history import build_input_record
 from kuna_tooling.client_lookup import run as lookup_run
+from kuna_tooling.client_outage import BuildObservation, prepare_workload
+from kuna_tooling.client_outage import require_output as require_outage_output
 from kuna_tooling.client_records import BuildArtifacts
 from kuna_tooling.client_reuse import prepare_workers, require_output
 from kuna_tooling.compiler_probe import CompilerProbe, require_probe_output
@@ -28,6 +30,50 @@ from kuna_tooling.history_inputs import BuildInput, Revision
 from kuna_tooling.measurement import process_usage, require_artifacts, store_snapshot
 from kuna_tooling.ripgrep import RipgrepWorkload, artifact_manifest
 from kuna_tooling.sccache import SccacheSession, client_processes
+
+
+class OutageWorkloadTests(unittest.TestCase):
+    def test_graph_contains_four_independent_eight_library_chains(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch("kuna_tooling.client_outage.subprocess.run") as cargo:
+                prepare_workload(root)
+            cargo.assert_called_once_with(
+                ["cargo", "generate-lockfile", "--offline"], cwd=root, check=True, timeout=30
+            )
+            self.assertEqual(len(list(root.glob("lane*/src/lib.rs"))), 32)
+            for lane in range(4):
+                self.assertEqual(
+                    (root / f"lane{lane}_level0/src/lib.rs").read_text(),
+                    "pub fn value() -> u32 { 1 }\n",
+                )
+                for level in range(1, 8):
+                    previous = f"lane{lane}_level{level - 1}"
+                    self.assertIn(
+                        f"{previous}::value() + 1",
+                        (root / f"lane{lane}_level{level}/src/lib.rs").read_text(),
+                    )
+                    self.assertIn(
+                        f'{previous} = {{ path = "../{previous}" }}',
+                        (root / f"lane{lane}_level{level}/Cargo.toml").read_text(),
+                    )
+
+    def test_output_control_rejects_executable_and_compiler_artifact_changes(self) -> None:
+        reference: BuildObservation = {
+            "settled_seconds": 1,
+            "binary_sha256": "a" * 64,
+            "artifact_manifest": {"debug/deps/crate.d": "b" * 64},
+            "daemon_pid": None,
+        }
+        require_outage_output(reference, reference)
+        changed = reference.copy()
+        changed["binary_sha256"] = "c" * 64
+        with self.assertRaisesRegex(RuntimeError, "uncached control"):
+            require_outage_output(changed, reference)
+        changed = reference.copy()
+        changed["artifact_manifest"] = {}
+        with self.assertRaisesRegex(RuntimeError, "crate.d"):
+            require_outage_output(changed, reference)
 
 
 class ClientWorkerTests(unittest.TestCase):
@@ -429,13 +475,19 @@ class ClientProcedureTests(unittest.TestCase):
         socket_path = self.root / "selected-socket"
         with patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}):
             session = SccacheSession(
-                self.root, self.suite.commands, socket_path=socket_path, skip_cache_check=True
+                self.root,
+                self.suite.commands,
+                socket_path=socket_path,
+                skip_cache_check=True,
+                read_timeout_seconds=1,
             )
         snapshot = session.environment()
         snapshot["SCCACHE_SERVER_UDS"] = "/different/socket"
         snapshot["RUSTFLAGS"] = "leaked"
         self.assertEqual(session.environment()["SCCACHE_SERVER_UDS"], str(socket_path))
         self.assertEqual(session.environment()["SCCACHE_SKIP_CACHE_CHECK"], "1")
+        self.assertEqual(session.environment()["SCCACHE_CACHE_READ_TIMEOUT_SECS"], "1")
+        self.assertNotIn("SCCACHE_CACHE_READ_TIMEOUT_SECS", self.session.environment())
         # Failed assertions must not print inherited credentials with the whole environment.
         self.assertFalse("RUSTFLAGS" in session.environment())
 
@@ -460,8 +512,21 @@ class ClientProcedureTests(unittest.TestCase):
         self.assertFalse("RUSTFLAGS" in session.environment())
         self.assertFalse(session.is_active)
 
+    def test_read_timeout_rejects_nonpositive_or_boolean_values(self) -> None:
+        for value in (0, -1, True):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, "positive integer"),
+            ):
+                SccacheSession(self.root, self.suite.commands, read_timeout_seconds=value)
+
     def test_operation_overrides_cannot_change_owned_client_configuration(self) -> None:
-        for name in ("SCCACHE_SERVER_UDS", "SCCACHE_CONF", "SCCACHE_WEBDAV_ENDPOINT"):
+        for name in (
+            "SCCACHE_SERVER_UDS",
+            "SCCACHE_CONF",
+            "SCCACHE_WEBDAV_ENDPOINT",
+            "SCCACHE_CACHE_READ_TIMEOUT_SECS",
+        ):
             with (
                 self.subTest(name=name),
                 patch.object(self.session, "command") as command,

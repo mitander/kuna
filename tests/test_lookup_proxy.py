@@ -78,6 +78,8 @@ class LookupProxyTests(unittest.TestCase):
         proxy = LookupProxy.__new__(LookupProxy)
         proxy.lock = threading.Lock()
         proxy.is_stall_armed = True
+        proxy.should_stall_all_gets = False
+        proxy.stall_threads = []
         proxy.stall_seen = threading.Event()
 
         self.assertFalse(proxy.take_stall("GET", "/rust-ci/v1/.sccache_check"))
@@ -90,6 +92,39 @@ class LookupProxyTests(unittest.TestCase):
         self.assertFalse(proxy.is_stall_armed)
         self.assertTrue(proxy.stall_seen.is_set())
         self.assertFalse(proxy.take_stall("GET", "/rust-ci/v1/a/b/c/key"))
+
+    def test_repeated_fault_holds_concurrent_gets_and_retires_every_handler(self) -> None:
+        self.proxy.should_stall_all_gets = True
+        connections: list[socket.socket] = []
+        try:
+            for key in (b"a", b"b", b"c"):
+                connection = socket.create_connection(
+                    ("127.0.0.1", self.proxy.server_port), timeout=5
+                )
+                connections.append(connection)
+                connection.sendall(b"GET /prefix/" + key + b" HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            deadline = time.monotonic() + 5
+            while len(self.proxy.stall_threads) != 3:
+                if time.monotonic() >= deadline:
+                    self.fail("concurrent GETs did not all reach the fault")
+                time.sleep(0.01)
+            for connection in connections:
+                connection.settimeout(0.05)
+                with self.assertRaises(TimeoutError):
+                    connection.recv(1)
+            self.assertFalse(self.backend.received_get.is_set())
+            self.proxy.should_stall_all_gets = False
+            self.proxy.shutdown()
+            self.proxy.server_close()
+            self.assertEqual(len(self.proxy.records), 3)
+            self.assertTrue(all(not thread.is_alive() for thread in self.proxy.stall_threads))
+            for event in self.proxy.records:
+                self.assertIsNone(event.get("status"))
+                self.assertEqual(event.get("response_bytes"), 0)
+                self.assertEqual(event.get("forwarded_bytes"), 0)
+        finally:
+            for connection in connections:
+                connection.close()
 
     def test_stalled_lookup_sends_nothing_until_cleanup_and_retires_its_handler(self) -> None:
         self.proxy.is_stall_armed = True

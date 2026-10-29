@@ -26,13 +26,19 @@ from kuna_tooling.server import unused_port
 STALL_WATCHDOG_SECONDS = 90
 
 
-def run(evidence: Path) -> None:
+def run(evidence: Path, *, read_timeout_seconds: int | None = None) -> None:
     with ExitStack() as cleanup:
         directory = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="kuna-lookup-"))
         proxy = LookupProxy(unused_port(), evidence / "http.jsonl")
         # Keep construction failure covered before transferring the serving lifetime to the fixture.
         cleanup.callback(proxy.server_close)
-        fixture = ClientFixture(Path(directory), evidence, proxy=proxy, skip_cache_check=True)
+        fixture = ClientFixture(
+            Path(directory),
+            evidence,
+            proxy=proxy,
+            skip_cache_check=True,
+            read_timeout_seconds=read_timeout_seconds,
+        )
         cleanup.callback(fixture.close)
         probe = CompilerProbe(fixture)
         watchdog: threading.Timer | None = None
@@ -130,12 +136,13 @@ def run(evidence: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument("--read-timeout-seconds", type=int)
+    arguments = parser.parse_args()
     evidence = Path(os.environ["KUNA_ARTIFACT_DIR"]).resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     if any(evidence.iterdir()):
         parser.error("artifact directory must be empty")
-    run(evidence)
+    run(evidence, read_timeout_seconds=arguments.read_timeout_seconds)
 
 
 if __name__ == "__main__":

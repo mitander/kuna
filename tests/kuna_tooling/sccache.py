@@ -43,7 +43,12 @@ class SccacheSession:
         *,
         socket_path: Path | None = None,
         skip_cache_check: bool = False,
+        read_timeout_seconds: int | None = None,
     ) -> None:
+        if read_timeout_seconds is not None and (
+            type(read_timeout_seconds) is not int or read_timeout_seconds <= 0
+        ):
+            raise ValueError("cache read timeout must be a positive integer")
         self.commands = commands
         self.pid: int | None = None
         self.is_active = False
@@ -76,6 +81,8 @@ class SccacheSession:
         )
         if skip_cache_check:
             self._environment["SCCACHE_SKIP_CACHE_CHECK"] = "1"
+        if read_timeout_seconds is not None:
+            self._environment["SCCACHE_CACHE_READ_TIMEOUT_SECS"] = str(read_timeout_seconds)
         (work / "sccache.toml").write_text("")
 
     def environment(self, overrides: Mapping[str, str] | None = None) -> dict[str, str]:

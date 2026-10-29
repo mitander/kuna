@@ -195,3 +195,67 @@ claiming unassisted fallback. Require command success and `observations-complete
 
 The related upstream timeout discussion is
 [sccache #2820](https://github.com/mozilla/sccache/issues/2820).
+
+### Investigate configurable upstream timeouts
+
+Upstream [#2953](https://github.com/mozilla/sccache/pull/2953) adds
+`SCCACHE_CACHE_READ_TIMEOUT_SECS`. It accepts positive whole seconds and defaults to 60. The timeout
+renews for each lookup. It does not bound startup, writes or the sum of waits along a build's
+dependency graph. The 29 October 2026 upstream check found `main` at the merge revision
+`dac6c807c65f5c9009efe492f458288a3c16248a`. The latest release, v0.19.0, predates it. This research
+revision does not replace the supported 0.18.0 pin.
+
+Build that exact, unpatched source with Rust 1.98.0 on Linux x86-64. The research build used
+`CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --no-default-features --features webdav -j 2`. Keep
+the resulting executable named `sccache`, retain its digest and build settings, then run:
+
+```sh
+export SCCACHE_BINARY=/absolute/path/to/sccache
+KUNA_ARTIFACT_DIR=$(mktemp -d) PYTHONPATH=tests \
+  python3 -m kuna_tooling.client_lookup --read-timeout-seconds 1
+KUNA_ARTIFACT_DIR=$(mktemp -d) PYTHONPATH=tests \
+  python3 -m kuna_tooling.client_outage
+```
+
+The second command generates four independent chains of eight Rust libraries and a small executable.
+It uses four Cargo jobs, fresh targets at the same compiler-visible path and no incremental state.
+Each cached output must match the worker-local uncached control, including rlib, metadata, dep-info
+and executable bytes. The executable must print `32`. Healthy and recovered builds require 32 cache
+hits. A separate invalid-source probe must preserve the compiler failure.
+
+The fault holds every runtime GET without forwarding it or sending a reply. PUTs still reach the
+healthy backend. One clean build and one repeat use the same daemon to expose recurring and
+concurrent waits. Recovery disables new GET faults without releasing old handlers. Final cleanup
+releases and joins those handlers. A 90-second watchdog fails the experiment if it assists progress.
+This is a runtime read-stall test, not a simulated total backend outage or a build companion.
+
+`finding.json` compares build-through-client-write-settlement windows. Startup and observed final
+client retirement are recorded separately. A window already over five additional seconds disproves
+the whole-build cap, but a window below it cannot qualify that cap. Raw command logs, statistics,
+HTTP traces, workload source and actual output files are retained for independent inspection. Client
+write settlement still does not establish physical server settlement. Startup faults, interrupted
+transfers, overload and lost PUT replies remain separate qualification cases.
+
+The pinned research build, SHA-256
+`db64b9b0d140131a32be9f675576d54d27756d981099cffe3eb112c2ab95cb63`, demonstrated that a configurable
+lookup timeout alone is insufficient:
+
+| Observation                           | Elapsed seconds | Additional seconds against uncached |
+| ------------------------------------- | --------------: | ----------------------------------: |
+| Uncached clean build                  |            0.67 |                                 n/a |
+| Response-free runtime GETs            |            9.02 |                                8.35 |
+| Second clean build in the same daemon |            8.66 |                                7.99 |
+
+Each stalled build recorded 32 cache timeouts and 32 completed writes, with no watchdog assistance.
+Healthy reuse and subsequent recovery each produced 32 hits. All retained executable and compiler
+outputs matched the uncached control. The separate compiler-failure probe retained E0425. Startup
+cost 0.035 seconds and final observed client retirement cost 0.008 seconds, neither included in the
+already-failing additional-time windows. The single-lookup diagnostic completed in 1.22 seconds
+against a 0.066-second uncached compiler command.
+
+These are discriminating synthetic observations, not workload timing qualification. The unoptimized
+research client is not a released performance profile. Nevertheless, eight dependency levels expose
+the renewable waits even with four concurrent jobs. The remaining upstream question is how direct
+sccache could bound aggregate backend failure cost across a whole Cargo build without a companion,
+while preserving healthy reuse, later recovery and unknown PUT outcomes. This experiment does not
+supply that behavior or relax the five-second contract.
