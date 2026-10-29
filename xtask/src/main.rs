@@ -84,6 +84,7 @@ fn execute() -> Result<(), String> {
                 "test_evidence.py",
                 "test_*_evidence.py",
                 "test_client.py",
+                "test_myran_runner.py",
                 "test_coverage.py",
             ] {
                 run(Command::new("python3")

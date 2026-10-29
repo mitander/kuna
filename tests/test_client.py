@@ -511,6 +511,21 @@ class ClientProcedureTests(unittest.TestCase):
         self.assertTrue(self.session.is_active)
         self.assertFalse("SCCACHE_WEBDAV_ENDPOINT" in self.session.environment())
 
+    def test_local_session_has_no_remote_backend_and_keeps_its_own_disk_cache(self) -> None:
+        with (
+            patch.object(self.session, "command") as command,
+            patch("kuna_tooling.sccache.client_processes", return_value=[321]),
+        ):
+            environment = self.session.start("local", None)
+
+        self.assertFalse("SCCACHE_WEBDAV_ENDPOINT" in environment)
+        self.assertFalse("SCCACHE_WEBDAV_KEY_PREFIX" in environment)
+        self.assertEqual(environment["SCCACHE_DIR"], str(self.root / "disk-cache"))
+        command.assert_called_once_with(
+            ["/fixture/sccache", "--start-server"], "local-start", environment=environment
+        )
+        self.assertTrue(self.session.is_active)
+
     def test_failed_command_assertion_does_not_capture_inherited_credentials(self) -> None:
         original_start = SccacheSession.start
 

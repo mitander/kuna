@@ -65,6 +65,64 @@ source revision's verifier, without converting the retained files. The experimen
 retention loss from failed writes for this history. It doesn't predict arbitrary fresh-worker hit
 rates or production latency tails.
 
+## Matching-path Myran pilot
+
+This opt-in Linux experiment compares an uncached clean build, a fresh local sccache and a shared
+Kuna store on successive workers. Supply a pristine Myran source export with its lockfile. The
+current pilot requires Myran's Rust 1.96.1 compiler, sccache 0.18.0 with WebDAV, Node.js 22+ and
+Python 3.10+. Prepare Kuna and the pinned client through the
+[client/reuse run](client-qualification.md#released-client-modes), which also retains ripgrep as a
+controlled reference. Myran's own setup prepares its contributor tools. The copied export gets
+fresh, indexless Git metadata because Myran's CI discovers maintained Python with `git ls-files`. It
+needs no source commit or shared repository configuration.
+
+Choose one absent runner path on owned ext4 scratch and use that exact absolute path on both
+workers. Check the backing SSD and available bytes/inodes first. `findmnt` is required for the
+filesystem preflight. Do not put targets on tmpfs, where retained compiler outputs can consume the
+queue's memory budget and turn a build timing into a reclaim-pressure measurement. The pilot records
+initial physical availability in `filesystem.json`. This is not a physical quota or headroom proof
+for a larger logical cache. Keep the supplied source and evidence outside the runner root. After
+preparing the tools and setting `SCCACHE_BINARY` and `KUNA_BINARY`, run from the Kuna root:
+
+```sh
+PYTHONPATH=tests python3 -m kuna_tooling.myran_runner \
+  --source /path/to/pristine-myran \
+  --runner-root /path/to/owned-ext4/kuna-myran-pilot \
+  --output /path/to/worker-a-results
+```
+
+Wait for successful worker A completion and retirement before starting worker B in a separate job.
+Transfer only A's completed results, including `store-compile` and `store-ci`, to B. Repeat the
+command with a new output directory and `--seed /path/to/worker-a-results`. Neither Cargo targets
+nor sccache client state may cross workers. The runner path is exclusively created, removed on
+success and retained on failure for retirement triage. Never delete or adopt an existing runner
+directory to force a rerun.
+
+The pilot disables incremental compilation in every control. Each worker builds the base debug
+profile and a declared `-C debuginfo=1` variant. Every trial removes its target first and compares
+its rlib, metadata, dep-info and Myran executable hashes with that worker's matching uncached
+control. The executable also needs expected help output. Full CI trials run Myran's unchanged
+formatting, Python, Clippy, documentation and Rust test gate. They use a different store from
+compilation-only trials, so the latter cannot supply same-job hits to the CI timing.
+
+Start with `identity.json`, the per-trial JSON/logs, shared-mode `http.jsonl` and `completed.json`.
+Identity records the source inventory, compiler/client/server identities, flags, paths, worker ID,
+limits and exploratory usefulness criteria before measurement. Trials retain command wall time and
+startup/statistics/retirement-inclusive service time separately. Setup and dependency-fetch costs
+live under `preparation/`. Compilation-only time includes linking and build scripts. It is not an
+isolated cacheable-compiler or linker timer. The actual CI timer also includes checks and tests.
+
+Successful completion establishes output controls and execution, not a performance win. Compare B's
+cacheable requests and keys with A's successful uploads, not A's same-job warmth. Interpret object
+counts and bytes from the observed store, not offered-key counts. The two variants are a declared
+pilot useful set, not ordinary team demand. One worker pair is exploratory, not a tail-latency or
+performance qualification.
+
+This is a matching-path, loopback reproduction of a hosted-runner layout. Store transfer and backend
+restart do not establish protected cross-host reachability, credentials, writer trust, whole-build
+outage behavior or an installed service. No Myran CI workflow or native gate is changed. Arbitrary
+checkout-root portability remains outside this experiment.
+
 <a id="benchmark-workloads-and-outcomes"></a>
 <a id="measure-http-workloads"></a>
 

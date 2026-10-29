@@ -114,9 +114,14 @@ class SccacheSession:
         return environment
 
     def start(
-        self, phase: str, endpoint: str, *, overrides: Mapping[str, str] | None = None
+        self, phase: str, endpoint: str | None, *, overrides: Mapping[str, str] | None = None
     ) -> dict[str, str]:
-        environment = self.cache_environment(endpoint, overrides)
+        """Start WebDAV at endpoint, or the fixture-local disk cache when endpoint is None."""
+        environment = (
+            self.cache_environment(endpoint, overrides)
+            if endpoint is not None
+            else self.environment(overrides)
+        )
         self.command([self.binary, "--start-server"], phase + "-start", environment=environment)
         self.is_active = True
         observed_pids = client_processes(self._socket_path)
