@@ -306,7 +306,7 @@ The fixed `sim_lifecycle_fences_physical_namespace_until_application_and_preserv
 [operations.rs](../crates/kuna-server/src/simulation/operations.rs) stop between physical result,
 notification and application. They supply expected phase owners and charges explicitly. The seeded
 scheduler instead makes rename and application atomic. More seeds cannot replace these held-result
-histories, and its publication-owner expectation has the independence gap described in the
+histories. Its after-event resource-kind and credit checks are described in the
 [simulation contract](#simulation-contract).
 
 In [native_tests.rs](../crates/kuna-server/src/server/native_tests.rs),
@@ -523,14 +523,19 @@ Keep the proof layers distinct:
 Receiving a completion is not enough to make its resources available. The layers above test that
 rule at different boundaries, not with interchangeable evidence.
 
-The seeded publication-owner check is not fully independent. In
-[seeded.rs](../crates/kuna-server/src/simulation/seeded.rs), `History::check` derives expected
-queued write jobs from `Model.pending`, but takes the publication expectation from
-`Execution::queued_publications`. Its per-upload check counts one private file, write job or
-publication job in total. It does not independently require the resource kind implied by
-`PendingIo`. Substituting the wrong resource kind can therefore escape this part of the oracle. This
-is an oracle-independence gap, not a reproduced serving failure. The fixed phase-owner histories
-remain necessary and do not repair that seeded limitation.
+In [seeded.rs](../crates/kuna-server/src/simulation/seeded.rs), `History::check` requires the
+execution resource kind implied by each `Model.pending` record: no owner for an absent record, one
+private file for idle intent, one write job for pending writes or one publication job for pending
+publication. `Model::check_credits` derives expected queued writes and publications from that same
+semantic pending intent, not the execution inventory. Writes hold a transfer buffer. Publications do
+not. Cancellation retains the resource kind implied by still-pending I/O.
+
+Owner-local negative controls reject missing, extra and misclassified publication owners, including
+a queued publication where the model expects an idle private file. A publication/private-file swap
+must fail even when aggregate counts and private bytes match. Separate forged credit captures keep
+totals balanced while releasing or adding a publication credit, or assigning it a transfer buffer.
+These checks establish after-event ownership under the seeded scheduler's atomic rename/application
+boundary. The fixed held-result histories remain necessary.
 
 <a id="check-values-and-resource-owners"></a>
 
@@ -538,10 +543,10 @@ remain necessary and do not repair that seeded limitation.
 
 The independent oracle contract requires complete values, versioned pins, namespace state and
 expected owners, charges and pending operations, not production pools or eviction choices. The
-seeded publication check above does not yet fully meet that contract. After every event, derive the
-following from the oracle's own state:
+seeded checks derive the following from the oracle's own state after every event:
 
 - One upload owner for each private entry and at most one live value for each key.
+- The exact resource kind per pending upload and the corresponding credit and buffer owners.
 - Matching model pins and Core readers, including generation and stable entry identity.
 - Complete reservation/live/retired/garbage charges and the resource inequality.
 - The values lookup and pinned reads are expected to return.
@@ -814,8 +819,8 @@ Keep the limits relevant to a result attached to that result:
   [implementation status](DESIGN.md#implementation-and-qualification-status) and
   [selected access boundary](DESIGN.md#selected-remote-access-boundary).
 - **Runtime:** owned upload/read/eviction and namespace-fence coverage does not qualify real worker
-  delivery, fatal failure, store-lock retention or shutdown. The seeded publication-owner oracle gap
-  is separate from those missing worker mechanisms.
+  delivery, fatal failure, store-lock retention or shutdown. Seeded after-event ownership checks do
+  not cover the held-result phases exercised by fixed histories.
 - **Client outages:** direct sccache has not met the unchanged five-second additional whole-build
   outage allowance. The [feasibility decision](DESIGN.md#workflow-feasibility-decision) records the
   pause and reopening condition. The

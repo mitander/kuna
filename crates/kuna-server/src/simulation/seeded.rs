@@ -11,6 +11,7 @@
 use kuna_core::{Digest, EntryId, Failure, Key, ReaderId, UploadId};
 use kuna_engine::{
     AppliedWrite, Engine, LifecycleJob, OperationError, PinnedRead, PrivateFile, WriteJob,
+    inspection::EngineSnapshot,
 };
 
 use super::{
@@ -319,6 +320,21 @@ impl Model {
             "model reservation sum",
         )?;
         require(stored_bytes == capture.stored_bytes, "model storage sum")
+    }
+
+    fn check_credits(&self, capture: &EngineSnapshot) -> Result<(), Error> {
+        // Pending intent supplies both expectations. Execution's job inventory is an observation,
+        // not an authority for how many credits or buffers should remain held.
+        let mut writes = 0;
+        let mut publications = 0;
+        for request in self.pending.iter().flatten() {
+            match request.pending_io {
+                Some(PendingIo::Write { .. }) => writes += 1,
+                Some(PendingIo::Publish) => publications += 1,
+                None => {}
+            }
+        }
+        check_credits_with_publications(capture, [0, writes, 0, 0], publications)
     }
 }
 
@@ -816,6 +832,20 @@ impl History {
             "read resource owners",
         )?;
         for (request, resources) in self.model.pending.iter().zip(&self.execution.uploads) {
+            let expected = match request.map(|request| request.pending_io) {
+                None => [false; 3],
+                Some(None) => [true, false, false],
+                Some(Some(PendingIo::Write { .. })) => [false, true, false],
+                Some(Some(PendingIo::Publish)) => [false, false, true],
+            };
+            require(
+                [
+                    resources.private.is_some(),
+                    resources.write.is_some(),
+                    resources.publication.is_some(),
+                ] == expected,
+                "private resource owners",
+            )?;
             if let (Some(request), Some(file)) = (request, &resources.private) {
                 require(
                     file.file().get_ref().len() as u64 == request.physical_bytes
@@ -823,30 +853,9 @@ impl History {
                     "private file bytes",
                 )?;
             }
-            require(
-                usize::from(request.is_some())
-                    == usize::from(resources.private.is_some())
-                        + usize::from(resources.write.is_some())
-                        + usize::from(resources.publication.is_some()),
-                "private resource owners",
-            )?;
         }
-        let expected_queued = self
-            .model
-            .pending
-            .iter()
-            .flatten()
-            .filter(|request| matches!(request.pending_io, Some(PendingIo::Write { .. })))
-            .count();
-        require(
-            self.execution.queued_writes() == expected_queued,
-            "issued job owners",
-        )?;
-        check_credits_with_publications(
-            &self.execution.state.operations(),
-            [0, expected_queued, 0, 0],
-            self.execution.queued_publications(),
-        )?;
+        self.model
+            .check_credits(&self.execution.state.operations())?;
         audit_core_records(&self.execution.state)?;
         self.model
             .check(&self.execution.state, &mut self.result.signature)
@@ -974,6 +983,140 @@ mod tests {
             Err(Error::Check("read resource owners"))
         ));
         history.execution.reads[0] = file;
+        history.check().unwrap();
+    }
+
+    fn publication_history() -> History {
+        let mut history = History::new(0, 0).unwrap();
+        for index in 0..2 {
+            let selection = Selection {
+                event_index: index as u32,
+                key_index: index + 2,
+                upload_index: index,
+                read_index: 0,
+                operation: Operation::BeginUpload,
+                is_healthy_window: false,
+            };
+            // Equal bodies let a resource swap conserve both owner totals and private bytes.
+            assert!(history.begin_upload(&selection, &mut Random(0)).unwrap());
+            history.check().unwrap();
+            while history.issue_write(index).unwrap() {
+                history.check().unwrap();
+                assert!(history.complete_io(&selection).unwrap());
+                history.check().unwrap();
+            }
+            assert!(history.seal_upload(index).unwrap());
+            history.check().unwrap();
+        }
+        assert!(history.start_publication(0).unwrap());
+        history.check().unwrap();
+        history
+    }
+
+    #[test]
+    fn sim_publication_resource_checks_reject_missing_and_extra_owners() {
+        let mut history = publication_history();
+        let publication = history.execution.uploads[0].publication.take();
+        assert!(matches!(
+            history.check(),
+            Err(Error::Check("private resource owners"))
+        ));
+        history.execution.uploads[0].publication = publication;
+        history.check().unwrap();
+
+        let intent = history.model.pending[0].take();
+        assert!(matches!(
+            history.check(),
+            Err(Error::Check("private resource owners"))
+        ));
+        history.model.pending[0] = intent;
+        history.check().unwrap();
+    }
+
+    #[test]
+    fn sim_publication_resource_checks_reject_idle_intent_and_balanced_swaps() {
+        let mut history = publication_history();
+        let intent = history.model.pending[0].unwrap();
+        history.model.pending[0] = Some(PendingUpload {
+            phase: Phase::Sealed,
+            pending_io: None,
+            ..intent
+        });
+        // A queued publication cannot supply its own expectation when intent is an idle file.
+        assert!(matches!(
+            history.check(),
+            Err(Error::Check("private resource owners"))
+        ));
+        history.model.pending[0] = Some(intent);
+        history.check().unwrap();
+
+        history.execution.uploads.swap(0, 1);
+        // Totals and bytes match, but the publication belongs to the idle record.
+        assert!(matches!(
+            history.check(),
+            Err(Error::Check("private resource owners"))
+        ));
+        history.execution.uploads.swap(0, 1);
+        history.check().unwrap();
+    }
+
+    #[test]
+    fn sim_publication_resource_checks_reject_a_private_file_in_place_of_a_job() {
+        let mut history = publication_history();
+        let publication = history.execution.uploads[0].publication.take();
+        let physical_bytes = history.model.pending[0].unwrap().physical_bytes as usize;
+        history.execution.uploads[0].private =
+            Some(PrivateFile::new(ModelFile::new(vec![0; physical_bytes])));
+        assert!(matches!(
+            history.check(),
+            Err(Error::Check("private resource owners"))
+        ));
+        drop(history.execution.uploads[0].private.take());
+        history.execution.uploads[0].publication = publication;
+        history.check().unwrap();
+    }
+
+    #[test]
+    fn sim_publication_credit_checks_derive_owners_from_pending_intent() {
+        let mut history = publication_history();
+        let capture = history.execution.state.operations();
+        history.model.check_credits(&capture).unwrap();
+
+        // Both forged views conserve the credit total. Publication owns no transfer buffer.
+        let mut released = capture;
+        released.available += 1;
+        released.queued -= 1;
+        assert!(matches!(
+            history.model.check_credits(&released),
+            Err(Error::Check("operation credit owners"))
+        ));
+        let mut extra = capture;
+        extra.available -= 1;
+        extra.queued += 1;
+        assert!(matches!(
+            history.model.check_credits(&extra),
+            Err(Error::Check("operation credit owners"))
+        ));
+        let mut buffered = capture;
+        buffered.buffers_available -= 1;
+        assert!(matches!(
+            history.model.check_credits(&buffered),
+            Err(Error::Check("transfer buffer owners"))
+        ));
+
+        // The real queued credit is also extra when independent intent expects an idle file.
+        let intent = history.model.pending[0].unwrap();
+        history.model.pending[0] = Some(PendingUpload {
+            phase: Phase::Sealed,
+            pending_io: None,
+            ..intent
+        });
+        assert!(matches!(
+            history.model.check_credits(&capture),
+            Err(Error::Check("operation credit owners"))
+        ));
+        history.model.check_credits(&released).unwrap();
+        history.model.pending[0] = Some(intent);
         history.check().unwrap();
     }
 
