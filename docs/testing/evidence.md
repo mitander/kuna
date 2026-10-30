@@ -9,7 +9,7 @@ Use the [testing guide](../TESTING.md#required-checks-for-a-change) to choose ch
 
 Use the verifier with completed results and the source inputs that produced them. It reads saved
 files only. It doesn't execute the retained binary, rerun clients, invoke the queue or download
-tools. Run this command from the repository root after [setup](../TESTING.md#setup-and-commands):
+tools. Run this command from the repository root after [setup](../DEVELOPMENT.md#setup):
 
 ```sh
 cargo xtask verify /path/to/linux-results --expect client reuse

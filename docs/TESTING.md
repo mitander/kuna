@@ -1,7 +1,7 @@
 # Testing
 
 Choose checks from the table below. Run commands from the repository root after
-[setup](#setup-and-commands).
+[setup](DEVELOPMENT.md#setup).
 
 <a id="ordinary-completion-and-targeted-lanes"></a>
 
@@ -26,6 +26,9 @@ Correctness and operating qualification are mandatory for a supported release. A
 and whole-build outage behavior establish workflow feasibility. Comparative preference is a
 separately selected experiment, not a release gate. A completed experiment can yield an unfavorable
 comparison. Neither result waives correctness, access, lifecycle or the whole-build outage policy.
+Profile and capacity qualification is currently [paused](DESIGN.md#workflow-feasibility-decision)
+until a credible upstream aggregate-cost path justifies reopening it. Existing qualification
+commands are procedures, not evidence that this condition has been met.
 
 ## Runs, suites and CI lanes
 
@@ -46,61 +49,10 @@ verification can establish separately from the observed command or CI outcome.
 <a id="run-the-development-checks"></a>
 <a id="setup-and-commands"></a>
 
-## Prepare a checkout
+## Development commands
 
-Have Python 3.10+ and Node.js 22+ on `PATH`. Node runs the checksum-pinned local Pyright package.
-You don't need npm or globally installed Python packages. The fixtures use only the Python standard
-library. Optional measurement tools have separate setup commands below.
-
-```sh
-cargo fetch --locked
-cargo xtask setup
-```
-
-Setup downloads the checksum-pinned tools and locked dependencies. It doesn't change the default
-toolchain, shell or hooks. Afterward, xtask uses locked offline resolution. Missing tools produce
-setup instructions, not downloads. The local `xtask/dprint-exec.json` descriptor has no remote
-references, so checks cannot fetch a plugin even when dprint's cache is empty.
-
-Use `rust-toolchain.toml` and the single workspace lockfile. The root owns profiles and lints.
-Client fixtures use their own compiler and lockfile.
-[STYLE](../STYLE.md#use-the-canonical-formatter) explains the separate formatter pin.
-
-### Focused checks
-
-These checks are useful while editing. They already run in `ci`, so there is no need to repeat the
-whole list immediately before it:
-
-| Command                            | Use                                                             |
-| ---------------------------------- | --------------------------------------------------------------- |
-| `cargo xtask fmt-check`            | Canonical formatting, Python lints and shell syntax             |
-| `cargo xtask python-check`         | Selected Ruff rules and strict Pyright across maintained Python |
-| `cargo xtask docs-check`           | Explicit `pub` Rust declarations and rustdoc                    |
-| `cargo xtask unit`                 | The workspace's `unit_` tests                                   |
-| `cargo xtask sim`                  | The server's `sim_` tests                                       |
-| `cargo test --locked -p kuna-core` | Core tests without compiling the server                         |
-| `cargo tree --locked -p kuna-core` | Core's dependency direction                                     |
-
-`cargo test --workspace` runs units, simulation and tooling. The ignored native adapter tests run
-through `native`.
-
-### Completion commands
-
-`ci` checks canonical formatting, selected Python lints, strict Python types, strict all-target
-workspace Clippy, explicit `pub` declaration documentation and warning-denying private-item rustdoc.
-It runs units, offline fixture-observer regressions, bounded simulation and release compilation. It
-opens no sockets and runs no clients or benchmarks. `docs-check` checks Rust declarations and
-rustdoc links, not whether prose agrees with the code.
-
-`native` exercises the built release executable with real files and loopback sockets. It also runs
-ignored adapter tests in an optimized Rust test binary, maintained trace-proxy checks for partial
-uploads, complete downloads and credential redaction, and the lookup investigation's transport
-checks. Tests own their storage and listeners. Report the command, tested source/artifact and
-result. A workflow definition is not evidence that it ran.
-
-Cargo artifact messages locate the `kuna` executable from `kuna-server`, even with a custom target
-directory. The path is saved in `.build/binary-path`. Python launchers use `KUNA_BINARY` or that
-file rather than assuming the executable is `target/release/kuna`.
+[Development](DEVELOPMENT.md) owns setup, the deterministic gate, focused commands and the native
+command. This page owns check selection, test boundaries, hosted CI and result interpretation.
 
 ## Inspect test coverage
 
@@ -340,6 +292,7 @@ owners rather than relying on queue length:
 - A negative control keeps reported totals balanced while incorrectly making an unapplied completion
   available. The independent owner check must still reject it.
 - Native cases use real private files for partial failure and delayed completion after slot reuse.
+  These are physical observations in an optimized Rust test binary, not real worker delivery.
 - Setup/publication/cleanup jobs share credits but do not take transfer buffers. Fixed histories
   independently derive these owners and reject an unapplied completion counted as available.
 - Held rename completions block conflicting read-open, eviction and admission until application. Old
@@ -347,6 +300,25 @@ owners rather than relying on queue length:
   taking the observed-failure path.
 - Held successful private unlink keeps its logical charge until application. Failed unlink retains
   the charge for a later healthy retry.
+
+The fixed `sim_lifecycle_fences_physical_namespace_until_application_and_preserves_pins` and
+`sim_read_open_eviction_and_lost_publication_own_the_same_namespace_fence` histories in
+[operations.rs](../crates/kuna-server/src/simulation/operations.rs) stop between physical result,
+notification and application. They supply expected phase owners and charges explicitly. The seeded
+scheduler instead makes rename and application atomic. More seeds cannot replace these held-result
+histories, and its publication-owner expectation has the independence gap described in the
+[simulation contract](#simulation-contract).
+
+In [native_tests.rs](../crates/kuna-server/src/server/native_tests.rs),
+`native_publication_errors_preserve_old_value_and_charge_until_cleanup_retry` observes literal
+final-envelope prefixes, unchanged old bytes and inode, descriptor closure, full retained charges,
+failed unlink, healthy retry and subsequent reuse.
+`native_rename_completion_retains_namespace_and_descriptors_until_application` holds both known
+rename outcomes before and after notification. It observes real file bytes and inodes, the retained
+descriptor, credit, fence and reservation, then descriptor return at application and closure by the
+caller. Success preserves the old reader. Failure retains garbage through failed cleanup until
+retry. These native observations complement modeled expectations. Neither qualifies worker threads,
+power loss or kernel-induced faults in the ordinary executable.
 
 ### Owned reads and eviction
 
@@ -529,17 +501,44 @@ The [operation histories](#coverage-by-guarantee) use owned Engine jobs and comp
 synchronous compatibility mutation methods. The random driver's semantic version oracle remains
 independent of the fixed read histories' modeled bytes and digest fixtures.
 
-The driver checks Preparing, Queued, Executing and AwaitingApplication credit/buffer owners against
-independent model jobs and completions. Receiving a completion is not enough to make its resources
-available. The fixed cancellation history preserves its reviewed Core semantic snapshot through this
-path. These checks do not qualify real worker scheduling, failure, delivery or shutdown.
+Keep the proof layers distinct:
+
+- **Semantic expectations:** the seeded model specifies values, progress, pins and charges from its
+  own history. Fixed read histories use independently specified literal bytes and digest vectors.
+  `audit_core_records` additionally checks consistency among production records. That audit is not
+  an independent semantic oracle.
+- **Controlled production execution:** modeled descriptors and syscall outcomes drive real Engine
+  preparation, submission, execution and application. This exercises the production owner without
+  reproducing its coordinator, but does not establish filesystem behavior.
+- **Fixed held-result histories:** upload and read cases explicitly expect Preparing, Queued,
+  Executing and AwaitingApplication owners. They retain results before application and challenge
+  early credit, buffer, pin or fence release. The fixed cancellation history also preserves its
+  reviewed Core semantic snapshot.
+- **Native observations:** real files, bytes, inodes and descriptor lifetimes test the adapter's
+  physical obligations under controlled syscall outcomes. The ordinary executable has separate wire,
+  restart and storage tests.
+- **Real workers:** concurrent scheduling, completion delivery, fatal failure, store-lock retention
+  and shutdown remain unimplemented and unqualified.
+
+Receiving a completion is not enough to make its resources available. The layers above test that
+rule at different boundaries, not with interchangeable evidence.
+
+The seeded publication-owner check is not fully independent. In
+[seeded.rs](../crates/kuna-server/src/simulation/seeded.rs), `History::check` derives expected
+queued write jobs from `Model.pending`, but takes the publication expectation from
+`Execution::queued_publications`. Its per-upload check counts one private file, write job or
+publication job in total. It does not independently require the resource kind implied by
+`PendingIo`. Substituting the wrong resource kind can therefore escape this part of the oracle. This
+is an oracle-independence gap, not a reproduced serving failure. The fixed phase-owner histories
+remain necessary and do not repair that seeded limitation.
 
 <a id="check-values-and-resource-owners"></a>
 
 ### Values and resource owners
 
-The oracle keeps complete values, versioned pins, namespace state and expected owners, charges and
-pending operations, not production pools or eviction choices. After every event, derive the
+The independent oracle contract requires complete values, versioned pins, namespace state and
+expected owners, charges and pending operations, not production pools or eviction choices. The
+seeded publication check above does not yet fully meet that contract. After every event, derive the
 following from the oracle's own state:
 
 - One upload owner for each private entry and at most one live value for each key.
@@ -815,15 +814,17 @@ Keep the limits relevant to a result attached to that result:
   [implementation status](DESIGN.md#implementation-and-qualification-status) and
   [selected access boundary](DESIGN.md#selected-remote-access-boundary).
 - **Runtime:** owned upload/read/eviction and namespace-fence coverage does not qualify real worker
-  delivery, failure or shutdown.
+  delivery, fatal failure, store-lock retention or shutdown. The seeded publication-owner oracle gap
+  is separate from those missing worker mechanisms.
 - **Client outages:** direct sccache has not met the unchanged five-second additional whole-build
-  outage allowance. The
+  outage allowance. The [feasibility decision](DESIGN.md#workflow-feasibility-decision) records the
+  pause and reopening condition. The
   [client reference](testing/client-qualification.md#whole-build-outage-qualification) lists the
   outstanding trials.
 - **Fault delivery:** Rust adapter tests inject enumeration, initial-envelope, partial private-body
-  write and private-unlink faults. These injections don't establish kernel-induced failures in the
-  ordinary executable. Failed eviction unlink and post-verification transmission EOF do have
-  executable fixtures.
+  write, final-envelope, rename and private-unlink faults. These injections don't establish
+  kernel-induced failures in the ordinary executable. Failed eviction unlink and post-verification
+  transmission EOF do have executable fixtures.
 - **Workload and storage:** current evidence doesn't cover power loss, network filesystems, hostile
   local writers, general WebDAV clients, multihost/WAN effects or arbitrary fresh-worker reuse. The
   two-worker profile neither normalizes Rust cache keys nor establishes reuse at different

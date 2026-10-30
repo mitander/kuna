@@ -1,4 +1,4 @@
-# Writing Kuna code
+# Style
 
 A reader should be able to follow validation, state changes, I/O and settlement without rebuilding a
 state machine from flags.
@@ -96,7 +96,9 @@ general allocation ban.
 <a id="shared-facts-and-independent-expectations"></a>
 <a id="keep-expected-results-independent"></a>
 
-## Behavior-led tests
+<a id="behavior-led-tests"></a>
+
+## Tests and review
 
 Name tests for the behavior they establish. Put them at the
 [owning boundary](docs/TESTING.md#test-boundaries), with visible preparation, action, observation
@@ -141,7 +143,7 @@ overrides keep short records and homogeneous fixture rows compact while larger r
 Calls, chains and conditional expressions retain Default widths. The canonical config adds `Crate`
 import granularity and `StdExternalCrate` import groups. Canonical Rust formatting uses
 `nightly-2026-07-03`, separate from the compiler pin. Ordinary `cargo fmt` works, but doesn't apply
-canonical import grouping or comment wrapping. See [TESTING](docs/TESTING.md#setup-and-commands) for
+canonical import grouping or comment wrapping. See [Development](docs/DEVELOPMENT.md#setup) for
 setup and offline checks.
 
 Canonical rustfmt also sets `wrap_comments = true` and `comment_width = 100` to wrap comments and
@@ -196,10 +198,13 @@ obligations.
 
 ## Documentation responsibilities
 
-README owns what Kuna is, current support and how to start. DESIGN owns behavior, architecture,
-resource equations and decisions. TESTING owns check selection, CI and test boundaries, with linked
-client, measurement and evidence references. This guide owns code expression. AGENTS is the short
-contributor entry point. Code and rustdoc own local mechanics.
+[README](README.md) owns product orientation, current support and quick start.
+[Contributing](CONTRIBUTING.md) is the contributor entry point, and [AGENTS](AGENTS.md) keeps
+agent-specific repository constraints. [Development](docs/DEVELOPMENT.md) owns setup and build/check
+commands. [Testing](docs/TESTING.md) owns check selection, CI and test boundaries, with linked
+client, measurement and evidence references. [Design](docs/DESIGN.md) owns behavior, architecture,
+resource equations and decisions. This guide owns code expression. Code and rustdoc own local
+mechanics.
 
 Update the owning explanation when a promise, limit, procedure or design changes. A helper rename or
 regression test doesn't require unrelated prose changes. Explain intentional design changes with

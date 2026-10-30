@@ -183,33 +183,12 @@ from outstanding qualification.
 
 ## Development
 
-Contributor checks use [Python 3.10+](https://www.python.org/downloads/) and
-[Node.js 22+](https://nodejs.org/). Python fixtures need only the standard library, while Node runs
-the pinned Python type checker. Neither is needed by the client or server at runtime.
-
-From the repository root, fetch dependencies and prepare the pinned tools:
-
-```sh
-cargo fetch --locked
-cargo xtask setup
-```
-
-Setup doesn't change your shell configuration or install services. Later checks run offline and
-report missing tools instead of downloading them. The usual edit/check loop is:
-
-```sh
-cargo xtask fmt
-cargo xtask ci
-```
-
-For file or socket changes, also run `cargo xtask native`. On Linux, optional coverage uses
-`cargo xtask setup coverage` followed by `cargo xtask coverage`. Open the printed HTML report paths
-to see which code the tests execute. The [coverage reference](docs/TESTING.md#inspect-test-coverage)
-explains its scopes and collection checks. The optional
-[mutation check](docs/TESTING.md#challenge-accounting-and-ownership-tests) challenges selected
-accounting and ownership assertions. The
-[testing guide](docs/TESTING.md#required-checks-for-a-change) selects completion checks and explains
-what passing establishes.
+Start with [Contributing](CONTRIBUTING.md). [Development](docs/DEVELOPMENT.md) covers prerequisites,
+pinned tools and the edit/check loop. Contributor checks use Python and Node, but neither is needed
+by the client or server at runtime. [Testing](docs/TESTING.md#required-checks-for-a-change) selects
+completion checks and explains what passing establishes, including optional
+[coverage](docs/TESTING.md#inspect-test-coverage) and
+[mutation](docs/TESTING.md#challenge-accounting-and-ownership-tests) diagnostics.
 
 To inspect the simulator's fixed cancellation history, stop it when the late completion arrives:
 
@@ -228,8 +207,10 @@ isn't a qualification result.
 
 ## Documentation
 
+- [Contributing](CONTRIBUTING.md): setup route, change workflow, review and permissions.
+- [Development](docs/DEVELOPMENT.md): prerequisites, pinned tools and build/check commands.
+- [Testing](docs/TESTING.md): check selection, CI, test boundaries and simulation.
 - [Design](docs/DESIGN.md): system behavior, ownership, resource costs and implementation status.
-- [Testing](docs/TESTING.md): change-to-check selection, CI, test boundaries and simulation.
 - [Client qualification](docs/testing/client-qualification.md): released clients, worker roots and
   outage trials.
 - [Measurements](docs/testing/measurements.md): HTTP workloads, build-history retention and
@@ -237,7 +218,6 @@ isn't a qualification result.
 - [Retained evidence](docs/testing/evidence.md): saved-file verification, source identity and
   limits.
 - [Style](STYLE.md): conventions and examples for expressing responsibilities in code.
-- [Contributing](AGENTS.md): setup, review requirements and permissions before making a change.
 
 ## License
 

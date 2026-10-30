@@ -1,19 +1,13 @@
 # Design
 
-Kuna is a deliberately engineered SSD build-cache backend for controlled sccache fleets. Its central
-design thesis is that a full cache should remain useful, resource-accountable and understandable as
-builds change.
+Kuna stores sccache results in ordinary files on local SSD. The design separates which value a new
+reader may see from who still owns files, buffers and storage charges. A full cache should remain
+useful and resource-accountable as builds change, including during interrupted uploads and
+replacement of values held by readers.
 
-We choose this direction because it supports a coherent system with explicit ownership, bounded
-resources and simulation-driven development. Those engineering goals are worthwhile independently of
-competitive differentiation. Kuna's potential practical advantage is sustained build value within a
-fixed allocation, predictable operation and clear failure diagnosis. That advantage has not been
-established against suitable alternatives.
-
-V1 will complete and qualify this operating model. Comparative evidence determines which claims we
-can make about preferring Kuna, not whether the project is worth building. Rust remains the V1
-implementation language. The existing safe ownership boundary is useful; a language change is not
-needed to pursue explicit allocation, direct control flow or deterministic coordination.
+V1 retains Rust, one metadata owner and simulation-driven development. It still needs the
+implementation and qualification described below. Comparative evidence determines whether to
+recommend Kuna over an acceptable incumbent, not whether these engineering goals are worth pursuing.
 
 ## Decision status
 
@@ -158,16 +152,31 @@ tell whether the compiler result belongs to the key.
 1. **Validate and reserve.** Check the path, framing and length before admission. Then reserve an
    upload record, a new entry and the full body charge, including its 48-byte envelope. No file
    exists at this point. Reserving first stops concurrent uploads from spending the same capacity.
-2. **Create and write privately.** Create the generation-named private file and record its owner
-   before any fallible write. Even a partial placeholder-envelope write can leave a file to remove.
-   Body chunks pass through fixed buffers and owned Engine jobs. Engine applies the actual
-   successful prefix, including bytes written before a later error. `written_bytes` counts
-   acknowledged progress, not bytes merely received from the socket.
+2. **Create and write privately.** Engine prepares setup before the executor creates the
+   generation-named private file. Setup returns any created descriptor, even after a partial
+   placeholder-envelope failure. Between operations, the request owns the private descriptor and
+   digest state. Each body job takes those resources and a fixed buffer until application returns
+   them. Engine applies the actual successful prefix, including bytes written before a later error.
+   `written_bytes` counts acknowledged progress, not bytes merely received from the socket.
 3. **Seal, publish and apply.** Once the declared length is written, finish the digest and seal the
    entry. Publication writes the final envelope and renames the private file over the object's
    filename. Apply that physical result to Core before another read-open, publication or eviction
    proceeds. Only then report success. A later request must not see a new filename with old
    bookkeeping.
+
+The upload's immutable intent is its validated key and declared length, followed by the sealed body
+digest. Engine owns the mutable coordination records and the only mutable Core. Executors receive
+copied entry identities and value facts, not metadata authority. The job and then its completion own
+the descriptor through I/O and application. An operation credit lasts from preparation through
+rollback or application, not merely until execution returns. Body jobs also hold a transfer buffer.
+Publication needs no transfer buffer, but holds the namespace fence through application. The
+synchronous server closes the returned publication descriptor before encoding its response.
+
+Follow [`server.rs`](../crates/kuna-server/src/server.rs)'s `begin_upload`, `write_upload_chunk` and
+`publish_upload` into Engine's [upload lifecycle](../crates/kuna-engine/src/lifecycle.rs) and
+[private-write payload](../crates/kuna-engine/src/write.rs). The
+[file adapter](../crates/kuna-server/src/files.rs) writes envelopes, renames and unlinks. It does
+not decide visibility or release charges.
 
 While the private entry exists, a second writer for its key gets 409. The previous complete value
 stays readable until publication unless admission pressure has already evicted it. An interrupted
@@ -190,10 +199,26 @@ request. A bounded collector retries private unlink without depending on the con
 unlink retains the entry and charge. Successful cleanup, including confirmed absence, permits
 reaping. A closed descriptor alone is not evidence that the file is gone.
 
-Once publication starts, `cancel_upload` refuses cancellation. The owner must apply `published` or
-an observed `publication_failed`, even if the client has left. A missing reply or unknown rename
-outcome is not a failed publication to retry blindly. Keep ownership and stop affected admission
-until the outcome is resolved. A timeout cannot undo filesystem work.
+Publication preparation claims the fence, but rejected submission can still return the unissued job
+for rollback. Accepted submission makes the upload noncancellable. `cancel_upload` then refuses
+cancellation, even if the client has left.
+
+For example, hold a replacement's rename completion before application. The filename may already
+refer to the new value, while Core still names the old one. The completion owns the returned private
+descriptor. Engine retains the credit, fence and full reservation, blocking read-open, eviction and
+new admission. An already-open reader can still read the old file. Applying known success makes the
+new value visible and transfers its charge to stored bytes. The old value stays charged while
+pinned. Applying observed failure instead moves the replacement's full charge to garbage and returns
+its descriptor for closure. Cleanup becomes eligible only after pending work settles and returned
+descriptors close. Failed unlink keeps the charge for retry. Only application of successful unlink,
+including confirmed absence, permits reaping.
+
+A lost completion or unknown rename outcome takes neither application path. Keep the credit, fence
+and storage obligation until recovery or a proven settlement path resolves it. A missing HTTP reply
+can leave the client uncertain even after the server has applied success. Neither kind of unknown
+outcome is a failed publication to retry blindly. A timeout cannot undo filesystem work. The
+[held-result and native checks](TESTING.md#owned-upload-operations) exercise these distinctions
+without claiming real worker execution.
 
 <a id="read-replace-and-evict-complete-values"></a>
 
@@ -328,6 +353,14 @@ These are Kuna design commitments, not claims that every runtime path already sa
 - Exercise production coordination under modeled effects with independent expected bytes,
   generations, pins and charges. Preserve targeted histories and varied inputs. After faults stop, a
   healthy suffix tests conditional progress; permanent faults still test safety.
+
+Essential cheap guards stay active in release builds at the operation that owns the fact. For
+example, the private-write executor asserts that a syscall cannot report more bytes than offered.
+Setup asserts that success includes a descriptor. Engine checks the completion identity, phase and
+outcome before application. These checks do not turn invalid HTTP, exhausted credits or known I/O
+failure into assertion failures. Whole-state ownership and charge audits remain test work, not a
+per-request serving requirement. The synchronous driver's fatal coordination-error path does not
+qualify future worker panic handling or store-lock retention during worker failure.
 
 The fault model precedes its generator. Define partial progress, delayed outcomes and legal
 completion orders; distinguish environmental failure from an executor violating its own contract.
@@ -983,6 +1016,29 @@ Comparative effect-size thresholds, workloads and cost tradeoffs belong in a nam
 not this architectural specification. A tie with a simpler incumbent limits the preference claim; it
 does not reverse the chosen engineering direction. The whole-build outage allowance below is a
 separate adopted operating-policy commitment and must not be quietly weakened to pass a comparison.
+
+<a id="workflow-feasibility-decision"></a>
+
+### Workflow feasibility decision
+
+Profile and capacity qualification is paused pending a credible upstream approach to aggregate
+whole-build backend-failure cost. Independent server and protected-access work can continue. The
+five-second whole-build allowance, no-companion policy and supported sccache 0.18.0 pin are
+unchanged.
+
+The matching-path Myran pilot reused 108 of 108 eligible compilations per variant, with exploratory
+compilation-only savings of 42–45%. Full CI showed no speedup at 256 entries and 1 GiB. That pilot
+established neither a useful larger capacity nor outage feasibility. The upstream timeout experiment
+then added 8.35 seconds and 7.99 seconds on successive clean builds in the same daemon, already
+exceeding the whole-build allowance before startup and final retirement costs. Increasing capacity
+cannot fix repeated backend-failure waits. Neither 512 entries at 1 GiB nor a larger envelope is
+qualified. See the [pilot's scope](testing/measurements.md#matching-path-myran-pilot) and the
+[upstream timeout observations](testing/client-qualification.md#investigate-configurable-upstream-timeouts).
+
+Reopen profile and capacity work only for a credible upstream path that bounds aggregate failure
+cost while preserving healthy reuse, later recovery and unknown PUT outcomes. That path must still
+pass workflow feasibility and released-client qualification. A proposed mechanism, a faster healthy
+build or a single bounded lookup is not enough.
 
 <a id="keep-worker-local-artifact-references"></a>
 

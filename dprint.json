@@ -37,6 +37,7 @@
     "tests/**/*.py",
     "xtask/dprint-exec.json",
     "README.md",
+    "CONTRIBUTING.md",
     "AGENTS.md",
     "STYLE.md",
     "docs/**/*.md",
