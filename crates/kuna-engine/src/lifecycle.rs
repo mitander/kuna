@@ -6,7 +6,7 @@
 use kuna_core::{EntryId, EntryState, Failure, RequestId, UploadId, Value};
 
 use crate::{
-    Engine, Namespace, OperationError, PrivateFile, Rejected,
+    Engine, OperationError, PrivateFile, Rejected,
     operation::{Completion, Job, Outcome, Work},
 };
 
@@ -196,15 +196,22 @@ impl Engine {
         private: PrivateFile<F>,
     ) -> Result<LifecycleJob<F>, Rejected<Option<PrivateFile<F>>>> {
         let preparation = (|| {
-            if self.namespace.is_some() {
-                return Err(OperationError::Core(Failure::Busy));
-            }
             let description = self
                 .core
                 .upload(upload)
                 .ok_or(OperationError::Core(Failure::Stale))?;
             if self.has_pending_entry(description.entry()) {
                 return Err(OperationError::State);
+            }
+
+            let key = self
+                .core
+                .entry(description.entry())
+                .ok_or(OperationError::State)?
+                .value()
+                .key();
+            if self.has_namespace_conflict(key) {
+                return Err(OperationError::Core(Failure::Busy));
             }
 
             if description.state() == kuna_core::UploadState::Receiving {
@@ -214,10 +221,12 @@ impl Engine {
             } else if description.state() != kuna_core::UploadState::Ready {
                 return Err(OperationError::State);
             }
+            // Sealing fills the digest. Copy execution facts after that transition, not when
+            // checking the key-local conflict above.
             let value = self
                 .core
                 .entry(description.entry())
-                .ok_or(OperationError::State)?
+                .expect("sealed entry")
                 .value();
             Ok((description, value))
         })();
@@ -228,7 +237,7 @@ impl Engine {
             }
         };
 
-        let job = self.claim_lifecycle(
+        self.claim_lifecycle(
             Lifecycle {
                 kind: UploadKind::Publish,
                 entry: description.entry(),
@@ -237,9 +246,7 @@ impl Engine {
             },
             value,
             Some(private),
-        )?;
-        self.namespace = Some(Namespace::Publication(job.id));
-        Ok(job)
+        )
     }
 
     /// Claims a garbage entry only after every earlier operation has settled and files were closed.

@@ -39,10 +39,10 @@ pub(super) struct ConnectionView {
     pub(super) deadline_ms: u64,
 }
 
-/// Schema version 3 with operation-owned fences and reader identities. After an applied transition,
-/// the caller supplies process facts, counters and a Core page. Failure tags must be static, never
-/// formatted OS errors or user input. Allocation counters total Rust allocation requests, not live
-/// heap or resident memory.
+/// Schema version 4 with key-local conflict owners and reader identities. After an applied
+/// transition, the caller supplies process facts, counters and a Core page. Failure tags must be
+/// static, never formatted OS errors or user input. Allocation counters total Rust allocation
+/// requests, not live heap or resident memory.
 #[derive(Serialize)]
 pub(super) struct Capture<'a> {
     pub(super) schema_version: u32,
@@ -102,7 +102,7 @@ mod tests {
 
         // Literal fields catch leaked value facts and changes in identity/namespace spelling.
         let expected = concat!(
-            r#"{"schema_version":3,"operations_max":8,"available":7,"retired":0,"preparing":1,"queued":0,"executing":0,"awaiting_application":0,"namespace":{"read_open":{"slot":0,"generation":1}},"buffers_max":8,"buffers_available":8,"operations":["#,
+            r#"{"schema_version":4,"operations_max":8,"available":7,"retired":0,"preparing":1,"queued":0,"executing":0,"awaiting_application":0,"namespace_owners":[{"read_open":{"slot":0,"generation":1}},null,null,null,null,null,null,null,null,null,null,null,null,null,null,null],"buffers_max":8,"buffers_available":8,"operations":["#,
             r#"{"operation":{"slot":0,"generation":1},"request":2,"upload":null,"reader":{"slot":0,"generation":1},"kind":"read_open","entry":{"slot":0,"generation":1},"phase":"preparing","offset_bytes":0,"count_bytes":0},"#,
             "null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]}"
         ).as_bytes();
@@ -156,12 +156,12 @@ mod tests {
             deadline_ms: 43,
         });
         let capture = Capture {
-            schema_version: 3,
+            schema_version: 4,
             process_id: 17,
             adapter_event_position: 18,
             core: state.inspect(0),
             engine: EngineSnapshot {
-                schema_version: 3,
+                schema_version: 4,
                 operations_max: 8,
                 available: 8,
                 retired: 0,
@@ -169,7 +169,7 @@ mod tests {
                 queued: 0,
                 executing: 0,
                 awaiting_application: 0,
-                namespace: None,
+                namespace_owners: [None; 16],
                 buffers_max: 8,
                 buffers_available: 8,
                 operations: [None; 16],
@@ -185,7 +185,7 @@ mod tests {
 
         // Literal bytes also catch accidentally exposed keys, digests or new record fields.
         let expected = concat!(
-            r#"{"schema_version":3,"process_id":17,"adapter_event_position":18,"#,
+            r#"{"schema_version":4,"process_id":17,"adapter_event_position":18,"#,
             r#""core":{"schema_version":1,"event_position":10,"#,
             r#""reserved_bytes":50,"stored_bytes":51,"disk_bytes_max":1024,"#,
             r#""admission_rejection_count":1,"stale_count":1,"last_admission_failure":"Busy","#,
@@ -201,7 +201,7 @@ mod tests {
             r#"{"slot":2,"generation":0,"state":"free","body_bytes":0,"reader_count":0},"#,
             "null,null,null,null,null,null,null,null,null,null,null,null,null],",
             r#""next_slot":null,"transfers_truncated":false},"#,
-            r#""engine":{"schema_version":3,"operations_max":8,"available":8,"retired":0,"preparing":0,"queued":0,"executing":0,"awaiting_application":0,"namespace":null,"buffers_max":8,"buffers_available":8,"operations":["#,
+            r#""engine":{"schema_version":4,"operations_max":8,"available":8,"retired":0,"preparing":0,"queued":0,"executing":0,"awaiting_application":0,"namespace_owners":[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null],"buffers_max":8,"buffers_available":8,"operations":["#,
             "null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]},",
             r#""connections":[{"slot":0,"phase":"upload","upload":{"slot":0,"generation":2},"#,
             r#""reader":null,"transferred_bytes":1,"deadline_ms":42},"#,

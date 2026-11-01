@@ -27,7 +27,8 @@ pub enum OperationPhase {
     AwaitingApplication,
 }
 
-/// Owner of the single namespace fence, retained through physical result and metadata application.
+/// One key's conflict owner, retained through physical result and metadata application.
+/// The operation's retained entry identifies the key internally. Keys are never serialized.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NamespaceOwner {
@@ -82,7 +83,7 @@ pub struct OperationView {
     pub count_bytes: usize,
 }
 
-/// Version 3 credit/resource and operation-owned namespace facts.
+/// Version 4 credit/resource and key-local namespace ownership facts.
 /// The six credit counts sum to operations_max. Available excludes preparing, queued, executing,
 /// unapplied and retired records.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -103,8 +104,9 @@ pub struct EngineSnapshot {
     pub executing: usize,
     /// Credits whose known completion has not yet been applied.
     pub awaiting_application: usize,
-    /// Namespace work blocked until this owner's result has been applied.
-    pub namespace: Option<NamespaceOwner>,
+    /// Conflict owners indexed by operation slot. Null means that slot holds no namespace fence.
+    /// At most operations_max keys are fenced. Private work and already-open chunks are null.
+    pub namespace_owners: [Option<NamespaceOwner>; OPERATIONS_MAX],
     /// Startup fixed-buffer count.
     pub buffers_max: usize,
     /// Buffers returned to the pool after rollback or full application.
@@ -117,7 +119,7 @@ impl Engine {
     /// Copies one coherent applied-state view without changing Core, resources or credit ownership.
     pub fn operations(&self) -> EngineSnapshot {
         let mut snapshot = EngineSnapshot {
-            schema_version: 3,
+            schema_version: 4,
             operations_max: self.limits.operations_max,
             available: 0,
             retired: 0,
@@ -125,7 +127,7 @@ impl Engine {
             queued: 0,
             executing: 0,
             awaiting_application: 0,
-            namespace: self.namespace,
+            namespace_owners: [None; OPERATIONS_MAX],
             buffers_max: self.limits.buffers_max,
             buffers_available: self
                 .buffers
@@ -205,6 +207,16 @@ impl Engine {
                     view.kind = Some(OperationKind::Evict);
                 }
             }
+            snapshot.namespace_owners[slot] = match work {
+                Work::Lifecycle(record) if record.kind == UploadKind::Publish => {
+                    Some(NamespaceOwner::Publication(view.operation))
+                }
+                Work::Read(record) if matches!(record.kind, ReadKind::Open) => {
+                    Some(NamespaceOwner::ReadOpen(view.operation))
+                }
+                Work::Eviction(_) => Some(NamespaceOwner::Eviction(view.operation)),
+                _ => None,
+            };
             snapshot.operations[slot] = Some(view);
         }
 

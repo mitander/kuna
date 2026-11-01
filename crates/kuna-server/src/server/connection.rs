@@ -135,8 +135,8 @@ impl Request {
 
     /// Takes the upload for an owned body-write or publication job. Other phases are rejected
     /// unchanged. Success leaves empty header state. Restore the returned resources or settle the
-    /// upload before polling or inspection. A namespace result must be applied before other
-    /// namespace work, even on failure.
+    /// upload before polling or inspection. A namespace result must be applied before conflicting
+    /// same-key namespace work, even on failure.
     pub(super) fn take_upload(&mut self) -> Result<Upload, Error> {
         match mem::replace(&mut self.phase, Phase::Headers { used_bytes: 0 }) {
             Phase::Upload(upload) => Ok(upload),

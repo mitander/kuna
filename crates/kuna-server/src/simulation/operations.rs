@@ -107,7 +107,7 @@ fn check_owned_credits(
     let held = buffers_held + lifecycle.iter().sum::<usize>();
     let expected = std::array::from_fn::<_, 4, _>(|index| writes[index] + lifecycle[index]);
     require(
-        capture.schema_version == 3
+        capture.schema_version == 4
             && capture.operations_max == PENDING_UPLOADS_MAX
             && [capture.preparing, capture.queued, capture.executing, capture.awaiting_application]
                 == expected
@@ -551,11 +551,8 @@ mod tests {
                 state.prepare_read::<ModelFile>(key_for(0)).err(),
                 Some(OperationError::Core(Failure::Busy))
             );
-            assert_eq!(state.begin_upload(key_for(1), 1), Err(Failure::Busy));
-            assert_eq!(
-                state.prepare_eviction(4).err(),
-                Some(OperationError::Core(Failure::Busy))
-            );
+            assert_eq!(state.begin_upload(key_for(0), 1), Err(Failure::Busy));
+            assert!(state.prepare_eviction(4).unwrap().is_none());
             assert_eq!(state.cancel_upload(upload), Err(Failure::State));
             assert_eq!(state.lookup(key_for(0)), Some(old));
             assert_eq!(state.entry(old).unwrap().value().digest(), digest_for(1));
@@ -632,11 +629,8 @@ mod tests {
             state.prepare_read::<ModelFile>(key_for(0)).err(),
             Some(OperationError::Core(Failure::Busy))
         );
-        assert_eq!(
-            state.prepare_eviction(4).err(),
-            Some(OperationError::Core(Failure::Busy))
-        );
-        assert_eq!(state.begin_upload(key_for(1), 1), Err(Failure::Busy));
+        assert!(state.prepare_eviction(4).unwrap().is_none());
+        assert_eq!(state.begin_upload(key_for(0), 1), Err(Failure::Busy));
         state.rollback_read(job).unwrap();
 
         let job = state.prepare_eviction(4).unwrap().unwrap();
@@ -644,7 +638,7 @@ mod tests {
             state.prepare_read::<ModelFile>(key_for(0)).err(),
             Some(OperationError::Core(Failure::Busy))
         );
-        assert_eq!(state.begin_upload(key_for(1), 1), Err(Failure::Busy));
+        assert_eq!(state.begin_upload(key_for(0), 1), Err(Failure::Busy));
         let job = submit_job(&mut state, job).unwrap();
         state.executing(job.id()).unwrap();
         let completion = job.evict(|_| false);
@@ -666,7 +660,7 @@ mod tests {
             state.prepare_read::<ModelFile>(key_for(0)).err(),
             Some(OperationError::Core(Failure::Busy))
         );
-        assert_eq!(state.begin_upload(key_for(1), 1), Err(Failure::Busy));
+        assert_eq!(state.begin_upload(key_for(0), 1), Err(Failure::Busy));
         assert_eq!(
             state.prepare_eviction(4).err(),
             Some(OperationError::Core(Failure::Busy))
@@ -679,7 +673,13 @@ mod tests {
             ),
             (52, 51)
         );
-        assert!(state.operations().namespace.is_some());
+        assert!(
+            state
+                .operations()
+                .namespace_owners
+                .iter()
+                .any(Option::is_some)
+        );
     }
 
     #[test]

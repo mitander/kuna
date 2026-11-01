@@ -810,7 +810,8 @@ impl Core {
     }
 
     /// Rotates through at most `scan_max` pool slots and selects one unpinned live value.
-    /// Serialize selection, unlink and `evicted`. Failed unlink must retain the value and charge.
+    /// The caller must exclude keys with pending namespace work and serialize selection, unlink
+    /// and `evicted` for each key. Failed unlink must retain the value and charge.
     pub fn eviction_candidate(&mut self, scan_max: usize) -> Option<EntryId> {
         self.advance();
         for _ in 0..scan_max.min(self.entries.len()) {
@@ -824,8 +825,8 @@ impl Core {
         None
     }
 
-    /// Applies successful unlink of an unpinned live value before another namespace operation.
-    /// A failed unlink must not call this transition or release the value's charge.
+    /// Applies successful unlink of an unpinned live value before another same-key namespace
+    /// operation. A failed unlink must not call this transition or release the value's charge.
     pub fn evicted(&mut self, handle: EntryId) -> Result<(), Failure> {
         self.advance();
         let entry = self.entries.get(handle.slot).ok_or(Failure::Stale)?;

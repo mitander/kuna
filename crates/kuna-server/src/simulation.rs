@@ -7,6 +7,12 @@
 //! I/O. `reproduction` records the source, executable and scheduler identities before seeded work.
 
 mod debug;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Test setup and assertions fail by panicking"
+)]
+mod namespace;
 mod operations;
 #[cfg(test)]
 #[allow(

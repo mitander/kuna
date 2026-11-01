@@ -1,9 +1,11 @@
 //! Single-owner coordination of Core metadata and bounded owned disk operations.
 //!
 //! Credits and buffers remain unavailable through preparation, submission, execution and unapplied
-//! completion. Cancellation frees the request, not its physical work. A namespace fence spans
-//! physical results and metadata application for owned read-open, publication and eviction.
-//! This workspace API is not a cache SDK. There is no mutable Core escape hatch.
+//! completion. Cancellation frees the request, not its physical work. Pending read-open,
+//! publication and eviction operations fence only their own key through physical result and
+//! metadata application. Their retained entry identities supply the keys, with at most one conflict
+//! per operation credit. This workspace API is not a cache SDK. There is no mutable Core escape
+//! hatch.
 //!
 //! Construct [`Engine`] before storage recovery or admission. Prepare an owned [`Job`], offer it
 //! through [`Engine::submit`] and record [`Engine::executing`] before execution. Pass the returned
@@ -49,6 +51,7 @@ mod write;
 use kuna_core::{Config, Core, EntryId, Failure, RequestId, UploadId, UploadState};
 use serde::Serialize;
 
+use self::operation::{Outcome, Phase, Work};
 pub use self::{
     eviction::{EvictionCompletion, EvictionJob, EvictionOperation},
     lifecycle::{
@@ -63,10 +66,6 @@ pub use self::{
         AppliedWrite, PrivateFile, PrivateWrite, Rejected, WriteCompletion, WriteFailure, WriteJob,
         WriteOutcome,
     },
-};
-use self::{
-    inspection::NamespaceOwner as Namespace,
-    operation::{Outcome, Phase, Work},
 };
 
 /// Maximum supported operation-credit pool size. The starting profile uses eight credits.
@@ -145,7 +144,6 @@ pub struct Engine {
     operations: Box<[Operation]>,
     buffers: Box<[Option<Box<[u8]>>]>,
     limits: Limits,
-    namespace: Option<Namespace>,
 }
 
 impl Engine {
@@ -183,7 +181,6 @@ impl Engine {
             operations: operations.into_boxed_slice(),
             buffers: buffers.into_boxed_slice(),
             limits,
-            namespace: None,
         })
     }
 
@@ -378,7 +375,7 @@ mod tests {
             ),
             (0, 1, 1)
         );
-        assert_eq!(capture.namespace, None);
+        assert_eq!(capture.namespace_owners, [None; OPERATIONS_MAX]);
     }
 
     #[test]

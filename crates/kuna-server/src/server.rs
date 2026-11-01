@@ -302,7 +302,7 @@ impl Server {
     ) -> Result<(), Error> {
         let (allocation_count, allocated_bytes) = crate::allocation::counts();
         let capture = Capture {
-            schema_version: 3,
+            schema_version: 4,
             process_id: std::process::id(),
             adapter_event_position: self.event_position,
             core: self.engine.inspect(slot),

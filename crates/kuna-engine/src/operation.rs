@@ -3,10 +3,10 @@
 //! Operation-specific payloads execute I/O and apply metadata. This owner handles identity,
 //! submission, notification and release without freeing credits at dequeue or completion delivery.
 
-use kuna_core::EntryId;
+use kuna_core::{EntryId, Key};
 
 use crate::{
-    Engine, Namespace, OperationError, OperationId, Rejected, Write, WriteOutcome,
+    Engine, OperationError, OperationId, Rejected, Write, WriteOutcome,
     lifecycle::{Lifecycle, UploadKind},
 };
 
@@ -64,6 +64,14 @@ pub(crate) enum Work {
 }
 
 impl Work {
+    /// The pending operation itself owns same-key exclusion through rollback or application.
+    /// Private I/O and already-open chunks do not change which file a new open would name.
+    pub(crate) fn fences_namespace(self) -> bool {
+        matches!(self, Self::Lifecycle(record) if record.kind == UploadKind::Publish)
+            || matches!(self, Self::Read(record) if matches!(record.kind, crate::read::ReadKind::Open))
+            || matches!(self, Self::Eviction(_))
+    }
+
     /// Identifies the charge protected by this work, even after cancellation and upload-slot reuse.
     pub(crate) fn entry(self) -> EntryId {
         match self {
@@ -120,6 +128,27 @@ impl Phase {
 }
 
 impl Engine {
+    /// Scans at most operations_max records. A namespace operation retains its entry incarnation
+    /// until settlement, so no separate key table, conflict capacity or release lifecycle is
+    /// needed.
+    pub(super) fn has_namespace_conflict(&self, key: Key) -> bool {
+        self.operations.iter().any(|operation| {
+            let Some(work) = operation
+                .phase
+                .work()
+                .filter(|work| work.fences_namespace())
+            else {
+                return false;
+            };
+            self.core
+                .entry(work.entry())
+                .expect("pending namespace owner retains its entry")
+                .value()
+                .key()
+                == key
+        })
+    }
+
     /// Offers an owned job without releasing its credit. Rejection restores Preparing for rollback.
     /// The callback must retain the job or return that same job without executing it inline.
     /// Accepted publication becomes noncancellable before this method returns.
@@ -263,16 +292,5 @@ impl Engine {
     /// before returning control to the adapter. A physical result alone is not enough to call this.
     pub(super) fn release_operation(&mut self, id: OperationId) {
         self.operations[id.slot].phase = Phase::Free;
-        let namespace_owner = match self.namespace {
-            Some(
-                Namespace::Publication(owner)
-                | Namespace::ReadOpen(owner)
-                | Namespace::Eviction(owner),
-            ) => Some(owner),
-            None => None,
-        };
-        if namespace_owner == Some(id) {
-            self.namespace = None;
-        }
     }
 }

@@ -293,8 +293,9 @@ impl Files {
 
     /// Writes the final envelope, then atomically replaces the name. Supply this entry's private
     /// file and sealed value while holding the namespace boundary.
-    /// Settle a failure as garbage. Apply success to metadata before another namespace operation.
-    /// The copied entry and value do not keep the entry alive or permit using a reused slot.
+    /// Settle a failure as garbage. Apply success to metadata before another same-key namespace
+    /// operation. The copied entry and value do not keep the entry alive or permit using a
+    /// reused slot.
     pub(super) fn publish(
         &self,
         file: &mut File,

@@ -10,7 +10,7 @@ use kuna_core::{Digest, ENVELOPE_BYTES, EntryId, Failure, Key, ReaderId, Request
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    Engine, Namespace, OperationError, Rejected, TRANSFER_BYTES,
+    Engine, OperationError, Rejected, TRANSFER_BYTES,
     operation::{Completion, Job, Outcome, Work},
 };
 
@@ -273,7 +273,7 @@ impl Engine {
     /// Claims an operation credit, Core pin and namespace fence before opening a visible value.
     /// Missing values return None. Exhaustion and conflicts claim no pin, file or fence.
     pub fn prepare_read<F>(&mut self, key: Key) -> Result<Option<ReadJob<F>>, OperationError> {
-        if self.namespace.is_some() {
+        if self.has_namespace_conflict(key) {
             return Err(OperationError::Core(Failure::Busy));
         }
         let slot = self.available_operation()?;
@@ -308,7 +308,6 @@ impl Engine {
         };
 
         let id = self.prepare_operation(slot, Work::Read(work));
-        self.namespace = Some(Namespace::ReadOpen(id));
         Ok(Some(Job {
             id,
             payload: ReadOperation { read, execution: ReadExecution::Open },

@@ -35,10 +35,10 @@ Complete publication, full replacement reservations, pinned-reader accounting an
 before HTTP 200 are implemented under the assumptions below. Real disk workers and a protected
 installed service are not. A selected architecture isn't evidence that its final assembly works.
 
-Some mechanisms are deliberately still candidates: per-key fences, CLOCK, a capped-bucket index,
-resumable reclamation and recovery without eagerly hashing every body. Host size, useful capacity,
-entry counts and worker/buffer budgets need workload evidence too. Better builds, lower cost or
-simpler operation than another cache remain claims to measure, not consequences of using Rust.
+Some mechanisms are deliberately still candidates: CLOCK, a capped-bucket index, resumable
+reclamation and recovery without eagerly hashing every body. Host size, useful capacity, entry
+counts and worker/buffer budgets need workload evidence too. Better builds, lower cost or simpler
+operation than another cache remain claims to measure, not consequences of using Rust.
 
 ### Accepted costs
 
@@ -266,9 +266,9 @@ outcomes, retiring readers and eventually successful cleanup. Permanent I/O or u
 its ownership and charges. Elapsed time isn't evidence of reclamation.
 
 Safety must hold even when progress assumptions fail. Qualification must also show useful reuse and
-admission on representative churn, not only compliance with resource equations. Per-key fencing is
-one candidate for unrelated-key progress; a different mechanism is acceptable if it preserves
-same-key ordering through physical outcome application and meets the same observations.
+admission on representative churn, not only compliance with resource equations. Engine's key-local
+fences isolate namespace conflicts through physical outcome application. They do not reserve workers
+or global storage capacity for unrelated work.
 
 ## Implementation and qualification status
 
@@ -276,12 +276,12 @@ The current server executes disk calls synchronously and binds loopback only. Im
 qualification are separate: an existing path may have bounded test coverage, while a selected
 architecture still needs both code and observations.
 
-| Area               | Running today                                                                      | Still to establish                                                               |
-| ------------------ | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| Uploads            | Engine owns setup, body writes, publication and cleanup in serving and simulation. | Model/native checks exist, not real worker execution.                            |
-| Reads and eviction | Owned open, verification, streaming and eviction jobs share the namespace fence.   | Held-result and native descriptor/unlink checks exist, not concurrent execution. |
-| Disk workers       | Synchronous execution only.                                                        | Real startup, failure, disconnect, completion delivery and shutdown.             |
-| Protected service  | Loopback server, no authentication or installer.                                   | TLS/proxy permissions, protected operator access and the installed journey.      |
+| Area               | Running today                                                                       | Still to establish                                                               |
+| ------------------ | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| Uploads            | Engine owns setup, body writes, publication and cleanup in serving and simulation.  | Model/native checks exist, not real worker execution.                            |
+| Reads and eviction | Owned open, publication and eviction jobs fence only their key through application. | Held-result and native descriptor/unlink checks exist, not concurrent execution. |
+| Disk workers       | Synchronous execution only.                                                         | Real startup, failure, disconnect, completion delivery and shutdown.             |
+| Protected service  | Loopback server, no authentication or installer.                                    | TLS/proxy permissions, protected operator access and the installed journey.      |
 
 The mechanisms below distinguish current behavior, adopted obligations and replaceable candidates.
 [TESTING](TESTING.md) explains what each observation establishes. [README](../README.md) covers
@@ -407,11 +407,12 @@ cancellation, even if the client has left.
 
 For example, hold a replacement's rename completion before application. The filename may already
 refer to the new value, while Core still names the old one. The completion owns the returned private
-descriptor. Engine retains the credit, fence and full reservation, blocking read-open, eviction and
-new admission. An already-open reader can still read the old file. Applying known success makes the
-new value visible and transfers its charge to stored bytes. The old value stays charged while
-pinned. Applying observed failure instead moves the replacement's full charge to garbage and returns
-its descriptor for closure. Cleanup becomes eligible only after pending work settles and returned
+descriptor. Engine retains the credit, key-local fence and full reservation, blocking read-open,
+eviction and new admission for that key. Eligible work on other keys can proceed with spare
+resources. An already-open reader can still read the old file. Applying known success makes the new
+value visible and transfers its charge to stored bytes. The old value stays charged while pinned.
+Applying observed failure instead moves the replacement's full charge to garbage and returns its
+descriptor for closure. Cleanup becomes eligible only after pending work settles and returned
 descriptors close. Failed unlink keeps the charge for retry. Only application of successful unlink,
 including confirmed absence, permits reaping.
 
@@ -645,10 +646,32 @@ without wider visibility or mutable pool exposure.
 
 ### Namespace fences
 
-The current namespace fence is global. Per-key fences are a candidate for letting unrelated work
-proceed without sharing mutable metadata, provided workers and credits remain available. Either way,
-conflicting namespace work must stay ordered through metadata application. Same-key ordering, victim
-eligibility and unknown-outcome retention aren't optional costs of changing the mechanism.
+Engine fences each key using its existing pending open, publication or eviction operation. There is
+no separate fence table. One metadata owner still applies global byte and slot accounting. Namespace
+work on other keys can proceed when its execution resources and global capacity are available.
+Same-key work stays ordered from preparation through physical-result application.
+
+For example, prepare a replacement for key A, then hold its successful rename result. The filename
+already names new A, while Core still names old A. A new read-open or publication for A returns
+Busy, and eviction skips A. With a spare credit and sufficient capacity, B can admit an upload,
+prepare its publication, rename B and apply its result before A's result is applied. Existing A
+descriptors still name old A. Applying A's success updates visibility and charges before its
+conflict owner disappears. Neither B's progress nor a balanced byte total can establish which A each
+descriptor names.
+
+A pending namespace operation retains a generation-checked entry whose immutable key supplies the
+conflict identity. Its existing work record is the bounded conflict owner. There are at most
+operations_max active conflicts, with `0 < operations_max <= 16`. Startup operation storage remains
+`operations_max * size_of::<Operation>()`. Fencing adds no allocation, key copy or separately sized
+pool. Conflict checks scan at most operations_max records. Eviction advances Core's existing cursor
+one slot at a time, inspecting at most `min(scan_max, entries_max)` slots and checking each
+candidate against those records. A fenced victim consumes scan budget but no new credit. Selection
+cannot claim the same key twice. If no eligible victim is found, an encountered fenced candidate
+returns Busy. With no candidate, including when all values are pinned, it returns None.
+
+A separate key map would duplicate the retained entry identity and add capacity, insertion and
+release obligations. At this operation bound, scanning the existing records is the smaller owner.
+This is not a new lookup index or eviction policy.
 
 An owned rename can finish before the coordinator applies its completion. Opening the new filename
 against old metadata in that interval could give a reader the wrong file. The coordinator therefore
@@ -665,18 +688,19 @@ _Figure 2. A known outcome reaches metadata application and release. An unknown 
 keeps the fence held._
 
 Private chunks and already-open readers don't need that fence. They can progress while it is held if
-resources allow. Other namespace work and new upload admission wait. An ambiguous or lost outcome
-retains the fence and credit, and cannot be retried as an observed failure.
+resources allow. Only same-key namespace work and new upload admission wait. An ambiguous or lost
+outcome retains its operation, entry, fence and credit, and cannot be retried as an observed
+failure. It does not fence unrelated keys or make occupied execution resources available.
 
 Engine claims publication's fence during preparation. Rejected submission returns the job, and
 rollback releases its unissued fence. Acceptance moves the upload to noncancellable Publishing.
 Read-open claims the same fence when it pins metadata and releases it only when the adapter applies
 the open result, including failure. Eviction claims it at victim selection and releases it after
 successful metadata application or observed unlink failure. Unknown outcomes keep the fence held.
-Read-open and eviction each own an operation credit and an operation-identity fence. Cancelling an
-issued open retains both its pin and fence until application closes any returned file. Rejected
-submission returns the job for rollback without issuing I/O. Failed unlink retains the visible value
-and charge, while an unapplied successful unlink keeps its charge and fence.
+Read-open and eviction each own an operation credit that also identifies their key-local fence.
+Cancelling an issued open retains both its pin and fence until application closes any returned file.
+Rejected submission returns the job for rollback without issuing I/O. Failed unlink retains the
+visible value and charge, while an unapplied successful unlink keeps its charge and fence.
 
 <a id="credits-and-buffers"></a>
 
@@ -1043,9 +1067,11 @@ aren't serializable.
 
 The versions describe distinct parts of the response:
 
-- Aggregate and Engine operation/credit records use version 3. Core's nested schema remains
+- Aggregate and Engine operation/credit records use version 4. Core's nested schema remains
   version 1.
-- Read-open and eviction namespace owners identify operations, not reader or entry slots.
+- `namespace_owners` replaces the single nullable `namespace` owner. Its 16 entries correspond to
+  operation slots. Each non-null publication, read-open or eviction owner identifies an operation,
+  not a reader or entry slot. Other work and unused slots are null. Keys remain redacted.
 - Operation records include a nullable reader identity and lifecycle kind. Read jobs retain their
   originating read/request identities after cancellation. Eviction and cleanup have no request,
   upload or reader identity. Body writes have a null lifecycle kind.

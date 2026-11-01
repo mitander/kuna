@@ -109,7 +109,12 @@ fn check_read_owners(
         "read buffer owners",
     )?;
     require(
-        capture.namespace.is_some() == has_namespace_owner,
+        capture
+            .namespace_owners
+            .iter()
+            .filter(|owner| owner.is_some())
+            .count()
+            == usize::from(has_namespace_owner),
         "read namespace owner",
     )
 }
@@ -187,10 +192,7 @@ fn sim_read_cancellation_in_every_pending_phase_settles_without_delivery() {
 
             if is_opening {
                 assert_eq!(state.begin_upload(key_for(0), 1), Err(Failure::Busy));
-                assert_eq!(
-                    state.prepare_eviction(4).err(),
-                    Some(OperationError::Core(Failure::Busy))
-                );
+                assert!(state.prepare_eviction(4).unwrap().is_none());
             } else {
                 // Already-open operations must neither block replacement nor lose their old pin.
                 replace_abc_value(&mut state);
@@ -326,7 +328,7 @@ fn sim_open_fence_allows_private_chunks_and_already_open_reads_to_progress() {
         .prepare_read::<ModelFile>(key_for(0))
         .unwrap()
         .unwrap();
-    let namespace_owner = state.operations().namespace;
+    let namespace_owners = state.operations().namespace_owners;
 
     let job = state.prepare_verification(read).unwrap();
     let read = complete_read_chunk(&mut state, job, &mut []).read.unwrap();
@@ -346,7 +348,7 @@ fn sim_open_fence_allows_private_chunks_and_already_open_reads_to_progress() {
     let applied = state.apply(completion).unwrap();
     assert!(applied.delivered);
     assert_eq!(applied.outcome.written_bytes(), 1);
-    assert_eq!(state.operations().namespace, namespace_owner);
+    assert_eq!(state.operations().namespace_owners, namespace_owners);
     assert_eq!(state.operations().available, 3);
 
     state.rollback_read(held_open).unwrap();
@@ -539,7 +541,7 @@ fn sim_eviction_holds_physical_unlink_through_application_and_crash_windows() {
                 state.prepare_read::<ModelFile>(key_for(0)).err(),
                 Some(OperationError::Core(Failure::Busy))
             );
-            assert_eq!(state.begin_upload(key_for(1), 1), Err(Failure::Busy));
+            assert_eq!(state.begin_upload(key_for(0), 1), Err(Failure::Busy));
 
             let capture = state.operations();
             let expected_phases = if is_notified {
@@ -549,7 +551,7 @@ fn sim_eviction_holds_physical_unlink_through_application_and_crash_windows() {
             };
             check_read_owners(&capture, expected_phases, 0, true).unwrap();
             let mut forged = capture;
-            forged.namespace = None;
+            forged.namespace_owners.fill(None);
             assert!(check_read_owners(&forged, expected_phases, 0, true).is_err());
         }
 

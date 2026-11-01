@@ -7,6 +7,7 @@
 //! Helpers prepare ordinary starting state or observe resources. Each scenario keeps its fault
 //! scope, held results, application and cleanup order explicit.
 
+mod namespace;
 mod reads;
 
 use std::{
@@ -173,12 +174,10 @@ impl Fixture {
             self.server.engine.prepare_read::<fs::File>(key()).err(),
             Some(OperationError::Core(Failure::Busy))
         );
+        // These histories keep the old value pinned, so it is not even a victim candidate.
+        assert!(self.server.engine.prepare_eviction(4).unwrap().is_none());
         assert_eq!(
-            self.server.engine.prepare_eviction(4).err(),
-            Some(OperationError::Core(Failure::Busy))
-        );
-        assert_eq!(
-            self.server.engine.begin_upload(Key::Probe, 1),
+            self.server.engine.begin_upload(key(), 1),
             Err(Failure::Busy)
         );
     }
@@ -186,10 +185,14 @@ impl Fixture {
     /// Prepares a complete body through ordinary Engine setup/write jobs, without sealing or
     /// publishing. Fault tests for those earlier phases must drive them explicitly instead.
     fn written_upload(&mut self, body: &[u8]) -> (UploadId, PrivateFile<fs::File>) {
+        self.written_upload_for(key(), body)
+    }
+
+    fn written_upload_for(&mut self, key: Key, body: &[u8]) -> (UploadId, PrivateFile<fs::File>) {
         let upload = self
             .server
             .engine
-            .begin_upload(key(), body.len() as u64)
+            .begin_upload(key, body.len() as u64)
             .unwrap();
         let job = self.server.engine.prepare_setup(upload).unwrap();
         let completion = self
@@ -679,6 +682,7 @@ fn native_rename_completion_retains_namespace_and_descriptors_until_application(
             .engine
             .prepare_publication(upload, file)
             .unwrap();
+        let owner = kuna_engine::inspection::NamespaceOwner::Publication(job.id());
         let job = issue_job(&mut fixture.server.engine, job);
         let completion = {
             let _fault = faults::install(Faults {
@@ -701,6 +705,7 @@ fn native_rename_completion_retains_namespace_and_descriptors_until_application(
         for notified in [false, true] {
             descriptor.assert_open();
             fixture.assert_namespace_fenced();
+            namespace::progress_other_key(&mut fixture, owner);
             fixture.assert_charges(56, 51);
             assert_eq!(fixture.server.engine.lookup(key()), Some(old));
             let operations = fixture.server.engine.operations();

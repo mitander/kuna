@@ -291,9 +291,9 @@ owners rather than relying on queue length:
   These are physical observations in an optimized Rust test binary, not real worker delivery.
 - Setup/publication/cleanup jobs share credits but do not take transfer buffers. Fixed histories
   independently derive these owners and reject an unapplied completion counted as available.
-- Held rename completions block conflicting read-open, eviction and admission until application. Old
-  reader descriptors remain pinned through replacement. Lost outcomes retain ownership rather than
-  taking the observed-failure path.
+- Held rename completions block same-key read-open, eviction and admission until application. Other
+  eligible keys can progress. Old reader descriptors remain pinned through replacement. Lost
+  outcomes retain ownership rather than taking the observed-failure path.
 - Held successful private unlink keeps its logical charge until application. Failed unlink retains
   the charge for a later healthy retry.
 
@@ -326,8 +326,9 @@ verification and streaming with actual modeled bytes:
   AwaitingApplication. Pins, credits, buffers and fences remain until rollback or application.
 - Reject submission without losing the job. Exercise credit/buffer exhaustion, generation
   retirement, short application buffers and healthy retry.
-- Hold open/unlink results before application and challenge replacement, eviction and admission.
-  Already-open reads can proceed while namespace work is fenced. Replacement keeps old pins charged.
+- Hold open/unlink results before application and challenge same-key replacement, eviction and
+  admission. Unrelated namespace work and already-open reads can proceed with spare resources.
+  Replacement keeps old pins charged.
 - Preserve partial read progress before error/EOF. Reject failed complete verification before
   streaming. Duplicate or late receipts cannot alter reused owners.
 - Reconstruct eviction crash windows from the physical namespace. Lost outcomes retain their
@@ -335,8 +336,23 @@ verification and streaming with actual modeled bytes:
 - Negative controls conserve reported totals while releasing an unapplied buffer/credit or fence.
   Independent observations must reject those forged records.
 
+The fixed [namespace histories](../crates/kuna-server/src/simulation/namespace.rs) exercise
+simultaneous key-local conflicts, cancelled open versus publication, competing victim selection,
+one-slot scan budgets, rejected submission, cancelled preparation, entry/upload/request generation
+reuse and stale receipts. Expected conflict owners are supplied by the schedule, not reconstructed
+from Engine's reported counters. A wrong-owner negative control preserves the conflict count but
+must fail. The 16-credit case fills every conflict owner without another pool. Lost rename/unlink
+outcomes retain only their affected conflicts and charges while a third key can progress.
+
 Native read/eviction histories use the real adapter and observe descriptor identity, closure,
-retired charges, successful and failed unlink, backpressure and healthy progress. The existing
+retired charges, successful and failed unlink, backpressure and healthy progress.
+[namespace.rs](../crates/kuna-server/src/server/native_tests/namespace.rs) supplies an unrelated-key
+cycle through admission, private writes, held rename, verified/streamed literal bytes, descriptor
+closure and eviction. The native open, held rename success/failure and unlink success/failure
+histories execute this cycle both before result notification and while awaiting application for the
+held key. Each cycle checks exact operation conflict owners, pins and independently derived charges.
+Repeating it reuses unrelated slots without releasing the held owner. Cancellation of the held open
+must close its descriptor before releasing its pin, then allow same-key publication. The existing
 executable pressure, corruption, restart and post-header EOF cases remain required. None of these
 checks establishes real worker-thread scheduling or shutdown.
 

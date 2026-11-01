@@ -63,10 +63,10 @@ impl Engine {
 
     /// Reserves the full body and envelope before storage creation. Issued work keeps a cancelled
     /// private entry charged and unavailable for reuse, even when its upload slot is reusable.
-    /// A held namespace fence returns [`Failure::Busy`], even when no upload owns this key.
+    /// A pending namespace operation on this key returns [`Failure::Busy`], even without an upload.
     /// Other admission failures follow [`kuna_core::Core::begin_upload`]. No eviction is attempted.
     pub fn begin_upload(&mut self, key: Key, body_bytes: u64) -> Result<UploadId, Failure> {
-        if self.namespace.is_some() {
+        if self.has_namespace_conflict(key) {
             return Err(Failure::Busy);
         }
         self.core.begin_upload(key, body_bytes)

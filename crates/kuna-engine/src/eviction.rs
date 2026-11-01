@@ -6,7 +6,7 @@
 use kuna_core::{EntryId, Failure, Value};
 
 use crate::{
-    Engine, Namespace, OperationError, Rejected,
+    Engine, OperationError, Rejected,
     operation::{Completion, Job, Outcome, Work},
 };
 
@@ -40,33 +40,44 @@ impl Job<EvictionOperation> {
 }
 
 impl Engine {
-    /// Checks for credit, then scans up to `scan_max` entries for an unpinned live victim.
-    /// A selected victim claims the credit and namespace fence until rollback or application.
-    /// No victim returns `None`. Conflicts and exhaustion perform no scan or unlink.
+    /// Checks for credit, then scans up to `scan_max` entries for an unpinned, unfenced live
+    /// victim. Skips keys owned by pending open/publication/eviction work. Selection claims the
+    /// key until rollback or application. With no eligible victim, a fenced candidate returns
+    /// Busy, otherwise None. Credit exhaustion performs no scan. Preparation never unlinks.
     pub fn prepare_eviction(
         &mut self,
         scan_max: usize,
     ) -> Result<Option<EvictionJob>, OperationError> {
-        if self.namespace.is_some() {
-            return Err(OperationError::Core(Failure::Busy));
-        }
         let slot = self.available_operation()?;
+        let mut saw_conflict = false;
+        // Scan one slot per turn through Core's existing cursor. Rejected candidates still consume
+        // the caller's slot budget, so filtering cannot restart or multiply the entry-pool scan.
+        for _ in 0..scan_max.min(self.core.config().entries_max) {
+            let Some(entry) = self.core.eviction_candidate(1) else {
+                continue;
+            };
+            let value = self
+                .core
+                .entry(entry)
+                .expect("selected live victim")
+                .value();
+            if self.has_namespace_conflict(value.key()) {
+                saw_conflict = true;
+                continue;
+            }
 
-        let Some(entry) = self.core.eviction_candidate(scan_max) else {
-            return Ok(None);
-        };
-        let value = self
-            .core
-            .entry(entry)
-            .expect("selected live victim")
-            .value();
-        let record = Eviction { entry, value };
-        let id = self.prepare_operation(slot, Work::Eviction(record));
-        self.namespace = Some(Namespace::Eviction(id));
-        Ok(Some(Job {
-            id,
-            payload: EvictionOperation { record },
-        }))
+            let record = Eviction { entry, value };
+            let id = self.prepare_operation(slot, Work::Eviction(record));
+            return Ok(Some(Job {
+                id,
+                payload: EvictionOperation { record },
+            }));
+        }
+        if saw_conflict {
+            Err(OperationError::Core(Failure::Busy))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Releases unissued eviction credit/fence without discarding a value or changing its charge.
