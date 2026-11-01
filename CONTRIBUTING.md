@@ -1,9 +1,12 @@
 # Contributing
 
-Start with [README](README.md) to build and run Kuna, then read [Style](STYLE.md) and the affected
-[design contract](docs/DESIGN.md). Before changing behavior, name the invariant and an observation
-that could expose its violation. Read the implementation and direct tests, then inspect the finished
-diff.
+Kuna's interesting changes usually cross a boundary: a file becomes visible, a reader lets go, or a
+late completion arrives after its request has gone. Start with the behavior you want to change and
+an observation that would tell you it went wrong. Then follow that operation through the
+[design](docs/DESIGN.md), implementation and direct tests.
+
+[README](README.md) gets the server running. This page gets a change ready for review.
+[Style](STYLE.md) covers expressing ownership and control flow in the code.
 
 ## Setup
 
@@ -15,7 +18,8 @@ cargo xtask setup
 ```
 
 [Development](docs/DEVELOPMENT.md#setup) lists prerequisites, tool pins and focused commands. Setup
-is explicit. Later checks work offline and do not install missing tools or change your shell.
+is explicit. Once the pinned toolchains and tools are present, checks work offline without changing
+your shell. Development also explains how to disable rustup's automatic toolchain installation.
 
 ## Make a change
 
@@ -29,14 +33,18 @@ work and cross-cutting runtime changes also need `cargo xtask native`. Put regre
 [owning boundary](docs/TESTING.md#test-boundaries). Keep expected values and semantic snapshots
 independent of the implementation.
 
-Preserve architectural contracts through refactors. Metadata changes go through the
-[coordination owner](docs/DESIGN.md#selected-coordinator-boundary), shared by serving and modeled
-execution. An intentional design change must update its owning explanation with the reason,
-consequences and affected checks. [Style](STYLE.md#documentation-responsibilities) describes the
-documentation owners.
+Keep the [client boundary](docs/DESIGN.md#artifact-and-client-contract) in view. Clients decide
+identity, applicability and fallback. Kuna publishes complete bytes and settles the work that owns
+them. A new artifact type doesn't need server-owned recipes or workflow semantics.
 
-Each checkout must have one editing process. Preserve unrelated edits and user data. Do not widen
-internals into a testing SDK or create another cache/client harness.
+Metadata changes go through the [coordination owner](docs/DESIGN.md#selected-coordinator-boundary),
+shared by serving and modeled execution. Tests exercise that owner rather than a second coordinator
+or a wider testing API. The [guarantee map](docs/TESTING.md#artifact-contract-evidence) shows where
+to observe each promise.
+
+Inspect the finished diff, including its explanation. If a design changes intentionally, document
+why, what it costs and which checks cover it. [Style](STYLE.md#documentation-responsibilities)
+points to the right page. Keep one editing process per checkout and preserve unrelated work.
 
 ## Checks and review
 
@@ -56,7 +64,8 @@ Ordinary green CI cannot substitute for it.
 
 ## Permissions
 
-Kuna is under development, not an installed or remotely exposed service. **Do not commit, publish,
-deploy, install a service or expose a listener beyond loopback without explicit permission.**
+Development commands use disposable stores and loopback listeners. Never point a test at valuable
+data or a live service. A local test run doesn't install Kuna or authorize changes to an existing
+deployment.
 
 Coding agents should also read [AGENTS.md](AGENTS.md).

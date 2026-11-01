@@ -1,5 +1,9 @@
 # Client qualification
 
+A compiler-cache hit is useful only if the build gets the right output. A cache outage should cost
+less than the work it was meant to save. This guide checks the existing sccache route against
+uncached output controls and keeps the unresolved whole-build outage limit visible.
+
 Choose checks with the [testing guide](../TESTING.md#required-checks-for-a-change), then follow its
 [Linux preparation](../TESTING.md#run-linux-qualification) in a fresh owned Linux x86-64 checkout.
 Run xtask commands from the Kuna repository root. The prepared-fixture rerun below uses the ripgrep

@@ -1,6 +1,10 @@
 # Testing
 
-Choose checks from the table below. Run commands from the repository root after
+The simulator can check who owns a file after cancellation. It can't establish what the filesystem
+actually did. A native test can observe that file, but it can't show whether a real build saved work
+or waited too long on a broken backend. Kuna tests those boundaries separately.
+
+Use the table below to choose checks. Run commands from the repository root after
 [setup](DEVELOPMENT.md#setup).
 
 <a id="ordinary-completion-and-targeted-lanes"></a>
@@ -21,14 +25,15 @@ A required check or review that hasn't completed leaves the work incomplete. Dur
 a focused check that can expose the defect, then finish with the required checks above. Check that a
 test filter actually ran tests.
 
-Separate the [three evidence responsibilities](DESIGN.md#three-evidence-responsibilities).
-Correctness and operating qualification are mandatory for a supported release. Actual-runner reuse
-and whole-build outage behavior establish workflow feasibility. Comparative preference is a
-separately selected experiment, not a release gate. A completed experiment can yield an unfavorable
-comparison. Neither result waives correctness, access, lifecycle or the whole-build outage policy.
-Profile and capacity qualification is currently [paused](DESIGN.md#workflow-feasibility-decision)
-until a credible upstream aggregate-cost path justifies reopening it. Existing qualification
-commands are procedures, not evidence that this condition has been met.
+Release support needs more than green development checks: the claimed client/service profile must
+meet its correctness, access, lifecycle and workflow requirements. A comparative benchmark is a
+separate question, not a release gate. [Design](DESIGN.md#three-evidence-responsibilities) explains
+the distinction.
+
+sccache profile and capacity qualification is [paused](DESIGN.md#workflow-feasibility-decision)
+until a credible upstream path can bound aggregate whole-build outage cost. Artifact-only profiles
+can qualify independently without weakening build-support requirements. The commands below remain
+maintained procedures, not evidence that the pause has been resolved.
 
 ## Runs, suites and CI lanes
 
@@ -54,104 +59,17 @@ verification can establish separately from the observed command or CI outcome.
 [Development](DEVELOPMENT.md) owns setup, the deterministic gate, focused commands and the native
 command. This page owns check selection, test boundaries, hosted CI and result interpretation.
 
-## Inspect test coverage
+<a id="inspect-test-coverage"></a>
+<a id="read-the-reports"></a>
+<a id="check-coverage-from-killed-servers"></a>
+<a id="challenge-accounting-and-ownership-tests"></a>
 
-Coverage is an optional Linux diagnostic, not a required push/PR check. Prepare its tools
-explicitly, then run the existing tests with measurement enabled:
+## Optional diagnostics
 
-```sh
-cargo xtask setup coverage
-cargo xtask coverage
-```
-
-Ordinary `setup` doesn't install LLVM tools, cargo-llvm-cov or coverage.py. Coverage setup installs
-only those tools into the pinned compiler and `.dev-tools`. macOS profiling is not supported.
-
-Open the printed Rust and Python HTML paths under `.build/coverage/run-*`. Each invocation keeps a
-new report directory. To choose its location, supply a new or empty directory:
-
-```sh
-cargo xtask coverage --output .build/coverage-report
-```
-
-The runner uses the pinned cargo-llvm-cov and coverage.py from coverage setup, plus the pinned
-compiler's LLVM tools. It runs offline, opens only test-owned loopback sockets and doesn't run
-released clients or benchmarks. Instrumented builds live in `.build/coverage-target`, regardless of
-an ordinary `CARGO_TARGET_DIR`. The command neither overwrites `.build/binary-path` nor supplies an
-executable for qualification. It holds a lock against another coverage run and rejects source
-changes during collection. Ordinary `ci` and `native` remain required checks on uninstrumented
-inputs.
-
-### Read the reports
-
-There is one HTML report per language:
-
-- **Rust runtime** (`rust/html/index.html`): Core, Engine and serving, exercised by workspace units,
-  simulation, ignored native adapter tests and Python executable tests. The report excludes xtask,
-  simulation/replay sources and dedicated test files. Their execution of runtime code still counts.
-- **Python tooling** (`python/html/index.html`): statement and branch coverage from every
-  `tests/test_*.py` suite, including offline evidence observers and executable/proxy tests. Python
-  subprocesses aren't separately traced, so code exercised only in a child can still appear
-  unexecuted.
-
-Rust reports include line and region execution, not nightly-only branch or doctest coverage. Totals
-still include inline test bodies and shared runtime/command dispatch files. Test-only adapter faults
-are excluded. Python reports exclude `test_*.py` bodies but include unexecuted maintained tooling
-modules. The runner retains Python JSON and parser-counter exports for its collection checks, not
-additional presentation formats. There is no combined percentage or minimum score.
-
-`summary.json` records status, phase commands/logs/timings, source-manifest digest and the
-instrumented binary digest. `source-sha256.txt` binds the report to its inputs. Missing expected
-data or reports, a failed test or changed source makes the command fail. A report shows where code
-executed, not whether its assertions detect a bug. Investigate uncovered high-risk paths rather than
-raising a score with tests that assert nothing.
-
-### Check coverage from killed servers
-
-The executable tests keep their existing termination and crash behavior. LLVM continuously maps
-profile counters to a file, so collection doesn't require a graceful exit or a production profiling
-endpoint. Linux uses runtime counter relocation. This setting applies only to instrumented builds.
-
-Before reporting success, two controls use the existing process fixture to upload and read literal
-bytes, then terminate the real server with SIGTERM or SIGKILL. The runner independently merges each
-PID's profile and requires executed lines in the production HTTP parser. An existing profile full of
-zero counters is not success. Each test family's profiles must also contain executed unit,
-simulation, native-test or protocol functions as appropriate, so an empty test filter can't pass
-through allocator activity alone. `collection.json`, the individual probe exports and per-family
-profiles retain these observations. Changes to the compiler or profiling tools must preserve these
-controls. They validate profile collection, not storage durability.
-
-When changing collection or setup, exercise `ci`, `native` and Linux `coverage` against the finished
-inputs.
-
-## Challenge accounting and ownership tests
-
-Mutation testing is an opt-in check, separate from ordinary CI. Install the pinned tool once,
-preview its selected mutations, then run them:
-
-```sh
-cargo xtask setup mutants
-cargo xtask mutants --list
-cargo xtask mutants
-```
-
-Setup builds cargo-mutants with its published lockfile into `.dev-tools`, using the pinned compiler.
-The check runs offline in a disposable source copy, not the editing checkout. It uses release units
-from Core/Engine and the server's simulation observers. Ignored native tests and Python/client
-workloads are not part of this check.
-
-[.cargo/mutants.toml](../.cargo/mutants.toml) intentionally selects only cancellation charge
-transfer, last-reader release, retired-credit rejection and namespace-fence release. Review `--list`
-when changing that selection. The command doesn't accept arbitrary scope or in-place overrides.
-
-Read `.build/mutants.out/missed.txt` and the tool's `outcomes.json` and per-mutation logs.
-Cargo-mutants keeps the previous output as `mutants.out.old`, replacing any older copy. A surviving
-mutation is a lead to investigate, not automatically a bug or permission to exclude it. Strengthen
-the owning assertions when observable incorrect behavior survives. Passing establishes only that the
-selected generated mistakes were detected, not exhaustive correctness. Uncompilable mutations are
-inconclusive, and timeouts need separate inspection. Inspect representative caught failures too: a
-production assertion detecting corruption and an independent oracle observing wrong ownership or
-values provide different evidence.
+[Coverage and mutation testing](testing/diagnostics.md) help investigate gaps in the tests. The
+reference covers tool setup, report interpretation, killed-process collection controls and the
+selected ownership mutations. They aren't part of the ordinary gate. Changes to their tooling still
+need the checks in the table above, and neither diagnostic replaces `ci` or `native`.
 
 <a id="request-and-interpret-hosted-ci"></a>
 
@@ -271,6 +189,84 @@ specified independently, without calling production helpers to obtain them.
 <a id="guarantee-map"></a>
 
 ## Coverage by guarantee
+
+### Artifact contract evidence
+
+The [client contract](DESIGN.md#artifact-and-client-contract) gives the server and producer
+different promises to keep. The following map connects each promise to its implementation, an
+independent observation and a control that should fail. Client and installed-service requirements
+remain outstanding where named below. This isn't a record of lanes that already passed.
+
+**Keys and applicability.** `protocol.rs` validates key spelling, not artifact meaning. A real
+producer must compare its result with an independently derived reference for the exact source/recipe
+inputs. Intact bytes for the wrong source, recipe, scope or envelope version must be rejected.
+Protocol and native byte tests establish transport. Client support needs the producer's
+applicability trials too.
+
+**Complete publication and replacement.** Engine's upload lifecycle, Core visibility and the file
+adapter's rename share this responsibility. Tests observe private/final files, literal old/new
+bodies and pinned descriptors/inodes while publication is held before application. Interrupted
+bodies can't become hits. Wrong-value and early-fence-release controls must fail even with balanced
+totals. Simulation and `native` exercise this today. The claimed installed route must repeat it.
+
+**Stored-byte integrity.** Engine verification and the file adapter are checked by mutating
+separately prepared envelopes and bodies, requiring errors before 200 and incomplete delivery on
+post-header truncation. Same-length wrong bytes must fail. Existing native/executable corruption and
+EOF cases cover that boundary. Client and installed trials must also reject an intact but
+inapplicable artifact and validate complete delivery.
+
+**Resource bounds.** Core admission and Engine settlement are checked against independently derived
+charges and observed files, pins, credits and buffers under pressure. A wrong owner or early
+available credit/buffer must fail even when totals balance. Units, held-result simulation and native
+tests cover the logical accounts. Installed profiles must observe physical disk headroom and process
+memory separately, not infer them from those counters.
+
+**Cancellation and unknown outcomes.** Engine's jobs, completions and namespace fence retain the
+obligations. Fixed histories and native tests hold rename/unlink outcomes before application,
+following descriptors and charges through cancellation, failed cleanup and healthy retry. A lost
+outcome cannot become failed I/O or available capacity. The descriptor observer must reject false
+closure. Real worker failure/shutdown and installed store-lock retention still need proof.
+
+**Cache loss and restart.** File recovery tests kill servers and compare surviving complete values,
+while checking that unknown data is untouched. A bad retained digest cannot survive as a hit, and an
+unknown name cannot authorize deletion. Executable recovery/locking tests cover the server.
+Selected-client and installed restart/loss trials must also fail a client that depends on its cached
+copy being retained. None establishes power-loss durability.
+
+**Outage cost.** The client's whole-operation policy and service assembly need healthy, absent,
+stalled and recovered trials against independent no-cache output/cost controls. Renewed per-request
+deadlines, watchdog-assisted completion and lost PUT replies classified as failure cannot establish
+bounded fallback. sccache keeps its released-client and five-second whole-build gate. Artifact
+profiles need their own declared whole-operation allowance and installed producer journey. Generic
+GET/PUT tests can't establish either.
+
+#### Qualify a selected artifact client
+
+These are acceptance obligations for a future real-client trial, not an implemented artifact suite.
+The client producer supplies its profile and independent reference workload. Extend the existing
+native/executable and client observation owners rather than adding a parallel coordinator or test
+framework.
+
+1. Name the exact source and canonical recipe identity, envelope schema, trust/scope rules and
+   replacement/refresh policy. Before running the trial, declare an absolute whole-operation time
+   budget and cost allowance. Use the selected existing route and a dedicated loopback
+   instance/store. Record source, executable and client identities.
+2. Compare three alternatives: no cache, the smallest competent app-owned cache, and isolated Kuna.
+   Use the same input/recipe identities and matched logical storage budgets for the caching arms.
+   Include cold derivation, population and validated warm reuse. Observe correct useful output
+   independently, not just a 200 or a hit counter. Change source and recipe independently, then
+   offer intact but inapplicable envelopes as negative controls.
+3. Exercise miss, pressure/rejection, eviction/cache loss, corruption, restart, absent/stalled
+   cache, interrupted GET/PUT and lost PUT reply. Require complete delivery, current permissions and
+   bounded optional-cache cost. Keep a derived result usable when its optional publication is
+   uncertain.
+4. Qualify the actual installed client/operator route before claiming installed support, including
+   the backend resource, access, readiness and lifecycle requirements. Attach missing observations
+   to the profile rather than treating compatibility or this contract as a pass.
+
+The [support matrix](../README.md#current-support-and-limitations) stays experimental until that
+profile has evidence. A contract challenge reviews ownership, client authority and both ordinary and
+failure traces. It does not substitute for any native or installed observation above.
 
 ### Capacity and identity checks
 
@@ -419,186 +415,26 @@ Stop the fixed history between cancellation, reuse and late completion to see wh
 doesn't imply free storage.
 
 <a id="replay-debug-control-and-snapshots"></a>
-
-### Capture a checkpoint
-
-```sh
-cargo xtask explore -- --seed 7 --events 1000 --debug-stage reservation_released > capture.json
-cargo xtask explore -- --seed 7 --events 1000 --debug-stage slot_reused > reused.json
-cargo xtask explore -- --seed 7 --events 1000 --debug-stage stale_rejected > stale.json
-cargo xtask explore -- --seed 7 --events 1000 --debug-stage complete > complete.json
-```
-
-Each checkpoint has a specific observation:
-
-- `reservation_released`: reservation is zero, while 58 bytes remain charged as garbage.
-- `slot_reused`: the same upload slot now has a different generation.
-- `stale_rejected`: old progress was rejected and the replacement's written position remains zero.
-- `complete`: reservation is zero, stored bytes are 68 and one stale notification was rejected.
-
+<a id="capture-a-checkpoint"></a>
 <a id="reproduce-the-same-history"></a>
-
-### Replay identity and arguments
-
-The random scheduler also stops at a requested event prefix. Asking for N+1 reruns the history from
-the beginning and executes one event beyond N. A bookmark binds source SHA-256, compiler, target,
-configuration, the two-value initial store, scheduler version, seed and prefix. Version 4 uses
-source-owned SplitMix64 with an FNV semantic signature. It includes owned upload lifecycle jobs and
-the shared namespace fence, which changes which scheduled operations can proceed. Refactors must
-preserve operation choice order, coverage bits and RNG draw order.
-
-Before seeded execution, both the CLI and seeded tests flush a `simulation-reproduction` JSON record
-to stderr. It includes source SHA-256, an executable file digest, compiler, target, build profile,
-optimization level, encoded Rust flags, debug-assertion setting, model/operation limits, initial
-state, scheduler version, seed and requested event prefix. The record survives a later assertion
-panic without changing scheduler choices or the final stdout capture format. A file-read or output
-failure prevents execution.
-
-Run from an owned, stationary artifact. Do not rebuild, overwrite or replace its executable file
-from process launch through replay. `executable_file_sha256` hashes the file at `current_exe()` and
-is cached per process. The record names this caller obligation as
-`executable_file_assumption: "unchanged_since_launch"`. It does not establish the loaded-image
-identity if the pathname was replaced, including on macOS. The executable test uses its own copy,
-checks the digest before launch and after exit, and never modifies that copy during execution.
-
-A returned simulation error also produces a failed stdout capture and nonzero exit. A panic can
-prevent that final capture. Save both stdout and stderr, not just the seed, and retain the matching
-source and executable. Invalid arguments or output failure can prevent a complete record. For a
-longer history:
-
-```sh
-cargo xtask explore -- --seed 19 --events 100000 > replay-19.json
-```
-
-The defaults are `--seed 1 --events 1000 --debug-stage complete`. Flags can appear in any order.
-Repeated or unknown flags, missing values and event counts above one million are rejected. A capture
-is a record for replay from the beginning. It contains neither enough state to restore the simulator
-nor a way to roll back a live process.
-
-To locate a failure, rerun the recorded source, executable and seed with shorter `--events`
-prefixes. Narrow the passing/failing boundary, then inspect adjacent prefixes and preserve the
-important history as a fixed regression at its owning boundary. A general history shrinker needs a
-demonstrated case that prefix replay cannot resolve. Do not silently change the scheduler or
-regenerate an expected snapshot to make a failure disappear.
-
+<a id="replay-identity-and-arguments"></a>
 <a id="keep-the-expected-snapshot-independent"></a>
-
-### Expected cancellation snapshot
-
-`crates/kuna-server/src/snapshots/cancel_reuse.json` records the reviewed expected result for this
-history. There is no automatic update command. Change the snapshot when expected behavior changes,
-not when private layout changes or the implementation fails to match it.
-
+<a id="expected-cancellation-snapshot"></a>
 <a id="test-production-coordination-in-the-simulator"></a>
-
-## Simulation contract
-
-The simulator must call production Engine coordination and settlement as well as Core. Its own work
-is scheduling, RNG, modeled execution and the complete namespace. It must not reproduce Engine's
-operation lifecycle, credit accounting or namespace fences in another coordinator.
-
-The [operation histories](#coverage-by-guarantee) use owned Engine jobs and completions, not
-synchronous compatibility mutation methods. The random driver's semantic version oracle remains
-independent of the fixed read histories' modeled bytes and digest fixtures.
-
-Keep the proof layers distinct:
-
-- **Semantic expectations:** the seeded model specifies values, progress, pins and charges from its
-  own history. Fixed read histories use independently specified literal bytes and digest vectors.
-  `audit_core_records` additionally checks consistency among production records. That audit is not
-  an independent semantic oracle.
-- **Controlled production execution:** modeled descriptors and syscall outcomes drive real Engine
-  preparation, submission, execution and application. This exercises the production owner without
-  reproducing its coordinator, but does not establish filesystem behavior.
-- **Fixed held-result histories:** upload and read cases explicitly expect Preparing, Queued,
-  Executing and AwaitingApplication owners. They retain results before application and challenge
-  early credit, buffer, pin or fence release. The fixed cancellation history also preserves its
-  reviewed Core semantic snapshot.
-- **Native observations:** real files, bytes, inodes and descriptor lifetimes test the adapter's
-  physical obligations under controlled syscall outcomes. The ordinary executable has separate wire,
-  restart and storage tests.
-- **Real workers:** concurrent scheduling, completion delivery, fatal failure, store-lock retention
-  and shutdown remain unimplemented and unqualified.
-
-Receiving a completion is not enough to make its resources available. The layers above test that
-rule at different boundaries, not with interchangeable evidence.
-
-In [seeded.rs](../crates/kuna-server/src/simulation/seeded.rs), `History::check` requires the
-execution resource kind implied by each `Model.pending` record: no owner for an absent record, one
-private file for idle intent, one write job for pending writes or one publication job for pending
-publication. `Model::check_credits` derives expected queued writes and publications from that same
-semantic pending intent, not the execution inventory. Writes hold a transfer buffer. Publications do
-not. Cancellation retains the resource kind implied by still-pending I/O.
-
-Owner-local negative controls reject missing, extra and misclassified publication owners, including
-a queued publication where the model expects an idle private file. A publication/private-file swap
-must fail even when aggregate counts and private bytes match. Separate forged credit captures keep
-totals balanced while releasing or adding a publication credit, or assigning it a transfer buffer.
-These checks establish after-event ownership under the seeded scheduler's atomic rename/application
-boundary. The fixed held-result histories remain necessary.
-
+<a id="simulation-contract"></a>
 <a id="check-values-and-resource-owners"></a>
-
-### Values and resource owners
-
-The independent oracle contract requires complete values, versioned pins, namespace state and
-expected owners, charges and pending operations, not production pools or eviction choices. The
-seeded checks derive the following from the oracle's own state after every event:
-
-- One upload owner for each private entry and at most one live value for each key.
-- The exact resource kind per pending upload and the corresponding credit and buffer owners.
-- Matching model pins and Core readers, including generation and stable entry identity.
-- Complete reservation/live/retired/garbage charges and the resource inequality.
-- The values lookup and pinned reads are expected to return.
-
-These checks must not depend on production counters or assertions. Production assertions still catch
-impossible internal relationships, but the oracle must find a defect even if none fires. Negative
-controls must challenge its observations, not just provoke a panic. Preserve important fixed
-schedules and semantic snapshots of values, owners, charges and pending work. Pool layout is not a
-snapshot contract.
-
+<a id="values-and-resource-owners"></a>
 <a id="exercise-failure-overlap-and-healthy-progress"></a>
-
-### Failure, overlap and healthy progress
-
-The scheduler issues writes separately from delivering completions. It can split or duplicate a
-completion, cancel pending work, deliver stale outcomes after reuse, fail writes or renames, hold
-readers through replacement or eviction, and restart from the modeled complete namespace.
-
-Histories start with two specified complete values, so reads and eviction don't depend on a new
-upload succeeding. Two hot keys, long-held readers and a four-entry pool create overlap and metadata
-pressure. Separate byte properties exercise reservation pressure. Fault-heavy intervals alternate
-with healthy ones.
-
-The fixed run repeats 32 seeds of 1,000 events exactly. All 13 operation classes and these six
-overlaps must execute:
-
-- Cancellation with pending I/O.
-- Stale completion after reuse.
-- Failed publication.
-- Replacement with a pinned reader.
-- Metadata exhaustion.
-- Failed write after a partial write.
-
-Keep this fixed set in routine CI. Longer campaigns are opt-in or separately budgeted. When release
-guards or overflow behavior change, also exercise a short declared seed set with the optimized
-executable, for example seeds 0, 7 and 19 at 1,000 events using `cargo xtask explore`. Preserve each
-run's stdout and stderr. Coverage and targeted mutation remain diagnostics without percentage gates.
-
-Every semantic counter must be nonzero across the fixed seeds. Healthy-window publications also have
-a separate counter. Publishing in a fault-only interval must not advance it. The seeded test checks
-that distinction with a fault-only interval that really publishes. This counter stays internal,
-outside replay JSON. The [observer negative controls](#negative-controls-for-the-observers) check
-wrong values and unowned pins.
-
+<a id="failure-overlap-and-healthy-progress"></a>
 <a id="keep-the-progress-assumptions-explicit"></a>
+<a id="progress-assumptions"></a>
 
-### Progress assumptions
+### Replay and model reference
 
-Progress depends on I/O completing, cleanup retries continuing, readers releasing and enabled
-operations being selected. Permanent faults or pins can prevent admission. A bounded history is
-neither an exhaustive state search nor a promise that every request finishes. Native tests still
-have to observe rename, reader lifetimes and cleanup on real storage.
+[Simulation and replay](testing/simulation.md) gives the checkpoint commands, identity records,
+snapshot contract, model expectations and fixed fault histories. The simulator drives production
+Engine coordination. Its independent oracle supplies expected values and owners, not a second
+coordinator. Modeled effects don't replace native filesystem or real worker observations.
 
 <a id="linux-client-and-benchmark-qualification"></a>
 
@@ -628,81 +464,74 @@ pass nor skips requested suites.
 - With no suites selected, the runner performs common checks and replay only. This qualifies neither
   a client nor an experiment.
 
-[Experiments](testing/measurements.md#run-an-experiment) have separate explicit commands. There is
-no implicit `all` selection. `qualify --output DIR` replaces `fast`; `tests/linux.sh` and the old
-lane aliases are retired. Use xtask for assembled runs. Individual scenario modules can still run
-directly in a prepared fixture, without forwarding scripts.
+[Experiments](testing/measurements.md#run-an-experiment) are selected separately. There is no
+implicit `all`. Use xtask for assembled runs, or rerun an individual scenario directly in its
+prepared fixture.
 
 <a id="read-the-run-summary"></a>
 
 ### Run summaries
 
-Open `summary.json` first. It records ordered suite selection, source-manifest/binary digests, phase
-results, verification status, elapsed times and log paths. Progress is also printed to stdout, while
-replay captures stay separate from stderr.
+Open `summary.json` first. It shows the ordered suite selection, tested source/executable digests,
+phase results, timings and log paths. Every selected workload and its evidence check must pass. A
+killed runner may leave the summary marked `running`.
 
-Each suite keeps its existing formats under a child directory such as `client/`, `reuse/` or
-`history/`. Direct client completions are `client/direct/repeat-N/client-completed.json`. Reuse
-completion is `reuse/reuse/completed.json`.
+Suite records live beneath `client/`, `reuse/` or `history/`. The main completion records are:
 
-Success requires every selected workload and its retained-evidence check to pass. A killed runner
-may leave a summary marked `running`. The directory retains the tested executable, identities and
-derived `verification.json`. The verifier checks observations independently rather than trusting
-that report. `KUNA_RUN_ID` and `KUNA_SOURCE_ID` are optional unverified caller labels. Offline
-`tests/test_linux.py` exercises orchestration with fake commands.
+```text
+client/direct/repeat-N/client-completed.json
+reuse/reuse/completed.json
+```
+
+The output directory also retains the tested executable, identities and `verification.json`. That
+last file is a report, not an input the verifier trusts in place of raw observations. Progress goes
+to stdout, with replay captures and stderr kept separately. Optional `KUNA_RUN_ID` and
+`KUNA_SOURCE_ID` values are caller labels, not verified identities. Offline orchestration tests live
+in `tests/test_linux.py`.
 
 <a id="tooling-ownership"></a>
 <a id="where-the-qualification-tools-live"></a>
 
 ### Tooling responsibilities
 
-The standard-library package `tests/kuna_tooling/` holds the maintained tools. `run.py` prepares
-runs, selects suites, isolates output roots and reports phases. `ripgrep_profile.py` owns client
-profile preparation, including source revisions, lockfile checks, tool pins and fixture paths.
-History selects its revision/churn sequence, while the profile prepares and validates each selected
-revision using an explicit source root, not the coordinator's current directory. Execution receives
-its prepared source root and environment explicitly. Common coordination does not infer a workload's
-checkout layout or compiler version. `cli.py` parses developer commands. xtask forwards to
-`tests/tooling.py`. Shell setup scripts provision pinned tools and dependencies, not scenarios.
+The tools live in `tests/kuna_tooling/`. Start with the boundary you're changing rather than the
+whole package.
 
-`server.py` supplies the reusable loopback process fixture outside executable tests.
-`client_command.py` owns transient client command sessions, process-window sampling and group
-retirement on failure. `sccache.py` owns the concrete client environment, socket-based process
-identity, write settlement and daemon retirement. Neither imports workload scenarios. This keeps
-command cancellation separate from stopping the longer-lived client daemon, without requiring a
-workload coordinator to obtain those mechanisms. `client_fixture.py` composes those owners with
-loopback resources and command records. Callers choose the backend destination and client socket
-before startup. Both reuse workers receive the same backend destination during construction, rather
-than changing a fixture and its proxy separately. Session configuration stays fixed while each build
-or probe receives its own compiler-environment copy. History passes its selected Rust flags per
-build, so a variant cannot change the next operation's baseline. `ripgrep.py` owns Cargo builds and
-independent search-output controls. `compiler_probe.py` owns the tiny Rust probe and can run without
-ripgrep or client conformance. Client conformance, reuse, history and lookup compose only the
-workloads they use. Scenarios own fault ordering rather than embedding it in a workload.
-`lookup_proxy.py` belongs only to the lookup investigation. It reuses trace transport and redacted
-request observations, but owns stall arming, release and handler retirement. The shared proxy has no
-lookup-stall policy. Native checks collect `test_trace_proxy.py` and `test_lookup_proxy.py`
-separately. `measurement.py` owns shared resource, store and compiler-output observations, JSON
-writing and measurement identities without importing workload scenarios. History and benchmark
-modules own their experiments. `history_inputs.py` describes the revision/churn sequence for both
-execution and independent acceptance, without producer logic or expected outcomes.
+#### Prepare a run
 
-`evidence_files.py` owns bounded stationary reads. `evidence_identity.py` binds source, executable,
-measurement and replay identities. Capability-specific acceptance lives in `client_evidence.py`,
-`reuse_evidence.py`, `history_evidence.py` and `benchmark_evidence.py`, without importing producers.
-`verify_evidence.py` composes these checks and independently specifies the assembled phase
-inventory. The matching `test_*_evidence.py` files exercise each acceptance owner using separate
-synthetic fixtures. Each capability supplies explicit record-writer functions over the shared
-source/identity test fixture. `test_evidence.py` calls those writers directly to assemble selection
-and neighboring-suite isolation cases, without capability fixture inheritance.
-`test_files_evidence.py` checks the reader without workload fixtures. `ci` collects these offline
-tests explicitly, while coverage's existing `test_*.py` discovery includes them too. `source.py`
-owns the shared source inventory.
+[run.py](../tests/kuna_tooling/run.py) selects suites, isolates output and reports phases. Workload
+profiles prepare pinned sources and tools, then pass an explicit source root and environment into
+execution. The coordinator doesn't guess a workload's checkout layout or compiler version.
 
-Dispatch must not supply expected responses or success criteria. Scenarios select their measurements
-and workloads. Retain each raw observation once and derive summaries from it. The
-[history layout](testing/measurements.md#retention-records-and-limits) keeps build results separate
-from store observations and shared reference workloads.
+#### Follow the processes
+
+[client_fixture.py](../tests/kuna_tooling/client_fixture.py) assembles a client session with owned
+loopback resources. A compiler command and the longer-lived sccache daemon have separate owners.
+Cancelling the command mustn't leave daemon retirement implicit.
+
+The backend destination and client socket are chosen before startup. Session configuration stays
+fixed. Each build gets its own compiler settings, so one history variant can't alter the next
+build's baseline.
+
+#### Choose work and inject faults
+
+A scenario chooses its workload, measurements and fault order. A workload owns its independent
+output controls. For example, the tiny compiler probe doesn't require a ripgrep build, and the
+stalled-lookup investigation doesn't put stall policy into every proxy.
+
+[measurement.py](../tests/kuna_tooling/measurement.py) records shared resource, store and output
+observations. Keep each raw observation once and derive summaries from it. The
+[history layout](testing/measurements.md#retention-records-and-limits) shows that separation.
+
+#### Judge the result independently
+
+[verify_evidence.py](../tests/kuna_tooling/verify_evidence.py) composes capability-specific checkers
+that don't import the producers. Dispatch chooses what to run, not the expected answer or success
+criteria.
+
+Offline tests challenge those checkers with separate synthetic records, including wrong identities,
+missing work and neighboring-suite data. The bounded file reader has its own tests without a
+workload fixture. These checks run in `ci`, not only during a live client campaign.
 
 ## Testing references
 
@@ -821,6 +650,10 @@ Keep the limits relevant to a result attached to that result:
 - **Runtime:** owned upload/read/eviction and namespace-fence coverage does not qualify real worker
   delivery, fatal failure, store-lock retention or shutdown. Seeded after-event ownership checks do
   not cover the held-result phases exercised by fixed histories.
+- **Artifact clients:** the selected transport/isolation boundary and proposed derived-artifact flow
+  are not a qualified integration. Client identity, envelope applicability, fallback and
+  useful-workload evidence remain with the selected producer. Artifact-only support still needs
+  backend and installed-route qualification.
 - **Client outages:** direct sccache has not met the unchanged five-second additional whole-build
   outage allowance. The [feasibility decision](DESIGN.md#workflow-feasibility-decision) records the
   pause and reopening condition. The

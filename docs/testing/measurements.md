@@ -1,5 +1,9 @@
 # Measurements and experiments
 
+Fast GETs don't necessarily make a useful cache. These experiments look at both: HTTP serving costs
+and reuse across changing build inputs. Matched uncached outputs keep a faster wrong answer from
+counting as a win.
+
 Use the [testing guide](../TESTING.md#required-checks-for-a-change) to choose checks. Its
 [Linux preparation](../TESTING.md#run-linux-qualification) and
 [run definitions](../TESTING.md#runs-suites-and-ci-lanes) apply throughout.
@@ -79,10 +83,10 @@ needs no source commit or shared repository configuration.
 Choose one absent runner path on owned ext4 scratch and use that exact absolute path on both
 workers. Check the backing SSD and available bytes/inodes first. `findmnt` is required for the
 filesystem preflight. Do not put targets on tmpfs, where retained compiler outputs can consume the
-queue's memory budget and turn a build timing into a reclaim-pressure measurement. The pilot records
-initial physical availability in `filesystem.json`. This is not a physical quota or headroom proof
-for a larger logical cache. Keep the supplied source and evidence outside the runner root. After
-preparing the tools and setting `SCCACHE_BINARY` and `KUNA_BINARY`, run from the Kuna root:
+runner's memory budget and turn a build timing into a reclaim-pressure measurement. The pilot
+records initial physical availability in `filesystem.json`. This is not a physical quota or headroom
+proof for a larger logical cache. Keep the supplied source and evidence outside the runner root.
+After preparing the tools and setting `SCCACHE_BINARY` and `KUNA_BINARY`, run from the Kuna root:
 
 ```sh
 PYTHONPATH=tests python3 -m kuna_tooling.myran_runner \

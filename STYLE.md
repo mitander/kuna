@@ -202,9 +202,15 @@ obligations.
 [Contributing](CONTRIBUTING.md) is the contributor entry point, and [AGENTS](AGENTS.md) keeps
 agent-specific repository constraints. [Development](docs/DEVELOPMENT.md) owns setup and build/check
 commands. [Testing](docs/TESTING.md) owns check selection, CI and test boundaries, with linked
-client, measurement and evidence references. [Design](docs/DESIGN.md) owns behavior, architecture,
-resource equations and decisions. This guide owns code expression. Code and rustdoc own local
-mechanics.
+client, measurement, evidence, simulation and diagnostic references. [Design](docs/DESIGN.md) owns
+behavior, architecture, resource equations and decisions. This guide owns code expression. Code and
+rustdoc own local mechanics.
+
+Lead explanations with the operation and its consequences, then give the exact contract. README
+should make the project interesting and let someone try it. Detailed reference pages can be precise
+without making every paragraph a checklist. Name Kuna, the client or the resource owner as the actor
+rather than assuming a collective author voice. Personal workflows and planning history aren't
+product documentation.
 
 Update the owning explanation when a promise, limit, procedure or design changes. A helper rename or
 regression test doesn't require unrelated prose changes. Explain intentional design changes with

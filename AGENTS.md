@@ -1,12 +1,17 @@
 # Repository instructions
 
-Kuna is a Rust build-cache backend for sccache. Use [Contributing](CONTRIBUTING.md) for setup,
-changes and review, [Development](docs/DEVELOPMENT.md) for commands, and
-[Testing](docs/TESTING.md#required-checks-for-a-change) to select completion checks. Read
-[Style](STYLE.md), the affected design contract, implementation and direct tests before editing.
+Kuna is a bounded artifact cache written in Rust, with experimental sccache compatibility. Use
+[Contributing](CONTRIBUTING.md) for setup, changes and review, [Development](docs/DEVELOPMENT.md)
+for commands, and [Testing](docs/TESTING.md#required-checks-for-a-change) to select completion
+checks. Read [Style](STYLE.md), the affected design contract, implementation and direct tests before
+editing.
 
 ## Technical constraints
 
+- Clients own reusable-work identity, artifact applicability and fallback. Kuna owns complete-byte
+  publication and physical-resource settlement. Follow the
+  [artifact/client contract](docs/DESIGN.md#artifact-and-client-contract). Keep application-specific
+  source, recipe, graph and annotation semantics out of the server.
 - Core transitions are deterministic. They do not allocate, call the OS, read clocks or generate
   randomness.
 - Engine privately owns Core. Serving and simulation share its operation and settlement lifecycle.

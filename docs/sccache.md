@@ -1,0 +1,72 @@
+# Try Kuna with sccache
+
+Start the loopback server using [README](../README.md#start-kuna), then follow this guide from a
+second terminal in the Kuna checkout. This trial demonstrates compiler reuse through the existing
+WebDAV integration. It doesn't qualify an installed service or bounded fallback during an outage.
+
+## Connect sccache
+
+Install [sccache 0.18.0](https://github.com/mozilla/sccache/releases/tag/v0.18.0) with WebDAV
+support. Stop any existing local daemon with `sccache --stop-server` before changing its settings.
+
+sccache chooses cache keys and decides which compiler work can be reused. Its
+[existing WebDAV support](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Webdav.md) handles
+uploads and downloads. Kuna stores the bytes without unpacking compiler archives. No additional
+client or relay is needed.
+
+```sh
+export SCCACHE_WEBDAV_ENDPOINT=http://127.0.0.1:8080
+export SCCACHE_WEBDAV_KEY_PREFIX=rust-ci/v1
+export SCCACHE_WEBDAV_RW_MODE=READ_WRITE
+export RUSTC_WRAPPER=sccache
+export CARGO_INCREMENTAL=0
+
+sccache --start-server
+sccache --show-stats
+```
+
+Check that the statistics name WebDAV as the cache location. The compatibility route requires the
+`rust-ci/v1` prefix. Use only this backend for the trial, without another backend or multilevel
+chain that could supply a hit.
+
+## Check compiler reuse
+
+Give the trial its own Cargo target directory. That keeps `cargo clean` away from the build output
+used by the running server:
+
+```sh
+export CARGO_TARGET_DIR=$(mktemp -d)
+
+cargo build --locked --release --package kuna-server --bin kuna
+cargo clean
+sccache --zero-stats
+cargo build --locked --release --package kuna-server --bin kuna
+sccache --show-stats
+```
+
+The first build fills the cache. Cleaning the target directory forces Cargo to request compilation
+again, so the second build can demonstrate sccache reuse. Check its cache-hit statistics. An
+unchanged Cargo output isn't evidence of a cache hit.
+
+Not every Rust compilation is cacheable. Binaries and procedural macros are among sccache's
+exceptions, and linking still runs. See
+[sccache's Rust caveats](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Rust.md) for the other
+requirements.
+
+When you're finished, stop the local daemon:
+
+```sh
+sccache --stop-server
+```
+
+## Interpret the trial
+
+A warm rebuild demonstrates reuse for those compiler-visible inputs. It doesn't establish reuse at
+different checkout paths or correct output for arbitrary workloads. The
+[client qualification guide](testing/client-qualification.md) checks independent outputs,
+worker-root behavior, restart and failures.
+
+Backend outages can delay or fail a build. The released client hasn't met Kuna's
+[five-second additional whole-build allowance](DESIGN.md#whole-build-outage-allowance). A server
+request deadline doesn't bound repeated client waits. The integration remains experimental while
+that and the installed-route requirements are unresolved.

@@ -1,11 +1,26 @@
 # Kuna
 
-Kuna is a self-hosted build cache for [sccache](https://github.com/mozilla/sccache).
+Kuna is a self-hosted artifact cache, written in Rust. The first client is
+[sccache](https://github.com/mozilla/sccache), using its WebDAV backend. Clients decide what can be
+reused. Kuna's part is to store whole values, bound resource use and make failures understandable.
 
-The goal is fast service from a full cache on modest hardware, without a separate database or build
-wrapper. Cached results live in ordinary files, and builds use sccache’s existing client. Admission,
-eviction and cleanup keep uploads within explicit entry and logical-storage budgets, including space
-held by readers or interrupted writes.
+The goal is useful service from a full cache on modest hardware, without a separate database.
+Ordinary files hold the bytes. One metadata owner tracks visibility and resource lifetimes. The
+simulator runs the production coordinator, interrupting work and delaying outcomes to check what
+survives without building a second cache.
+
+## Principles
+
+- Publish whole values, never a half-written replacement.
+- Give files, buffers, reservations and readers explicit owners. Disconnect is not cleanup.
+- Bound resource use and work before admitting a request.
+- Keep code direct, name the domain facts, and challenge guarantees with independent tests.
+
+Next comes useful service under sustained pressure: real disk workers, progress across unrelated
+keys, better admission at capacity and protected operation. Other artifact clients can use the same
+storage lifecycle without putting their recipes or source semantics in the server.
+[Design](docs/DESIGN.md) explains the mechanisms and tradeoffs. [Style](STYLE.md) carries these
+principles into the code.
 
 > [!WARNING]
 > Experimental, with no authentication. Run only on localhost. Other local processes can read or
@@ -33,191 +48,128 @@ cargo run --locked --release --package kuna-server --bin kuna -- "$cache_dir" 80
 ```
 
 Keep this terminal open. Kuna runs in the foreground on `127.0.0.1:8080`, with 256 entry slots and 1
-GiB of logical storage by default.
+GiB of logical storage by default. A new store must be empty. Later starts check its ownership
+marker and recover retained values. Stop it with Ctrl-C and keep the directory to reuse the cache.
 
-A new store must be empty. On later starts, Kuna checks its ownership marker before reusing the
-store. Don't point it at valuable data. Stop it with Ctrl-C and keep the directory if you want to
-reuse the cached results next time.
+### Store, read and replace a value
+
+In a second terminal, use [curl](https://curl.se/):
+
+```sh
+key=$(printf '%064d' 0)
+url="http://127.0.0.1:8080/rust-ci/v1/0/0/0/$key"
+curl --fail --silent --show-error --request PUT --data-binary 'first value' "$url"
+curl --fail --silent --show-error "$url"
+printf '\n'
+curl --fail --silent --show-error --request PUT --data-binary 'replacement value' "$url"
+curl --fail --silent --show-error "$url"
+printf '\n'
+```
+
+The output should be:
+
+```text
+first value
+replacement value
+```
+
+The all-zero key is an example, with `0/0/0` matching its first three digits. Real clients choose
+which inputs and recipe identify reusable work. The key need not be the body's hash. This trial
+checks storage, not whether a cached artifact belongs to its inputs.
+
+A PUT stays private until complete. Replacement doesn't take away an old reader's open file. Both
+values need space until that reader finishes, as the
+[replacement example](docs/DESIGN.md#replacement-with-an-active-reader) shows.
+
+<a id="check-compiler-reuse"></a>
+<a id="try-a-clean-rebuild"></a>
+<a id="check-a-clean-rebuild"></a>
 
 ### Connect sccache
 
-Install [sccache 0.18.0](https://github.com/mozilla/sccache/releases/tag/v0.18.0) with WebDAV
-support. Stop any existing local daemon with `sccache --stop-server` before changing its settings.
-
-> [!NOTE]
-> sccache chooses cache keys and decides which compiler work can be reused. Its
-> [existing WebDAV support](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Webdav.md) handles
-> uploads and downloads. Kuna stores the bytes without unpacking compiler archives. No additional
-> client or relay is needed.
-
-In a second terminal, start sccache from the repository root:
-
-```sh
-export SCCACHE_WEBDAV_ENDPOINT=http://127.0.0.1:8080
-export SCCACHE_WEBDAV_KEY_PREFIX=rust-ci/v1
-export SCCACHE_WEBDAV_RW_MODE=READ_WRITE
-export RUSTC_WRAPPER=sccache
-export CARGO_INCREMENTAL=0
-
-sccache --start-server
-sccache --show-stats
-```
-
-Check that the statistics name WebDAV as the cache location. Kuna currently requires the
-`rust-ci/v1` prefix. Use only this backend for the trial, without another backend or multilevel
-chain that could supply a hit.
-
-<a name="try-a-clean-rebuild"></a>
-<a id="check-a-clean-rebuild"></a>
-
-### Check compiler reuse
-
-Give the trial its own Cargo target directory. That keeps `cargo clean` away from the build output
-used by the running server:
-
-```sh
-export CARGO_TARGET_DIR=$(mktemp -d)
-
-cargo build --locked --release --package kuna-server --bin kuna
-cargo clean
-sccache --zero-stats
-cargo build --locked --release --package kuna-server --bin kuna
-sccache --show-stats
-```
-
-The first build fills the cache. Cleaning the target directory forces Cargo to request compilation
-again, so the second build can demonstrate sccache reuse. Check its cache-hit statistics. An
-unchanged Cargo output isn't evidence of a cache hit.
-
-Not every Rust compilation is cacheable. Binaries and procedural macros are among sccache's
-exceptions, and linking still runs. See
-[sccache's Rust caveats](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Rust.md) for the other
-requirements.
-
-When you're finished, stop the local daemon:
-
-```sh
-sccache --stop-server
-```
+The [sccache guide](docs/sccache.md) covers client configuration and a clean rebuild that
+demonstrates compiler reuse. It uses the existing client directly, without a build wrapper or
+companion.
 
 <a name="inspect-the-cache"></a>
 <a id="inspect-and-tune"></a>
 
 ### Inspect cache state
 
-Inspect current reservations and storage charges with [curl](https://curl.se/):
-
 ```sh
 curl --fail --silent --show-error http://127.0.0.1:8080/_inspect
 ```
 
-The response contains bounded JSON records, not keys, paths, credentials or payloads. The
-[inspection reference](docs/DESIGN.md#inspection-and-test-control) explains how to page through
-records and interpret the counters.
+The response reports reservations, storage charges and resource owners, without keys, paths,
+credentials or payloads. The [inspection reference](docs/DESIGN.md#inspection-and-test-control)
+explains paging and counters.
 
 <a id="set-cache-limits"></a>
 
 ## Configuration
 
-Set limits at startup:
+Startup accepts `--entries-max`, `--disk-bytes-max` and `--core-pool-bytes-max`. Their defaults are
+256 entries, 1 GiB of logical storage and 64 MiB for Core pool payloads. The current server allows
+16 connections, bodies up to 64 MiB and a ten-second absolute request lifetime.
 
-| Setting or limit          | Default                                 |
-| ------------------------- | --------------------------------------- |
-| `--disk-bytes-max`        | 1 GiB of logical object storage         |
-| `--entries-max`           | 256 entry slots                         |
-| `--core-pool-bytes-max`   | 64 MiB for the three Core pool payloads |
-| Maximum object body       | 64 MiB                                  |
-| Absolute request lifetime | 10 seconds                              |
-| Concurrent connections    | 16                                      |
-
-To allow more entries, stop Kuna with Ctrl-C and restart it in the original terminal. That terminal
-still has `$cache_dir` pointing to the store:
-
-```sh
-cargo run --locked --release --package kuna-server --bin kuna -- "$cache_dir" 8080 \
-  --entries-max 1024 --disk-bytes-max 1073741824
-```
-
-An upload needs both a free entry slot and enough byte capacity. If either is unavailable, admission
-may evict an unpinned entry. If that still doesn't free enough capacity, the upload is rejected.
-
-The byte budget includes envelopes, full private reservations, old versions held by readers and
-files awaiting cleanup. It does not reserve physical filesystem space. Leave room for block
-rounding, directories, inodes and journals. The Core pool ceiling is not a process-RAM limit.
-
-Lowering a limit can discard cached results or stop startup. Read the
-[budget and startup rules](docs/DESIGN.md#protocol-and-resource-budget) before shrinking a store.
+Logical storage includes full upload reservations, envelopes, pinned old versions and cleanup
+obligations. It isn't a physical filesystem quota. The Core pool ceiling isn't a process-RAM limit.
+The [configuration reference](docs/DESIGN.md#protocol-and-resource-budget) covers startup syntax,
+resource bounds and the cache-loss risks of shrinking a store.
 
 ## Current support and limitations
 
-The exercised released-client profile is:
+| Route                       | Where it stands                                                                              |
+| --------------------------- | -------------------------------------------------------------------------------------------- |
+| sccache 0.18.0 with WebDAV  | Experimental integration. Whole-build outage and installed-service requirements are not met. |
+| Other artifact producers    | Client boundary designed. A real second client and workload still need testing.              |
+| Qualified installed service | Not available yet.                                                                           |
 
-| Part     | Version or scope                                       |
-| -------- | ------------------------------------------------------ |
-| Platform | Debian 13 Linux x86-64                                 |
-| Compiler | Rust 1.98.0                                            |
-| Client   | sccache 0.18.0 with WebDAV                             |
-| Workload | Source-built ripgrep 15.2.0 debug builds, trace/direct |
+The sccache integration stays as Kuna grows beyond build artifacts. Released-client trials have
+exercised ripgrep 15.2.0 debug builds on Debian 13 Linux x86-64 with Rust 1.98.0 and sccache 0.18.0,
+in trace and direct modes. The [client reference](docs/testing/client-qualification.md) keeps their
+scope and outstanding qualification.
 
-Qualification applies to the tested source inputs. These loopback results don't qualify other
-compiler/client combinations, an installed remote service or its first-run journey. Linux/macOS CI
-and native jobs check the project itself, not additional released-client profiles. The
-[client reference](docs/testing/client-qualification.md) describes the output, restart and failure
-checks, and the [evidence reference](docs/testing/evidence.md) explains source matching.
+Disk calls are still synchronous. One stuck filesystem call can stall every connection, despite the
+request deadline. There is no authentication, remote-service installer or power-loss durability
+promise. Use local storage without external writers. Backend outages can delay or fail builds.
 
-Current operational limits are:
+Another artifact producer starts with the existing object route and its own loopback instance/store.
+Shared-store interference is outside that first profile. The
+[client contract](docs/DESIGN.md#artifact-and-client-contract) explains identity, applicability and
+fallback. General WebDAV and a new neutral route aren't part of the API.
 
-- Disk calls run synchronously. One stuck filesystem call can stall every connection. Disk workers
-  are not implemented.
-- There is no protected remote access or service installer. Use local storage without external
-  writers. General WebDAV clients and acknowledged power-loss durability are not supported.
-- Backend outages can delay or fail builds. Bounded client fallback remains unresolved, and a server
-  request deadline doesn't bound the time a build can lose. See the
-  [operating contract](docs/DESIGN.md#provisional-operating-contract).
-
-[DESIGN](docs/DESIGN.md#implementation-and-qualification-status) separates implementation status
-from outstanding qualification.
+An artifact-only release can qualify independently of sccache. Each claimed client still needs its
+own workload, fallback and installed-route evidence. The
+[release requirements](docs/DESIGN.md#qualify-the-assembled-service-before-claiming-support) keep
+that distinction explicit.
 
 <a id="hack-on-it"></a>
 <a id="hack-on-kuna"></a>
+<a id="development"></a>
 
-## Development
+## Hacking on Kuna
 
-Start with [Contributing](CONTRIBUTING.md). [Development](docs/DEVELOPMENT.md) covers prerequisites,
-pinned tools and the edit/check loop. Contributor checks use Python and Node, but neither is needed
-by the client or server at runtime. [Testing](docs/TESTING.md#required-checks-for-a-change) selects
-completion checks and explains what passing establishes, including optional
-[coverage](docs/TESTING.md#inspect-test-coverage) and
-[mutation](docs/TESTING.md#challenge-accounting-and-ownership-tests) diagnostics.
+Start with [Contributing](CONTRIBUTING.md) to prepare the tools and run the checks. The server is
+Rust. Python drives external client and executable tests, and Node runs the contributor type
+checker. Neither is needed by the server at runtime.
 
-To inspect the simulator's fixed cancellation history, stop it when the late completion arrives:
+To see why cancellation is interesting, stop the simulator when a late completion arrives:
 
 ```sh
 cargo xtask explore -- --seed 7 --events 1000 --debug-stage stale_rejected
 ```
 
 Check `stale_accepted: false` and a written position of zero on the replacement upload. The
-[full history](docs/TESTING.md#a-cancellation-history-you-can-stop) explains why the old write still
-needs settlement after cancellation and which coordination paths the simulator currently covers.
-
-Hosted CI runs ordinary and native checks on Linux and macOS. Linux coverage is a separate, manually
-dispatched workflow. The longer Linux qualification lanes are [opt-in](docs/TESTING.md#hosted-ci),
-selected by a tip subject beginning with `qualify:` or a manual workflow run. A green ordinary run
-isn't a qualification result.
+[walkthrough](docs/TESTING.md#a-cancellation-history-you-can-stop) follows the old write through
+settlement, even after cancellation.
 
 ## Documentation
 
-- [Contributing](CONTRIBUTING.md): setup route, change workflow, review and permissions.
-- [Development](docs/DEVELOPMENT.md): prerequisites, pinned tools and build/check commands.
-- [Testing](docs/TESTING.md): check selection, CI, test boundaries and simulation.
-- [Design](docs/DESIGN.md): system behavior, ownership, resource costs and implementation status.
-- [Client qualification](docs/testing/client-qualification.md): released clients, worker roots and
-  outage trials.
-- [Measurements](docs/testing/measurements.md): HTTP workloads, build-history retention and
-  interpretation.
-- [Retained evidence](docs/testing/evidence.md): saved-file verification, source identity and
-  limits.
-- [Style](STYLE.md): conventions and examples for expressing responsibilities in code.
+- [Design](docs/DESIGN.md): how values move through the cache, who owns them and why.
+- [Testing](docs/TESTING.md): which checks to run and what their results establish.
+- [Development](docs/DEVELOPMENT.md): tool setup and focused commands.
+- [Style](STYLE.md): code conventions and documentation responsibilities.
 
 ## License
 

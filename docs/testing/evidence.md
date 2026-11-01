@@ -1,5 +1,9 @@
 # Retained evidence
 
+Saved results preserve observations after a run's processes are gone. The verifier checks that those
+files agree with the tested source and the requested work. It doesn't turn consistent files into
+proof that a job actually ran.
+
 Use the [testing guide](../TESTING.md#required-checks-for-a-change) to choose checks, and its
 [run and suite definitions](../TESTING.md#runs-suites-and-ci-lanes) when interpreting a summary.
 
@@ -8,8 +12,8 @@ Use the [testing guide](../TESTING.md#required-checks-for-a-change) to choose ch
 ## Check saved results
 
 Use the verifier with completed results and the source inputs that produced them. It reads saved
-files only. It doesn't execute the retained binary, rerun clients, invoke the queue or download
-tools. Run this command from the repository root after [setup](../DEVELOPMENT.md#setup):
+files only. It doesn't execute the retained binary, rerun clients, start CI jobs or download tools.
+Run this command from the repository root after [setup](../DEVELOPMENT.md#setup):
 
 ```sh
 cargo xtask verify /path/to/linux-results --expect client reuse
@@ -31,8 +35,8 @@ direct-client completion. Passing reuse does not satisfy whole-build outage acce
 ### What verification establishes
 
 A pass means the saved evidence is consistent with the selected source. It does not prove the
-original job ran or succeeded. Confirm the command or queue outcome separately. The JSON makes the
-distinction explicit with `evidence: consistent` and `queue_outcome: not_verified`.
+original job ran or succeeded. Confirm the original command or CI job outcome separately. The JSON
+makes the distinction explicit with `evidence: consistent` and `queue_outcome: not_verified`.
 
 The verifier checks these parts of the saved run:
 
