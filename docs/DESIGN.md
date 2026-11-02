@@ -32,8 +32,9 @@ resource lifetimes. The sccache route stays available as an experimental client,
 storage engine depend on compiler formats.
 
 Complete publication, full replacement reservations, pinned-reader accounting and verification
-before HTTP 200 are implemented under the assumptions below. Real disk workers and a protected
-installed service are not. A selected architecture isn't evidence that its final assembly works.
+before HTTP 200 are implemented under the assumptions below. Production worker routing and a
+protected installed service are not. A selected architecture isn't evidence that its final assembly
+works.
 
 Some mechanisms are deliberately still candidates: CLOCK, a capped-bucket index, resumable
 reclamation and recovery without eagerly hashing every body. Host size, useful capacity, entry
@@ -278,9 +279,9 @@ architecture still needs both code and observations.
 
 | Area               | Running today                                                                       | Still to establish                                                               |
 | ------------------ | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| Uploads            | Engine owns setup, body writes, publication and cleanup in serving and simulation.  | Model/native checks exist, not real worker execution.                            |
+| Uploads            | Engine owns setup, body writes, publication and cleanup in serving and simulation.  | Standalone worker checks exist, not integrated serving qualification.            |
 | Reads and eviction | Owned open, publication and eviction jobs fence only their key through application. | Held-result and native descriptor/unlink checks exist, not concurrent execution. |
-| Disk workers       | Synchronous execution only.                                                         | Real startup, failure, disconnect, completion delivery and shutdown.             |
+| Disk workers       | Native executor protocol exists separately. Serving is still synchronous.           | Integrated serving, fatal failure, disconnect handling and shutdown.             |
 | Protected service  | Loopback server, no authentication or installer.                                    | TLS/proxy permissions, protected operator access and the installed journey.      |
 
 The mechanisms below distinguish current behavior, adopted obligations and replaceable candidates.
@@ -421,7 +422,7 @@ and storage obligation until recovery or a proven settlement path resolves it. A
 can leave the client uncertain even after the server has applied success. Neither kind of unknown
 outcome is a failed publication to retry blindly. A timeout cannot undo filesystem work. The
 [held-result and native checks](TESTING.md#owned-upload-operations) exercise these distinctions
-without claiming real worker execution.
+without claiming concurrent-server qualification.
 
 <a id="read-replace-and-evict-complete-values"></a>
 
@@ -603,10 +604,11 @@ descriptor, hash state and fixed buffer through preparation, submission, executi
 A known partial or error outcome returns those resources with the actual successful prefix.
 Cancelling the request suppresses old progress delivery, not ownership of the operation or storage.
 
-Real disk execution is still synchronous. Serving and controlled simulation use the same owned jobs,
-completions and settlement for upload setup/body/publication/cleanup, read-open, verification,
+Production disk execution is still synchronous. Serving and controlled simulation use the same owned
+jobs, completions and settlement for upload setup/body/publication/cleanup, read-open, verification,
 streaming and eviction. The synchronous read-open and eviction compatibility methods are removed.
-Real worker delivery, failure and shutdown remain unimplemented and unqualified.
+The standalone native executor protocol below exercises real-thread delivery and failure. Production
+routing, driver failure handling and final shutdown remain unimplemented and unqualified.
 
 ```text
                        ┌──────────────┐              ┌──────┐
@@ -759,22 +761,91 @@ through Engine. Operation/buffer pressure produces bounded rejection or deferred
 invariant failure. The synchronous executor does not qualify a future concurrent queue or worker
 scheduler.
 
+### Native executor protocol
+
+The native executor in `crates/kuna-server/src/executor.rs` implements a separately qualified
+protocol. Production requests still use the synchronous driver. The executor module is compiled but
+not yet called from that driver, with a local dead-code allowance until integration. Its concrete
+job/completion variants execute the same Engine operations and file adapter as serving. There is no
+second metadata owner, boxed per-job callback or public executor SDK.
+
+The selected implementation uses the standard library's fixed-buffer `sync_channel`, rather than
+implementing another queue or adopting a queue dependency. The former synchronous callback needed no
+queue, wakeup or thread lifecycle, but could not return to polling during filesystem work. The
+bounded standard-library channel supplies owned message transport and disconnection. Kuna still owns
+return reservations, start/result ordering, wakeup and settlement. A different channel would need
+evidence that it removes one of those responsibilities or solves a measured problem.
+
+Startup takes an already validated Engine with no pending work, readers or uploads. It checks
+`0 < queue_max <= operations_max`, `0 < workers_max <= operations_max`, and a requested per-worker
+stack between 64 KiB and 8 MiB. The initial profile requests Q=8 credits, T=8 transfer buffers, a
+queue of 8, four workers and 2 MiB per worker stack. Queue storage is
+`queue_max * size_of::<Issued>()`, and return storage is `2 * Q * size_of::<Event>()`, plus channel
+bookkeeping, shared references, up to 16 join handles and thread/runtime storage. These pools are
+allocated at startup. Standard-library allocations can abort on OOM. The worker-handle vector uses
+fallible reservation before any thread starts. OS stack rounding, guard pages and runtime costs are
+additional, not an RSS claim or an exact physical stack quota.
+
+The owner offers jobs with `try_send`, never a capacity-blocking send. Acceptance reserves two
+return records before enqueue: one Started and one Completed or Unknown. The executor rejects a full
+input queue or insufficient return capacity with the exact unissued job. Engine can retry or roll it
+back. Receiving a return record releases transport capacity only. It does not release the Engine
+credit, buffer, pin, fence or storage charge. At most `2 * Q` return reservations exist, including
+records not produced yet. Workers use `try_send` on the return channel. A full return channel
+despite this reservation is a fatal protocol contradiction, not ordinary backpressure.
+
+Workers share one receiver mutex and hold it only for dequeue. Each worker enqueues Started before
+executing and enqueues its owned result afterward. The owner applies those notifications in order,
+but the filesystem effect can happen before either notification is applied. Queued/Executing
+inspection describes owner-applied facts, not instantaneous worker activity. Publication preparation
+already holds its key-local fence, and Engine's exclusive submit borrow prevents another metadata
+transition before accepted publication becomes noncancellable. No start-acknowledgment round trip is
+required before physical execution.
+
+A nonblocking Unix socket pair supplies pollable wake hints. A full wake socket means hints have
+coalesced, not that an outcome was lost. The owner drains hints before its final return-queue check
+before polling, checks returns again after a wake, and uses a finite poll timeout for missing hints.
+Clearing a hint after the final queue check requires another queue check. A broken wake stops
+admission, but known outcomes can still be drained and applied. Neither readable wake bytes nor
+elapsed time establishes completion.
+
+| Boundary                   | Returned fact and remaining owner                                                                                                    |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Submission rejected        | Same unissued job. No filesystem effect. Engine retains Preparing until retry/rollback.                                              |
+| Accepted/dequeued          | Started precedes the terminal record. Engine credit and key-local ownership remain held.                                             |
+| Known partial/error result | Completed returns resources and actual progress. The owner applies the ordinary Engine outcome.                                      |
+| Known result held          | Returned descriptors retain an `Arc<Files>` store lease. Notification alone settles nothing.                                         |
+| Worker panic               | Unwinding is contained only to report Unknown and retire the worker. Admission stops. No failed-I/O completion or retry is invented. |
+| Owner/return disconnect    | Worker-owned returns close on the worker when delivery fails. Every undelivered operation remains unresolved in Engine.              |
+| Input closed               | Already accepted jobs drain while calls return. Only drained returns and finished threads permit joining.                            |
+
+Each queued job and returned completion retains the locked Files owner. Returned field order closes
+descriptors before releasing its store lease. A caller extracting a completion also takes that lease
+and must retain it until descriptors close or move to another owner retaining the store. Executor
+Drop closes input without joining workers. Channel destruction can still drop payloads on the
+destroying thread, so this is not an off-owner-close guarantee. Dropping join handles detaches
+threads, not their filesystem owners. Those owners keep the lock until retirement. Drop is not a
+successful drain, settlement or recovery operation.
+
 <a id="drain-and-join-the-selected-workers"></a>
 
 ### Worker shutdown
 
-Real workers aren't implemented yet. Their shutdown must stop admission, drain and apply outcomes,
-then join the workers. That works only if issued filesystem calls return. Safe Rust and `join`
-cannot cancel a permanently blocked syscall. Startup, panic, disconnect, completion delivery and
-shutdown still need tests with actual workers.
+Production worker routing and shutdown are not integrated yet. Their shutdown must stop admission,
+drain and apply outcomes, then join the workers. That works only if issued filesystem calls return.
+Safe Rust and `join` cannot cancel a permanently blocked syscall. The standalone protocol exercises
+actual-thread startup, panic, disconnect and return delivery. The concurrent server's fatal path,
+off-owner descriptor close, connection continuations and final shutdown still need implementation
+and native qualification.
 
 Every accepted job needs reserved return capacity so an occupied submission queue cannot deadlock
 the owner that must drain outcomes. Queue occupancy alone cannot establish this. Descriptor close
 also belongs in the executor ownership analysis: cancellation or an error-path `File` drop must not
 silently put blocking store work back on the owner. Closing precedes releasing the corresponding
 pin. Keep the store lock until every worker filesystem owner retires or the whole process ends;
-owner unwind or a supervisor's kill request alone does not prove retirement. The exact close-job,
-return-queue and worker-failure mechanisms remain proposals to qualify.
+owner unwind or a supervisor's kill request alone does not prove retirement. The return-queue and
+worker-failure protocol above does not yet implement the driver's close-job, fatal-process and
+store-retirement integration.
 
 <a id="vocabulary"></a>
 

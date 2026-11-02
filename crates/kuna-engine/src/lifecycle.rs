@@ -64,7 +64,7 @@ impl<F> Job<UploadLifecycle<F>> {
     ///
     /// # Panics
     /// Panics for a job not from [`Engine::prepare_setup`] or callback success without a file.
-    /// Submit the job and record execution before calling.
+    /// Submit before execution. Apply its start notification before recording the returned result.
     pub fn setup(
         mut self,
         create: impl FnOnce(EntryId) -> SetupResult<F>,
@@ -87,8 +87,9 @@ impl<F> Job<UploadLifecycle<F>> {
     /// Return false only for an observed failure, never for an unknown rename outcome.
     ///
     /// # Panics
-    /// Panics unless this is a job from [`Engine::prepare_publication`]. Submit the job and record
-    /// execution first, so the upload is noncancellable before the callback changes the namespace.
+    /// Panics unless this is a job from [`Engine::prepare_publication`]. Submit before execution.
+    /// Acceptance makes publication noncancellable before another owner transition can run.
+    /// Apply its start notification before recording the returned result.
     pub fn publish(
         mut self,
         publish: impl FnOnce(&mut F, EntryId, Value) -> bool,
@@ -114,8 +115,8 @@ impl<F> Job<UploadLifecycle<F>> {
     /// Executes private unlink. Confirmed absence counts as success, an unknown outcome does not.
     ///
     /// # Panics
-    /// Panics unless this is a job from [`Engine::prepare_cleanup`]. Submit the job and record
-    /// execution before calling this method.
+    /// Panics unless this is a job from [`Engine::prepare_cleanup`]. Submit before execution and
+    /// apply its start notification before recording the returned result.
     pub fn cleanup(self, unlink: impl FnOnce(EntryId) -> bool) -> LifecycleCompletion<F> {
         assert_eq!(self.payload.record.kind, UploadKind::Cleanup);
 

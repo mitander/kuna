@@ -151,7 +151,9 @@ impl Engine {
 
     /// Offers an owned job without releasing its credit. Rejection restores Preparing for rollback.
     /// The callback must retain the job or return that same job without executing it inline.
-    /// Accepted publication becomes noncancellable before this method returns.
+    /// Accepted publication becomes noncancellable before this method returns. A worker can start
+    /// before the callback returns, but preparation already fences its key and the exclusive Engine
+    /// borrow prevents cancellation or result application until acceptance is fully recorded.
     pub fn submit<P>(
         &mut self,
         job: Job<P>,

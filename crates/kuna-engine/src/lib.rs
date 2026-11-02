@@ -8,10 +8,12 @@
 //! hatch.
 //!
 //! Construct [`Engine`] before storage recovery or admission. Prepare an owned [`Job`], offer it
-//! through [`Engine::submit`] and record [`Engine::executing`] before execution. Pass the returned
-//! completion's [`Receipt`] to [`Engine::finished`]. The operation-specific apply method settles
-//! metadata and returns resources. A rejected submission instead returns the unissued job for retry
-//! or rollback. Dropping a job or completion does not roll back its credit or settle its charge.
+//! through [`Engine::submit`]. Executors report start before returning the result. Apply that start
+//! with [`Engine::executing`] before passing the completion's [`Receipt`] to [`Engine::finished`].
+//! Workers may physically finish before either notification is applied. The operation-specific
+//! apply method settles metadata and returns resources. A rejected submission instead returns the
+//! unissued job for retry or rollback. Dropping a job or completion does not roll back its credit
+//! or settle its charge.
 //!
 //! Keep jobs, completions, identities, private files and pinned reads with the Engine that created
 //! or admitted them. Identities are local to an Engine, not globally unique. Executors supply known

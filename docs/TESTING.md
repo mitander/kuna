@@ -175,8 +175,8 @@ The main observation points are:
   workloads.
 
 Rust owns accounting and settlement checks. Native Rust is the test boundary for filesystem,
-descriptor and partial-I/O behavior. When real workers are implemented, their failure and shutdown
-checks must also run at this boundary. Those worker tests are not current coverage. See
+descriptor and partial-I/O behavior. The standalone executor's actual-thread protocol checks also
+run here. Integrated worker-driver failure, closure and shutdown checks remain outstanding. See
 [implementation and qualification status](DESIGN.md#implementation-and-qualification-status).
 
 Python observes released clients, executable/deployment boundaries, retained artifacts and
@@ -355,6 +355,47 @@ Repeating it reuses unrelated slots without releasing the held owner. Cancellati
 must close its descriptor before releasing its pin, then allow same-key publication. The existing
 executable pressure, corruption, restart and post-header EOF cases remain required. None of these
 checks establishes real worker-thread scheduling or shutdown.
+
+### Native executor protocol
+
+`crates/kuna-server/src/executor/native_tests.rs` exercises the concrete production executor with
+real threads, owned files and a pollable Unix socket pair. These ignored `native_executor_` tests
+run in the existing optimized native lane, not in the deterministic gate. A pure settings table runs
+in the fast route. The protocol is not yet wired into production HTTP serving.
+
+The fixed thread schedules observe:
+
+- Partial startup failure at each spawn position, with every started worker joined before return.
+  The failure is injected at the spawn boundary, not a claim of kernel resource-exhaustion coverage.
+- A held dequeue and one-slot input queue, returning the exact rejected job for Engine rollback.
+  Both accepted jobs can finish with no owner-side return draining, while Engine credits stay held.
+- Actual partial body bytes followed by failure, cancellation/upload-generation reuse and held
+  completion. A fixed healthy suffix applies two cleanup jobs, publishes a fresh literal value,
+  verifies and streams it, closes its pin and evicts it through the same executor. Omitting cleanup
+  must fail the independent settlement observer even when all credits are available.
+- Suppressed wake hints and an actually saturated wake socket. Queue delivery still controls
+  application. A broken write-side wake stops admission without changing a known physical success
+  into failed or unknown I/O. The fixtures use finite native waits, not deadlines as settlement
+  proof.
+- A panic after real rename. The new filename and old Core metadata are independently observed.
+  Unknown retains the executing credit, fence and charges. Duplicate receipts and a stale receipt
+  after reuse cannot release another operation.
+- Last-worker disconnection with another accepted job queued. Missing terminal records retain their
+  return reservations and Engine obligations. Only stopped-owner recovery permits a healthy new
+  executor, not a fabricated failed-operation result or retry.
+- Owner endpoint loss while one worker is held and another returns a descriptor. Independent store
+  locking observations require the issued job and then the returned completion to keep the lock. The
+  test retains join handles to observe thread retirement before disposing its store.
+
+Core/Engine phases describe owner-applied notifications. Started precedes Completed/Unknown in each
+job's return stream, but the physical effect need not wait for the owner to apply Started. Tests
+hold both notifications while observing physical files and retained queued credits. They do not
+introduce mutable Core access on workers or another coordinator.
+
+This lane qualifies the standalone submission/return protocol and its concrete file jobs. It does
+not establish HTTP connection progress, production fatal-process behavior, off-owner close, passive
+cleanup scheduling, the integrated drain sequence or installed service/store-lock behavior. Existing
+held publication failures and native adapter regressions remain required through migration.
 
 ### HTTP and diagnostic encoding
 
@@ -663,9 +704,10 @@ Keep the limits relevant to a result attached to that result:
   inspection/readiness and the assembled installed journey still need testing. See the
   [implementation status](DESIGN.md#implementation-and-qualification-status) and
   [selected access boundary](DESIGN.md#selected-remote-access-boundary).
-- **Runtime:** owned upload/read/eviction and namespace-fence coverage does not qualify real worker
-  delivery, fatal failure, store-lock retention or shutdown. Seeded after-event ownership checks do
-  not cover the held-result phases exercised by fixed histories.
+- **Runtime:** owned upload/read/eviction and namespace-fence coverage plus standalone executor
+  checks do not qualify the concurrent HTTP driver, its fatal-process path, off-owner close,
+  integrated store-lock retirement or shutdown. Seeded after-event ownership checks do not cover the
+  held-result phases exercised by fixed histories.
 - **Artifact clients:** the selected transport/isolation boundary and proposed derived-artifact flow
   are not a qualified integration. Client identity, envelope applicability, fallback and
   useful-workload evidence remain with the selected producer. Artifact-only support still needs

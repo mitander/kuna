@@ -10,6 +10,7 @@
 mod allocation;
 mod configuration;
 mod diagnostic;
+mod executor;
 mod files;
 mod inspection;
 mod protocol;
