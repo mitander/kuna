@@ -8,34 +8,8 @@
   "toml": {
     "cargo.applyConventions": false
   },
-  "exec": {
-    "cwd": "${configDir}",
-    "commands": [
-      {
-        "command": "env RUSTUP_AUTO_INSTALL=0 rustup run nightly-2026-07-03 rustfmt --emit=stdout --edition=2024 --config-path rustfmt-nightly.toml",
-        "exts": ["rs"],
-        "cacheKeyFiles": ["rustfmt-nightly.toml", "rust-toolchain.toml"]
-      },
-      {
-        "command": "\"${configDir}/.dev-tools/bin/ruff\" check --fix --force-exclude --select=I001 --exit-zero --no-cache --stdin-filename {{{file_path}}} -",
-        "exts": ["py"],
-        "associations": "**/*.py",
-        "cacheKeyFiles": ["ruff.toml"]
-      },
-      {
-        "command": "\"${configDir}/.dev-tools/bin/ruff\" format --force-exclude --stdin-filename {{{file_path}}} -",
-        "exts": ["py"],
-        "associations": "**/*.py",
-        "cacheKeyFiles": ["ruff.toml"]
-      }
-    ]
-  },
   "includes": [
-    "crates/**/*.rs",
     "crates/*/Cargo.toml",
-    "xtask/src/**/*.rs",
-    "tests/**/*.py",
-    "xtask/dprint-exec.json",
     "README.md",
     "CONTRIBUTING.md",
     "AGENTS.md",
@@ -45,7 +19,6 @@
     "xtask/Cargo.toml",
     "rust-toolchain.toml",
     "rustfmt.toml",
-    "rustfmt-nightly.toml",
     "ruff.toml",
     "pyrightconfig.json",
     ".cargo/config.toml",
@@ -55,7 +28,6 @@
   "plugins": [
     "./.dev-tools/plugins/markdown-0.22.0.wasm",
     "./.dev-tools/plugins/json-0.21.0.wasm",
-    "./.dev-tools/plugins/toml-0.9.0.wasm",
-    "./xtask/dprint-exec.json@e53df00e0175aaa83bda377ebe44120a618f0fc8551f839e134b4ff5c2351ab8"
+    "./.dev-tools/plugins/toml-0.9.0.wasm"
   ]
 }

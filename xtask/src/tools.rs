@@ -8,10 +8,8 @@ use std::{
 
 use super::{capture_stdout, run};
 
-const FORMAT_TOOLCHAIN: &str = "nightly-2026-07-03";
 const DPRINT_VERSION: &str = "0.60.1";
 const RUFF_VERSION: &str = "0.16.6";
-const EXEC_VERSION: &str = "0.8.0";
 const PYRIGHT_VERSION: &str = "1.1.411";
 const PYRIGHT_SHA256: &str = "bd5c488fc20fa237a944279bf32cae2f986cf10d5d5d9e8705819859daeb2f4a";
 const LLVM_COV_VERSION: &str = "0.9.1";
@@ -27,7 +25,6 @@ struct HostTools {
     target: &'static str,
     dprint_sha256: &'static str,
     ruff_sha256: &'static str,
-    exec_sha256: &'static str,
     llvm_cov_sha256: &'static str,
 }
 
@@ -38,7 +35,6 @@ const HOST_TOOLS: [HostTools; 4] = [
         target: "x86_64-unknown-linux-gnu",
         dprint_sha256: "5612c587a34dfbbda37162d46755f9e8c6a4efba7950920b2a308ea84ce0886a",
         ruff_sha256: "0696335ef16615d8c7445ad438750eb0f55b3da6f153df21265a7c6d5750254f",
-        exec_sha256: "63d1b8ce91de1a8c28f0452bd99e31afed2d9e97f82263cc48f50e76b4cf24ef",
         llvm_cov_sha256: "b3f68e625481fed9b16444174f3fa5ebcdbde4a1878803a35eabe2dcefcdc41a",
     },
     HostTools {
@@ -47,7 +43,6 @@ const HOST_TOOLS: [HostTools; 4] = [
         target: "aarch64-unknown-linux-gnu",
         dprint_sha256: "03fd8908f9b418bdc4701347ff0527a59d1c08db2bc09a9f5d8101eb711e7fe2",
         ruff_sha256: "3c1b99f65b8bf2df64ff099ee072e11b4652813e2c164ec875a26fc9e99be88f",
-        exec_sha256: "5466142ea72e1ba4485468a4d79542444bf1b4b1c7084c45de7464ef4b2a56bc",
         llvm_cov_sha256: "abf5f13c1520f8756d2192bfaaeadb0208f5b7eaa8cadc15bf847befa42b7360",
     },
     HostTools {
@@ -56,7 +51,6 @@ const HOST_TOOLS: [HostTools; 4] = [
         target: "x86_64-apple-darwin",
         dprint_sha256: "551fd5b0ce32a83682f6aaa425317db54402451a0ab66b46c0e11e17900f7db8",
         ruff_sha256: "87cce7e591603efa979be9044ac00835638a5d9052947070b6e2e7c0cdb21940",
-        exec_sha256: "b690ac15fdeaa870f6927553e426daaa4b09223be39d95b2b67d6f6f098e2201",
         llvm_cov_sha256: "ddf949b82a63017441ea76aa068bdd7e2dde8055f47cd3ef736fdbbd633bc33e",
     },
     HostTools {
@@ -65,7 +59,6 @@ const HOST_TOOLS: [HostTools; 4] = [
         target: "aarch64-apple-darwin",
         dprint_sha256: "b495103be1c01ba097449d73af3d76bbcef3deb291b87e9b7db6e8d12d497ef6",
         ruff_sha256: "77513748c833b435b82453ba20e07db808ef6c5121945ede80a6cf21bee468a4",
-        exec_sha256: "f05acbb0f0fa4cdab2b9df752c6df4db98fff28b56e8c9abe4757554c9607b94",
         llvm_cov_sha256: "7e821a6c90c0884f79f759f5d9be50799ade67bb82515186d922f26032ef43b8",
     },
 ];
@@ -134,15 +127,8 @@ impl Tools {
         for (name, digest) in PLUGINS {
             verify_checksum(&self.root.join("plugins").join(name), digest)?;
         }
-        let host = host_tools(env::consts::ARCH, env::consts::OS)?;
-        verify_checksum(&self.exec_archive(host.target), host.exec_sha256)?;
-        capture_stdout(rustup_without_auto_install().args([
-            "which",
-            "--toolchain",
-            FORMAT_TOOLCHAIN,
-            "rustfmt",
-        ]))
-        .map_err(|error| format!("{error}\nRun cargo xtask setup."))?;
+        capture_stdout(rustup_without_auto_install().args(["which", "rustfmt"]))
+            .map_err(|error| format!("{error}\nRun cargo xtask setup."))?;
         Ok(())
     }
 
@@ -219,12 +205,6 @@ impl Tools {
             .args(["--project", "pyrightconfig.json", "--warnings"]))
     }
 
-    fn exec_archive(&self, target: &str) -> PathBuf {
-        self.root
-            .join("plugins")
-            .join(format!("exec-{EXEC_VERSION}-{target}.zip"))
-    }
-
     /// Runs a dprint operation with this checkout's config, plugins and cache.
     /// Check tool readiness first. The operation must be chosen by xtask, not untrusted input.
     pub(super) fn dprint(&self, operation: &str) -> Result<(), String> {
@@ -285,15 +265,6 @@ pub(super) fn setup() -> Result<(), String> {
     for component in ["clippy", "rustfmt"] {
         run(Command::new("rustup").args(["component", "add", component]))?;
     }
-    run(Command::new("rustup").args([
-        "toolchain",
-        "install",
-        FORMAT_TOOLCHAIN,
-        "--profile",
-        "minimal",
-        "--component",
-        "rustfmt",
-    ]))?;
 
     let pyright_archive = tools.root.join("pyright.tgz");
     download_verified(
@@ -348,13 +319,6 @@ pub(super) fn setup() -> Result<(), String> {
             digest,
         )?;
     }
-    download_verified(
-        &format!(
-            "https://plugins.dprint.dev/dprint/dprint-plugin-exec/{EXEC_VERSION}/asset/dprint-plugin-exec-{target}.zip"
-        ),
-        &tools.exec_archive(target),
-        host.exec_sha256,
-    )?;
     tools.check()?;
 
     tools.dprint("output-file-paths")
@@ -459,51 +423,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unit_formatter_config_selects_pinned_toolchain_without_installing() {
+    fn unit_formatter_config_only_loads_document_plugins() {
         let config: serde_json::Value =
             serde_json::from_str(include_str!("../../dprint.json")).unwrap();
-        let command = config["exec"]["commands"][0]["command"].as_str().unwrap();
+        assert!(config.get("exec").is_none());
         assert_eq!(
-            command,
-            format!(
-                "env RUSTUP_AUTO_INSTALL=0 rustup run {FORMAT_TOOLCHAIN} rustfmt --emit=stdout --edition=2024 --config-path rustfmt-nightly.toml"
-            )
+            config["plugins"],
+            serde_json::json!([
+                "./.dev-tools/plugins/markdown-0.22.0.wasm",
+                "./.dev-tools/plugins/json-0.21.0.wasm",
+                "./.dev-tools/plugins/toml-0.9.0.wasm",
+            ])
         );
         assert_eq!(
             rustup_without_auto_install().get_envs().collect::<Vec<_>>(),
             vec![("RUSTUP_AUTO_INSTALL".as_ref(), Some("0".as_ref()))]
-        );
-
-        // Stable cargo fmt shares the code layout. Canonical formatting also uses nightly import
-        // grouping and comment wrapping.
-        let stable = include_str!("../../rustfmt.toml");
-        let nightly = include_str!("../../rustfmt-nightly.toml");
-        for line in stable.lines().filter(|line| !line.is_empty()) {
-            assert!(nightly.lines().any(|candidate| candidate == line));
-        }
-        assert!(nightly.contains("imports_granularity = \"Crate\""));
-        assert!(nightly.contains("group_imports = \"StdExternalCrate\""));
-        assert!(nightly.contains("wrap_comments = true"));
-        assert!(nightly.contains("comment_width = 100"));
-    }
-
-    #[test]
-    fn unit_python_formatter_repairs_only_import_order_before_formatting() {
-        let config: serde_json::Value =
-            serde_json::from_str(include_str!("../../dprint.json")).unwrap();
-        let commands: Vec<_> = config["exec"]["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|command| command["exts"] == serde_json::json!(["py"]))
-            .map(|command| command["command"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            commands,
-            [
-                "\"${configDir}/.dev-tools/bin/ruff\" check --fix --force-exclude --select=I001 --exit-zero --no-cache --stdin-filename {{{file_path}}} -",
-                "\"${configDir}/.dev-tools/bin/ruff\" format --force-exclude --stdin-filename {{{file_path}}} -",
-            ]
         );
     }
 
@@ -537,45 +471,10 @@ mod tests {
     }
 
     #[test]
-    fn unit_exec_plugin_uses_pinned_local_archives_for_each_host() {
-        let manifest: serde_json::Value =
-            serde_json::from_str(include_str!("../dprint-exec.json")).unwrap();
-        let tools = Tools::at(Path::new(".dev-tools"));
-        for (architecture, operating_system, manifest_host, target) in [
-            (
-                "x86_64",
-                "linux",
-                "linux-x86_64",
-                "x86_64-unknown-linux-gnu",
-            ),
-            (
-                "aarch64",
-                "linux",
-                "linux-aarch64",
-                "aarch64-unknown-linux-gnu",
-            ),
-            ("x86_64", "macos", "darwin-x86_64", "x86_64-apple-darwin"),
-            ("aarch64", "macos", "darwin-aarch64", "aarch64-apple-darwin"),
-        ] {
-            let host = host_tools(architecture, operating_system).unwrap();
-            assert_eq!(host.target, target);
-            assert_eq!(manifest[manifest_host]["checksum"], host.exec_sha256);
-            assert_eq!(
-                manifest[manifest_host]["reference"],
-                format!("../{}", tools.exec_archive(target).display())
-            );
-        }
-        assert_eq!(manifest["version"], EXEC_VERSION);
-        for (architecture, operating_system) in [("riscv64", "linux"), ("x86_64", "windows")] {
-            assert!(host_tools(architecture, operating_system).is_err());
-        }
-    }
-
-    #[test]
     fn unit_pins_cover_each_host() {
-        let host_digests = HOST_TOOLS.iter().flat_map(|host| {
-            [host.dprint_sha256, host.ruff_sha256, host.exec_sha256, host.llvm_cov_sha256]
-        });
+        let host_digests = HOST_TOOLS
+            .iter()
+            .flat_map(|host| [host.dprint_sha256, host.ruff_sha256, host.llvm_cov_sha256]);
         for digest in host_digests
             .chain(PLUGINS.map(|(_, digest)| digest))
             .chain([PYRIGHT_SHA256, COVERAGE_SHA256])

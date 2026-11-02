@@ -194,21 +194,41 @@ fn format(mode: FormatMode) -> Result<(), String> {
 }
 
 fn format_commands(mode: FormatMode, tools: &tools::Tools) -> Vec<Command> {
-    let mut commands = Vec::new();
+    let mut rustfmt = Command::new("cargo");
+    rustfmt
+        .args(["fmt", "--all"])
+        .env("RUSTUP_AUTO_INSTALL", "0");
+    if matches!(mode, FormatMode::Check) {
+        rustfmt.arg("--check");
+    }
+    let mut commands = vec![rustfmt];
+
+    let mut ruff_check = Command::new(&tools.ruff);
+    ruff_check.args(["check", "--no-cache"]);
+    if matches!(mode, FormatMode::Write) {
+        ruff_check.args(["--fix", "--select=I001", "--exit-zero"]);
+    }
+    ruff_check.arg("tests");
+    commands.push(ruff_check);
+
+    let mut ruff_format = Command::new(&tools.ruff);
+    ruff_format.args(["format", "--no-cache"]);
     let operation = match mode {
         FormatMode::Write => "fmt",
         FormatMode::Check => {
-            let mut lint = Command::new(&tools.ruff);
-            lint.args(["check", "tests"]);
-            commands.push(lint);
-
-            let mut syntax = Command::new("bash");
-            syntax.args(["-n", "tests/setup-client.sh"]);
-            commands.push(syntax);
+            ruff_format.arg("--check");
             "check"
         }
     };
+    ruff_format.arg("tests");
+    commands.push(ruff_format);
     commands.push(tools.dprint_command(operation));
+
+    if matches!(mode, FormatMode::Check) {
+        let mut syntax = Command::new("bash");
+        syntax.args(["-n", "tests/setup-client.sh"]);
+        commands.push(syntax);
+    }
     commands
 }
 
@@ -336,18 +356,37 @@ mod tests {
         for (mode, expected) in [
             (
                 FormatMode::Write,
-                vec![vec!["dprint", "fmt", "--config", "dprint.json"]],
+                vec![
+                    vec!["cargo", "fmt", "--all"],
+                    vec![
+                        "ruff",
+                        "check",
+                        "--no-cache",
+                        "--fix",
+                        "--select=I001",
+                        "--exit-zero",
+                        "tests",
+                    ],
+                    vec!["ruff", "format", "--no-cache", "tests"],
+                    vec!["dprint", "fmt", "--config", "dprint.json"],
+                ],
             ),
             (
                 FormatMode::Check,
                 vec![
-                    vec!["ruff", "check", "tests"],
-                    vec!["bash", "-n", "tests/setup-client.sh"],
+                    vec!["cargo", "fmt", "--all", "--check"],
+                    vec!["ruff", "check", "--no-cache", "tests"],
+                    vec!["ruff", "format", "--no-cache", "--check", "tests"],
                     vec!["dprint", "check", "--config", "dprint.json"],
+                    vec!["bash", "-n", "tests/setup-client.sh"],
                 ],
             ),
         ] {
             let commands = format_commands(mode, &tools::Tools::local());
+            assert_eq!(
+                commands[0].get_envs().collect::<Vec<_>>(),
+                vec![("RUSTUP_AUTO_INSTALL".as_ref(), Some("0".as_ref()))]
+            );
             let actual: Vec<Vec<&str>> = commands
                 .iter()
                 .map(|command| {

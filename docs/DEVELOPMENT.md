@@ -18,9 +18,8 @@ cargo xtask setup
 Setup downloads the checksum-pinned tools and locked dependencies. It doesn't change the default
 toolchain, shell or hooks. Afterward, xtask uses locked offline resolution. Missing tools produce
 setup instructions, not downloads. Rustup can still install a missing pinned toolchain before xtask
-starts. Set `RUSTUP_AUTO_INSTALL=0` if you want that case to fail instead. The local
-`xtask/dprint-exec.json` descriptor has no remote references, so checks cannot fetch a plugin even
-when dprint's cache is empty.
+starts. Set `RUSTUP_AUTO_INSTALL=0` if you want that case to fail instead. All dprint plugins use
+local paths, so checks cannot fetch a plugin even when dprint's cache is empty.
 
 The workspace root owns profiles and lints. Client fixtures use their own compiler and lockfile.
 Optional coverage and mutation tools have explicit [setup commands](testing/diagnostics.md).
@@ -73,10 +72,20 @@ file rather than assuming the executable is `target/release/kuna`.
 
 ## Formatting
 
-`cargo xtask fmt` runs the pinned Markdown, Rust and Python formatters selected by `dprint.json`.
-Python import sorting is included. The Rust formatter uses a dated nightly separate from the
-compiler pin. [Style](../STYLE.md#formatting-and-lints) owns formatting choices, lint policy and
-caller-documentation requirements.
+`cargo xtask fmt` formats the workspace with separate native tools:
+
+- `cargo fmt --all` uses the toolchain in `rust-toolchain.toml` and `rustfmt.toml`.
+- `.dev-tools/bin/ruff` sorts Python imports and formats `tests`.
+- `.dev-tools/bin/dprint` formats Markdown, JSON and TOML selected by `dprint.json`.
+
+`cargo xtask fmt-check` checks the same scopes without rewriting files, and adds Python lints and
+shell syntax checks. `cargo xtask ci` includes this formatting gate. Rust formatting uses no
+separate nightly toolchain or dprint process plugin.
+
+Editors should format the current buffer with rustfmt or Ruff directly. They do not need to run the
+workspace command or load unrelated dprint plugins for Rust and Python. Rustup selects the project's
+Rust toolchain automatically. [Style](../STYLE.md#formatting-and-lints) owns formatting choices,
+lint policy and caller-documentation requirements.
 
 ## Qualification commands
 

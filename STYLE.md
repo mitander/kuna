@@ -132,25 +132,22 @@ in `ruff.toml` and `pyrightconfig.json`.
 
 ## Formatting and lints
 
-Run `cargo xtask fmt` for canonical formatting. [dprint.json](dprint.json) selects files and uses
-pinned Markdown, Rust and Python formatters. Python import sorting is included. For other lint
+Run `cargo xtask fmt` for canonical formatting. It runs `cargo fmt --all` for Rust, pinned Ruff for
+Python import sorting and formatting, and pinned dprint for Markdown, JSON and TOML. For other lint
 repairs, run `.dev-tools/bin/ruff check --fix tests` separately and review the diff. Use
 sentence-case Markdown headings and let dprint wrap prose to 100 columns.
 
-Both [rustfmt.toml](rustfmt.toml) and [rustfmt-nightly.toml](rustfmt-nightly.toml) set 100 columns
-and `Default` small-item heuristics, with `struct_lit_width = 40` and `array_width = 100`. These
-overrides keep short records and homogeneous fixture rows compact while larger records expand.
-Calls, chains and conditional expressions retain Default widths. The canonical config adds `Crate`
-import granularity and `StdExternalCrate` import groups. Canonical Rust formatting uses
-`nightly-2026-07-03`, separate from the compiler pin. Ordinary `cargo fmt` works, but doesn't apply
-canonical import grouping or comment wrapping. See [Development](docs/DEVELOPMENT.md#setup) for
-setup and offline checks.
+[rustfmt.toml](rustfmt.toml) is the single Rust formatting configuration. It uses rustfmt from
+[rust-toolchain.toml](rust-toolchain.toml), so ordinary editor formatting and the repository gate
+share the same policy without a separate nightly formatter. It sets 100 columns and `Default`
+small-item heuristics, with `struct_lit_width = 40` and `array_width = 100`. These overrides keep
+short records and homogeneous fixture rows compact while larger records expand. Calls, chains and
+conditional expressions retain Default widths. Keep standard-library, external and crate imports
+easy to distinguish, but no nightly import regrouping is enforced.
 
-Canonical rustfmt also sets `wrap_comments = true` and `comment_width = 100` to wrap comments and
-Rustdoc without a separate width checker. These nightly options are best-effort: links, tables,
-examples and trailing comments can exceed the target. Long exact literals remain intact. Review
-still owns documentation quality. Reword awkward comments rather than accepting a one-word spill
-line just because the formatter produced it.
+Wrap comments and Rustdoc prose to about 100 columns when editing them. Stable rustfmt does not
+reflow them. Links, tables, examples and exact literals may exceed the target. Review owns
+readability and documentation quality, not a separate prose-width gate.
 
 `Cargo.toml` starts with Clippy `all` and adds `dbg_macro`, `todo`, `unimplemented`,
 `redundant_clone`, `wildcard_imports` and production `unwrap_used`. Local test scopes allow ordinary

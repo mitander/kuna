@@ -131,7 +131,7 @@ class AssembledEvidenceTests(EvidenceFixture):
                 self.assertEqual(result["evidence"], "consistent")
                 self.assertEqual(list(result["suites"]), suites)
                 self.assertEqual(result["queue_outcome"], "not_verified")
-                self.assertEqual(result["source_files"], 17)
+                self.assertEqual(result["source_files"], 15)
                 self.assertEqual(result["binary_sha256"], self.binary_sha256)
                 if suites == ["bench"]:
                     self.assertEqual(result["suites"]["bench"].get("benchmark_windows"), 18)

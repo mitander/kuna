@@ -224,7 +224,7 @@ class QualificationRunTests(unittest.TestCase):
                 "crates/kuna-server/src/main.rs",
                 "crates/kuna-server/src/snapshots/cancel_reuse.json",
                 "xtask/src/main.rs",
-                "xtask/dprint-exec.json",
+                "xtask/src/tools.rs",
                 "tests/test_server.py",
                 "tests/tooling.py",
                 "tests/kuna_tooling/__init__.py",
@@ -242,6 +242,8 @@ class QualificationRunTests(unittest.TestCase):
             }.issubset(source_input_paths)
         )
         self.assertNotIn("build.rs", source_input_paths)
+        self.assertNotIn("rustfmt-nightly.toml", source_input_paths)
+        self.assertNotIn("xtask/dprint-exec.json", source_input_paths)
 
         for line in manifest.splitlines():
             observed_sha256, relative = line.split("  ", 1)

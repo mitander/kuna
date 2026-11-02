@@ -36,14 +36,12 @@ class EvidenceFixture(unittest.TestCase):
                 "Cargo.lock",
                 "rust-toolchain.toml",
                 "rustfmt.toml",
-                "rustfmt-nightly.toml",
                 "dprint.json",
                 "ruff.toml",
                 ".cargo/config.toml",
                 ".cargo/mutants.toml",
                 ".coveragerc",
                 "xtask/Cargo.toml",
-                "xtask/dprint-exec.json",
                 "crates/kuna-server/Cargo.toml",
                 "crates/kuna-server/src/main.rs",
                 "crates/kuna-server/src/main/extra.rs",
@@ -75,7 +73,6 @@ class EvidenceFixture(unittest.TestCase):
             "dprint.json",
             "ruff.toml",
             "rust-toolchain.toml",
-            "rustfmt-nightly.toml",
             "rustfmt.toml",
         ]:
             replay_hasher.update(

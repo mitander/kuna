@@ -51,7 +51,6 @@ fn main() {
         "Cargo.lock",
         "rust-toolchain.toml",
         "rustfmt.toml",
-        "rustfmt-nightly.toml",
         ".cargo/config.toml",
         "dprint.json",
         "ruff.toml",

@@ -12,7 +12,6 @@ def source_paths(root: Path) -> list[str]:
         "Cargo.lock",
         "rust-toolchain.toml",
         "rustfmt.toml",
-        "rustfmt-nightly.toml",
         "dprint.json",
         "ruff.toml",
         "pyrightconfig.json",
@@ -20,7 +19,6 @@ def source_paths(root: Path) -> list[str]:
         ".cargo/mutants.toml",
         ".coveragerc",
         "xtask/Cargo.toml",
-        "xtask/dprint-exec.json",
     ]
 
     for package_root in (root / "crates").iterdir():
