@@ -116,6 +116,23 @@ but the model specifies its expected charge separately. Otherwise, an accidental
 also change the expected answer. Explain this separation beside the expectation. Simulation may
 share input configuration, not production answers or eviction policy.
 
+### Embedded structured data
+
+Present embedded JSON, SQL and other documents with visible fields and nesting, not as minified
+single-line blobs. Use multiline raw strings for small documents. For JSON test inputs assembled as
+data, `serde_json::json!` keeps the structure visible and emits valid JSON without manual escaping.
+Keep malformed-input fixtures literal so construction cannot repair the fault being tested.
+
+Large documents belong in fixture files when their format can be checked by the existing formatter.
+Add those files to `dprint.json` for JSON fixtures. Rustfmt formats Rust syntax, not raw-string
+contents, so embedded document layout still needs review.
+
+Exact-byte expectations are different from ordinary test inputs. Preserve independent literal
+answers and significant whitespace, field order and framing. When compact wire bytes are the point,
+use `concat!` fragments grouped by fields or records rather than long minified fragments. Don't
+serialize production types to construct the expected answer or weaken byte comparisons just to make
+formatting easier. Short scalar literals and HTTP framing strings need no extra abstraction.
+
 ## Python tooling
 
 Annotate cross-module interfaces and meaningful records. Use `TypedDict` for serialized records,

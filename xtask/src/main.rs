@@ -410,19 +410,34 @@ mod tests {
 
     #[test]
     fn unit_native_artifact_uses_cargo_path_not_a_default_target() {
-        let artifact = r#"{"reason":"compiler-artifact","target":{"name":"kuna"},"executable":"/custom-output/release/kuna"}"#;
+        let artifact = serde_json::json!({
+            "reason": "compiler-artifact",
+            "target": { "name": "kuna" },
+            "executable": "/custom-output/release/kuna"
+        })
+        .to_string();
         assert_eq!(
-            parse_kuna_executable(artifact).unwrap(),
+            parse_kuna_executable(&artifact).unwrap(),
             Path::new("/custom-output/release/kuna")
         );
 
         for invalid in [
-            r#"{"reason":"compiler-artifact","target":{"name":"kuna"},"executable":null}"#,
-            r#"{"reason":"compiler-artifact","target":{"name":"other"},"executable":"/stale/kuna"}"#,
-            "not JSON",
-            "",
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": { "name": "kuna" },
+                "executable": null
+            })
+            .to_string(),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": { "name": "other" },
+                "executable": "/stale/kuna"
+            })
+            .to_string(),
+            "not JSON".to_owned(),
+            String::new(),
         ] {
-            assert!(parse_kuna_executable(invalid).is_err());
+            assert!(parse_kuna_executable(&invalid).is_err());
         }
         assert!(parse_kuna_executable(&format!("{artifact}\n{artifact}")).is_err());
     }
