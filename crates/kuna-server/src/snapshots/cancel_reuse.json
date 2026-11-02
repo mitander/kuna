@@ -1,1 +1,7 @@
-{"schema_version":1,"cancelled":{"event_position":3,"reserved_bytes":0,"stored_bytes":58},"reused_generation":2,"stale_accepted":false,"complete":{"event_position":10,"reserved_bytes":0,"stored_bytes":68,"stale_count":1}}
+{
+  "schema_version": 1,
+  "cancelled": { "event_position": 3, "reserved_bytes": 0, "stored_bytes": 58 },
+  "reused_generation": 2,
+  "stale_accepted": false,
+  "complete": { "event_position": 10, "reserved_bytes": 0, "stored_bytes": 68, "stale_count": 1 }
+}

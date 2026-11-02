@@ -127,11 +127,21 @@ Large documents belong in fixture files when their format can be checked by the 
 Add those files to `dprint.json` for JSON fixtures. Rustfmt formats Rust syntax, not raw-string
 contents, so embedded document layout still needs review.
 
-Exact-byte expectations are different from ordinary test inputs. Preserve independent literal
-answers and significant whitespace, field order and framing. When compact wire bytes are the point,
-use `concat!` fragments grouped by fields or records rather than long minified fragments. Don't
-serialize production types to construct the expected answer or weaken byte comparisons just to make
-formatting easier. Short scalar literals and HTTP framing strings need no extra abstraction.
+Compare complete parsed JSON values for schema and content expectations. Keep expected fields and
+values independent of production types, and include unused array slots and nullable fields when
+those are part of the schema. Complete comparisons catch unexpected fields without freezing
+incidental object order or whitespace. Large expectations belong in formatted JSON fixtures, not
+`concat!` fragments that a reader must mentally assemble.
+
+Use exact-byte expectations where encoding, framing or malformed input is the behavior under test.
+Keep those cases small and focused. Short scalar literals and HTTP framing strings need no extra
+abstraction. Don't use a normal serializer or request builder to construct a deliberately malformed
+input, since it may repair the fault.
+
+Substantial executable fixture programs belong in ordinary source files under the maintained
+lint/type scope, with an import-safe entry point. Generated source and configuration should use
+readable multiline templates with calculation separated from rendering. Tiny compiler probes and
+short generated declarations can remain inline.
 
 ## Python tooling
 

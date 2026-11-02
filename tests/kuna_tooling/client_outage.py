@@ -16,6 +16,7 @@ import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
+from textwrap import dedent
 from typing import TypedDict
 
 from kuna_tooling.client_fixture import ClientFixture
@@ -51,22 +52,33 @@ def prepare_workload(root: Path) -> None:
                 previous = f"lane{lane}_level{level - 1}"
                 dependencies = f'{previous} = {{ path = "../{previous}" }}\n'
                 value = f"{previous}::value() + 1"
-            (crate / "Cargo.toml").write_text(
-                f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'
-                f"[dependencies]\n{dependencies}"
-            )
+            manifest = dedent(f"""\
+                [package]
+                name = "{name}"
+                version = "0.1.0"
+                edition = "2021"
+                [dependencies]
+                """)
+            (crate / "Cargo.toml").write_text(manifest + dependencies)
             (crate / "src/lib.rs").write_text(f"pub fn value() -> u32 {{ {value} }}\n")
         tips.append(f"lane{lane}_level{DEPTH - 1}")
     (root / "src").mkdir()
-    (root / "src/main.rs").write_text(
-        'fn main() { println!("{}", ' + " + ".join(f"{tip}::value()" for tip in tips) + "); }\n"
-    )
-    (root / "Cargo.toml").write_text(
-        '[package]\nname = "outage_probe"\nversion = "0.1.0"\nedition = "2021"\n'
-        + "[dependencies]\n"
-        + "".join(f'{tip} = {{ path = "{tip}" }}\n' for tip in tips)
-        + '[workspace]\nmembers = ["lane*"]\n'
-    )
+    total_value = " + ".join(f"{tip}::value()" for tip in tips)
+    (root / "src/main.rs").write_text(f'fn main() {{ println!("{{}}", {total_value}); }}\n')
+
+    manifest = dedent("""\
+        [package]
+        name = "outage_probe"
+        version = "0.1.0"
+        edition = "2021"
+        [dependencies]
+        """)
+    dependencies = "".join(f'{tip} = {{ path = "{tip}" }}\n' for tip in tips)
+    workspace = dedent("""\
+        [workspace]
+        members = ["lane*"]
+        """)
+    (root / "Cargo.toml").write_text(manifest + dependencies + workspace)
     subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=root, check=True, timeout=30)
 
 

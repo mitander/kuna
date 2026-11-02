@@ -78,39 +78,9 @@ class OutageWorkloadTests(unittest.TestCase):
 
 class ClientWorkerTests(unittest.TestCase):
     def test_lookup_and_probe_run_without_loading_ripgrep_or_conformance(self) -> None:
-        program = """
-import os
-import sys
-import tempfile
-from pathlib import Path
-from unittest.mock import patch
-from kuna_tooling import client_lookup
-from kuna_tooling.client_fixture import ClientFixture
-from kuna_tooling.compiler_probe import CompilerProbe
-
-with tempfile.TemporaryDirectory() as directory:
-    root = Path(directory)
-    with patch.dict(os.environ, {"SCCACHE_BINARY": "/fixture/sccache"}), patch(
-        "kuna_tooling.client_fixture.unused_port", return_value=12345
-    ):
-        fixture = ClientFixture(root, root, mode="direct")
-    def compile(arguments, name, **kwargs):
-        if arguments[0] != "rustc":
-            raise RuntimeError("uncached probe did not use rustc")
-        output = Path(arguments[-1])
-        (output / "libcache_probe.rlib").write_bytes(b"archive")
-        (output / "cache_probe.d").write_bytes(b"dependencies")
-        return {"exit_code": 0}
-    with patch.object(fixture.session, "command", side_effect=compile):
-        reference = CompilerProbe(fixture).reference()
-    if set(reference["artifact_manifest"]) != {"libcache_probe.rlib", "cache_probe.d"}:
-        raise RuntimeError("probe lost an output")
-    fixture.close()
-if {"kuna_tooling.client", "kuna_tooling.ripgrep"} & sys.modules.keys():
-    raise RuntimeError("probe or lookup loaded a workload scenario")
-"""
+        program = Path(__file__).resolve().parent / "fixtures/probe_import_isolation.py"
         result = subprocess.run(
-            [sys.executable, "-c", program],
+            [sys.executable, str(program)],
             env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent)},
             capture_output=True,
             text=True,
@@ -306,13 +276,7 @@ class CommandLifecycleTests(unittest.TestCase):
         self.addCleanup(daemon.kill)
         self.session.pid = daemon.pid
 
-        program = (
-            "import os, pathlib, subprocess, sys, time\n"
-            "child = subprocess.Popen([sys.executable, '-c', "
-            "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
-            "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()} {child.pid}')\n"
-            "time.sleep(30)\n"
-        )
+        program = Path(__file__).resolve().parent / "fixtures/command_tree.py"
         for index, interruption in enumerate(
             (None, RuntimeError("sampling failed"), KeyboardInterrupt())
         ):
@@ -351,7 +315,7 @@ class CommandLifecycleTests(unittest.TestCase):
                     ),
                 ):
                     self.session.command(
-                        [sys.executable, "-c", program, str(pid_record)],
+                        [sys.executable, str(program), "parent", str(pid_record)],
                         f"interrupted-{index}",
                         timeout_seconds=1,
                     )

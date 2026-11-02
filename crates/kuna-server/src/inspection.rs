@@ -102,22 +102,12 @@ mod tests {
         let engine_before = state.operations();
 
         // Literal fields catch leaked value facts and changes in identity/namespace spelling.
-        let expected = concat!(
-            r#"{"schema_version":4,"#,
-            r#""operations_max":8,"available":7,"retired":0,"#,
-            r#""preparing":1,"queued":0,"executing":0,"awaiting_application":0,"#,
-            r#""namespace_owners":[{"read_open":{"slot":0,"generation":1}},"#,
-            "null,null,null,null,null,null,null,null,null,null,null,null,null,null,null],",
-            r#""buffers_max":8,"buffers_available":8,"pressure_admission":null,"#,
-            r#""operations":[{"operation":{"slot":0,"generation":1},"#,
-            r#""request":2,"upload":null,"reader":{"slot":0,"generation":1},"#,
-            r#""kind":"read_open","entry":{"slot":0,"generation":1},"#,
-            r#""phase":"preparing","offset_bytes":0,"count_bytes":0},"#,
-            "null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]}"
-        )
-        .as_bytes();
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/pending_read.json")).unwrap();
         let mut output = [0; CAPTURE_BYTES_MAX];
-        assert_eq!(encode(&mut output, &state.operations()).unwrap(), expected);
+        let actual: serde_json::Value =
+            serde_json::from_slice(encode(&mut output, &state.operations()).unwrap()).unwrap();
+        assert_eq!(actual, expected);
         assert_eq!(state.inspect(0), core_before);
         assert_eq!(state.operations(), engine_before);
         state.rollback_read(job).unwrap();
@@ -134,12 +124,16 @@ mod tests {
         let operations_before = state.operations();
         let mut output = [0; CAPTURE_BYTES_MAX];
         let view = state.operations().pressure_admission.unwrap();
-        let expected = concat!(
-            r#"{"admission":1,"body_bytes":19,"scan_remaining":256,"#,
-            r#""pending":null,"is_cancelled":false}"#,
-        )
-        .as_bytes();
-        assert_eq!(encode(&mut output, &view).unwrap(), expected);
+        let expected = serde_json::json!({
+            "admission": 1,
+            "body_bytes": 19,
+            "scan_remaining": 256,
+            "pending": null,
+            "is_cancelled": false
+        });
+        let actual: serde_json::Value =
+            serde_json::from_slice(encode(&mut output, &view).unwrap()).unwrap();
+        assert_eq!(actual, expected);
         assert_eq!(state.inspect(0), before);
         assert_eq!(state.operations(), operations_before);
         state.cancel_admission(owner).unwrap();
@@ -216,45 +210,14 @@ mod tests {
             file_io_concurrency_max: 1,
         };
 
-        // Literal bytes also catch accidentally exposed keys, digests or new record fields.
-        let expected = concat!(
-            r#"{"schema_version":4,"process_id":17,"adapter_event_position":18,"#,
-            r#""core":{"schema_version":1,"event_position":10,"#,
-            r#""reserved_bytes":50,"stored_bytes":51,"disk_bytes_max":1024,"#,
-            r#""admission_rejection_count":1,"stale_count":1,"last_admission_failure":"Busy","#,
-            r#""uploads":[{"generation":2,"state":"receiving","request_id":3,"#,
-            r#""entry":{"slot":1,"generation":1},"written_bytes":1},"#,
-            "null,null,null,null,null,null,null,null,null,null,null,null,null,null,null],",
-            r#""readers":[{"generation":1,"active":true,"request_id":2,"#,
-            r#""entry":{"slot":0,"generation":1}},"#,
-            "null,null,null,null,null,null,null,null,null,null,null,null,null,null,null],",
-            r#""entries":[{"slot":0,"generation":1,"state":"live","#,
-            r#""body_bytes":3,"reader_count":1},"#,
-            r#"{"slot":1,"generation":1,"state":"private","body_bytes":2,"reader_count":0},"#,
-            r#"{"slot":2,"generation":0,"state":"free","body_bytes":0,"reader_count":0},"#,
-            "null,null,null,null,null,null,null,null,null,null,null,null,null],",
-            r#""next_slot":null,"transfers_truncated":false},"#,
-            r#""engine":{"schema_version":4,"#,
-            r#""operations_max":8,"available":8,"retired":0,"#,
-            r#""preparing":0,"queued":0,"executing":0,"awaiting_application":0,"#,
-            r#""namespace_owners":["#,
-            "null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null],",
-            r#""buffers_max":8,"buffers_available":8,"pressure_admission":null,"#,
-            r#""operations":["#,
-            "null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]},",
-            r#""connections":[{"slot":0,"phase":"upload","upload":{"slot":0,"generation":2},"#,
-            r#""reader":null,"transferred_bytes":1,"deadline_ms":42},"#,
-            r#"{"slot":1,"phase":"send","upload":null,"reader":{"slot":0,"generation":1},"#,
-            r#""transferred_bytes":0,"deadline_ms":43},"#,
-            "null,null,null,null,null,null,null,null,null,null,null,null,null,null],",
-            r#""file_io_queue_depth":0,"io_failure_count":1,"last_io_failure":"Io","#,
-            r#""application_allocations":19,"application_allocated_bytes":20,"#,
-            r#""file_io_concurrency_max":1}"#,
-        )
-        .as_bytes();
-
+        // Complete literal fields catch exposed keys, digests or new fields. JSON object order
+        // and whitespace are not schema promises. The encoder still has to fit the HTTP budget.
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/capture.json")).unwrap();
         let mut output = [0; CAPTURE_BYTES_MAX];
-        assert_eq!(encode(&mut output, &capture).unwrap(), expected);
+        let actual: serde_json::Value =
+            serde_json::from_slice(encode(&mut output, &capture).unwrap()).unwrap();
+        assert_eq!(actual, expected);
         for (phase, expected) in [
             (ConnectionPhase::Headers, b"\"headers\"".as_slice()),
             (ConnectionPhase::Upload, b"\"upload\"".as_slice()),

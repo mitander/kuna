@@ -442,6 +442,18 @@ mod tests {
     }
 
     #[test]
+    fn unit_formatter_config_covers_structured_json_fixtures() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../dprint.json")).unwrap();
+        let includes = config["includes"].as_array().unwrap();
+        for pattern in
+            ["crates/kuna-server/src/fixtures/*.json", "crates/kuna-server/src/snapshots/*.json"]
+        {
+            assert!(includes.contains(&serde_json::json!(pattern)), "{pattern}");
+        }
+    }
+
+    #[test]
     fn unit_python_check_uses_local_checker_and_strict_scope() {
         let config: serde_json::Value =
             serde_json::from_str(include_str!("../../pyrightconfig.json")).unwrap();

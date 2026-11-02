@@ -170,9 +170,9 @@ mod tests {
         };
         let mut buffer = [0; 1024];
         let actual = crate::diagnostic::encode(&mut buffer, &semantic).unwrap();
-        assert_eq!(
-            std::str::from_utf8(actual).unwrap(),
-            include_str!("../snapshots/cancel_reuse.json").trim_end()
-        );
+        let actual: serde_json::Value = serde_json::from_slice(actual).unwrap();
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("../snapshots/cancel_reuse.json")).unwrap();
+        assert_eq!(actual, expected);
     }
 }
