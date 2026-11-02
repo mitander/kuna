@@ -146,7 +146,7 @@ fn native_owned_eviction_keeps_charge_and_fence_after_unlink_and_observed_failur
 
 #[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
-fn native_operation_pressure_rejects_requests_and_defers_cleanup() {
+fn native_operation_pressure_rejects_new_reads_and_defers_setup_and_cleanup() {
     let mut fixture = Fixture::new(4096);
     fixture.server.engine = Engine::new(
         fixture.server.engine.config(),
@@ -169,7 +169,10 @@ fn native_operation_pressure_rejects_requests_and_defers_cleanup() {
 
     let (mut connection, _peer) = connected_pair();
     fixture.begin_upload(&mut connection, 1, b"x").unwrap();
-    assert!(connection.buffer.starts_with(b"HTTP/1.1 507 "));
+    assert!(matches!(
+        connection.request.as_ref().unwrap().phase,
+        Phase::CreatingUpload(_)
+    ));
     fixture.server.close_connection(&mut connection).unwrap();
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 100);
     fixture.server.cleanup_step().unwrap();
@@ -189,7 +192,7 @@ fn native_operation_pressure_rejects_requests_and_defers_cleanup() {
 
 #[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
-fn native_buffer_pressure_rejects_verification_without_losing_pins() {
+fn native_buffer_pressure_defers_verification_without_losing_pins() {
     let mut fixture = Fixture::new(4096);
     fixture.server.engine = Engine::new(
         fixture.server.engine.config(),
@@ -210,7 +213,10 @@ fn native_buffer_pressure_rejects_verification_without_losing_pins() {
             &[None; CONNECTION_COUNT],
         )
         .unwrap();
-    assert!(connection.buffer.starts_with(b"HTTP/1.1 503 "));
+    assert!(matches!(
+        connection.request.as_ref().unwrap().phase,
+        Phase::Verify(_)
+    ));
     assert_eq!(fixture.server.engine.readers().count(), 2);
     fixture.server.close_connection(&mut connection).unwrap();
     assert_eq!(fixture.server.engine.readers().count(), 1);
@@ -271,12 +277,13 @@ fn native_stream_buffer_exhaustion_retains_file_and_retired_charge_until_close()
     // Exhaust the buffer only after verification and headers, before the first body chunk.
     let read = fixture.open_read();
     let held_verification = fixture.server.engine.prepare_verification(read).unwrap();
-    assert!(matches!(
+    assert_eq!(
         fixture
             .server
-            .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT],),
-        Err(Error::Io)
-    ));
+            .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT])
+            .unwrap(),
+        ConnectionAction::KeepOpen
+    );
     let Phase::Send(download) = &connection.request.as_ref().unwrap().phase else {
         panic!("stream preparation failure must restore the download owner");
     };

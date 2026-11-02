@@ -38,6 +38,8 @@ pub enum NamespaceOwner {
     ReadOpen(OperationId),
     /// A selected victim whose unlink result has not been applied.
     Eviction(OperationId),
+    /// Descriptor closure retains same-key exclusion until its settlement is applied.
+    Close(OperationId),
 }
 
 /// Redacted disk-operation label. Runtime transitions use their own operation-specific kinds.
@@ -58,6 +60,8 @@ pub enum OperationKind {
     Stream,
     /// Unlink one selected unpinned live value.
     Evict,
+    /// Close a descriptor before releasing its pin or permitting private cleanup.
+    Close,
 }
 
 /// One bounded disk-operation observation. Identities are generation checked, not ownership tokens.
@@ -206,6 +210,10 @@ impl Engine {
                 Work::Eviction(_) => {
                     view.kind = Some(OperationKind::Evict);
                 }
+                Work::Close(record) => {
+                    view.reader = record.reader;
+                    view.kind = Some(OperationKind::Close);
+                }
             }
             snapshot.namespace_owners[slot] = match work {
                 Work::Lifecycle(record) if record.kind == UploadKind::Publish => {
@@ -215,6 +223,9 @@ impl Engine {
                     Some(NamespaceOwner::ReadOpen(view.operation))
                 }
                 Work::Eviction(_) => Some(NamespaceOwner::Eviction(view.operation)),
+                Work::Close(record) if record.reader.is_none() => {
+                    Some(NamespaceOwner::Close(view.operation))
+                }
                 _ => None,
             };
             snapshot.operations[slot] = Some(view);

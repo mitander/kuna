@@ -3,8 +3,9 @@
 use std::{fs::File, sync::Arc};
 
 use kuna_engine::{
-    EvictionCompletion, EvictionJob, LifecycleCompletion, LifecycleJob, OperationId, PrivateFile,
-    ReadCompletion, ReadJob, Receipt, SetupResult, WriteCompletion, WriteJob,
+    CloseCompletion, CloseJob, EvictionCompletion, EvictionJob, LifecycleCompletion, LifecycleJob,
+    OperationId, PrivateFile, ReadCompletion, ReadJob, Receipt, SetupResult, WriteCompletion,
+    WriteJob,
 };
 
 use crate::files::{self, Files};
@@ -13,11 +14,14 @@ use crate::files::{self, Files};
 pub(crate) enum DiskJob {
     Setup(LifecycleJob<File>),
     Write(WriteJob<File>),
+    #[cfg(test)]
     Publish(LifecycleJob<File>),
+    PublishClosed(LifecycleJob<File>),
     Cleanup(LifecycleJob<File>),
     Open(ReadJob<File>),
     Read(ReadJob<File>),
     Evict(EvictionJob),
+    Close(CloseJob<File>),
 }
 
 /// Known physical outcomes. A panic or lost result cannot be encoded as an I/O failure here.
@@ -26,6 +30,7 @@ pub(crate) enum DiskCompletion {
     Write(WriteCompletion<File>),
     Read(ReadCompletion<File>),
     Eviction(EvictionCompletion),
+    Close(CloseCompletion),
 }
 
 /// A returned completion keeps the store locked while it owns descriptors awaiting application.
@@ -37,18 +42,93 @@ pub(crate) struct Returned {
 }
 
 impl DiskJob {
-    pub(super) fn id(&self) -> OperationId {
+    /// Offers the concrete payload through Engine. Rejection preserves Preparing ownership and
+    /// returns the exact job, allowing a bounded driver continuation rather than blocking.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Rejection returns the inline unissued job"
+    )]
+    pub(crate) fn submit(
+        self,
+        engine: &mut kuna_engine::Engine,
+        executor: &mut super::Executor,
+    ) -> Result<OperationId, (kuna_engine::OperationError, Self)> {
+        macro_rules! offer {
+            ($job:expr, $variant:ident) => {
+                engine
+                    .submit($job, |job| match executor.try_submit(Self::$variant(job)) {
+                        Ok(()) => kuna_engine::Submission::Accepted,
+                        Err((_, Self::$variant(job))) => kuna_engine::Submission::Rejected(job),
+                        Err(_) => unreachable!("executor returns the unchanged offered job"),
+                    })
+                    .map_err(|rejected| {
+                        let (error, job) = rejected.into_parts();
+                        (error, Self::$variant(job))
+                    })
+            };
+        }
         match self {
-            Self::Setup(job) | Self::Publish(job) | Self::Cleanup(job) => job.id(),
+            Self::Setup(job) => offer!(job, Setup),
+            Self::Write(job) => offer!(job, Write),
+            #[cfg(test)]
+            Self::Publish(job) => offer!(job, Publish),
+            Self::PublishClosed(job) => offer!(job, PublishClosed),
+            Self::Cleanup(job) => offer!(job, Cleanup),
+            Self::Open(job) => offer!(job, Open),
+            Self::Read(job) => offer!(job, Read),
+            Self::Evict(job) => offer!(job, Evict),
+            Self::Close(job) => offer!(job, Close),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn controlled(
+        self,
+        engine: &mut kuna_engine::Engine,
+        store: Arc<Files>,
+    ) -> Returned {
+        macro_rules! accept {
+            ($job:expr, $variant:ident) => {{
+                let mut queued = None;
+                let id = engine
+                    .submit($job, |job| {
+                        queued = Some(Self::$variant(job));
+                        kuna_engine::Submission::Accepted
+                    })
+                    .unwrap();
+                engine.executing(id).unwrap();
+                queued.unwrap()
+            }};
+        }
+        let job = match self {
+            Self::Setup(job) => accept!(job, Setup),
+            Self::Write(job) => accept!(job, Write),
+            Self::Publish(job) => accept!(job, Publish),
+            Self::PublishClosed(job) => accept!(job, PublishClosed),
+            Self::Cleanup(job) => accept!(job, Cleanup),
+            Self::Open(job) => accept!(job, Open),
+            Self::Read(job) => accept!(job, Read),
+            Self::Evict(job) => accept!(job, Evict),
+            Self::Close(job) => accept!(job, Close),
+        };
+        job.execute(store)
+    }
+
+    pub(crate) fn id(&self) -> OperationId {
+        match self {
+            Self::Setup(job) | Self::PublishClosed(job) | Self::Cleanup(job) => job.id(),
+            #[cfg(test)]
+            Self::Publish(job) => job.id(),
             Self::Write(job) => job.id(),
             Self::Open(job) | Self::Read(job) => job.id(),
             Self::Evict(job) => job.id(),
+            Self::Close(job) => job.id(),
         }
     }
 
     /// Executes only physical effects after accepted submission. The owner applies Started before
     /// recording this result, not necessarily before the worker physically starts.
-    pub(super) fn execute(self, store: Arc<Files>) -> Returned {
+    pub(crate) fn execute(self, store: Arc<Files>) -> Returned {
         let operation = self.id();
         let completion = match self {
             Self::Setup(job) => DiskCompletion::Lifecycle(job.setup(|entry| {
@@ -60,8 +140,13 @@ impl DiskJob {
                 SetupResult { private: Some(private), succeeded }
             })),
             Self::Write(job) => DiskCompletion::Write(job.execute(files::write_private)),
+            #[cfg(test)]
             Self::Publish(job) => DiskCompletion::Lifecycle(
                 job.publish(|file, entry, value| store.publish(file, entry, value).is_ok()),
+            ),
+            Self::PublishClosed(job) => DiskCompletion::Lifecycle(
+                job.publish(|file, entry, value| store.publish(file, entry, value).is_ok())
+                    .close_publication_file(),
             ),
             Self::Cleanup(job) => {
                 DiskCompletion::Lifecycle(job.cleanup(|entry| store.remove_private(entry).is_ok()))
@@ -73,6 +158,7 @@ impl DiskJob {
             Self::Evict(job) => {
                 DiskCompletion::Eviction(job.evict(|value| store.evict(value.key()).is_ok()))
             }
+            Self::Close(job) => DiskCompletion::Close(job.close()),
         };
         Returned { operation, completion, store }
     }
@@ -92,6 +178,7 @@ impl Returned {
             DiskCompletion::Write(completion) => completion.receipt(),
             DiskCompletion::Read(completion) => completion.receipt(),
             DiskCompletion::Eviction(completion) => completion.receipt(),
+            DiskCompletion::Close(completion) => completion.receipt(),
         }
     }
 

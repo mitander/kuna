@@ -9,7 +9,7 @@ use kuna_core::{ReaderId, UploadId, inspection::CoreSnapshot};
 use kuna_engine::inspection::EngineSnapshot;
 use serde::Serialize;
 
-/// Fixed connection slots shared by the synchronous adapter and its observation array.
+/// Fixed connection slots shared by the worker-driven adapter and its observation array.
 pub(super) const CONNECTION_COUNT: usize = 16;
 
 /// Largest serialized HTTP capture, excluding response headers.
@@ -84,6 +84,7 @@ mod tests {
             (OperationKind::Verify, b"\"verify\""),
             (OperationKind::Stream, b"\"stream\""),
             (OperationKind::Evict, b"\"evict\""),
+            (OperationKind::Close, b"\"close\""),
         ] {
             assert_eq!(encode(&mut output, &kind).unwrap(), expected);
         }

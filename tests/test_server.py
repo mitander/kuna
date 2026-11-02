@@ -246,8 +246,19 @@ class NativeServerTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         final_inspection = json.loads(body)
-        for field in ("application_allocations", "application_allocated_bytes"):
-            self.assertEqual(final_inspection[field], initial_inspection[field], field)
+        # std's pinned bounded channel lazily creates one thread-local wait context per worker.
+        # These are bounded runtime allocations, not per-operation buffers. The native thread lane
+        # checks ownership separately. Eight upload/read cycles must not allocate per job.
+        self.assertLessEqual(
+            final_inspection["application_allocations"]
+            - initial_inspection["application_allocations"],
+            4,
+        )
+        self.assertLessEqual(
+            final_inspection["application_allocated_bytes"]
+            - initial_inspection["application_allocated_bytes"],
+            4 * 64,
+        )
         for secret in (
             b"private-credential-marker",
             b"opaque payload marker",
@@ -256,8 +267,36 @@ class NativeServerTests(unittest.TestCase):
         ):
             self.assertNotIn(secret, body)
 
-        self.assertEqual(final_inspection["file_io_concurrency_max"], 1)
+        self.assertEqual(final_inspection["file_io_concurrency_max"], 4)
         self.assertEqual(final_inspection["file_io_queue_depth"], 0)
+
+    def test_cancelled_upload_cleanup_progresses_without_request_traffic(self) -> None:
+        for entries_max in (256, 16384):
+            with self.subTest(entries_max=entries_max):
+                self.daemon.stop()
+                self.daemon.entries_max = entries_max
+                self.daemon.start()
+                with socket.create_connection(("127.0.0.1", self.daemon.port), timeout=5) as client:
+                    client.sendall(
+                        f"PUT {self.path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\npart".encode()
+                    )
+                    deadline = time.monotonic() + 2
+                    while not list(self.root.glob(".upload-*")):
+                        if time.monotonic() >= deadline:
+                            self.fail("private upload was not created")
+                        time.sleep(0.005)
+                # No inspection or other request may accelerate this wait.
+                started = time.monotonic()
+                while list(self.root.glob(".upload-*")):
+                    if time.monotonic() - started >= 2:
+                        self.fail("idle cleanup did not reclaim the cancelled private file")
+                    time.sleep(0.005)
+                self.assertEqual(self.daemon.snapshot()["stored_bytes"], 0)
+                self.assertEqual(self.daemon.snapshot()["reserved_bytes"], 0)
+                self.assertEqual(self.daemon.request("PUT", self.path, b"healthy suffix")[0], 201)
+                self.assertEqual(self.daemon.request("GET", self.path), (200, b"healthy suffix"))
+                self.daemon.stop()
+                (self.root / self.key).unlink()
 
     def test_interrupted_replacement_preserves_old_and_releases_reservation(self) -> None:
         self.assertEqual(self.daemon.request("PUT", self.path, b"old")[0], 201)

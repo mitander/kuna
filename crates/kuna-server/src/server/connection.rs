@@ -1,13 +1,13 @@
 //! Transport buffers allocated at startup and resources owned by each request phase.
 //!
 //! An error response can still own an upload or reader. Changing to response state doesn't release
-//! those resources. When the connection closes, the server closes files and applies the matching
-//! Core transition. Diagnostic phase tags report state but do not drive the request.
+//! those resources. When the connection closes, the server schedules descriptor closure on workers
+//! before applying pin release or allowing private cleanup. Diagnostic phase tags report state but do not drive the request.
 
 use std::{fs::File, mem, net::TcpStream};
 
-use kuna_core::{EntryId, ReaderId, UploadId};
-use kuna_engine::{PinnedRead, PrivateFile};
+use kuna_core::{EntryId, Key, ReaderId, UploadId};
+use kuna_engine::{OperationId, PinnedRead, PrivateFile};
 
 use super::{Error, response};
 use crate::{
@@ -33,16 +33,42 @@ pub(super) struct Request {
 }
 
 /// State and resources for each request phase, separate from diagnostic tags.
-/// Setup must finish and its outcome be applied before returning to the poll loop, even on failure.
+/// Pending phases retain cancellation identities while the driver owns the operation continuation.
 /// The used prefix bytes include any body bytes buffered with the head.
 pub(super) enum Phase {
-    Headers { used_bytes: usize },
-    CreatingUpload(UploadId),
+    Headers {
+        used_bytes: usize,
+    },
+    Admitting(Admission),
+    CreatingUpload(UploadStart),
     Upload(Upload),
-    OpeningRead(ReaderId),
+    Pending {
+        operation: OperationId,
+        owner: Owner,
+        progress: u64,
+        tag: ConnectionPhase,
+    },
     Verify(PinnedRead<File>),
     Send(Download),
     Response(Response),
+}
+
+/// Admission continuation. At most one eviction is issued before retrying the reservation.
+pub(super) struct Admission {
+    pub(super) key: Key,
+    pub(super) body_bytes: u64,
+    pub(super) initial_bytes: usize,
+    pub(super) evicted: bool,
+}
+
+/// Copied upload facts retained while setup or a private write owns the descriptor.
+#[derive(Clone, Copy)]
+pub(super) struct UploadStart {
+    pub(super) id: UploadId,
+    pub(super) entry: EntryId,
+    pub(super) body_bytes: u64,
+    pub(super) written_bytes: u64,
+    pub(super) buffered_bytes: usize,
 }
 
 /// Private file, reservation identity and acknowledged write progress.
@@ -55,6 +81,7 @@ pub(super) struct Upload {
     pub(super) file: PrivateFile<File>,
     pub(super) body_bytes: u64,
     pub(super) written_bytes: u64,
+    pub(super) buffered_bytes: usize,
 }
 
 /// Second-pass streaming through the same verified descriptor, preserving its pin until close.
@@ -71,7 +98,7 @@ pub(super) struct Response {
 }
 
 /// Resources that still need a Core transition to release them.
-/// A pending open or create owns a record but has no file yet.
+/// A pending open or create owns a cancellation identity while its descriptor belongs to the job.
 pub(super) enum Owner {
     None,
     Reservation(UploadId),
@@ -105,6 +132,25 @@ impl Connection {
 }
 
 impl Request {
+    /// Suspends socket progress while the driver owns the operation. Identities retain cancellation
+    /// responsibility, not descriptors. Publication uses no cancellable upload owner.
+    pub(super) fn wait(
+        &mut self,
+        operation: OperationId,
+        owner: Owner,
+        progress: u64,
+        tag: ConnectionPhase,
+    ) {
+        self.phase = Phase::Pending { operation, owner, progress, tag };
+    }
+
+    pub(super) fn pending_operation(&self) -> Option<OperationId> {
+        match self.phase {
+            Phase::Pending { operation, .. } => Some(operation),
+            _ => None,
+        }
+    }
+
     /// Starts reading headers on an already nonblocking socket.
     /// The deadline is measured from server startup.
     pub(super) fn new(socket: TcpStream, deadline_ms: u64) -> Self {
@@ -177,9 +223,13 @@ impl Request {
     fn view(&self, slot: usize) -> ConnectionView {
         let (phase, upload, reader) = match &self.phase {
             Phase::Headers { .. } => (ConnectionPhase::Headers, None, None),
-            Phase::CreatingUpload(upload) => (ConnectionPhase::Headers, Some(*upload), None),
+            Phase::Admitting(_) => (ConnectionPhase::Headers, None, None),
+            Phase::CreatingUpload(upload) => (ConnectionPhase::Headers, Some(upload.id), None),
             Phase::Upload(upload) => (ConnectionPhase::Upload, Some(upload.id), None),
-            Phase::OpeningRead(reader) => (ConnectionPhase::Headers, None, Some(*reader)),
+            Phase::Pending { owner, tag, .. } => {
+                let (upload, reader) = owner.identities();
+                (*tag, upload, reader)
+            }
             Phase::Verify(read) => (ConnectionPhase::Verify, None, Some(read.reader())),
             Phase::Send(download) => (ConnectionPhase::Send, None, Some(download.read.reader())),
             Phase::Response(response) => {
@@ -207,13 +257,14 @@ impl Request {
 
 impl Phase {
     /// Takes resources out of a phase without closing files or applying Core transitions.
-    /// The server must close any files before cancelling the upload or releasing the pin.
+    /// The server must schedule private closure before permitting cleanup and settle read closure
+    /// before releasing its pin.
     pub(super) fn into_owner(self) -> Owner {
         match self {
-            Self::Headers { .. } => Owner::None,
-            Self::CreatingUpload(upload) => Owner::Reservation(upload),
+            Self::Headers { .. } | Self::Admitting(_) => Owner::None,
+            Self::CreatingUpload(upload) => Owner::Reservation(upload.id),
             Self::Upload(upload) => Owner::Upload(upload),
-            Self::OpeningRead(reader) => Owner::Reader(reader),
+            Self::Pending { owner, .. } => owner,
             Self::Verify(read) => Owner::Read(read),
             Self::Send(download) => Owner::Read(download.read),
             Self::Response(response) => response.retained,
@@ -222,11 +273,25 @@ impl Phase {
 
     fn transferred_bytes(&self) -> u64 {
         match self {
-            Self::Headers { .. } | Self::CreatingUpload(_) | Self::OpeningRead(_) => 0,
+            Self::Headers { .. } | Self::Admitting(_) => 0,
+            Self::CreatingUpload(upload) => upload.written_bytes,
+            Self::Pending { progress, .. } => *progress,
             Self::Upload(upload) => upload.written_bytes,
             Self::Verify(read) => read.verified_bytes(),
             Self::Send(download) => download.read.streamed_bytes(),
             Self::Response(response) => response.transferred_bytes,
+        }
+    }
+}
+
+impl Owner {
+    fn identities(&self) -> (Option<UploadId>, Option<ReaderId>) {
+        match self {
+            Self::None => (None, None),
+            Self::Reservation(upload) => (Some(*upload), None),
+            Self::Upload(upload) => (Some(upload.id), None),
+            Self::Reader(reader) => (None, Some(*reader)),
+            Self::Read(read) => (None, Some(read.reader())),
         }
     }
 }

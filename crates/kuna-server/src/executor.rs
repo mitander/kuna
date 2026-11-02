@@ -11,14 +11,6 @@
 //! outcomes, then join returning workers. Neither Drop nor a deadline proves issued work retired.
 //! This protocol is qualified separately before production driver integration.
 
-#![cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "Protocol checkpoint precedes production driver integration"
-    )
-)]
-
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -162,13 +154,13 @@ pub(super) struct Executor {
 
 #[cfg(test)]
 #[derive(Clone, Default)]
-struct Controls {
-    fail_spawn_at: Option<usize>,
-    before_dequeue: Option<Arc<dyn Fn() + Send + Sync>>,
-    after_started: Option<Arc<dyn Fn(OperationId) + Send + Sync>>,
-    after_execute: Option<Arc<dyn Fn(OperationId) + Send + Sync>>,
-    faults: Option<Arc<Mutex<crate::files::faults::Faults>>>,
-    suppress_wake: bool,
+pub(super) struct Controls {
+    pub(super) fail_spawn_at: Option<usize>,
+    pub(super) before_dequeue: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(super) after_started: Option<Arc<dyn Fn(OperationId) + Send + Sync>>,
+    pub(super) after_execute: Option<Arc<dyn Fn(OperationId) + Send + Sync>>,
+    pub(super) faults: Option<Arc<Mutex<crate::files::faults::Faults>>>,
+    pub(super) suppress_wake: bool,
 }
 
 impl Executor {
@@ -188,6 +180,16 @@ impl Executor {
             #[cfg(test)]
             Controls::default(),
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_controlled(
+        engine: &Engine,
+        store: Arc<Files>,
+        settings: Settings,
+        controls: Controls,
+    ) -> Result<Self, Error> {
+        Self::start_inner(engine, store, settings, controls)
     }
 
     fn start_inner(

@@ -460,6 +460,36 @@ impl Engine {
         completion: ReadCompletion<F>,
         output: &mut [u8],
     ) -> Result<AppliedRead<F>, Rejected<ReadCompletion<F>>> {
+        self.apply_read_inner(completion, output, false)
+    }
+
+    /// Applies progress without dropping a cancelled read on the owner thread. Always returns the
+    /// pin/file owner, including cancelled work. The caller must route obsolete reads through
+    /// prepare_close and apply_close before their pins can be released. Cancellation still
+    /// suppresses streaming output. This transfers closure responsibility, not permission to retry
+    /// a failed read. The controlled apply_read route instead closes cancelled resources inline.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Rejected outcomes retain inline resources"
+    )]
+    pub fn apply_read_retained<F>(
+        &mut self,
+        completion: ReadCompletion<F>,
+        output: &mut [u8],
+    ) -> Result<AppliedRead<F>, Rejected<ReadCompletion<F>>> {
+        self.apply_read_inner(completion, output, true)
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "Rejected outcomes retain inline resources"
+    )]
+    fn apply_read_inner<F>(
+        &mut self,
+        completion: ReadCompletion<F>,
+        output: &mut [u8],
+        retain_cancelled: bool,
+    ) -> Result<AppliedRead<F>, Rejected<ReadCompletion<F>>> {
         let (Ok(Work::Read(work)), Outcome::Read(outcome)) =
             (self.awaiting(&completion), completion.outcome)
         else {
@@ -488,7 +518,7 @@ impl Engine {
             self.buffers[slot] = Some(buffer);
         }
         self.release_operation(completion.job.id);
-        let read = if work.is_cancelled {
+        let read = if work.is_cancelled && !retain_cancelled {
             self.close_read(read).expect("pending read retains its pin");
             None
         } else {

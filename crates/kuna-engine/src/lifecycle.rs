@@ -128,6 +128,17 @@ impl<F> Job<UploadLifecycle<F>> {
     }
 }
 
+impl<F> Completion<UploadLifecycle<F>> {
+    /// Closes publication's descriptor on the executing thread before delivering its known result.
+    /// The original credit, namespace fence and charge remain held until metadata application.
+    /// Setup must return its descriptor instead. Panics if this is not a publication completion.
+    pub fn close_publication_file(mut self) -> Self {
+        assert_eq!(self.job.payload.record.kind, UploadKind::Publish);
+        drop(self.job.payload.private.take());
+        self
+    }
+}
+
 impl Engine {
     fn claim_lifecycle<F>(
         &mut self,

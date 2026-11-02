@@ -9,6 +9,7 @@
 
 mod namespace;
 mod reads;
+mod workers;
 
 use std::{
     fs,
@@ -103,7 +104,10 @@ impl Drop for OwnedDirectory {
 
 impl Fixture {
     fn new(disk_bytes_max: u64) -> Self {
-        let directory = OwnedDirectory::new();
+        Self::in_directory(disk_bytes_max, OwnedDirectory::new())
+    }
+
+    fn in_directory(disk_bytes_max: u64, directory: OwnedDirectory) -> Self {
         let storage = Files::open(&directory.0).unwrap();
         let engine = Engine::new(
             Config {
@@ -117,15 +121,7 @@ impl Fixture {
         .unwrap();
 
         Self {
-            server: Server {
-                engine,
-                storage,
-                started: Instant::now(),
-                cleanup_cursor: 0,
-                event_position: 0,
-                io_failure_count: 0,
-                last_io_failure: None,
-            },
+            server: Server::new(engine, Arc::new(storage), None),
             directory,
         }
     }
@@ -956,6 +952,122 @@ fn native_failed_private_unlink_retains_charge_and_blocks_admission_until_retry(
     assert_eq!(fs::read_dir(&fixture.directory.0).unwrap().count(), 1);
     fixture.put(b"new");
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 51);
+}
+
+#[test]
+#[ignore = "real resources across response transitions: cargo xtask native"]
+fn native_response_changes_preserve_nonzero_upload_verification_and_stream_progress() {
+    let mut fixture = Fixture::new(1024 * 1024);
+    let (mut connection, _peer) = connected_pair();
+    fixture.begin_upload(&mut connection, 8, b"abc").unwrap();
+    let before = connection.view(0).unwrap();
+    assert_eq!(before.transferred_bytes, 3);
+    for _ in 0..2 {
+        connection
+            .request
+            .as_mut()
+            .unwrap()
+            .respond(&mut connection.buffer, response::INVALID_BODY)
+            .unwrap();
+        let view = connection.view(0).unwrap();
+        assert_eq!(view.upload, before.upload);
+        assert_eq!(view.transferred_bytes, 3);
+    }
+    assert_eq!(
+        connection
+            .request
+            .as_mut()
+            .unwrap()
+            .respond(&mut [0; 1], response::INVALID_BODY),
+        Err(Error::ResponseTooLarge)
+    );
+    assert_eq!(connection.view(0).unwrap().transferred_bytes, 3);
+    fixture.server.close_connection(&mut connection).unwrap();
+    fixture.server.cleanup_step().unwrap();
+    fixture.assert_charges(0, 0);
+
+    let body = vec![b'x'; TRANSFER_BYTES + 7];
+    let (mut upload, _peer) = connected_pair();
+    fixture
+        .begin_upload(&mut upload, body.len() as u64, &body[..1])
+        .unwrap();
+    for chunk in body[1..].chunks(TRANSFER_BYTES) {
+        upload.buffer[..chunk.len()].copy_from_slice(chunk);
+        fixture
+            .server
+            .write_upload_chunk(
+                upload.request.as_mut().unwrap(),
+                &mut upload.buffer,
+                chunk.len(),
+            )
+            .unwrap();
+    }
+    assert_eq!(upload.view(0).unwrap().transferred_bytes, body.len() as u64);
+    fixture.server.close_connection(&mut upload).unwrap();
+
+    for streaming in [false, true] {
+        let (mut connection, _peer) = connected_pair();
+        fixture.begin_read(&mut connection);
+        fixture
+            .server
+            .step_connection(
+                &mut connection,
+                PollFlags::empty(),
+                &[None; CONNECTION_COUNT],
+            )
+            .unwrap();
+        if streaming {
+            fixture
+                .server
+                .step_connection(
+                    &mut connection,
+                    PollFlags::empty(),
+                    &[None; CONNECTION_COUNT],
+                )
+                .unwrap();
+            fixture
+                .server
+                .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT])
+                .unwrap();
+            fixture
+                .server
+                .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT])
+                .unwrap();
+        }
+        let before = connection.view(0).unwrap();
+        assert_eq!(before.transferred_bytes, 65536);
+        let file = match &connection.request.as_ref().unwrap().phase {
+            Phase::Verify(read) => read.file().unwrap(),
+            Phase::Send(download) => download.read.file().unwrap(),
+            _ => panic!("expected the production read owner"),
+        };
+        let descriptor =
+            DescriptorObservation::new(file, &fixture.directory.0.join("a".repeat(64)));
+        for _ in 0..2 {
+            connection
+                .request
+                .as_mut()
+                .unwrap()
+                .respond(&mut connection.buffer, response::READ_FAILED)
+                .unwrap();
+            assert_eq!(connection.view(0).unwrap().reader, before.reader);
+            assert_eq!(connection.view(0).unwrap().transferred_bytes, 65536);
+            descriptor.assert_open();
+        }
+        assert_eq!(
+            connection
+                .request
+                .as_mut()
+                .unwrap()
+                .respond(&mut [0; 1], response::READ_FAILED),
+            Err(Error::ResponseTooLarge)
+        );
+        assert_eq!(connection.view(0).unwrap().transferred_bytes, 65536);
+        descriptor.assert_open();
+        fixture.server.close_connection(&mut connection).unwrap();
+        descriptor.assert_closed();
+        assert_eq!(fixture.server.engine.readers().count(), 0);
+    }
 }
 
 #[test]

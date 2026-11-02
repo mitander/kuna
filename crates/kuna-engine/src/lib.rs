@@ -42,6 +42,7 @@
 
 #![deny(unsafe_code)]
 
+mod close;
 mod eviction;
 pub mod inspection;
 mod lifecycle;
@@ -55,6 +56,7 @@ use serde::Serialize;
 
 use self::operation::{Outcome, Phase, Work};
 pub use self::{
+    close::{CloseCompletion, CloseJob, Closing},
     eviction::{EvictionCompletion, EvictionJob, EvictionOperation},
     lifecycle::{
         AppliedLifecycle, LifecycleCompletion, LifecycleJob, SetupResult, UploadLifecycle,

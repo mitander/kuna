@@ -61,6 +61,7 @@ pub(crate) enum Work {
     Lifecycle(Lifecycle),
     Read(crate::read::ReadWork),
     Eviction(crate::eviction::Eviction),
+    Close(crate::close::CloseWork),
 }
 
 impl Work {
@@ -70,6 +71,7 @@ impl Work {
         matches!(self, Self::Lifecycle(record) if record.kind == UploadKind::Publish)
             || matches!(self, Self::Read(record) if matches!(record.kind, crate::read::ReadKind::Open))
             || matches!(self, Self::Eviction(_))
+            || matches!(self, Self::Close(record) if record.reader.is_none())
     }
 
     /// Identifies the charge protected by this work, even after cancellation and upload-slot reuse.
@@ -79,6 +81,7 @@ impl Work {
             Self::Lifecycle(record) => record.entry,
             Self::Read(record) => record.entry,
             Self::Eviction(record) => record.entry,
+            Self::Close(record) => record.entry,
         }
     }
 }
@@ -90,6 +93,7 @@ pub(crate) enum Outcome {
     Lifecycle(bool),
     Read(crate::ReadOutcome),
     Eviction(bool),
+    Close,
 }
 
 /// The single credit state machine shared by writes, reads and namespace lifecycles.
@@ -228,6 +232,7 @@ impl Engine {
                     }
                     (Work::Lifecycle(_), Outcome::Lifecycle(_)) => {}
                     (Work::Eviction(_), Outcome::Eviction(_)) => {}
+                    (Work::Close(_), Outcome::Close) => {}
                     (Work::Read(read), Outcome::Read(outcome)) => {
                         if outcome.read_bytes > read.count_bytes
                             || (outcome.failure.is_none() && outcome.read_bytes != read.count_bytes)

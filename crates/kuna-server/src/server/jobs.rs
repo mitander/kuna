@@ -1,0 +1,464 @@
+//! Driver-owned continuations, bounded submission retries and late-result settlement.
+//!
+//! Operation identities route outcomes, never socket-slot positions. Disconnected requests leave
+//! their issued work here. Close debt retains descriptors until a shared Engine credit is available.
+
+use std::fs::File;
+
+#[cfg(test)]
+use std::sync::Arc;
+
+use kuna_engine::{Closing, OPERATIONS_MAX, OperationError, OperationId};
+
+use super::*;
+use crate::executor::{Event, Returned, work::DiskCompletion};
+
+// Rejected file-bearing results must not be dropped on the owner while translating an invariant
+// into an ordinary error. Production's failure domain is the process, before any owner unwinding.
+fn checked<T, E>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(_retained) => fatal_invariant(),
+    }
+}
+
+pub(super) struct Pending {
+    id: OperationId,
+    job: Option<DiskJob>,
+    continuation: Continuation,
+}
+
+pub(super) enum Continuation {
+    Setup(UploadStart),
+    Write(UploadStart),
+    Publish {
+        upload: kuna_core::UploadId,
+        entry: kuna_core::EntryId,
+        written_bytes: u64,
+    },
+    Open,
+    Verify,
+    Stream,
+    Admission(Admission),
+    Cleanup,
+    Close,
+}
+
+impl Server {
+    pub(super) fn enqueue(
+        &mut self,
+        job: DiskJob,
+        continuation: Continuation,
+        _current: Option<(&mut Request, &mut [u8])>,
+    ) -> Result<(), Error> {
+        let pending = Pending {
+            id: job.id(),
+            job: Some(job),
+            continuation,
+        };
+        #[cfg(test)]
+        if self.executor.is_none() {
+            let Pending { id, job, continuation } = pending;
+            let returned = job
+                .ok_or(Error::State)?
+                .controlled(&mut self.engine, Arc::clone(&self.storage));
+            if !self
+                .engine
+                .finished(returned.receipt())
+                .map_err(operation_error)?
+            {
+                return Err(Error::State);
+            }
+            return self.apply_return(continuation, returned, _current, id);
+        }
+        let slot = self
+            .pending
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .unwrap_or_else(|| fatal_invariant());
+        *slot = Some(pending);
+        self.submit_pending()
+    }
+
+    fn submit_pending(&mut self) -> Result<(), Error> {
+        let executor = self.executor.as_mut().ok_or(Error::State)?;
+        for pending in self.pending.iter_mut().flatten() {
+            let Some(job) = pending.job.take() else {
+                continue;
+            };
+            match job.submit(&mut self.engine, executor) {
+                Ok(_) => {}
+                Err((OperationError::Submission, job)) => pending.job = Some(job),
+                Err((_, job)) => {
+                    pending.job = Some(job);
+                    return Err(Error::State);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn progress_jobs(
+        &mut self,
+        connections: &mut [Connection; CONNECTION_COUNT],
+    ) -> Result<(), Error> {
+        // Return transport is bounded by 2Q, independently of how fast clients submit new work.
+        for _ in 0..2 * OPERATIONS_MAX {
+            let event = self
+                .executor
+                .as_mut()
+                .ok_or(Error::State)?
+                .try_next()
+                .map_err(|_| Error::State)?;
+            match event {
+                None => break,
+                Some(Event::Started(id)) => self.engine.executing(id).map_err(operation_error)?,
+                Some(Event::Unknown(_id)) => return Err(Error::State),
+                Some(Event::Completed(returned)) => {
+                    let id = returned.id();
+                    let slot = self
+                        .pending
+                        .iter_mut()
+                        .find(|slot| slot.as_ref().is_some_and(|pending| pending.id == id))
+                        .unwrap_or_else(|| fatal_invariant());
+                    let pending = slot.take().unwrap_or_else(|| fatal_invariant());
+                    if !checked(self.engine.finished(returned.receipt())) {
+                        fatal_invariant();
+                    }
+                    let connection_index = connections.iter().position(|connection| {
+                        connection
+                            .request
+                            .as_ref()
+                            .is_some_and(|request| request.pending_operation() == Some(id))
+                    });
+                    let current = connection_index.and_then(|index| {
+                        let connection = &mut connections[index];
+                        connection
+                            .request
+                            .as_mut()
+                            .map(|request| (request, connection.buffer.as_mut()))
+                    });
+                    if let Err(failure) =
+                        self.apply_return(pending.continuation, returned, current, id)
+                    {
+                        if matches!(failure, Error::Core(_) | Error::State) {
+                            return Err(failure);
+                        }
+                        self.record_io_failure(failure);
+                        if let Some(index) = connection_index {
+                            self.close_connection(&mut connections[index])?;
+                        }
+                    }
+                }
+            }
+        }
+        self.schedule_closes()?;
+        self.submit_pending()?;
+        if self.executor.as_ref().and_then(Executor::failure).is_some() {
+            return Err(Error::State);
+        }
+        Ok(())
+    }
+
+    fn apply_return(
+        &mut self,
+        continuation: Continuation,
+        returned: Returned,
+        current: Option<(&mut Request, &mut [u8])>,
+        _id: OperationId,
+    ) -> Result<(), Error> {
+        let (completion, _store) = returned.into_parts();
+        match (continuation, completion) {
+            (Continuation::Setup(start), DiskCompletion::Lifecycle(completion)) => {
+                let applied = checked(self.engine.apply_lifecycle(completion));
+                let Some((request, buffer)) = current else {
+                    if let Some(file) = applied.private {
+                        self.retire(Closing::Private(start.entry, file))?;
+                    }
+                    return Ok(());
+                };
+                if !applied.succeeded {
+                    let was_created = applied.private.is_some();
+                    if let Some(file) = applied.private {
+                        self.retire(Closing::Private(start.entry, file))?;
+                    }
+                    request.phase = Phase::Headers { used_bytes: 0 };
+                    if was_created {
+                        return Err(Error::Io);
+                    }
+                    self.record_io_failure(Error::Io);
+                    return request.respond(buffer, response::FILE_CREATION_FAILED);
+                }
+                if !applied.delivered {
+                    fatal_invariant();
+                }
+                request.phase = Phase::Upload(Upload {
+                    id: start.id,
+                    entry: start.entry,
+                    file: applied.private.ok_or(Error::State)?,
+                    body_bytes: start.body_bytes,
+                    written_bytes: 0,
+                    buffered_bytes: start.buffered_bytes,
+                });
+                self.write_upload_chunk(request, buffer, start.buffered_bytes)
+            }
+            (Continuation::Write(start), DiskCompletion::Write(completion)) => {
+                let applied = checked(self.engine.apply(completion));
+                let Some((request, buffer)) = current else {
+                    return self.retire(Closing::Private(start.entry, applied.private));
+                };
+                request.phase = Phase::Upload(Upload {
+                    id: start.id,
+                    entry: start.entry,
+                    file: applied.private,
+                    body_bytes: start.body_bytes,
+                    written_bytes: start.written_bytes + applied.outcome.written_bytes() as u64,
+                    buffered_bytes: 0,
+                });
+                if !applied.delivered {
+                    return Err(Error::State);
+                }
+                if applied.outcome.failure().is_some() {
+                    return Err(Error::Io);
+                }
+                if let Phase::Upload(upload) = &request.phase
+                    && upload.written_bytes == upload.body_bytes
+                {
+                    self.publish_upload(request, buffer)?;
+                }
+                Ok(())
+            }
+            (
+                Continuation::Publish { entry, written_bytes, .. },
+                DiskCompletion::Lifecycle(completion),
+            ) => {
+                let applied = checked(self.engine.apply_lifecycle(completion));
+                if let Some(file) = applied.private {
+                    self.retire(Closing::Private(entry, file))?;
+                }
+                let message = if applied.succeeded {
+                    response::UPLOAD_CREATED
+                } else {
+                    self.record_io_failure(Error::Io);
+                    response::PUBLICATION_FAILED
+                };
+                if let Some((request, buffer)) = current {
+                    let mut response = Response::encode(buffer, message)?;
+                    response.transferred_bytes = written_bytes;
+                    request.phase = Phase::Response(response);
+                }
+                Ok(())
+            }
+            (
+                kind @ (Continuation::Open | Continuation::Verify | Continuation::Stream),
+                DiskCompletion::Read(completion),
+            ) => {
+                let mut current = current;
+                let output = current
+                    .as_mut()
+                    .map_or(&mut [][..], |(_, buffer)| &mut **buffer);
+                let applied = checked(self.engine.apply_read_retained(completion, output));
+                let read = applied.read.ok_or(Error::State)?;
+                let Some((request, buffer)) = current else {
+                    return self.retire(Closing::Read(read));
+                };
+                let failure = applied.outcome.failure();
+                if matches!(kind, Continuation::Stream) {
+                    request.phase = Phase::Send(Download {
+                        read,
+                        output: Output {
+                            used_bytes: applied.outcome.read_bytes(),
+                            sent_bytes: 0,
+                        },
+                    });
+                    return failure.map_or(Ok(()), |failure| Err(read_error(failure)));
+                }
+                let is_verified = read.is_verified();
+                let body_bytes = read.body_bytes();
+                request.phase = Phase::Verify(read);
+                if let Some(failure) = failure {
+                    self.record_io_failure(read_error(failure));
+                    let message = match failure {
+                        ReadFailure::ChecksumMismatch => response::CHECKSUM_MISMATCH,
+                        ReadFailure::MetadataMismatch => response::CORRUPT_METADATA,
+                        ReadFailure::Io => response::READ_FAILED,
+                        _ => response::CORRUPT_OBJECT,
+                    };
+                    return request.respond(buffer, message);
+                }
+                if is_verified {
+                    let used_bytes = response::encode_download_head(buffer, body_bytes)?;
+                    request.start_send(Output { used_bytes, sent_bytes: 0 })?;
+                }
+                Ok(())
+            }
+            (Continuation::Admission(mut admission), DiskCompletion::Eviction(completion)) => {
+                let succeeded = self
+                    .engine
+                    .apply_eviction(completion)
+                    .map_err(|_| Error::State)?;
+                if !succeeded {
+                    self.record_io_failure(Error::Io);
+                }
+                if let Some((request, buffer)) = current {
+                    if !succeeded {
+                        return request.respond(buffer, response::UPLOAD_REJECTED);
+                    }
+                    admission.evicted = true;
+                    request.phase = Phase::Admitting(admission);
+                    self.continue_admission(request, buffer)?;
+                }
+                Ok(())
+            }
+            (Continuation::Cleanup, DiskCompletion::Lifecycle(completion)) => {
+                let applied = checked(self.engine.apply_lifecycle(completion));
+                if !applied.succeeded {
+                    self.record_io_failure(Error::Io);
+                }
+                Ok(())
+            }
+            (Continuation::Close, DiskCompletion::Close(completion)) => {
+                checked(self.engine.apply_close(completion));
+                Ok(())
+            }
+            _ => fatal_invariant(),
+        }
+    }
+
+    pub(super) fn retire(&mut self, closing: Closing<File>) -> Result<(), Error> {
+        #[cfg(test)]
+        if self.executor.is_none() {
+            match closing {
+                Closing::Private(_, file) => drop(file),
+                Closing::Read(read) => self.engine.close_read(read).map_err(|_| Error::State)?,
+            }
+            return Ok(());
+        }
+        let slot = self
+            .closing
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .unwrap_or_else(|| fatal_invariant());
+        *slot = Some(closing);
+        self.schedule_closes()
+    }
+
+    fn schedule_closes(&mut self) -> Result<(), Error> {
+        for index in 0..self.closing.len() {
+            let Some(closing) = self.closing[index].take() else {
+                continue;
+            };
+            match self.engine.prepare_close(closing) {
+                Ok(job) => self.enqueue(DiskJob::Close(job), Continuation::Close, None)?,
+                Err(rejected) => {
+                    let (error, closing) = rejected.into_parts();
+                    self.closing[index] = Some(closing);
+                    if error != OperationError::OperationsFull {
+                        return Err(operation_error(error));
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn maintenance(&mut self) -> Result<(), Error> {
+        self.schedule_closes()?;
+        if self.cleanup_remaining == 0 {
+            if self.now_ms() < self.cleanup_next_ms {
+                return Ok(());
+            }
+            self.cleanup_remaining = self.engine.config().entries_max;
+        }
+        self.cleanup_step()?;
+        if self.cleanup_remaining == 0 {
+            self.cleanup_next_ms = self.now_ms().saturating_add(100);
+        }
+        Ok(())
+    }
+
+    /// Rejected publication is still Ready, not Publishing. Disconnect must roll it back before
+    /// cancelling the upload. Accepted work has no owner-side job and must settle normally.
+    pub(super) fn cancel_unissued_publication(&mut self, id: OperationId) -> Result<(), Error> {
+        let Some(index) = self.pending.iter().position(|slot| {
+            slot.as_ref().is_some_and(|pending| {
+                pending.id == id
+                    && pending.job.is_some()
+                    && matches!(pending.continuation, Continuation::Publish { .. })
+            })
+        }) else {
+            return Ok(());
+        };
+        let Pending { job, continuation, .. } = self.pending[index]
+            .take()
+            .unwrap_or_else(|| fatal_invariant());
+        let (Some(DiskJob::PublishClosed(job)), Continuation::Publish { upload, entry, .. }) =
+            (job, continuation)
+        else {
+            fatal_invariant()
+        };
+        let file =
+            checked(self.engine.rollback_lifecycle(job)).unwrap_or_else(|| fatal_invariant());
+        self.retire(Closing::Private(entry, file))?;
+        self.engine.cancel_upload(upload)?;
+        Ok(())
+    }
+
+    pub(super) fn pending_incomplete_upload(&self, request: &Request) -> bool {
+        let Some(id) = request.pending_operation() else {
+            return false;
+        };
+        self.pending
+            .iter()
+            .flatten()
+            .find(|pending| pending.id == id)
+            .is_some_and(|pending| match &pending.continuation {
+                Continuation::Setup(start) | Continuation::Write(start) => {
+                    start.written_bytes + (start.buffered_bytes as u64) < start.body_bytes
+                }
+                _ => false,
+            })
+    }
+
+    pub(super) fn has_close_debt(&self) -> bool {
+        self.closing.iter().any(Option::is_some)
+    }
+
+    pub(super) fn drain(&mut self, connections: &mut [Connection; CONNECTION_COUNT]) {
+        // No new listener admission. Keep applying issued outcomes and scheduling descriptor close.
+        // An unknown result or broken coordination cannot be repaired by request-level cleanup.
+        if self.executor.as_ref().and_then(Executor::failure).is_some() {
+            fatal_invariant();
+        }
+        for connection in connections.iter_mut() {
+            if self.close_connection(connection).is_err() {
+                fatal_invariant();
+            }
+        }
+        loop {
+            if self.progress_jobs(connections).is_err() || self.maintenance().is_err() {
+                fatal_invariant();
+            }
+            if self.pending.iter().all(Option::is_none)
+                && !self.has_close_debt()
+                && self
+                    .engine
+                    .entries()
+                    .all(|entry| entry.state() != EntryState::Garbage)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let executor = self.executor.as_mut().unwrap_or_else(|| fatal_invariant());
+        executor.stop();
+        loop {
+            match executor.join_if_drained() {
+                Ok(true) => break,
+                Ok(false) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                Err(_) => fatal_invariant(),
+            }
+        }
+    }
+}

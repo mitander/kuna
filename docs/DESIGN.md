@@ -32,9 +32,9 @@ resource lifetimes. The sccache route stays available as an experimental client,
 storage engine depend on compiler formats.
 
 Complete publication, full replacement reservations, pinned-reader accounting and verification
-before HTTP 200 are implemented under the assumptions below. Production worker routing and a
-protected installed service are not. A selected architecture isn't evidence that its final assembly
-works.
+before HTTP 200 are implemented under the assumptions below. Production disk work uses bounded
+workers with pending HTTP continuations. A protected installed service is not implemented. Source
+and native observations do not qualify an installed assembly.
 
 Some mechanisms are deliberately still candidates: CLOCK, a capped-bucket index, resumable
 reclamation and recovery without eagerly hashing every body. Host size, useful capacity, entry
@@ -204,17 +204,19 @@ recovery of a disposable cache, not a power-loss durability promise.
 
 The logical byte budget includes full reservations, envelopes, pinned old versions and garbage.
 Entry slots are a separate bound. Neither is a physical disk quota or RSS limit. Bounded owner work
-is not bounded OS latency. The current synchronous server can stall all connections on one stuck
-syscall, and neither a future worker nor a deadline promises bounded cancellation of that syscall.
+is not bounded OS latency. One stuck syscall occupies its worker and retains its resources. Other
+keys can progress with spare workers and capacity. If all workers stall, no deadline can cancel
+their physical work.
 
 Assertions and fatal invariant errors protect internal ownership, arithmetic and transition
 contradictions after validation. They must remain effective in release builds where essential. The
-current executable's failure domain is the entire server process: an unexpected Core/state error
-stops serving and returns failure, and an uncaught assertion panic terminates serving rather than
-becoming a miss or capacity rejection. Do not catch one and continue with possibly invalid metadata.
-Ordinary I/O errors remain handled outcomes. Restart must go through store recovery. Future worker
-panic containment and store-lock retention still require their own implementation and native proof,
-not just this process-level policy.
+current executable's invariant-failure domain is the entire server process. Unexpected Core/state
+errors and owner panics abort without unwinding file-bearing owner locals. Worker panics unwind only
+inside the executor to report Unknown and retire the worker. The owner then aborts rather than
+inventing failed I/O or continuing with uncertain metadata. Queued, executing and returned jobs keep
+the store leased until retirement or process termination. Ordinary I/O errors remain handled
+outcomes. Recoverable driver failure stops admission and drains known work before joining returning
+workers. Restart always goes through store recovery.
 
 <a id="handoff-decisions-and-owners"></a>
 
@@ -273,16 +275,16 @@ or global storage capacity for unrelated work.
 
 ## Implementation and qualification status
 
-The current server executes disk calls synchronously and binds loopback only. Implementation and
-qualification are separate: an existing path may have bounded test coverage, while a selected
-architecture still needs both code and observations.
+The current server runs bounded disk workers and binds loopback only. Engine alone applies metadata
+and settlement. Implementation and qualification are separate: native thread/poll-loop observations
+are not installed-service or useful-capacity qualification.
 
-| Area               | Running today                                                                       | Still to establish                                                               |
-| ------------------ | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| Uploads            | Engine owns setup, body writes, publication and cleanup in serving and simulation.  | Standalone worker checks exist, not integrated serving qualification.            |
-| Reads and eviction | Owned open, publication and eviction jobs fence only their key through application. | Held-result and native descriptor/unlink checks exist, not concurrent execution. |
-| Disk workers       | Native executor protocol exists separately. Serving is still synchronous.           | Integrated serving, fatal failure, disconnect handling and shutdown.             |
-| Protected service  | Loopback server, no authentication or installer.                                    | TLS/proxy permissions, protected operator access and the installed journey.      |
+| Area               | Running today                                                                                 | Still to establish                                                          |
+| ------------------ | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| Uploads            | Engine coordinates setup, body writes, publication and passive cleanup through workers.       | Released-client and installed qualification of the integrated source.       |
+| Reads and eviction | Owned open, verification, streaming, closure and eviction retain pins and key-local ordering. | Kernel-induced failures and installed lifecycle qualification.              |
+| Disk workers       | Bounded submission/returns, pending HTTP phases, off-owner close and returning-I/O drain.     | Sustained capacity, permanently stalled syscalls and installed shutdown.    |
+| Protected service  | Loopback server, no authentication or installer.                                              | TLS/proxy permissions, protected operator access and the installed journey. |
 
 The mechanisms below distinguish current behavior, adopted obligations and replaceable candidates.
 [TESTING](TESTING.md) explains what each observation establishes. [README](../README.md) covers
@@ -336,10 +338,10 @@ body ─→ │ private file │ ───────────────�
         └──────────────┘                          └────────────┘
 ```
 
-The boxes are storage states, not worker queues. Arrows show order in the current synchronous
-server. The upper path requires a complete body and successful publication. The lower path cancels
-before publication starts. After that boundary, the publication owner must settle the physical
-outcome instead of cancelling the upload.
+The boxes are storage states, not worker queues. Arrows show storage settlement order. The upper
+path requires a complete body and successful publication. The lower path cancels before publication
+starts. After that boundary, the publication owner must settle the physical outcome instead of
+cancelling the upload.
 
 <a id="from-private-file-to-public-name"></a>
 
@@ -372,8 +374,9 @@ digest. Engine owns the mutable coordination records and the only mutable Core. 
 copied entry identities and value facts, not metadata authority. The job and then its completion own
 the descriptor through I/O and application. An operation credit lasts from preparation through
 rollback or application, not merely until execution returns. Body jobs also hold a transfer buffer.
-Publication needs no transfer buffer, but holds the namespace fence through application. The
-synchronous server closes the returned publication descriptor before encoding its response.
+Publication needs no transfer buffer, but holds the namespace fence through application. The worker
+closes publication's descriptor before returning its completion. Metadata application and HTTP
+success therefore follow physical closure without another owner round trip.
 
 Follow [`server.rs`](../crates/kuna-server/src/server.rs)'s `begin_upload`, `write_upload_chunk` and
 `publish_upload` into Engine's [upload lifecycle](../crates/kuna-engine/src/lifecycle.rs) and
@@ -407,22 +410,27 @@ for rollback. Accepted submission makes the upload noncancellable. `cancel_uploa
 cancellation, even if the client has left.
 
 For example, hold a replacement's rename completion before application. The filename may already
-refer to the new value, while Core still names the old one. The completion owns the returned private
-descriptor. Engine retains the credit, key-local fence and full reservation, blocking read-open,
-eviction and new admission for that key. Eligible work on other keys can proceed with spare
-resources. An already-open reader can still read the old file. Applying known success makes the new
-value visible and transfers its charge to stored bytes. The old value stays charged while pinned.
-Applying observed failure instead moves the replacement's full charge to garbage and returns its
-descriptor for closure. Cleanup becomes eligible only after pending work settles and returned
-descriptors close. Failed unlink keeps the charge for retry. Only application of successful unlink,
-including confirmed absence, permits reaping.
+refer to the new value, while Core still names the old one. The production worker closes the private
+descriptor before delivering that completion. Engine retains the credit, key-local fence and full
+reservation, blocking read-open, eviction and new admission for that key. Eligible work on other
+keys can proceed with spare resources. An already-open reader can still read the old file.
+
+Applying known success makes the new value visible and transfers its charge to stored bytes. The old
+value stays charged while pinned. Applying observed failure instead moves the replacement's full
+charge to garbage. Cleanup becomes eligible only after pending work settles and descriptors close.
+Failed unlink keeps the charge for retry. Only application of successful unlink, including confirmed
+absence, permits reaping.
+
+Controlled Engine histories can instead retain publication's descriptor in its completion. The
+caller closes any returned descriptor after application and before requesting cleanup. These
+histories observe physical execution, metadata application and descriptor closure separately.
 
 A lost completion or unknown rename outcome takes neither application path. Keep the credit, fence
 and storage obligation until recovery or a proven settlement path resolves it. A missing HTTP reply
 can leave the client uncertain even after the server has applied success. Neither kind of unknown
 outcome is a failed publication to retry blindly. A timeout cannot undo filesystem work. The
 [held-result and native checks](TESTING.md#owned-upload-operations) exercise these distinctions
-without claiming concurrent-server qualification.
+alongside the [integrated worker histories](TESTING.md#integrated-worker-driver).
 
 <a id="read-replace-and-evict-complete-values"></a>
 
@@ -563,8 +571,8 @@ example, the private-write executor asserts that a syscall cannot report more by
 Setup asserts that success includes a descriptor. Engine checks the completion identity, phase and
 outcome before application. These checks do not turn invalid HTTP, exhausted credits or known I/O
 failure into assertion failures. Whole-state ownership and charge audits remain test work, not a
-per-request serving requirement. The synchronous driver's fatal coordination-error path does not
-qualify future worker panic handling or store-lock retention during worker failure.
+per-request serving requirement. The native lane separately exercises the release-configuration
+fatal-process policy with surviving worker ownership.
 
 The fault model precedes its generator. Define partial progress, delayed outcomes and legal
 completion orders; distinguish environmental failure from an executor violating its own contract.
@@ -604,11 +612,11 @@ descriptor, hash state and fixed buffer through preparation, submission, executi
 A known partial or error outcome returns those resources with the actual successful prefix.
 Cancelling the request suppresses old progress delivery, not ownership of the operation or storage.
 
-Production disk execution is still synchronous. Serving and controlled simulation use the same owned
-jobs, completions and settlement for upload setup/body/publication/cleanup, read-open, verification,
-streaming and eviction. The synchronous read-open and eviction compatibility methods are removed.
-The standalone native executor protocol below exercises real-thread delivery and failure. Production
-routing, driver failure handling and final shutdown remain unimplemented and unqualified.
+Production disk execution uses the native executor below. Serving and controlled simulation use the
+same Engine jobs, completions and settlement for uploads, reads and eviction. The HTTP driver owns
+bounded continuations, not a second coordinator. Descriptor closure also uses Engine credits. Only
+controlled tests retain inline execution. Production routing, disconnect, closure and fatal-process
+histories run in the native lane.
 
 ```text
                        ┌──────────────┐              ┌──────┐
@@ -700,9 +708,13 @@ Read-open claims the same fence when it pins metadata and releases it only when 
 the open result, including failure. Eviction claims it at victim selection and releases it after
 successful metadata application or observed unlink failure. Unknown outcomes keep the fence held.
 Read-open and eviction each own an operation credit that also identifies their key-local fence.
-Cancelling an issued open retains both its pin and fence until application closes any returned file.
-Rejected submission returns the job for rollback without issuing I/O. Failed unlink retains the
-visible value and charge, while an unapplied successful unlink keeps its charge and fence.
+Cancelling an issued open retains its pin and fence until the open result is applied. Production
+then releases the open credit and fence, but retains the pin and any returned descriptor for a
+separate close job. Only application of physical closure releases that pin. Controlled Engine
+histories using `apply_read` instead close cancelled resources inline during open-result
+application. Rejected submission returns the job for rollback without issuing I/O. Failed unlink
+retains the visible value and charge, while an unapplied successful unlink keeps its charge and
+fence.
 
 <a id="credits-and-buffers"></a>
 
@@ -710,9 +722,9 @@ visible value and charge, while an unapplied successful unlink keeps its charge 
 
 ### Operation credits and buffers
 
-The proposed fixed workers share a bounded queue. Its receiver mutex protects dequeue only, never
-I/O or a Core transition. Separate round-robin queues could leave work behind a stuck worker while
-another worker has nothing to do.
+The disk workers share a bounded queue. Its receiver mutex protects dequeue only, never I/O or a
+Core transition. Separate round-robin queues could leave work behind a stuck worker while another
+worker has nothing to do.
 
 Taking a job out of the queue doesn't return its operation credit. The job still exists, and its
 completion may later wait for the coordinator. For Q credits, every operation must remain in the
@@ -723,7 +735,8 @@ available + retired + preparing + queued + executing + awaiting_application = Q
 ```
 
 Buffers have a separate bound because not every operation needs one. Queue occupancy alone misses
-both running jobs and unapplied completions. The starting qualification targets are:
+both running jobs and unapplied completions. The current profile uses these counts, which still need
+capacity qualification:
 
 | Resource          |      Count | What it bounds                                                 |
 | ----------------- | ---------: | -------------------------------------------------------------- |
@@ -753,21 +766,48 @@ application. Partial reads retain actual progress even on error. EOF or failure 
 closes the stream rather than completing it successfully. An error response can retain a failed
 read's file and pin until connection close.
 
-Cancelling pending read work suppresses delivery, not settlement. In the current synchronous
-implementation, application closes the returned file before releasing the pin, including a retired
-version replaced while its read was pending. The concurrent design must execute potentially blocking
-close off-owner and retain the pin until the owner applies its outcome. Idle read closure also goes
-through Engine. Operation/buffer pressure produces bounded rejection or deferred cleanup, not an
-invariant failure. The synchronous executor does not qualify a future concurrent queue or worker
-scheduler.
+Cancelling pending read work suppresses delivery, not settlement. Production uses
+`apply_read_retained` to recover its descriptor and pin without closing on the owner. A close job
+then drops the descriptor on a worker. Only application of that close releases the pin, including a
+retired version replaced while closure was pending. Idle reads take the same close route. Private
+close jobs retain their entry and same-key fence until application, preventing cleanup or reuse
+before closure. Read closure needs no namespace fence because its pin already retains the version.
+Operation/buffer pressure produces bounded rejection or deferred work, not an invariant failure.
+
+### HTTP continuations and passive maintenance
+
+A connection waiting on disk owns an operation identity, cancellation identity and diagnostic
+progress, not a borrowed worker buffer. The driver retains at most one continuation per Engine
+credit. Completion routing finds that identity among the fixed connection slots. A disconnected or
+reused slot cannot receive an old result. The owner still applies that result and retires returned
+resources. Upload setup, writes, verification, streaming and admission after eviction all resume
+through explicit phases. A short socket write retains the connection output copy unchanged.
+
+An unissued queue rejection keeps the exact Preparing job in its bounded continuation for another
+nonblocking offer. If the request disconnects while publication is still unissued, the driver rolls
+that job back and cancels its Ready upload. Only accepted publication is noncancellable. Operation
+or buffer pressure defers accepted work. A read that cannot claim its initial pin/credit
+returns 503. Admission attempts at most one eligible eviction and resumes only after its unlink
+result is applied. Descriptor-close debt gets first opportunity at returned credits. While an
+unprepared private close exists, admission, publication and private cleanup defer so they cannot
+release its physical charge. At most 32 retired descriptor owners can wait. No request or completion
+allocates another retirement record.
+
+Maintenance scans at most 16 entry slots per opportunity, twice per poll-loop turn. A sweep has
+`ceil(entries_max / 16)` opportunities and retains its cursor between them. Poll does not pay the
+100-ms idle delay between chunks of an active sweep. After a full sweep it waits up to 100 ms before
+starting another, so failed unlinks cannot create an unbounded retry loop. With available credits, a
+lone garbage entry receives a submission opportunity within that idle interval plus one finite
+sweep, independently of HTTP arrivals. Physical removal also requires returning I/O and successful
+unlink or confirmed absence. Credit pressure may defer a candidate to the next sweep. This is a
+work/scheduling bound, not a hard filesystem latency guarantee. The native executable lane observes
+passive removal at 256 and 16,384 entries with no inspection requests during the wait.
 
 ### Native executor protocol
 
-The native executor in `crates/kuna-server/src/executor.rs` implements a separately qualified
-protocol. Production requests still use the synchronous driver. The executor module is compiled but
-not yet called from that driver, with a local dead-code allowance until integration. Its concrete
-job/completion variants execute the same Engine operations and file adapter as serving. There is no
-second metadata owner, boxed per-job callback or public executor SDK.
+The native executor in `crates/kuna-server/src/executor.rs` implements the production submission and
+return protocol. Its concrete job/completion variants execute Engine operations and the file
+adapter. There is no second metadata owner, boxed per-job callback or public executor SDK.
 
 The selected implementation uses the standard library's fixed-buffer `sync_channel`, rather than
 implementing another queue or adopting a queue dependency. The former synchronous callback needed no
@@ -831,12 +871,12 @@ successful drain, settlement or recovery operation.
 
 ### Worker shutdown
 
-Production worker routing and shutdown are not integrated yet. Their shutdown must stop admission,
-drain and apply outcomes, then join the workers. That works only if issued filesystem calls return.
-Safe Rust and `join` cannot cancel a permanently blocked syscall. The standalone protocol exercises
-actual-thread startup, panic, disconnect and return delivery. The concurrent server's fatal path,
-off-owner descriptor close, connection continuations and final shutdown still need implementation
-and native qualification.
+On a recoverable poll/listener failure, the driver stops accepting sockets, cancels request owners,
+drains and applies known outcomes, closes returned descriptors, schedules garbage cleanup and then
+stops input and joins finished workers. This assumes issued filesystem calls return, unlink failures
+stop and cleanup receives fair scheduling. No elapsed deadline is a successful drain. A stalled call
+or permanent unlink failure leaves the process draining with its store locked. Signals still end the
+process rather than initiating this drain. Safe Rust and `join` cannot cancel a stuck syscall.
 
 Every accepted job needs reserved return capacity so an occupied submission queue cannot deadlock
 the owner that must drain outcomes. Queue occupancy alone cannot establish this. Descriptor close
@@ -844,8 +884,9 @@ also belongs in the executor ownership analysis: cancellation or an error-path `
 silently put blocking store work back on the owner. Closing precedes releasing the corresponding
 pin. Keep the store lock until every worker filesystem owner retires or the whole process ends;
 owner unwind or a supervisor's kill request alone does not prove retirement. The return-queue and
-worker-failure protocol above does not yet implement the driver's close-job, fatal-process and
-store-retirement integration.
+worker-failure protocol above and the driver's process-fatal policy preserve this lock obligation.
+`File` destruction runs on workers during ordinary serving. Fatal owner paths abort instead of
+unwinding file-bearing resources onto the metadata thread.
 
 <a id="vocabulary"></a>
 
@@ -1001,19 +1042,22 @@ the recovery-record bound. Shrinking a store is not a lossless migration.
 
 ### Current request and capacity limits
 
-| Resource                                       |                                                Current limit |
-| ---------------------------------------------- | -----------------------------------------------------------: |
-| Connections / uploads / reads                  |                                                 16 / 16 / 16 |
-| Entries                                        |                                 `--entries-max`, default 256 |
-| Head bytes / fields per connection             |                                                  8,192 / 128 |
-| Transfer buffer per connection                 |                                                 65,536 bytes |
-| Object body                                    |                                             67,108,864 bytes |
-| Collection request body                        |                                                  1,024 bytes |
-| Absolute request lifetime                      |                     10,000 ms, not renewed by trickled input |
-| Logical object bytes                           | `--disk-bytes-max` or legacy positional value, default 1 GiB |
-| Core pool payloads                             |                      `--core-pool-bytes-max`, default 64 MiB |
-| Synchronous file operations in flight / queued |                                                        1 / 0 |
-| Inspection entries / transfers per page        |                                      At most 16 of each kind |
+| Resource                                 |                                                Current limit |
+| ---------------------------------------- | -----------------------------------------------------------: |
+| Connections / uploads / reads            |                                                 16 / 16 / 16 |
+| Entries                                  |                                 `--entries-max`, default 256 |
+| Head bytes / fields per connection       |                                                  8,192 / 128 |
+| Transfer buffer per connection           |                                                 65,536 bytes |
+| Object body                              |                                             67,108,864 bytes |
+| Collection request body                  |                                                  1,024 bytes |
+| Absolute request lifetime                |                     10,000 ms, not renewed by trickled input |
+| Logical object bytes                     | `--disk-bytes-max` or legacy positional value, default 1 GiB |
+| Core pool payloads                       |                      `--core-pool-bytes-max`, default 64 MiB |
+| Disk workers / submission queue capacity |                                                        4 / 8 |
+| Inspection entries / transfers per page  |                                      At most 16 of each kind |
+
+[Eight shared operation credits](#credits-and-buffers) bound preparing, queued, executing and
+unapplied work together. The queue capacity is not eight additional jobs alongside the four workers.
 
 Exhausted pools, conflicts, oversized input, disconnects and disk-full are operating conditions.
 They produce an observable failure or follow the documented cache-loss policy. Unexpected metadata
@@ -1040,7 +1084,7 @@ outside this bound.
 
 ### Current memory accounting
 
-The synchronous server keeps three Core pools and two buffers per connection. Engine additionally
+The worker-driven server keeps three Core pools and two buffers per connection. Engine additionally
 preallocates operation records, buffer-slot descriptors and a separately bounded set of transfer
 buffers. For entry/upload/read/connection capacities E/U/R/C, Q credits and T operation buffers:
 
@@ -1058,8 +1102,14 @@ M_heap_pools = E * sizeof(Entry) + U * sizeof(Upload) + R * sizeof(Read)
   into the connection transfer buffer, then each PUT chunk is copied into an operation-owned buffer
   for disk execution. No job borrows reusable connection storage. The current implementation keeps
   both buffer sets. PUT hashes and writes each byte. GET hashes one pass and sends the second.
-- **Loop progress:** each turn transfers at most 64 KiB. A synchronous call has settled when it
-  returns. Until it returns, a stuck call stalls the server.
+- **Loop progress:** each connection turn transfers at most 64 KiB. Pending work returns control to
+  polling. A held result retains its credit and resources until application.
+- **Driver storage:** at most 16 pending continuations and 32 descriptor-retirement records are
+  inline in Server. The latter cover the 16 connection owners plus at most 16 operation returns.
+  Submission and return transport, four requested 2-MiB stacks and runtime costs are additional. The
+  pinned standard library lazily allocates one cached channel-wait context per worker. The
+  executable allocation check allows up to four calls and 256 requested bytes for those contexts,
+  not per-operation allocation.
 
 <a id="account-for-the-selected-worker-memory-costs"></a>
 
@@ -1141,8 +1191,9 @@ The versions describe distinct parts of the response:
 - Aggregate and Engine operation/credit records use version 4. Core's nested schema remains
   version 1.
 - `namespace_owners` replaces the single nullable `namespace` owner. Its 16 entries correspond to
-  operation slots. Each non-null publication, read-open or eviction owner identifies an operation,
-  not a reader or entry slot. Other work and unused slots are null. Keys remain redacted.
+  operation slots. Each non-null publication, read-open, eviction or private-close owner identifies
+  an operation, not a reader or entry slot. Other work and unused slots are null. Keys remain
+  redacted.
 - Operation records include a nullable reader identity and lifecycle kind. Read jobs retain their
   originating read/request identities after cancellation. Eviction and cleanup have no request,
   upload or reader identity. Body writes have a null lifecycle kind.
@@ -1152,10 +1203,10 @@ The versions describe distinct parts of the response:
   from request and pool identities.
 - Available credits exclude work that is preparing, queued, executing or awaiting application.
 
-These records describe applied state, not executor scheduling at the instant of the request. The
-synchronous adapter applies disk outcomes before returning to HTTP dispatch, so ordinary HTTP
-captures see settled operations. An incompatible schema change requires a new version and consumer
-handling.
+These records describe applied state, not executor scheduling at the instant of the request. HTTP
+captures can observe pending jobs while workers run or hold results. Close jobs use kind `close`.
+`file_io_queue_depth` counts owner-applied queued operations, not an instantaneous receiver length.
+An incompatible schema change requires a new version and consumer handling.
 
 <a id="page-snapshots-without-mutating-core"></a>
 

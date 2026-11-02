@@ -174,10 +174,10 @@ The main observation points are:
 - [benchmark.py](../tests/kuna_tooling/benchmark.py) measures outcomes and costs for matched
   workloads.
 
-Rust owns accounting and settlement checks. Native Rust is the test boundary for filesystem,
-descriptor and partial-I/O behavior. The standalone executor's actual-thread protocol checks also
-run here. Integrated worker-driver failure, closure and shutdown checks remain outstanding. See
-[implementation and qualification status](DESIGN.md#implementation-and-qualification-status).
+Rust owns accounting and settlement checks. Native Rust observes filesystem, descriptor, partial-I/O
+and actual-thread behavior. The integrated histories use the production poll loop and executor, not
+a second coordinator. See the [worker driver](#integrated-worker-driver) and
+[implementation status](DESIGN.md#implementation-and-qualification-status).
 
 Python observes released clients, executable/deployment boundaries, retained artifacts and
 measurements. Prefer the smallest test owner that can establish the guarantee. A property library is
@@ -225,7 +225,8 @@ memory separately, not infer them from those counters.
 obligations. Fixed histories and native tests hold rename/unlink outcomes before application,
 following descriptors and charges through cancellation, failed cleanup and healthy retry. A lost
 outcome cannot become failed I/O or available capacity. The descriptor observer must reject false
-closure. Real worker failure/shutdown and installed store-lock retention still need proof.
+closure. Integrated fatal-process checks complement those histories. Installed store-lock retention
+still needs proof.
 
 **Cache loss and restart.** File recovery tests kill servers and compare surviving complete values,
 while checking that unknown data is untouched. A bad retained digest cannot survive as a hit, and an
@@ -361,7 +362,8 @@ checks establishes real worker-thread scheduling or shutdown.
 `crates/kuna-server/src/executor/native_tests.rs` exercises the concrete production executor with
 real threads, owned files and a pollable Unix socket pair. These ignored `native_executor_` tests
 run in the existing optimized native lane, not in the deterministic gate. A pure settings table runs
-in the fast route. The protocol is not yet wired into production HTTP serving.
+in the fast route. Production HTTP serving uses this protocol. Integrated scheduling has separate
+observations below.
 
 The fixed thread schedules observe:
 
@@ -392,10 +394,51 @@ job's return stream, but the physical effect need not wait for the owner to appl
 hold both notifications while observing physical files and retained queued credits. They do not
 introduce mutable Core access on workers or another coordinator.
 
-This lane qualifies the standalone submission/return protocol and its concrete file jobs. It does
-not establish HTTP connection progress, production fatal-process behavior, off-owner close, passive
-cleanup scheduling, the integrated drain sequence or installed service/store-lock behavior. Existing
-held publication failures and native adapter regressions remain required through migration.
+These standalone histories qualify submission/return transport and concrete file jobs, not the HTTP
+scheduler. Existing held publication failures and native adapter regressions remain required.
+Installed service/store-lock behavior still needs its assembled-route qualification.
+
+### Integrated worker driver
+
+`server/native_tests/workers.rs` drives the actual listener, poll loop and disk threads with
+fixture-owned sockets and stores. Worker-only hooks hold physical execution or return delivery. The
+ignored `native_worker_` tests run in the optimized native lane.
+
+The decisive history holds A's setup with its credit and 148-byte reservation retained. With spare
+workers, B publishes and returns literal `healthy` bytes through HTTP. Disconnecting A cancels its
+request, not setup. Releasing the worker must eventually return all eight credits and buffers,
+remove A's private file, release its full charge and permit a fresh upload/read. No HTTP traffic
+accelerates that settlement interval. A second history reuses both A's socket slot and upload slot
+while A remains held. Late application must leave the replacement's descriptor, five acknowledged
+bytes, generation and 68-byte reservation unchanged. A one-slot executor queue separately rejects
+publication before acceptance. Disconnect then rolls back and cleans that upload without replacing
+the independently observed old value.
+
+Other fixed histories cover partial private writes followed by error, failed private unlink,
+restored I/O and passive retry. An independent checker observes literal charges, pins, files,
+credits, buffers and pending owners. Suppressing the next cleanup sweep must fail it even after
+credits return. Healthy B still completes while cleanup debt remains. A held read-close observes the
+original descriptor open before physical closure and closed afterward, while its pin and credit
+remain retained in both phases. Same-key replacement preserves the independently specified old
+charge until close application releases the pin.
+
+A drain history holds issued work while another thread runs the production drain. It must not report
+completion or release the store lock before the worker returns. After release, independent
+file/charge observations require cleanup, all credits and buffers, and joined workers.
+
+The release test binary also launches isolated child processes for owner panic with a surviving
+filesystem owner and worker panic after real publication. Both must terminate with SIGABRT before an
+owner-unwind marker runs. Only after process retirement may the parent reopen the child's store
+lock. These are test-binary injections, not fault controls in the ordinary executable. They do not
+establish power loss, arbitrary kernel close errors or cancellation of blocked syscalls.
+
+`tests/test_server.py` checks passive cleanup at 256 and 16,384 entries. It waits for private-file
+removal through the filesystem alone, with no inspection requests during the two-second fixture
+allowance, then checks released charges and healthy HTTP admission. The allowance is a regression
+check under returning local I/O, not a production latency promise. DESIGN states the finite sweep
+and idle scheduling bound. Native response-transition cases preserve nonzero acknowledged upload,
+verification and streamed-read progress, retained identities/descriptors, repeated response encoding
+and ownership after failed encoding.
 
 ### HTTP and diagnostic encoding
 
@@ -704,10 +747,10 @@ Keep the limits relevant to a result attached to that result:
   inspection/readiness and the assembled installed journey still need testing. See the
   [implementation status](DESIGN.md#implementation-and-qualification-status) and
   [selected access boundary](DESIGN.md#selected-remote-access-boundary).
-- **Runtime:** owned upload/read/eviction and namespace-fence coverage plus standalone executor
-  checks do not qualify the concurrent HTTP driver, its fatal-process path, off-owner close,
-  integrated store-lock retirement or shutdown. Seeded after-event ownership checks do not cover the
-  held-result phases exercised by fixed histories.
+- **Runtime:** actual-thread/poll-loop tests cover held unrelated-key progress, disconnect,
+  off-owner closure, passive cleanup and release fatal-process behavior. They do not qualify an
+  installed service, kernel-induced close failures or permanently stalled calls. Seeded after-event
+  ownership checks do not cover the held-result phases exercised by fixed histories.
 - **Artifact clients:** the selected transport/isolation boundary and proposed derived-artifact flow
   are not a qualified integration. Client identity, envelope applicability, fallback and
   useful-workload evidence remain with the selected producer. Artifact-only support still needs

@@ -16,11 +16,11 @@ survives without building a second cache.
 - Bound resource use and work before admitting a request.
 - Keep code direct, name the domain facts, and challenge guarantees with independent tests.
 
-Next comes useful service under sustained pressure: real disk workers, progress across unrelated
-keys, better admission at capacity and protected operation. Other artifact clients can use the same
-storage lifecycle without putting their recipes or source semantics in the server.
-[Design](docs/DESIGN.md) explains the mechanisms and tradeoffs. [Style](STYLE.md) carries these
-principles into the code.
+Disk workers let unrelated keys progress while one operation waits, provided workers and capacity
+remain available. Next comes useful service under sustained pressure, better admission at capacity
+and protected operation. Other artifact clients can use the same storage lifecycle without putting
+their recipes or source semantics in the server. [Design](docs/DESIGN.md) explains the mechanisms
+and tradeoffs. [Style](STYLE.md) carries these principles into the code.
 
 > [!WARNING]
 > Experimental, with no authentication. Run only on localhost. Other local processes can read or
@@ -130,9 +130,10 @@ exercised ripgrep 15.2.0 debug builds on Debian 13 Linux x86-64 with Rust 1.98.0
 in trace and direct modes. The [client reference](docs/testing/client-qualification.md) keeps their
 scope and outstanding qualification.
 
-Disk calls are still synchronous. One stuck filesystem call can stall every connection, despite the
-request deadline. There is no authentication, remote-service installer or power-loss durability
-promise. Use local storage without external writers. Backend outages can delay or fail builds.
+Disk work uses four bounded workers. A stuck filesystem call keeps its worker and resources, despite
+the request deadline. Unrelated keys can progress while execution capacity remains. There is no
+authentication, remote-service installer or power-loss durability promise. Use local storage without
+external writers. Backend outages can delay or fail builds.
 
 Another artifact producer starts with the existing object route and its own loopback instance/store.
 Shared-store interference is outside that first profile. The

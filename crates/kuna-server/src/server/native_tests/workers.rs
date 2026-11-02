@@ -1,0 +1,677 @@
+//! Actual poll-loop histories with worker-held effects, HTTP clients and independent resources.
+
+use std::{
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use super::*;
+use crate::executor::Controls;
+
+const WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Gate {
+    entered: std::sync::atomic::AtomicBool,
+    released: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl Gate {
+    fn hold(&self) {
+        self.entered.store(true, Ordering::Release);
+        let released = self.released.lock().unwrap();
+        let (released, _) = self
+            .wake
+            .wait_timeout_while(released, WAIT, |released| !*released)
+            .unwrap();
+        assert!(*released, "test must release held native I/O");
+    }
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.wake.notify_all();
+    }
+    fn entered(&self) -> bool {
+        self.entered.load(Ordering::Acquire)
+    }
+}
+
+// Release gates on assertion failure before the fixture joins its owned worker threads.
+struct Release(Arc<Gate>);
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+struct PollFixture {
+    fixture: Fixture,
+    listener: TcpListener,
+    connections: [Connection; CONNECTION_COUNT],
+}
+
+impl PollFixture {
+    fn new(controls: Controls) -> Self {
+        Self::start(Fixture::new(4096), controls)
+    }
+
+    fn start(fixture: Fixture, controls: Controls) -> Self {
+        Self::start_settings(fixture, Settings::default(), controls)
+    }
+
+    fn start_settings(mut fixture: Fixture, settings: Settings, controls: Controls) -> Self {
+        let executor = Executor::start_controlled(
+            &fixture.server.engine,
+            Arc::clone(&fixture.server.storage),
+            settings,
+            controls,
+        )
+        .unwrap();
+        fixture.server.executor = Some(executor);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Self {
+            fixture,
+            listener,
+            connections: std::array::from_fn(|_| Connection::new()),
+        }
+    }
+    fn turn(&mut self) {
+        self.fixture
+            .server
+            .poll_turn(&self.listener, &mut self.connections)
+            .unwrap();
+    }
+    fn until(&mut self, mut check: impl FnMut(&Self) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !check(self) {
+            assert!(
+                Instant::now() < deadline,
+                "poll-loop history did not make progress"
+            );
+            self.turn();
+        }
+    }
+    fn request(&self, method: &str, key: u8, declared: usize, body: &[u8]) -> TcpStream {
+        let mut peer = TcpStream::connect(self.listener.local_addr().unwrap()).unwrap();
+        let path = if key == 0 {
+            "/_inspect".to_owned()
+        } else {
+            format!(
+                "/rust-ci/v1/{0}/{0}/{0}/{1}",
+                key as char,
+                (key as char).to_string().repeat(64)
+            )
+        };
+        write!(
+            peer,
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {declared}\r\n\r\n"
+        )
+        .unwrap();
+        peer.write_all(body).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        peer
+    }
+    fn response(&mut self, mut peer: TcpStream) -> Vec<u8> {
+        let mut result = Vec::new();
+        let mut done = false;
+        self.until(|_| {
+            loop {
+                let mut bytes = [0; 65536];
+                match peer.read(&mut bytes) {
+                    Ok(0) => {
+                        done = true;
+                        break;
+                    }
+                    Ok(count) => result.extend_from_slice(&bytes[..count]),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("HTTP response failed: {error}"),
+                }
+            }
+            done
+        });
+        result
+    }
+    fn settled(&self, stored_bytes: u64) -> Result<(), &'static str> {
+        let server = &self.fixture.server;
+        let operations = server.engine.operations();
+        let core = server.engine.inspect(0);
+        let private_count = fs::read_dir(&self.fixture.directory.0)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(".upload-")
+            })
+            .count();
+        if operations.available == 8
+            && operations.buffers_available == 8
+            && operations.namespace_owners.iter().all(Option::is_none)
+            && server.engine.uploads().next().is_none()
+            && server.engine.readers().next().is_none()
+            && core.reserved_bytes == 0
+            && core.stored_bytes == stored_bytes
+            && private_count == 0
+            && server.pending.iter().all(Option::is_none)
+            && !server.has_close_debt()
+        {
+            Ok(())
+        } else {
+            Err("temporary owners or physical private files remain")
+        }
+    }
+}
+
+impl Drop for PollFixture {
+    fn drop(&mut self) {
+        // Tests release every gate before here. Joining is an observation, not a cancellation API.
+        for connection in &mut self.connections {
+            let _ = self.fixture.server.close_connection(connection);
+        }
+        if !std::thread::panicking() {
+            self.fixture.server.drain(&mut self.connections);
+        } else if let Some(executor) = &mut self.fixture.server.executor {
+            executor.stop();
+            let deadline = Instant::now() + WAIT;
+            while Instant::now() < deadline {
+                while matches!(executor.try_next(), Ok(Some(_))) {}
+                if !matches!(executor.join_if_drained(), Ok(false)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "real workers and HTTP: cargo xtask native"]
+fn native_worker_held_setup_allows_other_http_then_disconnect_settles_without_traffic() {
+    let gate = Arc::new(Gate::default());
+    let count = Arc::new(AtomicUsize::new(0));
+    let held = Arc::clone(&gate);
+    let issued = Arc::clone(&count);
+    let mut poller = PollFixture::new(Controls {
+        after_started: Some(Arc::new(move |_| {
+            if issued.fetch_add(1, Ordering::Relaxed) == 0 {
+                held.hold();
+            }
+        })),
+        ..Controls::default()
+    });
+    let _release = Release(Arc::clone(&gate));
+    let a = poller.request("PUT", b'a', 100, b"part");
+    poller.until(|_| gate.entered());
+    assert_eq!(poller.fixture.server.engine.inspect(0).reserved_bytes, 148);
+    assert_eq!(poller.fixture.server.engine.operations().available, 7);
+
+    let b = poller.request("PUT", b'b', 7, b"healthy");
+    assert!(poller.response(b).starts_with(b"HTTP/1.1 201 "));
+    let b = poller.request("GET", b'b', 0, b"");
+    let response = poller.response(b);
+    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(response.ends_with(b"\r\n\r\nhealthy"));
+    assert!(!*gate.released.lock().unwrap());
+
+    drop(a);
+    poller.until(|poller| poller.fixture.server.engine.uploads().next().is_none());
+    assert_eq!(poller.fixture.server.engine.inspect(0).stored_bytes, 203);
+    assert_eq!(poller.fixture.server.engine.operations().available, 7);
+    gate.release();
+    // No more HTTP requests. Actual poll-loop maintenance must close and unlink A's file.
+    poller.until(|poller| poller.settled(55).is_ok());
+    assert_eq!(
+        &fs::read(poller.fixture.directory.0.join("b".repeat(64))).unwrap()[48..],
+        b"healthy"
+    );
+    let a = poller.request("PUT", b'a', 6, b"suffix");
+    assert!(poller.response(a).starts_with(b"HTTP/1.1 201 "));
+    let a = poller.request("GET", b'a', 0, b"");
+    assert!(poller.response(a).ends_with(b"\r\n\r\nsuffix"));
+    poller.until(|poller| poller.settled(109).is_ok());
+}
+
+#[test]
+#[ignore = "real workers and reused HTTP ownership: cargo xtask native"]
+fn native_worker_late_setup_cannot_deliver_into_a_reused_connection_and_upload_slot() {
+    let gate = Arc::new(Gate::default());
+    let held = Arc::clone(&gate);
+    let count = AtomicUsize::new(0);
+    let mut poller = PollFixture::new(Controls {
+        after_started: Some(Arc::new(move |_| {
+            if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                held.hold();
+            }
+        })),
+        ..Controls::default()
+    });
+    let _release = Release(Arc::clone(&gate));
+    let a = poller.request("PUT", b'a', 100, b"part");
+    poller.until(|_| gate.entered());
+    let slot = poller
+        .connections
+        .iter()
+        .position(|connection| connection.request.is_some())
+        .unwrap();
+    let old = poller.connections[slot].view(slot).unwrap().upload.unwrap();
+    drop(a);
+    poller.until(|poller| poller.connections[slot].request.is_none());
+
+    let mut c = poller.request("PUT", b'c', 20, b"fresh");
+    poller.until(|poller| matches!(poller.connections[slot].request.as_ref().map(|request| &request.phase), Some(Phase::Upload(upload)) if upload.written_bytes == 5));
+    let Phase::Upload(upload) = &poller.connections[slot].request.as_ref().unwrap().phase else {
+        panic!("replacement request must own its private file")
+    };
+    let replacement = upload.id;
+    assert_eq!(old.slot(), replacement.slot());
+    assert_ne!(old.generation(), replacement.generation());
+    let private = poller.fixture.private_path(upload.entry);
+    let descriptor = DescriptorObservation::new(upload.file.file(), &private);
+    gate.release();
+    poller.until(|poller| {
+        poller.fixture.server.engine.operations().available == 8
+            && poller.fixture.server.engine.inspect(0).stored_bytes == 0
+    });
+    // No client traffic follows release until the obsolete completion has fully settled.
+    descriptor.assert_open();
+    assert_eq!(
+        poller.connections[slot].view(slot).unwrap().upload,
+        Some(replacement)
+    );
+    assert_eq!(
+        poller.connections[slot]
+            .view(slot)
+            .unwrap()
+            .transferred_bytes,
+        5
+    );
+    assert_eq!(
+        poller
+            .fixture
+            .server
+            .engine
+            .upload(replacement)
+            .unwrap()
+            .written_bytes(),
+        5
+    );
+    assert_eq!(poller.fixture.server.engine.inspect(0).reserved_bytes, 68);
+    assert_eq!(&fs::read(&private).unwrap()[48..], b"fresh");
+    assert_eq!(
+        fs::read_dir(&poller.fixture.directory.0).unwrap().count(),
+        2
+    );
+    c.write_all(b"0123456789abcde").unwrap();
+    assert!(poller.response(c).starts_with(b"HTTP/1.1 201 "));
+    let c = poller.request("GET", b'c', 0, b"");
+    assert!(
+        poller
+            .response(c)
+            .ends_with(b"\r\n\r\nfresh0123456789abcde")
+    );
+    poller.until(|poller| poller.settled(68).is_ok());
+}
+
+#[test]
+#[ignore = "real worker submission pressure: cargo xtask native"]
+fn native_worker_rejected_publication_remains_cancellable_without_replacing_old_bytes() {
+    let mut fixture = Fixture::new(4096);
+    let old = fixture.put(b"old");
+    let gate = Arc::new(Gate::default());
+    let held = Arc::clone(&gate);
+    let mut poller = PollFixture::start_settings(
+        fixture,
+        Settings {
+            queue_max: 1,
+            workers_max: 1,
+            ..Settings::default()
+        },
+        Controls {
+            before_dequeue: Some(Arc::new(move || held.hold())),
+            ..Controls::default()
+        },
+    );
+    let _release = Release(Arc::clone(&gate));
+    poller.until(|_| gate.entered());
+    // Controlled setup/body execution prepares the target. The actual native submission queue is
+    // held full so publication, unlike its private bytes, cannot have been issued.
+    let (upload, file) = poller.fixture.written_upload(b"new");
+    let entry = poller.fixture.server.engine.upload(upload).unwrap().entry();
+    let other = poller
+        .fixture
+        .server
+        .engine
+        .begin_upload(Key::Probe, 1)
+        .unwrap();
+    let other_entry = poller.fixture.server.engine.upload(other).unwrap().entry();
+    let job = poller.fixture.server.engine.prepare_setup(other).unwrap();
+    poller.fixture.server.engine.cancel_upload(other).unwrap();
+    poller
+        .fixture
+        .server
+        .enqueue(
+            DiskJob::Setup(job),
+            Continuation::Setup(UploadStart {
+                id: other,
+                entry: other_entry,
+                body_bytes: 1,
+                written_bytes: 0,
+                buffered_bytes: 0,
+            }),
+            None,
+        )
+        .unwrap();
+    let (mut connection, _peer) = connected_pair();
+    connection.request.as_mut().unwrap().phase = Phase::Upload(Upload {
+        id: upload,
+        entry,
+        file,
+        body_bytes: 3,
+        written_bytes: 3,
+        buffered_bytes: 0,
+    });
+    poller
+        .fixture
+        .server
+        .publish_upload(connection.request.as_mut().unwrap(), &mut connection.buffer)
+        .unwrap();
+    assert_eq!(poller.fixture.server.engine.operations().preparing, 1);
+    assert_eq!(
+        poller.fixture.server.engine.upload(upload).unwrap().state(),
+        kuna_core::UploadState::Ready
+    );
+    poller
+        .fixture
+        .server
+        .close_connection(&mut connection)
+        .unwrap();
+    assert!(poller.fixture.server.engine.upload(upload).is_none());
+    assert_eq!(poller.fixture.server.engine.lookup(key()), Some(old));
+    gate.release();
+    poller.until(|poller| poller.settled(51).is_ok());
+    assert_eq!(poller.fixture.server.engine.lookup(key()), Some(old));
+    assert_eq!(
+        &fs::read(poller.fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
+        b"old"
+    );
+}
+
+#[test]
+#[ignore = "real workers and filesystem: cargo xtask native"]
+fn native_worker_partial_failure_passive_unlink_retry_and_negative_cleanup_control() {
+    let injected = Arc::new(Mutex::new(Faults {
+        private_write_bytes_before_failure: Some(3),
+        should_fail_private_unlink: true,
+        ..Faults::default()
+    }));
+    let mut poller = PollFixture::new(Controls {
+        faults: Some(Arc::clone(&injected)),
+        ..Controls::default()
+    });
+    let a = poller.request("PUT", b'a', 8, b"abcdefgh");
+    let response = poller.response(a);
+    assert!(
+        response.is_empty(),
+        "failed private writes cannot become successful responses"
+    );
+    poller.until(|poller| poller.fixture.server.io_failure_count >= 2);
+    let private = fs::read_dir(&poller.fixture.directory.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(".upload-")
+        })
+        .unwrap();
+    assert_eq!(&fs::read(&private).unwrap()[48..], b"abc");
+    assert_eq!(poller.fixture.server.engine.inspect(0).stored_bytes, 56);
+
+    // Suppress the necessary maintenance after already accepted cleanup has settled. A checker
+    // that trusts only returned credits would incorrectly accept this history.
+    poller.until(|poller| poller.fixture.server.pending.iter().all(Option::is_none));
+    poller.fixture.server.cleanup_remaining = 0;
+    poller.fixture.server.cleanup_next_ms = u64::MAX;
+    *injected.lock().unwrap() = Faults::default();
+    for _ in 0..3 {
+        poller.turn();
+    }
+    assert!(poller.settled(0).is_err());
+    assert!(private.exists());
+    let b = poller.request("PUT", b'b', 7, b"healthy");
+    assert!(poller.response(b).starts_with(b"HTTP/1.1 201 "));
+    assert!(
+        private.exists(),
+        "unrelated HTTP must not be the cleanup scheduler"
+    );
+
+    poller.fixture.server.cleanup_next_ms = 0;
+    poller.until(|poller| poller.settled(55).is_ok());
+    assert!(!private.exists());
+    let b = poller.request("GET", b'b', 0, b"");
+    assert!(poller.response(b).ends_with(b"\r\n\r\nhealthy"));
+}
+
+#[test]
+#[ignore = "real workers and descriptor closure: cargo xtask native"]
+fn native_worker_close_holds_pin_and_credit_before_and_after_physical_closure() {
+    let before = Arc::new(Gate::default());
+    let after = Arc::new(Gate::default());
+    let close_id = Arc::new(Mutex::new(None));
+    let count = Arc::new(AtomicUsize::new(0));
+    let started_count = Arc::clone(&count);
+    let started_gate = Arc::clone(&before);
+    let started_id = Arc::clone(&close_id);
+    let completed_gate = Arc::clone(&after);
+    let completed_id = Arc::clone(&close_id);
+    let mut poller = PollFixture::new(Controls {
+        after_started: Some(Arc::new(move |id| {
+            // setup, body, publication, open, verify, stream, close
+            if started_count.fetch_add(1, Ordering::Relaxed) == 6 {
+                *started_id.lock().unwrap() = Some(id);
+                started_gate.hold();
+            }
+        })),
+        after_execute: Some(Arc::new(move |id| {
+            if *completed_id.lock().unwrap() == Some(id) {
+                completed_gate.hold();
+            }
+        })),
+        ..Controls::default()
+    });
+    let _release_before = Release(Arc::clone(&before));
+    let _release_after = Release(Arc::clone(&after));
+    let a = poller.request("PUT", b'a', 3, b"old");
+    assert!(poller.response(a).starts_with(b"HTTP/1.1 201 "));
+    let a = poller.request("GET", b'a', 0, b"");
+    poller.until(|poller| {
+        poller.connections.iter().any(|connection| {
+            matches!(
+                connection.request.as_ref().map(|request| &request.phase),
+                Some(Phase::Send(_))
+            )
+        })
+    });
+    let read = poller
+        .connections
+        .iter()
+        .find_map(
+            |connection| match connection.request.as_ref().map(|request| &request.phase) {
+                Some(Phase::Send(download)) => Some(&download.read),
+                _ => None,
+            },
+        )
+        .unwrap();
+    let descriptor = DescriptorObservation::new(
+        read.file().unwrap(),
+        &poller.fixture.directory.0.join("a".repeat(64)),
+    );
+    assert!(poller.response(a).ends_with(b"\r\n\r\nold"));
+    poller.until(|_| before.entered());
+    descriptor.assert_open();
+    assert_eq!(poller.fixture.server.engine.readers().count(), 1);
+    assert_eq!(poller.fixture.server.engine.operations().available, 7);
+    let replacement = poller.request("PUT", b'a', 5, b"newer");
+    assert!(poller.response(replacement).starts_with(b"HTTP/1.1 201 "));
+    assert_eq!(poller.fixture.server.engine.inspect(0).stored_bytes, 104);
+    before.release();
+    poller.until(|_| after.entered());
+    descriptor.assert_closed();
+    assert_eq!(poller.fixture.server.engine.readers().count(), 1);
+    assert_eq!(poller.fixture.server.engine.operations().available, 7);
+    assert_eq!(poller.fixture.server.engine.inspect(0).stored_bytes, 104);
+    after.release();
+    poller.until(|poller| poller.settled(53).is_ok());
+    assert_eq!(
+        &fs::read(poller.fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
+        b"newer"
+    );
+}
+
+#[test]
+#[ignore = "real worker drain and store retention: cargo xtask native"]
+fn native_worker_drain_waits_for_owned_io_then_settles_closes_and_joins() {
+    let gate = Arc::new(Gate::default());
+    let held = Arc::clone(&gate);
+    let mut poller = PollFixture::new(Controls {
+        after_started: Some(Arc::new(move |_| held.hold())),
+        ..Controls::default()
+    });
+    let _release = Release(Arc::clone(&gate));
+    let peer = poller.request("PUT", b'a', 100, b"part");
+    poller.until(|_| gate.entered());
+    drop(peer);
+    let path = poller.fixture.directory.0.clone();
+    let (done, received) = std::sync::mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            poller.fixture.server.drain(&mut poller.connections);
+            done.send(()).unwrap();
+        });
+        assert_eq!(
+            received.recv_timeout(Duration::from_millis(30)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        assert!(matches!(Files::open(&path), Err(files::Error::Io)));
+        gate.release();
+        received.recv_timeout(WAIT).unwrap();
+    });
+    assert_eq!(poller.settled(0), Ok(()));
+    assert!(
+        poller
+            .fixture
+            .server
+            .executor
+            .as_mut()
+            .unwrap()
+            .join_if_drained()
+            .unwrap()
+    );
+    assert_eq!(fs::read_dir(path).unwrap().count(), 1);
+}
+
+#[test]
+#[ignore = "release fatal-process policy: cargo xtask native"]
+fn native_worker_fatal_policy_ends_process_before_owner_unwind() {
+    use std::{
+        os::unix::process::ExitStatusExt as _,
+        process::{Command, Stdio},
+    };
+
+    if let Ok(mode) = std::env::var("KUNA_NATIVE_FATAL_MODE") {
+        let marker = PathBuf::from(std::env::var_os("KUNA_NATIVE_FATAL_MARKER").unwrap());
+        struct UnwindMarker(PathBuf);
+        impl Drop for UnwindMarker {
+            fn drop(&mut self) {
+                fs::write(&self.0, b"unwound").unwrap();
+            }
+        }
+        let _unwind = UnwindMarker(marker.with_extension("unwound"));
+        let gate = Arc::new(Gate::default());
+        let held = Arc::clone(&gate);
+        let worker_marker = marker;
+        let worker_panic = mode == "worker";
+        let calls = Arc::new(AtomicUsize::new(0));
+        let executed = Arc::clone(&calls);
+        let store = PathBuf::from(std::env::var_os("KUNA_NATIVE_FATAL_STORE").unwrap());
+        fs::create_dir(&store).unwrap();
+        let fixture = Fixture::in_directory(4096, OwnedDirectory(store));
+        let mut poller = PollFixture::start(
+            fixture,
+            Controls {
+                after_execute: Some(Arc::new(move |_| {
+                    if executed.fetch_add(1, Ordering::Relaxed) == if worker_panic { 2 } else { 0 }
+                    {
+                        fs::write(&worker_marker, b"filesystem owner reached").unwrap();
+                        if worker_panic {
+                            panic!("injected worker panic after publication");
+                        }
+                        held.hold();
+                    }
+                })),
+                ..Controls::default()
+            },
+        );
+        install_fatal_hook();
+        let _peer = poller.request("PUT", b'a', 3, b"old");
+        if worker_panic {
+            loop {
+                if poller
+                    .fixture
+                    .server
+                    .poll_turn(&poller.listener, &mut poller.connections)
+                    .is_err()
+                {
+                    poller.fixture.server.drain(&mut poller.connections);
+                    panic!("unknown worker outcome must not return to serving");
+                }
+            }
+        }
+        poller.until(|_| gate.entered());
+        panic!("injected owner invariant with surviving filesystem owner");
+    }
+
+    let directory = OwnedDirectory::new();
+    for mode in ["owner", "worker"] {
+        let marker = directory.0.join(mode);
+        let store = directory.0.join(format!("{mode}-store"));
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "server::native_tests::workers::native_worker_fatal_policy_ends_process_before_owner_unwind", "--ignored", "--nocapture"])
+            .env("KUNA_NATIVE_FATAL_MODE", mode)
+            .env("KUNA_NATIVE_FATAL_MARKER", &marker)
+            .env("KUNA_NATIVE_FATAL_STORE", &store)
+            .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let deadline = Instant::now() + WAIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("fatal child did not end its process");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            status.signal(),
+            Some(6),
+            "{mode} must terminate, not unwind or return success"
+        );
+        assert_eq!(fs::read(&marker).unwrap(), b"filesystem owner reached");
+        assert!(!marker.with_extension("unwound").exists());
+        // Process termination retires every filesystem owner. Reclaiming this disposable lock is
+        // legal now, unlike an owner-thread unwind while workers survive.
+        let reopened = Files::open(&store).unwrap();
+        drop(reopened);
+    }
+}
