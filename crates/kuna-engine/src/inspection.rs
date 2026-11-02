@@ -7,7 +7,7 @@ use kuna_core::{EntryId, ReaderId, RequestId, UploadId};
 use serde::Serialize;
 
 use crate::{
-    Engine, OPERATIONS_MAX, OperationId,
+    AdmissionId, Engine, OPERATIONS_MAX, OperationId,
     lifecycle::UploadKind,
     operation::{Phase, Work},
     read::{ReadChunkKind, ReadKind},
@@ -87,6 +87,21 @@ pub struct OperationView {
     pub count_bytes: usize,
 }
 
+/// Redacted pressure-admission owner. A pending unlink retains this owner after cancellation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct AdmissionView {
+    /// Identifies this incarnation of the single pressure owner.
+    pub admission: AdmissionId,
+    /// Full requested body, excluding the envelope. No body bytes are included.
+    pub body_bytes: u64,
+    /// Remaining victim-scan slots in the attempt's single pool traversal.
+    pub scan_remaining: usize,
+    /// Selected unlink awaiting rollback or result application.
+    pub pending: Option<OperationId>,
+    /// Request cancellation suppresses admission, not settlement of that unlink.
+    pub is_cancelled: bool,
+}
+
 /// Version 4 credit/resource and key-local namespace ownership facts.
 /// The six credit counts sum to operations_max. Available excludes preparing, queued, executing,
 /// unapplied and retired records.
@@ -115,6 +130,8 @@ pub struct EngineSnapshot {
     pub buffers_max: usize,
     /// Buffers returned to the pool after rollback or full application.
     pub buffers_available: usize,
+    /// Single pressure owner, separate from physical operation credits. Keys remain redacted.
+    pub pressure_admission: Option<AdmissionView>,
     /// Bounded active operation records. Empty slots are null, not omitted authority.
     pub operations: [Option<OperationView>; OPERATIONS_MAX],
 }
@@ -138,6 +155,13 @@ impl Engine {
                 .iter()
                 .filter(|buffer| buffer.is_some())
                 .count(),
+            pressure_admission: self.admission.map(|admission| AdmissionView {
+                admission: admission.id,
+                body_bytes: admission.body_bytes,
+                scan_remaining: admission.scan_remaining,
+                pending: admission.pending,
+                is_cancelled: admission.is_cancelled,
+            }),
             operations: [None; OPERATIONS_MAX],
         };
 

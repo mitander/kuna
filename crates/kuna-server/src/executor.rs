@@ -213,6 +213,7 @@ impl Executor {
         let operations_max = capture.operations_max;
         settings.validate(operations_max)?;
         if capture.available + capture.retired != operations_max
+            || engine.admission_owner().is_some()
             || engine.uploads().next().is_some()
             || engine.readers().next().is_some()
         {

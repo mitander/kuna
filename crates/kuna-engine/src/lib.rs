@@ -42,6 +42,7 @@
 
 #![deny(unsafe_code)]
 
+mod admission;
 mod close;
 mod eviction;
 pub mod inspection;
@@ -56,6 +57,7 @@ use serde::Serialize;
 
 use self::operation::{Outcome, Phase, Work};
 pub use self::{
+    admission::{AdmissionId, AdmissionProgress},
     close::{CloseCompletion, CloseJob, Closing},
     eviction::{EvictionCompletion, EvictionJob, EvictionOperation},
     lifecycle::{
@@ -148,6 +150,8 @@ pub struct Engine {
     operations: Box<[Operation]>,
     buffers: Box<[Option<Box<[u8]>>]>,
     limits: Limits,
+    admission: Option<admission::PressureAdmission>,
+    admission_generation: u64,
 }
 
 impl Engine {
@@ -185,6 +189,8 @@ impl Engine {
             operations: operations.into_boxed_slice(),
             buffers: buffers.into_boxed_slice(),
             limits,
+            admission: None,
+            admission_generation: 0,
         })
     }
 

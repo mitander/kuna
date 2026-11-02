@@ -555,20 +555,12 @@ impl Core {
     /// The adapter must cancel an admitted upload if private-file setup fails.
     pub fn begin_upload(&mut self, key: Key, body_bytes: u64) -> Result<UploadId, Failure> {
         self.advance();
-        if body_bytes > OBJECT_BYTES_MAX {
-            return Err(self.reject(Failure::Oversize));
-        }
-        let has_private_upload = self
-            .entries
-            .iter()
-            .any(|entry| entry.state == EntryState::Private && entry.key == key);
-        if has_private_upload {
-            return Err(self.reject(Failure::Busy));
+        if let Err(failure) = self.check_upload_key(key, body_bytes) {
+            return Err(self.reject(failure));
         }
 
         let charge_bytes = body_bytes + ENVELOPE_BYTES;
-        let available_bytes = self.disk_bytes_max - self.reserved_bytes - self.stored_bytes;
-        if charge_bytes > available_bytes {
+        if !self.upload_fits_available_bytes(body_bytes) {
             return Err(self.reject(Failure::Capacity));
         }
 
@@ -579,11 +571,7 @@ impl Core {
         else {
             return Err(self.reject(Failure::MetadataFull));
         };
-        let Some(upload_slot) = self
-            .uploads
-            .iter()
-            .position(|upload| upload.state == UploadState::Free && upload.generation != u64::MAX)
-        else {
+        let Some(upload_slot) = self.available_upload() else {
             return Err(self.reject(Failure::UploadsFull));
         };
         let request_id = self.next_request_id()?;
@@ -614,6 +602,55 @@ impl Core {
             slot: upload_slot,
             generation: upload.generation,
         })
+    }
+
+    /// Checks whether the complete body and envelope fit the currently uncharged byte budget.
+    /// This constant-work observation does not check identity, entry/upload slots or the object
+    /// limit, and reserves nothing. Admission must still go through begin_upload.
+    pub fn upload_fits_available_bytes(&self, body_bytes: u64) -> bool {
+        body_bytes
+            .checked_add(ENVELOPE_BYTES)
+            .is_some_and(|charge| {
+                charge <= self.disk_bytes_max - self.reserved_bytes - self.stored_bytes
+            })
+    }
+
+    /// Checks the resources that eviction cannot supply before an admission starts reclaiming.
+    /// This does not reserve anything or require free entry/byte capacity. The coordinator must
+    /// exclude competing admissions until begin_upload claims the complete reservation. Failure
+    /// leaves metadata and diagnostics unchanged.
+    pub fn check_reclamation(&self, key: Key, body_bytes: u64) -> Result<(), Failure> {
+        self.check_upload_key(key, body_bytes)?;
+        if !self.config().upload_fits_empty_store(body_bytes) {
+            return Err(Failure::Capacity);
+        }
+        if self.available_upload().is_none() {
+            return Err(Failure::UploadsFull);
+        }
+        if self.request_sequence == u64::MAX {
+            return Err(Failure::Exhausted);
+        }
+        Ok(())
+    }
+
+    fn check_upload_key(&self, key: Key, body_bytes: u64) -> Result<(), Failure> {
+        if body_bytes > OBJECT_BYTES_MAX {
+            return Err(Failure::Oversize);
+        }
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.state == EntryState::Private && entry.key == key)
+        {
+            return Err(Failure::Busy);
+        }
+        Ok(())
+    }
+
+    fn available_upload(&self) -> Option<usize> {
+        self.uploads
+            .iter()
+            .position(|upload| upload.state == UploadState::Free && upload.generation != u64::MAX)
     }
 
     /// Copies the active upload's description. Revalidate it after another owner transition.
@@ -969,6 +1006,49 @@ mod tests {
             array_bytes::<Entry>(usize::MAX),
             Err(Failure::InvalidConfig)
         );
+    }
+
+    #[test]
+    fn unit_reclamation_checks_nonreclaimable_resources_without_claiming_them() {
+        let mut state = Core::new(Config {
+            entries_max: 2,
+            uploads_max: 1,
+            readers_max: 1,
+            disk_bytes_max: 104,
+        })
+        .unwrap();
+        publish_one_byte(&mut state, key(0));
+        publish_one_byte(&mut state, key(1));
+        let before = state.clone();
+        assert_eq!(state.check_reclamation(key(2), 56), Ok(()));
+        assert!(!state.upload_fits_available_bytes(56));
+        assert!(!state.upload_fits_available_bytes(u64::MAX));
+        assert_eq!(state, before);
+        assert_eq!(state.check_reclamation(key(2), 57), Err(Failure::Capacity));
+        assert_eq!(
+            state.check_reclamation(key(2), 67_108_865),
+            Err(Failure::Oversize)
+        );
+        assert_eq!(state, before);
+
+        state.uploads[0].generation = u64::MAX;
+        let before = state.clone();
+        assert_eq!(
+            state.check_reclamation(key(2), 1),
+            Err(Failure::UploadsFull)
+        );
+        assert_eq!(state, before);
+        state.uploads[0].generation = 0;
+        state.request_sequence = u64::MAX;
+        let before = state.clone();
+        assert_eq!(state.check_reclamation(key(2), 1), Err(Failure::Exhausted));
+        assert_eq!(state, before);
+
+        let mut state = Core::new(Config::standard(1024)).unwrap();
+        state.begin_upload(key(0), 1).unwrap();
+        let before = state.clone();
+        assert_eq!(state.check_reclamation(key(0), 1), Err(Failure::Busy));
+        assert_eq!(state, before);
     }
 
     #[test]

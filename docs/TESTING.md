@@ -283,6 +283,29 @@ leave partially claimed records. Identity tests check distinct Rust types and st
 entry, upload and reader reuse. Inspection checks page/transfer bounds and leaves the complete Core
 state unchanged.
 
+### Pressure admission
+
+Core's `unit_reclamation_` and Engine's `unit_pressure_`/`unit_cancelled_and_unknown_pressure_`
+tests run in `ci`. They check independent literal charges for multi-victim admission, one-slot scan
+budgets, credit exhaustion without budget consumption, all-pinned rejection, cancelled/unapplied
+unlink, unknown outcomes, rejected submission and admission-generation exhaustion. Stale
+cancellation must leave a newer pressure owner unchanged. Inspection units check the redacted
+pressure record and nonmutation.
+
+`server/native_tests/workers/admission.rs` runs in `native` through the actual poll loop and
+workers. Its fixed history holds a victim both before unlink and after physical removal but before
+return delivery. A read and already-reserved upload must complete while a newcomer cannot spend the
+held capacity. Both successful multi-victim admission and request cancellation must eventually
+return all credits and buffers with independently specified files and charges. Separate histories
+reject an unissued victim without removing any value and preserve values through failed unlink
+followed by healthy retry.
+
+The executable test fills a 524,672-byte store with eight independently specified 65,584-byte
+charges, then requires a 196,656-byte upload to succeed after three evictions. It observes literal
+bytes, surviving values, physical file sizes, charges and the absence of private files. These are
+bounded correctness/progress histories, not sustained-throughput or tail-latency qualification at a
+larger entry count. They do not establish cancellation of blocked syscalls.
+
 ### Owned upload operations
 
 A private write carries several resources through more than one phase. The checks follow those

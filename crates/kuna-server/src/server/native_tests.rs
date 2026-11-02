@@ -162,7 +162,30 @@ impl Fixture {
     fn complete(&mut self, connection: &mut Connection) -> Result<(), Error> {
         assert!(self.connections[0].request.is_none());
         std::mem::swap(&mut self.connections[0], connection);
-        let result = self.server.progress_jobs(&mut self.connections);
+        let result = (|| {
+            // Controlled physical execution still yields between admission turns. Drive the same
+            // connection step as polling, without inventing another reclamation coordinator.
+            for _ in 0..self.server.engine.config().entries_max + 2 {
+                self.server.progress_jobs(&mut self.connections)?;
+                let Some(Request { phase: Phase::Admitting(admission), .. }) =
+                    &self.connections[0].request
+                else {
+                    break;
+                };
+                let owner = self.server.engine.admission_owner();
+                if self.server.engine.operations().available == 0
+                    || owner.is_some() && admission.pressure != owner
+                {
+                    break;
+                }
+                self.server.step_connection(
+                    &mut self.connections[0],
+                    PollFlags::empty(),
+                    &[None; CONNECTION_COUNT],
+                )?;
+            }
+            Ok(())
+        })();
         std::mem::swap(&mut self.connections[0], connection);
         result
     }

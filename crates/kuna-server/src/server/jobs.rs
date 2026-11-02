@@ -266,7 +266,7 @@ impl Server {
                 }
                 Ok(())
             }
-            (Continuation::Admission(mut admission), DiskCompletion::Eviction(completion)) => {
+            (Continuation::Admission(admission), DiskCompletion::Eviction(completion)) => {
                 let succeeded = self
                     .engine
                     .apply_eviction(completion)
@@ -276,11 +276,12 @@ impl Server {
                 }
                 if let Some((request, buffer)) = current {
                     if !succeeded {
+                        request.phase = Phase::Headers { used_bytes: 0 };
                         return request.respond(buffer, response::UPLOAD_REJECTED);
                     }
-                    admission.evicted = true;
+                    // Resume on the next connection turn, not recursively while draining returns.
+                    // Each turn has one bounded victim scan even when workers complete immediately.
                     request.phase = Phase::Admitting(admission);
-                    self.continue_admission(request, buffer)?;
                 }
                 Ok(())
             }
@@ -371,7 +372,32 @@ impl Server {
         Ok(())
     }
 
+    /// Rolls back a pressure victim that the executor never accepted. The request still owns its
+    /// admission identity and cancels that lease after this returns. Issued unlink is not undone.
+    pub(super) fn cancel_unissued_admission(&mut self, id: OperationId) -> Result<(), Error> {
+        let Some(index) = self.pending.iter().position(|slot| {
+            slot.as_ref().is_some_and(|pending| {
+                pending.id == id
+                    && pending.job.is_some()
+                    && matches!(pending.continuation, Continuation::Admission(_))
+            })
+        }) else {
+            return Ok(());
+        };
+        let pending = self.pending[index]
+            .take()
+            .unwrap_or_else(|| fatal_invariant());
+        let Some(DiskJob::Evict(job)) = pending.job else {
+            fatal_invariant()
+        };
+        checked(self.engine.rollback_eviction(job));
+        Ok(())
+    }
+
     pub(super) fn pending_incomplete_upload(&self, request: &Request) -> bool {
+        if let Phase::Admitting(admission) = &request.phase {
+            return (admission.initial_bytes as u64) < admission.body_bytes;
+        }
         let Some(id) = request.pending_operation() else {
             return false;
         };
@@ -382,6 +408,9 @@ impl Server {
             .is_some_and(|pending| match &pending.continuation {
                 Continuation::Setup(start) | Continuation::Write(start) => {
                     start.written_bytes + (start.buffered_bytes as u64) < start.body_bytes
+                }
+                Continuation::Admission(admission) => {
+                    (admission.initial_bytes as u64) < admission.body_bytes
                 }
                 _ => false,
             })
@@ -407,6 +436,7 @@ impl Server {
                 fatal_invariant();
             }
             if self.pending.iter().all(Option::is_none)
+                && self.engine.admission_owner().is_none()
                 && !self.has_close_debt()
                 && self
                     .engine

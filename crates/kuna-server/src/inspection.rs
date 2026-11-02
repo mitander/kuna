@@ -103,7 +103,7 @@ mod tests {
 
         // Literal fields catch leaked value facts and changes in identity/namespace spelling.
         let expected = concat!(
-            r#"{"schema_version":4,"operations_max":8,"available":7,"retired":0,"preparing":1,"queued":0,"executing":0,"awaiting_application":0,"namespace_owners":[{"read_open":{"slot":0,"generation":1}},null,null,null,null,null,null,null,null,null,null,null,null,null,null,null],"buffers_max":8,"buffers_available":8,"operations":["#,
+            r#"{"schema_version":4,"operations_max":8,"available":7,"retired":0,"preparing":1,"queued":0,"executing":0,"awaiting_application":0,"namespace_owners":[{"read_open":{"slot":0,"generation":1}},null,null,null,null,null,null,null,null,null,null,null,null,null,null,null],"buffers_max":8,"buffers_available":8,"pressure_admission":null,"operations":["#,
             r#"{"operation":{"slot":0,"generation":1},"request":2,"upload":null,"reader":{"slot":0,"generation":1},"kind":"read_open","entry":{"slot":0,"generation":1},"phase":"preparing","offset_bytes":0,"count_bytes":0},"#,
             "null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]}"
         ).as_bytes();
@@ -112,6 +112,23 @@ mod tests {
         assert_eq!(state.inspect(0), core_before);
         assert_eq!(state.operations(), engine_before);
         state.rollback_read(job).unwrap();
+    }
+
+    #[test]
+    fn unit_pressure_admission_capture_reports_ownership_without_keys_or_mutation() {
+        let mut state =
+            kuna_engine::Engine::new(Config::standard(1024), kuna_engine::Limits::default())
+                .unwrap();
+        let key = Key::object(&[b'a'; 64]).unwrap();
+        let owner = state.prepare_admission(key, 19).unwrap();
+        let before = state.inspect(0);
+        let operations_before = state.operations();
+        let mut output = [0; CAPTURE_BYTES_MAX];
+        let view = state.operations().pressure_admission.unwrap();
+        assert_eq!(encode(&mut output, &view).unwrap(), b"{\"admission\":1,\"body_bytes\":19,\"scan_remaining\":256,\"pending\":null,\"is_cancelled\":false}");
+        assert_eq!(state.inspect(0), before);
+        assert_eq!(state.operations(), operations_before);
+        state.cancel_admission(owner).unwrap();
     }
 
     #[test]
@@ -173,6 +190,7 @@ mod tests {
                 namespace_owners: [None; 16],
                 buffers_max: 8,
                 buffers_available: 8,
+                pressure_admission: None,
                 operations: [None; 16],
             },
             connections: &connections,
@@ -202,7 +220,7 @@ mod tests {
             r#"{"slot":2,"generation":0,"state":"free","body_bytes":0,"reader_count":0},"#,
             "null,null,null,null,null,null,null,null,null,null,null,null,null],",
             r#""next_slot":null,"transfers_truncated":false},"#,
-            r#""engine":{"schema_version":4,"operations_max":8,"available":8,"retired":0,"preparing":0,"queued":0,"executing":0,"awaiting_application":0,"namespace_owners":[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null],"buffers_max":8,"buffers_available":8,"operations":["#,
+            r#""engine":{"schema_version":4,"operations_max":8,"available":8,"retired":0,"preparing":0,"queued":0,"executing":0,"awaiting_application":0,"namespace_owners":[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null],"buffers_max":8,"buffers_available":8,"pressure_admission":null,"operations":["#,
             "null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]},",
             r#""connections":[{"slot":0,"phase":"upload","upload":{"slot":0,"generation":2},"#,
             r#""reader":null,"transferred_bytes":1,"deadline_ms":42},"#,

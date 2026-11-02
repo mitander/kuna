@@ -90,6 +90,7 @@ impl Engine {
             return Err(Rejected { error: OperationError::State, owned: job });
         }
 
+        self.settle_admission_eviction(job.id, true);
         self.release_operation(job.id);
         Ok(())
     }
@@ -120,6 +121,7 @@ impl Engine {
             });
         }
 
+        self.settle_admission_eviction(completion.job.id, succeeded);
         self.release_operation(completion.job.id);
         Ok(succeeded)
     }

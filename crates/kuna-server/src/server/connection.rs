@@ -7,7 +7,7 @@
 use std::{fs::File, mem, net::TcpStream};
 
 use kuna_core::{EntryId, Key, ReaderId, UploadId};
-use kuna_engine::{OperationId, PinnedRead, PrivateFile};
+use kuna_engine::{AdmissionId, OperationId, PinnedRead, PrivateFile};
 
 use super::{Error, response};
 use crate::{
@@ -53,12 +53,12 @@ pub(super) enum Phase {
     Response(Response),
 }
 
-/// Admission continuation. At most one eviction is issued before retrying the reservation.
+/// Admission continuation. Engine owns the pressure lease and its bounded reclamation budget.
 pub(super) struct Admission {
     pub(super) key: Key,
     pub(super) body_bytes: u64,
     pub(super) initial_bytes: usize,
-    pub(super) evicted: bool,
+    pub(super) pressure: Option<AdmissionId>,
 }
 
 /// Copied upload facts retained while setup or a private write owns the descriptor.
@@ -101,6 +101,7 @@ pub(super) struct Response {
 /// A pending open or create owns a cancellation identity while its descriptor belongs to the job.
 pub(super) enum Owner {
     None,
+    Admission(AdmissionId),
     Reservation(UploadId),
     Upload(Upload),
     Reader(ReaderId),
@@ -234,7 +235,7 @@ impl Request {
             Phase::Send(download) => (ConnectionPhase::Send, None, Some(download.read.reader())),
             Phase::Response(response) => {
                 let (upload, reader) = match &response.retained {
-                    Owner::None => (None, None),
+                    Owner::None | Owner::Admission(_) => (None, None),
                     Owner::Reservation(upload) => (Some(*upload), None),
                     Owner::Upload(upload) => (Some(upload.id), None),
                     Owner::Reader(reader) => (None, Some(*reader)),
@@ -261,7 +262,8 @@ impl Phase {
     /// before releasing its pin.
     pub(super) fn into_owner(self) -> Owner {
         match self {
-            Self::Headers { .. } | Self::Admitting(_) => Owner::None,
+            Self::Headers { .. } => Owner::None,
+            Self::Admitting(admission) => admission.pressure.map_or(Owner::None, Owner::Admission),
             Self::CreatingUpload(upload) => Owner::Reservation(upload.id),
             Self::Upload(upload) => Owner::Upload(upload),
             Self::Pending { owner, .. } => owner,
@@ -287,7 +289,7 @@ impl Phase {
 impl Owner {
     fn identities(&self) -> (Option<UploadId>, Option<ReaderId>) {
         match self {
-            Self::None => (None, None),
+            Self::None | Self::Admission(_) => (None, None),
             Self::Reservation(upload) => (Some(*upload), None),
             Self::Upload(upload) => (Some(upload.id), None),
             Self::Reader(reader) => (None, Some(*reader)),

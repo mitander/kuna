@@ -16,7 +16,7 @@ use std::{
 };
 
 use kuna_core::{EntryState, Failure, Key};
-use kuna_engine::{Closing, Engine, Limits, OperationError, ReadFailure};
+use kuna_engine::{AdmissionProgress, Closing, Engine, Limits, OperationError, ReadFailure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use self::{
@@ -36,6 +36,7 @@ use crate::{
 
 const REQUEST_LIFETIME_MS: u64 = 10_000;
 const CLEANUP_SCAN_MAX: usize = 16;
+const ADMISSION_SCAN_MAX: usize = 16;
 const COLLECTION_BODY_BYTES_MAX: u64 = 1024;
 const POLL_IDLE_TIMEOUT_NS: i64 = 100_000_000;
 
@@ -195,8 +196,12 @@ impl Server {
                         request.phase,
                         Phase::Verify(_)
                             | Phase::CreatingUpload(_)
-                            | Phase::Admitting(_)
                             | Phase::Upload(Upload { buffered_bytes: 1.., .. })
+                    );
+                has_ready_work |= has_capacity
+                    && matches!(&request.phase, Phase::Admitting(admission)
+                        if self.engine.admission_owner().is_none()
+                            || admission.pressure == self.engine.admission_owner()
                     );
             }
         }
@@ -288,9 +293,14 @@ impl Server {
         };
         if let Some(operation) = request.pending_operation() {
             self.cancel_unissued_publication(operation)?;
+            self.cancel_unissued_admission(operation)?;
         }
         match request.phase.into_owner() {
             Owner::None => {}
+            Owner::Admission(admission) => self
+                .engine
+                .cancel_admission(admission)
+                .map_err(operation_error)?,
             Owner::Reservation(upload) => {
                 self.engine.cancel_upload(upload)?;
             }
@@ -431,7 +441,7 @@ impl Server {
             key,
             body_bytes,
             initial_bytes: initial.len(),
-            evicted: false,
+            pressure: None,
         });
         self.continue_admission(request, buffer)
     }
@@ -444,52 +454,78 @@ impl Server {
         if self.has_close_debt() {
             return Ok(());
         }
-        let Phase::Admitting(admission) = &request.phase else {
+        let Phase::Admitting(admission) = &mut request.phase else {
             return Err(Error::State);
         };
-        match self
-            .engine
-            .begin_upload(admission.key, admission.body_bytes)
-        {
-            Ok(id) => {
-                let start = UploadStart {
-                    id,
-                    entry: self.engine.upload(id).ok_or(Error::State)?.entry(),
-                    body_bytes: admission.body_bytes,
-                    written_bytes: 0,
-                    buffered_bytes: admission.initial_bytes,
-                };
-                request.phase = Phase::CreatingUpload(start);
-                self.create_upload(request)
+        let reserved = if let Some(owner) = admission.pressure {
+            match self.engine.progress_admission(owner, ADMISSION_SCAN_MAX) {
+                Ok(AdmissionProgress::Reserved(upload)) => Some(upload),
+                Ok(AdmissionProgress::Evict(job)) => {
+                    let Phase::Admitting(admission) =
+                        std::mem::replace(&mut request.phase, Phase::Headers { used_bytes: 0 })
+                    else {
+                        return Err(Error::State);
+                    };
+                    request.wait(
+                        job.id(),
+                        Owner::Admission(owner),
+                        0,
+                        ConnectionPhase::Headers,
+                    );
+                    return self.enqueue(DiskJob::Evict(job), Continuation::Admission(admission));
+                }
+                Ok(AdmissionProgress::Continue) | Err(OperationError::OperationsFull) => {
+                    return Ok(());
+                }
+                Err(OperationError::Core(failure)) => {
+                    admission.pressure = None;
+                    return request.respond(buffer, upload_rejection(failure.into())?);
+                }
+                Err(error) => return Err(operation_error(error)),
             }
-            Err(Failure::Capacity | Failure::MetadataFull)
-                if !admission.evicted
-                    && self
+        } else {
+            if self.engine.admission_owner().is_some() {
+                return Ok(());
+            }
+            match self
+                .engine
+                .begin_upload(admission.key, admission.body_bytes)
+            {
+                Ok(upload) => Some(upload),
+                Err(Failure::Capacity | Failure::MetadataFull)
+                    if self
                         .engine
                         .config()
                         .upload_fits_empty_store(admission.body_bytes) =>
-            {
-                let job = match self
-                    .engine
-                    .prepare_eviction(self.engine.config().entries_max)
                 {
-                    Ok(Some(job)) => job,
-                    Ok(None) | Err(OperationError::Core(Failure::Busy)) => {
-                        return request.respond(buffer, response::UPLOAD_REJECTED);
+                    match self
+                        .engine
+                        .prepare_admission(admission.key, admission.body_bytes)
+                    {
+                        Ok(owner) => admission.pressure = Some(owner),
+                        Err(failure) => {
+                            return request.respond(buffer, upload_rejection(failure.into())?);
+                        }
                     }
-                    Err(OperationError::OperationsFull) => return Ok(()),
-                    Err(error) => return Err(operation_error(error)),
-                };
-                let Phase::Admitting(admission) =
-                    std::mem::replace(&mut request.phase, Phase::Headers { used_bytes: 0 })
-                else {
-                    return Err(Error::State);
-                };
-                request.wait(job.id(), Owner::None, 0, ConnectionPhase::Headers);
-                self.enqueue(DiskJob::Evict(job), Continuation::Admission(admission))
+                    None
+                }
+                Err(failure) => return request.respond(buffer, upload_rejection(failure.into())?),
             }
-            Err(failure) => request.respond(buffer, upload_rejection(failure.into())?),
+        };
+        if let Some(id) = reserved {
+            let Phase::Admitting(admission) = &request.phase else {
+                return Err(Error::State);
+            };
+            request.phase = Phase::CreatingUpload(UploadStart {
+                id,
+                entry: self.engine.upload(id).ok_or(Error::State)?.entry(),
+                body_bytes: admission.body_bytes,
+                written_bytes: 0,
+                buffered_bytes: admission.initial_bytes,
+            });
+            self.create_upload(request)?;
         }
+        Ok(())
     }
 
     fn create_upload(&mut self, request: &mut Request) -> Result<(), Error> {

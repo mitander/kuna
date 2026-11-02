@@ -439,6 +439,40 @@ class NativeServerTests(unittest.TestCase):
         self.assertEqual((capture["stored_bytes"], capture["reserved_bytes"]), (104, 0))
         self.assertEqual(list(self.root.glob(".upload-*")), [])
 
+    def test_pressure_admission_reclaims_several_values_before_creating_the_upload(self) -> None:
+        self.daemon.stop()
+        self.daemon = Daemon(self.root, disk_bytes_max=524672, entries_max=32)
+        self.daemon.start()
+        retained = {
+            hashlib.sha256(f"small-{index}".encode()).hexdigest(): bytes([index]) * 65536
+            for index in range(8)
+        }
+        for key, value in retained.items():
+            self.assertEqual(self.daemon.request("PUT", object_path(key), value)[0], 201)
+        # Eight literal 65,584-byte charges fill the store. The new 196,656-byte charge
+        # needs three victims. A successful response alone would miss an incorrect value/charge.
+        self.assertEqual(self.daemon.snapshot()["stored_bytes"], 524672)
+        payload = b"large" * 39321 + b"end"
+        self.assertEqual(len(payload), 196608)
+        self.assertEqual(self.daemon.request("PUT", self.path, payload)[0], 201)
+        self.assertEqual(self.daemon.request("GET", self.path), (200, payload))
+        hits = 0
+        for key, value in retained.items():
+            response = self.daemon.request("GET", object_path(key))
+            if response[0] == 200:
+                hits += 1
+                self.assertEqual(response[1], value)
+            else:
+                self.assertEqual(response[0], 404)
+        self.assertEqual(hits, 5)
+        snapshot = self.daemon.snapshot()
+        self.assertEqual((snapshot["stored_bytes"], snapshot["reserved_bytes"]), (524576, 0))
+        self.assertEqual(list(self.root.glob(".upload-*")), [])
+        objects = [path for path in self.root.iterdir() if len(path.name) == 64]
+        self.assertEqual(len(objects), 6)
+        self.assertEqual(sum(path.stat().st_size for path in objects), 524576)
+        self.assertEqual((self.root / self.key).read_bytes()[48:], payload)
+
     def test_upload_charge_exact_fit_and_empty_body_boundaries(self) -> None:
         self.daemon.stop()
         # Literal limits keep the expected 48-byte envelope independent of production facts.

@@ -490,26 +490,44 @@ that upload fit even in an empty store, so it must not discard useful values. Co
 calculation. The executable regression checks the 104-byte budget against a 105-byte charge,
 retained bodies, unchanged ownership and private files.
 
-Eviction rotates through the fixed entry array to find an unpinned live value. Admission can scan
-the pool once, evict one value and retry once. A shorter scan could miss the only eligible victim in
-a sparse pool. Repeated eviction until an upload fits could occupy the metadata owner for much
-longer on one request.
+A single-victim retry can reject a larger artifact even when several eligible values would make
+room. Engine instead owns one resumable pressure admission. Before claiming it, Core checks the key,
+object bound, empty-store fit and currently available upload/request identities. The intent retains
+the key, full body length, a nonwrapping admission identity and remaining scan budget. It allocates
+no additional pool. Other new admissions wait behind it so they cannot spend reclaimed capacity.
+Already-reserved uploads, reads and settlement remain eligible.
 
-The current policy chooses bounded work over finding every possible admission. An upload can be
-rejected even when several evictions would have made room. Pins, full pools and insufficient
-reserved space can also keep it out. Other failed pressure admissions can still evict a value
-without admitting the upload. The pre-eviction check is not a general side-effect-free rejection
-promise.
+Eviction rotates through Core's existing cursor to find an unpinned, unfenced live value. Each
+connection turn examines at most 16 victim-scan slots and selects at most one unlink. A skipped slot
+consumes budget too. Across all turns, one attempt examines at most entries_max slots. The owner
+applies the selected unlink before another admission turn, and reserves the full upload as soon as
+it fits. Private-file creation and body work begin only after that reservation. Operation pressure
+consumes no scan budget. While a byte deficit remains, a constant-work budget check avoids repeating
+Core's linear admission scans. Entry/identity checks still have their existing pool-scan costs when
+enough bytes are available.
+
+An admission keeps the request's original ten-second deadline. Cancellation rolls back an unissued
+victim and releases its intent. An issued unlink instead retains its credit, key-local fence and
+pressure owner until its result is applied, even after cancellation. A physical unlink alone does
+not make capacity available. Known failure ends the attempt without spending another victim and
+retains that value's charge. An unknown outcome retains every pending obligation until recovery or
+proven settlement.
+
+This is not a rollback transaction or a promise to find every packing. Pins, unavailable identities,
+namespace conflicts, scan exhaustion and the request deadline can still reject an upload after
+successful evictions. The pre-eviction check is not a general side-effect-free rejection promise.
+
+Serializing new admissions is the smaller capacity owner than multiple pending claims with separate
+arbitration. The cost is global admission backpressure while a pressure attempt owns reclamation. A
+stuck unlink can delay new admissions even when other workers are available. Reads, existing uploads
+and settlement do not share that gate. Parallel pressure owners would need evidence that this
+tradeoff limits useful service, plus explicit capacity claims and bounds of their own.
 
 A bounded scan is not necessarily a cheap scan. Measure useful admissions and retention at the
-intended entry count, as well as work per request. Fast rejection isn't the goal. An index or
-another eviction policy needs evidence of where this one falls short and bounds on its own costs.
+intended entry count, as well as work per request. Fast rejection isn't the goal. Sustained capacity
+and the larger operating profile remain unqualified.
 
-**Proposed mechanisms.** A resumable pressure-admission owner could claim the required pending-key
-record, reclaim several victims over bounded turns and reserve the complete upload before body work.
-Competing admissions must not steal reclaimed capacity. Each attempt needs a total work and time
-bound as well as a per-turn bound. Serializing such attempts is a candidate simplicity tradeoff, not
-a throughput requirement.
+**Proposed mechanisms.**
 
 CLOCK is an initial retention candidate, not an adopted eviction requirement. A startup-sized
 capped-bucket index is a candidate response to linear lookup cost, not a requirement to invent a
@@ -789,11 +807,13 @@ An unissued queue rejection keeps the exact Preparing job in its bounded continu
 nonblocking offer. If the request disconnects while publication is still unissued, the driver rolls
 that job back and cancels its Ready upload. Only accepted publication is noncancellable. Operation
 or buffer pressure defers accepted work. A read that cannot claim its initial pin/credit
-returns 503. Admission attempts at most one eligible eviction and resumes only after its unlink
-result is applied. Descriptor-close debt gets first opportunity at returned credits. While an
-unprepared private close exists, admission, publication and private cleanup defer so they cannot
-release its physical charge. At most 32 retired descriptor owners can wait. No request or completion
-allocates another retirement record.
+returns 503. Pressure admission resumes on the next connection turn after each unlink result is
+applied, rather than selecting another victim recursively while draining completions. An unissued
+pressure victim rolls back on disconnect. An issued victim retains its pressure owner until
+settlement. Descriptor-close debt gets first opportunity at returned credits. While an unprepared
+private close exists, admission, publication and private cleanup defer so they cannot release its
+physical charge. At most 32 retired descriptor owners can wait. No request or completion allocates
+another retirement record.
 
 Maintenance scans at most 16 entry slots per opportunity, twice per poll-loop turn. A sweep has
 `ceil(entries_max / 16)` opportunities and retains its cursor between them. Poll does not pay the
@@ -1106,6 +1126,8 @@ M_heap_pools = E * sizeof(Entry) + U * sizeof(Upload) + R * sizeof(Read)
   both buffer sets. PUT hashes and writes each byte. GET hashes one pass and sends the second.
 - **Loop progress:** each connection turn transfers at most 64 KiB. Pending work returns control to
   polling. A held result retains its credit and resources until application.
+- **Pressure admission:** Engine retains one inline intent with its key, body length, admission
+  identity, scan budget, pending-operation identity and cancellation flag. It adds no heap pool.
 - **Driver storage:** at most 16 pending continuations and 32 descriptor-retirement records are
   inline in Server. The latter cover the 16 connection owners plus at most 16 operation returns.
   Submission and return transport, four requested 2-MiB stacks and runtime costs are additional. The
@@ -1204,6 +1226,9 @@ The versions describe distinct parts of the response:
 - Pool identities retain the spelling `{slot, generation}`. Operation identities remain separate
   from request and pool identities.
 - Available credits exclude work that is preparing, queued, executing or awaiting application.
+- The additive `pressure_admission` field reports the single admission identity, body length,
+  remaining victim-scan slots, pending unlink and cancellation flag. Null means no pressure owner.
+  It reports no key or payload, and is separate from physical operation credits.
 
 These records describe applied state, not executor scheduling at the instant of the request. HTTP
 captures can observe pending jobs while workers run or hold results. Close jobs use kind `close`.

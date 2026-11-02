@@ -1,5 +1,7 @@
 //! Actual poll-loop histories with worker-held effects, HTTP clients and independent resources.
 
+mod admission;
+
 use std::{
     sync::{
         Condvar, Mutex,
@@ -155,6 +157,7 @@ impl PollFixture {
             && operations.buffers_available == 8
             && operations.namespace_owners.iter().all(Option::is_none)
             && server.engine.uploads().next().is_none()
+            && server.engine.admission_owner().is_none()
             && server.engine.readers().next().is_none()
             && core.reserved_bytes == 0
             && core.stored_bytes == stored_bytes
