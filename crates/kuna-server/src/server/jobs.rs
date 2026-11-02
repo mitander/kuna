@@ -5,9 +5,6 @@
 
 use std::fs::File;
 
-#[cfg(test)]
-use std::sync::Arc;
-
 use kuna_engine::{Closing, OPERATIONS_MAX, OperationError, OperationId};
 
 use super::*;
@@ -49,28 +46,12 @@ impl Server {
         &mut self,
         job: DiskJob,
         continuation: Continuation,
-        _current: Option<(&mut Request, &mut [u8])>,
     ) -> Result<(), Error> {
         let pending = Pending {
             id: job.id(),
             job: Some(job),
             continuation,
         };
-        #[cfg(test)]
-        if self.executor.is_none() {
-            let Pending { id, job, continuation } = pending;
-            let returned = job
-                .ok_or(Error::State)?
-                .controlled(&mut self.engine, Arc::clone(&self.storage));
-            if !self
-                .engine
-                .finished(returned.receipt())
-                .map_err(operation_error)?
-            {
-                return Err(Error::State);
-            }
-            return self.apply_return(continuation, returned, _current, id);
-        }
         let slot = self
             .pending
             .iter_mut()
@@ -81,7 +62,7 @@ impl Server {
     }
 
     fn submit_pending(&mut self) -> Result<(), Error> {
-        let executor = self.executor.as_mut().ok_or(Error::State)?;
+        let executor = &mut self.executor;
         for pending in self.pending.iter_mut().flatten() {
             let Some(job) = pending.job.take() else {
                 continue;
@@ -104,12 +85,7 @@ impl Server {
     ) -> Result<(), Error> {
         // Return transport is bounded by 2Q, independently of how fast clients submit new work.
         for _ in 0..2 * OPERATIONS_MAX {
-            let event = self
-                .executor
-                .as_mut()
-                .ok_or(Error::State)?
-                .try_next()
-                .map_err(|_| Error::State)?;
+            let event = self.executor.try_next().map_err(|_| Error::State)?;
             match event {
                 None => break,
                 Some(Event::Started(id)) => self.engine.executing(id).map_err(operation_error)?,
@@ -138,8 +114,7 @@ impl Server {
                             .as_mut()
                             .map(|request| (request, connection.buffer.as_mut()))
                     });
-                    if let Err(failure) =
-                        self.apply_return(pending.continuation, returned, current, id)
+                    if let Err(failure) = self.apply_return(pending.continuation, returned, current)
                     {
                         if matches!(failure, Error::Core(_) | Error::State) {
                             return Err(failure);
@@ -154,7 +129,7 @@ impl Server {
         }
         self.schedule_closes()?;
         self.submit_pending()?;
-        if self.executor.as_ref().and_then(Executor::failure).is_some() {
+        if self.executor.failure().is_some() {
             return Err(Error::State);
         }
         Ok(())
@@ -165,7 +140,6 @@ impl Server {
         continuation: Continuation,
         returned: Returned,
         current: Option<(&mut Request, &mut [u8])>,
-        _id: OperationId,
     ) -> Result<(), Error> {
         let (completion, _store) = returned.into_parts();
         match (continuation, completion) {
@@ -204,7 +178,7 @@ impl Server {
             }
             (Continuation::Write(start), DiskCompletion::Write(completion)) => {
                 let applied = checked(self.engine.apply(completion));
-                let Some((request, buffer)) = current else {
+                let Some((request, _)) = current else {
                     return self.retire(Closing::Private(start.entry, applied.private));
                 };
                 request.phase = Phase::Upload(Upload {
@@ -224,7 +198,7 @@ impl Server {
                 if let Phase::Upload(upload) = &request.phase
                     && upload.written_bytes == upload.body_bytes
                 {
-                    self.publish_upload(request, buffer)?;
+                    self.publish_upload(request)?;
                 }
                 Ok(())
             }
@@ -326,14 +300,6 @@ impl Server {
     }
 
     pub(super) fn retire(&mut self, closing: Closing<File>) -> Result<(), Error> {
-        #[cfg(test)]
-        if self.executor.is_none() {
-            match closing {
-                Closing::Private(_, file) => drop(file),
-                Closing::Read(read) => self.engine.close_read(read).map_err(|_| Error::State)?,
-            }
-            return Ok(());
-        }
         let slot = self
             .closing
             .iter_mut()
@@ -349,7 +315,7 @@ impl Server {
                 continue;
             };
             match self.engine.prepare_close(closing) {
-                Ok(job) => self.enqueue(DiskJob::Close(job), Continuation::Close, None)?,
+                Ok(job) => self.enqueue(DiskJob::Close(job), Continuation::Close)?,
                 Err(rejected) => {
                     let (error, closing) = rejected.into_parts();
                     self.closing[index] = Some(closing);
@@ -428,7 +394,7 @@ impl Server {
     pub(super) fn drain(&mut self, connections: &mut [Connection; CONNECTION_COUNT]) {
         // No new listener admission. Keep applying issued outcomes and scheduling descriptor close.
         // An unknown result or broken coordination cannot be repaired by request-level cleanup.
-        if self.executor.as_ref().and_then(Executor::failure).is_some() {
+        if self.executor.failure().is_some() {
             fatal_invariant();
         }
         for connection in connections.iter_mut() {
@@ -451,7 +417,7 @@ impl Server {
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        let executor = self.executor.as_mut().unwrap_or_else(|| fatal_invariant());
+        let executor = &mut self.executor;
         executor.stop();
         loop {
             match executor.join_if_drained() {

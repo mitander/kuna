@@ -51,7 +51,7 @@ impl DiskJob {
     pub(crate) fn submit(
         self,
         engine: &mut kuna_engine::Engine,
-        executor: &mut super::Executor,
+        executor: &mut super::DiskExecutor,
     ) -> Result<OperationId, (kuna_engine::OperationError, Self)> {
         macro_rules! offer {
             ($job:expr, $variant:ident) => {
@@ -79,39 +79,6 @@ impl DiskJob {
             Self::Evict(job) => offer!(job, Evict),
             Self::Close(job) => offer!(job, Close),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn controlled(
-        self,
-        engine: &mut kuna_engine::Engine,
-        store: Arc<Files>,
-    ) -> Returned {
-        macro_rules! accept {
-            ($job:expr, $variant:ident) => {{
-                let mut queued = None;
-                let id = engine
-                    .submit($job, |job| {
-                        queued = Some(Self::$variant(job));
-                        kuna_engine::Submission::Accepted
-                    })
-                    .unwrap();
-                engine.executing(id).unwrap();
-                queued.unwrap()
-            }};
-        }
-        let job = match self {
-            Self::Setup(job) => accept!(job, Setup),
-            Self::Write(job) => accept!(job, Write),
-            Self::Publish(job) => accept!(job, Publish),
-            Self::PublishClosed(job) => accept!(job, PublishClosed),
-            Self::Cleanup(job) => accept!(job, Cleanup),
-            Self::Open(job) => accept!(job, Open),
-            Self::Read(job) => accept!(job, Read),
-            Self::Evict(job) => accept!(job, Evict),
-            Self::Close(job) => accept!(job, Close),
-        };
-        job.execute(store)
     }
 
     pub(crate) fn id(&self) -> OperationId {

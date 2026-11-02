@@ -175,8 +175,14 @@ The main observation points are:
   workloads.
 
 Rust owns accounting and settlement checks. Native Rust observes filesystem, descriptor, partial-I/O
-and actual-thread behavior. The integrated histories use the production poll loop and executor, not
-a second coordinator. See the [worker driver](#integrated-worker-driver) and
+and actual-thread behavior. Adapter phase tests use a controlled physical scheduler in the executor
+module. Submission only queues work. Fixtures place requests in the fixed connection array and pump
+Started/Completed events through production `progress_jobs`, including ordinary error closure and
+late-result routing. A fixed history checks queued credits and no physical setup before pumping,
+then request/upload-slot reuse, literal values and complete settlement. Direct Engine histories can
+still stop between physical execution, notification and application to observe partial progress. The
+integrated worker histories use the production poll loop and real threads, not a second coordinator.
+See the [worker driver](#integrated-worker-driver) and
 [implementation status](DESIGN.md#implementation-and-qualification-status).
 
 Python observes released clients, executable/deployment boundaries, retained artifacts and

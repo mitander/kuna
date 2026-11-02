@@ -70,7 +70,7 @@ impl PollFixture {
             controls,
         )
         .unwrap();
-        fixture.server.executor = Some(executor);
+        fixture.server.executor = executor.into();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         Self {
@@ -177,7 +177,8 @@ impl Drop for PollFixture {
         }
         if !std::thread::panicking() {
             self.fixture.server.drain(&mut self.connections);
-        } else if let Some(executor) = &mut self.fixture.server.executor {
+        } else {
+            let executor = &mut self.fixture.server.executor;
             executor.stop();
             let deadline = Instant::now() + WAIT;
             while Instant::now() < deadline {
@@ -365,7 +366,6 @@ fn native_worker_rejected_publication_remains_cancellable_without_replacing_old_
                 written_bytes: 0,
                 buffered_bytes: 0,
             }),
-            None,
         )
         .unwrap();
     let (mut connection, _peer) = connected_pair();
@@ -380,7 +380,7 @@ fn native_worker_rejected_publication_remains_cancellable_without_replacing_old_
     poller
         .fixture
         .server
-        .publish_upload(connection.request.as_mut().unwrap(), &mut connection.buffer)
+        .publish_upload(connection.request.as_mut().unwrap())
         .unwrap();
     assert_eq!(poller.fixture.server.engine.operations().preparing, 1);
     assert_eq!(
@@ -566,16 +566,7 @@ fn native_worker_drain_waits_for_owned_io_then_settles_closes_and_joins() {
         received.recv_timeout(WAIT).unwrap();
     });
     assert_eq!(poller.settled(0), Ok(()));
-    assert!(
-        poller
-            .fixture
-            .server
-            .executor
-            .as_mut()
-            .unwrap()
-            .join_if_drained()
-            .unwrap()
-    );
+    assert!(poller.fixture.server.executor.join_if_drained().unwrap());
     assert_eq!(fs::read_dir(path).unwrap().count(), 1);
 }
 

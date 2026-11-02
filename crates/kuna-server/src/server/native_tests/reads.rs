@@ -128,7 +128,6 @@ fn native_owned_eviction_keeps_charge_and_fence_after_unlink_and_observed_failur
 
             let job = fixture.server.engine.prepare_eviction(4).unwrap().unwrap();
             let completion = fixture
-                .server
                 .execute_job(job, |job, storage| {
                     job.evict(|value| storage.evict(value.key()).is_ok())
                 })
@@ -165,7 +164,7 @@ fn native_operation_pressure_rejects_new_reads_and_defers_setup_and_cleanup() {
     fixture.begin_read(&mut connection);
     assert!(connection.buffer.starts_with(b"HTTP/1.1 503 "));
     assert_eq!(fixture.server.engine.readers().count(), 0);
-    fixture.server.close_connection(&mut connection).unwrap();
+    fixture.close_connection(&mut connection).unwrap();
 
     let (mut connection, _peer) = connected_pair();
     fixture.begin_upload(&mut connection, 1, b"x").unwrap();
@@ -173,9 +172,9 @@ fn native_operation_pressure_rejects_new_reads_and_defers_setup_and_cleanup() {
         connection.request.as_ref().unwrap().phase,
         Phase::CreatingUpload(_)
     ));
-    fixture.server.close_connection(&mut connection).unwrap();
+    fixture.close_connection(&mut connection).unwrap();
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 100);
-    fixture.server.cleanup_step().unwrap();
+    fixture.cleanup_step().unwrap();
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 100);
 
     fixture
@@ -184,8 +183,8 @@ fn native_operation_pressure_rejects_new_reads_and_defers_setup_and_cleanup() {
         .rollback_lifecycle(held_setup)
         .unwrap();
     fixture.server.engine.cancel_upload(upload).unwrap();
-    fixture.server.cleanup_step().unwrap();
-    fixture.server.cleanup_step().unwrap();
+    fixture.cleanup_step().unwrap();
+    fixture.cleanup_step().unwrap();
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 51);
     fixture.put(b"healthy");
 }
@@ -206,7 +205,6 @@ fn native_buffer_pressure_defers_verification_without_losing_pins() {
     let (mut connection, _peer) = connected_pair();
     fixture.begin_read(&mut connection);
     fixture
-        .server
         .step_connection(
             &mut connection,
             PollFlags::empty(),
@@ -218,7 +216,7 @@ fn native_buffer_pressure_defers_verification_without_losing_pins() {
         Phase::Verify(_)
     ));
     assert_eq!(fixture.server.engine.readers().count(), 2);
-    fixture.server.close_connection(&mut connection).unwrap();
+    fixture.close_connection(&mut connection).unwrap();
     assert_eq!(fixture.server.engine.readers().count(), 1);
 
     let read = fixture
@@ -249,7 +247,6 @@ fn native_stream_buffer_exhaustion_retains_file_and_retired_charge_until_close()
         .unwrap();
     fixture.begin_read(&mut connection);
     fixture
-        .server
         .step_connection(
             &mut connection,
             PollFlags::empty(),
@@ -264,7 +261,6 @@ fn native_stream_buffer_exhaustion_retains_file_and_retired_charge_until_close()
             break;
         }
         fixture
-            .server
             .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT])
             .unwrap();
     }
@@ -279,7 +275,6 @@ fn native_stream_buffer_exhaustion_retains_file_and_retired_charge_until_close()
     let held_verification = fixture.server.engine.prepare_verification(read).unwrap();
     assert_eq!(
         fixture
-            .server
             .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT])
             .unwrap(),
         ConnectionAction::KeepOpen
@@ -312,7 +307,7 @@ fn native_stream_buffer_exhaustion_retains_file_and_retired_charge_until_close()
     );
     assert_eq!(fixture.server.engine.entry(old).unwrap().reader_count(), 2);
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 104);
-    fixture.server.close_connection(&mut connection).unwrap();
+    fixture.close_connection(&mut connection).unwrap();
     let mut received = Vec::new();
     peer.read_to_end(&mut received).unwrap();
     assert_eq!(

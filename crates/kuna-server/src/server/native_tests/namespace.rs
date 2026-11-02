@@ -96,7 +96,6 @@ pub(super) fn progress_other_key(fixture: &mut Fixture, held: NamespaceOwner) {
     );
     let job = fixture.server.engine.prepare_verification(read).unwrap();
     let completion = fixture
-        .server
         .execute_job(job, |job, _| {
             job.read(|file, bytes, offset| files::read_at(file, bytes, offset))
         })
@@ -111,7 +110,6 @@ pub(super) fn progress_other_key(fixture: &mut Fixture, held: NamespaceOwner) {
     assert!(read.is_verified());
     let job = fixture.server.engine.prepare_stream(read).unwrap();
     let completion = fixture
-        .server
         .execute_job(job, |job, _| {
             job.read(|file, bytes, offset| files::read_at(file, bytes, offset))
         })
@@ -227,7 +225,6 @@ fn native_cancelled_open_orders_same_key_publication_without_blocking_other_keys
         .prepare_publication(upload, private.unwrap())
         .unwrap();
     let completion = fixture
-        .server
         .execute_job(job, |job, storage| {
             job.publish(|file, entry, value| storage.publish(file, entry, value).is_ok())
         })

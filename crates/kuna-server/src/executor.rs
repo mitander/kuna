@@ -19,6 +19,17 @@
 mod native_tests;
 pub(super) mod work;
 
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Controlled test transport setup fails by panicking"
+)]
+mod controlled;
+#[cfg(test)]
+pub(super) use controlled::DiskExecutor;
+#[cfg(not(test))]
+pub(super) type DiskExecutor = Executor;
+
 use std::{
     io::{self, Read as _, Write as _},
     os::{

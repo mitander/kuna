@@ -19,11 +19,6 @@ use kuna_core::{EntryState, Failure, Key};
 use kuna_engine::{Closing, Engine, Limits, OperationError, ReadFailure};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-#[cfg(test)]
-use kuna_core::UploadId;
-#[cfg(test)]
-use kuna_engine::{Completion, Job, PrivateFile, SetupResult, Submission};
-
 use self::{
     connection::{
         Admission, Connection, Download, Output, Owner, Phase, Request, Response, Upload,
@@ -33,7 +28,7 @@ use self::{
 };
 use crate::{
     configuration,
-    executor::{DiskJob, Executor, Settings},
+    executor::{DiskExecutor, DiskJob, Settings},
     files::{self, Files, TRANSFER_BYTES},
     inspection::{CAPTURE_BYTES_MAX, CONNECTION_COUNT, Capture, ConnectionPhase, ConnectionView},
     protocol::{self, HEADER_BYTES_MAX, Method, Route},
@@ -70,7 +65,7 @@ struct Server {
         expect(dead_code, reason = "Store lease is retained for its Drop lifetime")
     )]
     storage: Arc<Files>,
-    executor: Option<Executor>,
+    executor: DiskExecutor,
     pending: [Option<Pending>; kuna_engine::OPERATIONS_MAX],
     closing: [Option<Closing<std::fs::File>>; CONNECTION_COUNT + kuna_engine::OPERATIONS_MAX],
     started: Instant,
@@ -89,13 +84,13 @@ pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
     let mut engine = Engine::new(config.core, Limits::default())?;
     let storage = Arc::new(Files::open(&config.storage_directory)?);
     storage.recover(&mut engine)?;
-    let executor = Executor::start(&engine, Arc::clone(&storage), Settings::default())
+    let executor = DiskExecutor::start(&engine, Arc::clone(&storage), Settings::default())
         .map_err(|_| Error::State)?;
     install_fatal_hook();
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, config.port))?;
     listener.set_nonblocking(true)?;
-    let mut server = Server::new(engine, storage, Some(executor));
+    let mut server = Server::new(engine, storage, executor);
     let mut connections = std::array::from_fn(|_| Connection::new());
     eprintln!(
         "listening {} entries_max={} disk_bytes_max={} core_pool_bytes={} core_pool_bytes_max={}",
@@ -134,7 +129,7 @@ fn fatal_invariant() -> ! {
 }
 
 impl Server {
-    fn new(engine: Engine, storage: Arc<Files>, executor: Option<Executor>) -> Self {
+    fn new(engine: Engine, storage: Arc<Files>, executor: DiskExecutor) -> Self {
         let cleanup_remaining = engine.config().entries_max;
         Self {
             engine,
@@ -163,14 +158,10 @@ impl Server {
     ) -> Result<(), Error> {
         self.progress_jobs(connections)?;
         self.maintenance()?;
-        self.executor
-            .as_ref()
-            .ok_or(Error::State)?
-            .drain_wakeup()
-            .map_err(|_| Error::State)?;
+        self.executor.drain_wakeup().map_err(|_| Error::State)?;
         // Clearing a wake must be followed by an authoritative queue check before blocking.
         self.progress_jobs(connections)?;
-        let wake = self.executor.as_ref().ok_or(Error::State)?.wakeup_fd();
+        let wake = self.executor.wakeup_fd();
         let mut poll_fds: [PollFd<'_>; CONNECTION_COUNT + 2] =
             std::array::from_fn(|_| PollFd::new(listener, PollFlags::empty()));
         poll_fds[0] = PollFd::new(listener, PollFlags::IN);
@@ -315,10 +306,6 @@ impl Server {
 
     fn cleanup_step(&mut self) -> Result<(), Error> {
         let entries_max = self.engine.config().entries_max;
-        #[cfg(test)]
-        if self.executor.is_none() {
-            self.cleanup_remaining = entries_max;
-        }
         for _ in 0..CLEANUP_SCAN_MAX.min(self.cleanup_remaining) {
             let slot = self.cleanup_cursor;
             self.cleanup_cursor = (slot + 1) % entries_max;
@@ -335,7 +322,7 @@ impl Server {
                 Err(OperationError::OperationsFull) => continue,
                 Err(error) => return Err(operation_error(error)),
             };
-            self.enqueue(DiskJob::Cleanup(job), Continuation::Cleanup, None)?;
+            self.enqueue(DiskJob::Cleanup(job), Continuation::Cleanup)?;
         }
         Ok(())
     }
@@ -473,7 +460,7 @@ impl Server {
                     buffered_bytes: admission.initial_bytes,
                 };
                 request.phase = Phase::CreatingUpload(start);
-                self.create_upload(request, buffer)
+                self.create_upload(request)
             }
             Err(Failure::Capacity | Failure::MetadataFull)
                 if !admission.evicted
@@ -499,17 +486,13 @@ impl Server {
                     return Err(Error::State);
                 };
                 request.wait(job.id(), Owner::None, 0, ConnectionPhase::Headers);
-                self.enqueue(
-                    DiskJob::Evict(job),
-                    Continuation::Admission(admission),
-                    Some((request, buffer)),
-                )
+                self.enqueue(DiskJob::Evict(job), Continuation::Admission(admission))
             }
             Err(failure) => request.respond(buffer, upload_rejection(failure.into())?),
         }
     }
 
-    fn create_upload(&mut self, request: &mut Request, buffer: &mut [u8]) -> Result<(), Error> {
+    fn create_upload(&mut self, request: &mut Request) -> Result<(), Error> {
         let Phase::CreatingUpload(start) = request.phase else {
             return Err(Error::State);
         };
@@ -524,11 +507,7 @@ impl Server {
             0,
             ConnectionPhase::Headers,
         );
-        self.enqueue(
-            DiskJob::Setup(job),
-            Continuation::Setup(start),
-            Some((request, buffer)),
-        )
+        self.enqueue(DiskJob::Setup(job), Continuation::Setup(start))
     }
 
     fn begin_read(
@@ -556,11 +535,7 @@ impl Server {
             0,
             ConnectionPhase::Headers,
         );
-        self.enqueue(
-            DiskJob::Open(job),
-            Continuation::Open,
-            Some((request, buffer)),
-        )
+        self.enqueue(DiskJob::Open(job), Continuation::Open)
     }
 
     fn write_upload_chunk(
@@ -600,14 +575,10 @@ impl Server {
             start.written_bytes,
             ConnectionPhase::Upload,
         );
-        self.enqueue(
-            DiskJob::Write(job),
-            Continuation::Write(start),
-            Some((request, buffer)),
-        )
+        self.enqueue(DiskJob::Write(job), Continuation::Write(start))
     }
 
-    fn publish_upload(&mut self, request: &mut Request, buffer: &mut [u8]) -> Result<(), Error> {
+    fn publish_upload(&mut self, request: &mut Request) -> Result<(), Error> {
         if self.has_close_debt() {
             return Ok(());
         }
@@ -640,7 +611,6 @@ impl Server {
                 entry: upload.entry,
                 written_bytes: upload.written_bytes,
             },
-            Some((request, buffer)),
         )
     }
 
@@ -677,10 +647,10 @@ impl Server {
                 }
             }
             Phase::Admitting(_) => self.continue_admission(request, buffer)?,
-            Phase::CreatingUpload(_) => self.create_upload(request, buffer)?,
+            Phase::CreatingUpload(_) => self.create_upload(request)?,
             Phase::Upload(upload) => {
                 if upload.written_bytes == upload.body_bytes {
-                    self.publish_upload(request, buffer)?;
+                    self.publish_upload(request)?;
                 } else if upload.buffered_bytes > 0 {
                     let count = upload.buffered_bytes;
                     self.write_upload_chunk(request, buffer, count)?;
@@ -718,11 +688,7 @@ impl Server {
                     progress,
                     ConnectionPhase::Verify,
                 );
-                self.enqueue(
-                    DiskJob::Read(job),
-                    Continuation::Verify,
-                    Some((request, buffer)),
-                )?;
+                self.enqueue(DiskJob::Read(job), Continuation::Verify)?;
             }
             Phase::Send(download) => {
                 if !events.contains(PollFlags::OUT) {
@@ -758,11 +724,7 @@ impl Server {
                     progress,
                     ConnectionPhase::Send,
                 );
-                self.enqueue(
-                    DiskJob::Read(job),
-                    Continuation::Stream,
-                    Some((request, buffer)),
-                )?;
+                self.enqueue(DiskJob::Read(job), Continuation::Stream)?;
             }
             Phase::Response(response) => {
                 if !events.contains(PollFlags::OUT) {
@@ -776,32 +738,6 @@ impl Server {
             Phase::Pending { .. } => {}
         }
         Ok(ConnectionAction::KeepOpen)
-    }
-
-    #[cfg(test)]
-    fn execute_job<P>(
-        &mut self,
-        job: Job<P>,
-        execute: impl FnOnce(Job<P>, &Files) -> Completion<P>,
-    ) -> Result<Completion<P>, Error> {
-        let mut queued = None;
-        let id = self
-            .engine
-            .submit(job, |job| {
-                queued = Some(job);
-                Submission::Accepted
-            })
-            .map_err(|_| Error::State)?;
-        self.engine.executing(id).map_err(|_| Error::State)?;
-        let completion = execute(queued.ok_or(Error::State)?, &self.storage);
-        if !self
-            .engine
-            .finished(completion.receipt())
-            .map_err(|_| Error::State)?
-        {
-            return Err(Error::State);
-        }
-        Ok(completion)
     }
 }
 

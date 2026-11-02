@@ -614,9 +614,11 @@ Cancelling the request suppresses old progress delivery, not ownership of the op
 
 Production disk execution uses the native executor below. Serving and controlled simulation use the
 same Engine jobs, completions and settlement for uploads, reads and eviction. The HTTP driver owns
-bounded continuations, not a second coordinator. Descriptor closure also uses Engine credits. Only
-controlled tests retain inline execution. Production routing, disconnect, closure and fatal-process
-histories run in the native lane.
+bounded continuations, not a second coordinator. Descriptor closure also uses Engine credits. The
+driver always has a disk executor. Test-only controlled execution queues the same Started/Completed
+events as native workers, without Engine or request authority. Both use the driver's pending phases
+and completion routing. Production has no absent-executor or inline-application mode. Production
+routing, disconnect, closure and fatal-process histories run in the native lane.
 
 ```text
                        ┌──────────────┐              ┌──────┐
