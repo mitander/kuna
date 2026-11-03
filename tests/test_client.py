@@ -523,6 +523,28 @@ class ClientProcedureTests(unittest.TestCase):
             self.session.environment().get("CARGO_TARGET_DIR"), os.environ.get("CARGO_TARGET_DIR")
         )
 
+    def test_failed_build_conformance_retains_its_observed_statistics(self) -> None:
+        statistics: dict[str, object] = {
+            "stats": {"cache_hits": {"counts": {}}, "cache_write_errors": 7}
+        }
+        with (
+            patch.object(self.suite, "start_cache", return_value={}),
+            patch.object(
+                self.session,
+                "command",
+                return_value={"seconds": 1, "command_children_cpu_seconds": 0, "processes": {}},
+            ),
+            patch.object(self.workload, "verify_binary", return_value="b" * 64),
+            patch.object(self.session, "stats", return_value=statistics),
+            patch.object(self.session, "stop"),
+            patch("builtins.print"),
+            self.assertRaisesRegex(RuntimeError, "client conformance failed"),
+        ):
+            self.workload.build("failed-conformance")
+        retained = json.loads((self.suite.evidence / "results.json").read_text())
+        self.assertEqual(retained[0]["name"], "failed-conformance")
+        self.assertEqual(retained[0]["stats"], statistics)
+
     def test_session_start_uses_its_endpoint_and_observes_its_socket(self) -> None:
         with (
             patch.object(self.session, "command") as command,

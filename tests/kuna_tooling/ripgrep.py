@@ -133,17 +133,18 @@ class RipgrepWorkload:
             "page_cache": "uncontrolled, not flushed",
             "client_cpu_cores_used": client_cpu_seconds / build_command["seconds"],
         }
+        conformance_failed = False
         if cached:
             result["stats"] = fixture.session.stats(name, environment, successful_compilation=True)
             fixture.session.stop(name)
             cache_counters = result["stats"]["stats"]
             cache_hit_count = sum(cache_counters["cache_hits"]["counts"].values())
-            if expected_hits is not None and (
-                cache_counters["cache_write_errors"] or cache_hit_count != expected_hits
-            ):
-                raise RuntimeError(
-                    f"{name}: client conformance failed, inspect stats and HTTP trace"
-                )
+            conformance_failed = expected_hits is not None and (
+                cache_counters["cache_write_errors"] != 0 or cache_hit_count != expected_hits
+            )
 
+        # Failed conformance needs its observed counters just as much as a successful build.
         fixture.save_result(name, result)
+        if conformance_failed:
+            raise RuntimeError(f"{name}: client conformance failed, inspect stats and HTTP trace")
         return result
