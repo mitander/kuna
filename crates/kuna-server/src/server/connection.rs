@@ -4,12 +4,12 @@
 //! those resources. When the connection closes, the server schedules descriptor closure on workers
 //! before applying pin release or allowing private cleanup. Diagnostic phase tags report state but do not drive the request.
 
-use std::{fs::File, mem, net::TcpStream};
+use std::{fs::File, mem};
 
 use kuna_core::{EntryId, Key, ReaderId, UploadId};
 use kuna_engine::{AdmissionId, OperationId, PinnedRead, PrivateFile};
 
-use super::{Error, response};
+use super::{Error, response, transport::Socket};
 use crate::{
     files::TRANSFER_BYTES,
     inspection::{ConnectionPhase, ConnectionView},
@@ -27,7 +27,7 @@ pub(super) struct Connection {
 /// An accepted socket with phase-owned resources and an absolute deadline since server startup.
 /// Input and phase changes never renew the deadline. Dropping a request doesn't release Core pins.
 pub(super) struct Request {
-    pub(super) socket: TcpStream,
+    pub(super) socket: Socket,
     pub(super) deadline_ms: u64,
     pub(super) phase: Phase,
 }
@@ -154,9 +154,9 @@ impl Request {
 
     /// Starts reading headers on an already nonblocking socket.
     /// The deadline is measured from server startup.
-    pub(super) fn new(socket: TcpStream, deadline_ms: u64) -> Self {
+    pub(super) fn new(socket: impl Into<Socket>, deadline_ms: u64) -> Self {
         Self {
-            socket,
+            socket: socket.into(),
             deadline_ms,
             phase: Phase::Headers { used_bytes: 0 },
         }

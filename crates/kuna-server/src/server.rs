@@ -1,4 +1,4 @@
-//! Loopback HTTP driver. Engine is the sole metadata and settlement owner.
+//! Local TCP/Unix HTTP driver. Engine is the sole metadata and settlement owner.
 //!
 //! Bounded disk workers own filesystem operations. Request phases suspend without borrowing their
 //! buffers and completions route by operation identity, including after disconnect. Socket turns
@@ -7,13 +7,9 @@
 mod connection;
 mod jobs;
 mod response;
+mod transport;
 
-use std::{
-    io::{self, Read as _, Write as _},
-    net::{Ipv4Addr, TcpListener, TcpStream},
-    sync::Arc,
-    time::Instant,
-};
+use std::{io, sync::Arc, time::Instant};
 
 use kuna_core::{EntryState, Failure, Key};
 use kuna_engine::{AdmissionProgress, Closing, Engine, Limits, OperationError, ReadFailure};
@@ -25,6 +21,7 @@ use self::{
         UploadStart,
     },
     jobs::{Continuation, Pending},
+    transport::{Listener, Socket},
 };
 use crate::{
     configuration,
@@ -78,24 +75,26 @@ struct Server {
     last_io_failure: Option<&'static str>,
 }
 
-/// Recovers owned storage, starts bounded workers, then opens a loopback listener. Broken metadata
+/// Recovers owned storage, starts bounded workers, then opens the selected local listener. Broken metadata
 /// relationships stop the process. Syscalls have no cancellation or wall-clock completion bound.
 pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let config = configuration::parse(arguments)?;
     let mut engine = Engine::new(config.core, Limits::default())?;
-    let storage = Arc::new(Files::open(&config.storage_directory)?);
+    let storage = Arc::new(match &config.endpoint {
+        configuration::Endpoint::Loopback(_) => Files::open(&config.storage_directory)?,
+        configuration::Endpoint::Unix(_) => Files::open_private(&config.storage_directory)?,
+    });
     storage.recover(&mut engine)?;
     let executor = DiskExecutor::start(&engine, Arc::clone(&storage), Settings::default())
         .map_err(|_| Error::State)?;
     install_fatal_hook();
 
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, config.port))?;
-    listener.set_nonblocking(true)?;
+    let listener = Listener::bind(&config.endpoint)?;
     let mut server = Server::new(engine, storage, executor);
     let mut connections = std::array::from_fn(|_| Connection::new());
     eprintln!(
         "listening {} entries_max={} disk_bytes_max={} core_pool_bytes={} core_pool_bytes_max={}",
-        listener.local_addr()?,
+        listener.label()?,
         config.core.entries_max,
         config.core.disk_bytes_max,
         config.core_pool_bytes,
@@ -154,7 +153,7 @@ impl Server {
 
     fn poll_turn(
         &mut self,
-        listener: &TcpListener,
+        listener: &Listener,
         connections: &mut [Connection; CONNECTION_COUNT],
     ) -> Result<(), Error> {
         self.progress_jobs(connections)?;
@@ -223,8 +222,7 @@ impl Server {
             std::array::from_fn(|index| poll_fds[index + 1].revents());
         if accept_ready {
             match listener.accept() {
-                Ok((socket, _)) => {
-                    socket.set_nonblocking(true)?;
+                Ok(socket) => {
                     if let Some(connection) = connections
                         .iter_mut()
                         .find(|connection| connection.request.is_none())
@@ -784,7 +782,7 @@ fn pressure(error: OperationError) -> bool {
     )
 }
 
-fn receive(mut socket: &TcpStream, buffer: &mut [u8]) -> Result<Option<usize>, Error> {
+fn receive(socket: &Socket, buffer: &mut [u8]) -> Result<Option<usize>, Error> {
     match socket.read(buffer) {
         Ok(count) => Ok(Some(count)),
         Err(error)
@@ -799,11 +797,7 @@ fn receive(mut socket: &TcpStream, buffer: &mut [u8]) -> Result<Option<usize>, E
     }
 }
 
-fn send(
-    mut socket: &TcpStream,
-    buffer: &[u8],
-    output: &mut Output,
-) -> Result<ConnectionAction, Error> {
+fn send(socket: &Socket, buffer: &[u8], output: &mut Output) -> Result<ConnectionAction, Error> {
     match socket.write(&buffer[output.sent_bytes..output.used_bytes]) {
         Ok(0) => Ok(ConnectionAction::Close),
         Ok(count) => {

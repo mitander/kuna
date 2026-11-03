@@ -51,7 +51,8 @@ impl Drop for Release {
 
 struct PollFixture {
     fixture: Fixture,
-    listener: TcpListener,
+    listener: Listener,
+    address: std::net::SocketAddr,
     connections: [Connection; CONNECTION_COUNT],
 }
 
@@ -75,9 +76,11 @@ impl PollFixture {
         fixture.server.executor = executor.into();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
         Self {
             fixture,
-            listener,
+            listener: Listener::Tcp(listener),
+            address,
             connections: std::array::from_fn(|_| Connection::new()),
         }
     }
@@ -98,7 +101,7 @@ impl PollFixture {
         }
     }
     fn request(&self, method: &str, key: u8, declared: usize, body: &[u8]) -> TcpStream {
-        let mut peer = TcpStream::connect(self.listener.local_addr().unwrap()).unwrap();
+        let mut peer = TcpStream::connect(self.address).unwrap();
         let path = if key == 0 {
             "/_inspect".to_owned()
         } else {

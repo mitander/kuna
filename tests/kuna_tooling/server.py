@@ -54,6 +54,24 @@ def unused_port() -> int:
         return listener.getsockname()[1]
 
 
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP framing over one caller-selected Unix socket, with no TCP fallback."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__("localhost", timeout=15)
+        self.path = path
+
+    def connect(self) -> None:
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            connection.settimeout(15)
+            connection.connect(str(self.path))
+        except BaseException:
+            connection.close()
+            raise
+        self.sock = connection
+
+
 class Daemon:
     """Caller-owned process fixture. Call stop even when start raises."""
 
@@ -64,20 +82,32 @@ class Daemon:
         *,
         entries_max: int | None = None,
         startup_attempts: int = 100,
+        unix_socket: Path | None = None,
     ) -> None:
         self.root = root
         self.disk_bytes_max = disk_bytes_max
         self.entries_max = entries_max
         self.startup_attempts = startup_attempts
+        self.unix_socket = unix_socket
+        self._socket_identity: tuple[int, int] | None = None
 
         self.port = unused_port()
         self.process: subprocess.Popen[bytes] | None = None
         self.log: BinaryIO | None = None
 
     def start(self) -> None:
+        if self.unix_socket is not None and (
+            self.unix_socket.exists() or self.unix_socket.is_symlink()
+        ):
+            raise RuntimeError("fixture Unix endpoint must be unused")
         self.log = tempfile.TemporaryFile()
 
-        arguments = [str(binary_path()), str(self.root), str(self.port), str(self.disk_bytes_max)]
+        endpoint = (
+            ["--unix-socket", str(self.unix_socket)]
+            if self.unix_socket is not None
+            else [str(self.port)]
+        )
+        arguments = [str(binary_path()), str(self.root), *endpoint, str(self.disk_bytes_max)]
         if self.entries_max is not None:
             arguments.extend(("--entries-max", str(self.entries_max)))
 
@@ -90,13 +120,20 @@ class Daemon:
 
             try:
                 self.request("GET", "/_inspect")
+                if self.unix_socket is not None:
+                    metadata = self.unix_socket.stat()
+                    self._socket_identity = metadata.st_dev, metadata.st_ino
                 return
             except OSError:
                 time.sleep(0.01)
         raise RuntimeError("Kuna did not listen")
 
-    def stop(self, *, crash: bool = False) -> None:
-        """Reap before closing the log. A wait failure retains process and log for caller retry."""
+    def stop(self, *, crash: bool = False, remove_socket: bool = False) -> None:
+        """Reap before closing the log. A wait failure retains process and log for caller retry.
+
+        remove_socket retires only this fixture's successfully bound endpoint, after process reaping.
+        Production does not do this automatically. A replacement path is never removed.
+        """
         if self.process is not None:
             if crash:
                 self.process.kill()
@@ -109,6 +146,12 @@ class Daemon:
         if self.log is not None:
             self.log.close()
             self.log = None
+        if remove_socket and self.unix_socket is not None and self._socket_identity is not None:
+            metadata = self.unix_socket.lstat()
+            if (metadata.st_dev, metadata.st_ino) != self._socket_identity:
+                raise RuntimeError("fixture Unix endpoint was replaced")
+            self.unix_socket.unlink()
+            self._socket_identity = None
 
     def request(
         self,
@@ -117,7 +160,11 @@ class Daemon:
         body: bytes | None = None,
         headers: dict[str, str] | None = None,
     ) -> tuple[int, bytes]:
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        connection = (
+            UnixHTTPConnection(self.unix_socket)
+            if self.unix_socket is not None
+            else http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        )
         try:
             connection.request(method, path, body=body, headers=headers or {})
             response = connection.getresponse()
@@ -126,7 +173,15 @@ class Daemon:
             connection.close()
 
     def request_raw(self, request: bytes) -> tuple[int, bytes]:
-        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as connection:
+        connection = (
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            if self.unix_socket is not None
+            else socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        )
+        with connection:
+            if self.unix_socket is not None:
+                connection.settimeout(5)
+                connection.connect(str(self.unix_socket))
             connection.sendall(request)
             response = http.client.HTTPResponse(connection)
             try:

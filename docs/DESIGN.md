@@ -1341,6 +1341,16 @@ headers before forwarding. Credentials must stay out of source, logs, diagnostic
 Network clients cannot bypass Caddy. Socket and storage permissions must also prevent unprivileged
 local bypass.
 
+Protected mode starts with `STORAGE_DIRECTORY --unix-socket ABSOLUTE_PATH`, never an additional TCP
+listener. Storage must belong to the effective user and deny all group/other access. Its opened
+descriptor is checked before a marker is written. The socket parent must be a service-owned real
+directory, deny other access and group write, and have trusted ancestors and ACLs. The socket is
+created without replacing an existing entry, must inherit the provisioned directory group, and is
+set to 0660 before serving. A setgid runtime directory lets the dedicated proxy group connect while
+the store remains private to Kuna. No end user belongs to that group. Existing or stale endpoints
+are never automatically unlinked: first prove the old process is retired, then remove only its
+endpoint. Loopback mode keeps its existing trusted-local-account contract.
+
 The public proxy allows cache routes explicitly and denies malformed or encoded aliases, inspection
 and readiness. Operators get a separate protected boundary. sccache 0.18.0 skips its write probe
 with `SCCACHE_WEBDAV_RW_MODE=READ_ONLY`, so read-only clients need no probe-write exception. See its

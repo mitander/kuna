@@ -11,7 +11,7 @@ use std::{
     ffi::CStr,
     fs::File,
     io::{self, Cursor, Seek, SeekFrom, Write},
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::Path,
 };
 
@@ -219,11 +219,29 @@ impl Files {
     /// Holds an exclusive lock until dropped. Creates a marker only after successfully enumerating
     /// the directory and finding it empty.
     pub(super) fn open(path: &Path) -> Result<Self, Error> {
+        Self::open_checked(path, false)
+    }
+
+    /// Opens protected-mode storage. The directory must belong to the effective user and deny
+    /// all group/other permissions. Checks the opened descriptor before locking or writing a marker.
+    /// Ancestors and ACLs must also be provisioned so untrusted users cannot replace or access it.
+    pub(super) fn open_private(path: &Path) -> Result<Self, Error> {
+        Self::open_checked(path, true)
+    }
+
+    fn open_checked(path: &Path, require_private: bool) -> Result<Self, Error> {
         let root = File::from(fs::open(
             path,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?);
+        if require_private {
+            let metadata = root.metadata()?;
+            if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0
+            {
+                return Err(Error::DirectoryNotOwned);
+            }
+        }
         fs::flock(&root, FlockOperation::NonBlockingLockExclusive)?;
 
         match fs::openat(&root, MARKER, READ_FLAGS, Mode::empty()) {

@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 import time
@@ -597,6 +598,85 @@ class NativeServerTests(unittest.TestCase):
         victim.rmdir()
         preserved.rename(victim)
         self.assertEqual(self.daemon.request("PUT", self.path, b"x" * 700)[0], 201)
+
+
+class UnixServingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Keep paths short enough for sockaddr_un on both supported native platforms.
+        directory = tempfile.TemporaryDirectory(prefix="kuna-unix-", dir="/tmp")
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+        self.store = self.work / "store"
+        self.store.mkdir(mode=0o700)
+        self.runtime = self.work / "run"
+        self.runtime.mkdir(mode=0o700)
+        self.endpoint = self.runtime / "http.sock"
+        self.daemon = Daemon(self.store, unix_socket=self.endpoint)
+        self.addCleanup(self.daemon.stop)
+
+    def rejected_start(self, store: Path, endpoint: Path) -> None:
+        result = subprocess.run(
+            [str(binary_path()), str(store), "--unix-socket", str(endpoint)],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(str(self.work).encode(), result.stdout + result.stderr)
+
+    def test_unix_serving_preserves_complete_bytes_and_inspection(self) -> None:
+        self.daemon.start()
+        self.assertTrue(stat.S_ISSOCK(self.endpoint.stat().st_mode))
+        self.assertEqual(stat.S_IMODE(self.endpoint.stat().st_mode), 0o660)
+        path = object_path("a" * 64)
+        for body in (b"old", b"replacement" * 8192):
+            self.assertEqual(self.daemon.request("PUT", path, body)[0], 201)
+            self.assertEqual(self.daemon.request("GET", path), (200, body))
+            self.assertEqual((self.store / ("a" * 64)).read_bytes()[48:], body)
+        self.assertEqual(self.daemon.request("GET", "/_inspect?slot=0")[0], 200)
+        self.assertEqual(
+            self.daemon.request_raw(b"GET /_inspect HTTP/1.1\r\nHost: localhost\r\n\r\n")[0],
+            200,
+        )
+        if self.daemon.log is None:
+            self.fail("missing daemon log")
+        self.daemon.log.seek(0)
+        startup = self.daemon.log.read()
+        self.assertIn(b"listening unix ", startup)
+        self.assertNotIn(str(self.work).encode(), startup)
+
+    def test_existing_and_stale_endpoints_are_never_replaced(self) -> None:
+        self.daemon.start()
+        original_inode = self.endpoint.stat().st_ino
+        other_store = self.work / "other-store"
+        other_store.mkdir(mode=0o700)
+        self.rejected_start(other_store, self.endpoint)
+        self.assertEqual(self.endpoint.stat().st_ino, original_inode)
+        self.assertEqual(self.daemon.request("GET", "/_inspect")[0], 200)
+
+        self.daemon.stop()
+        self.rejected_start(other_store, self.endpoint)
+        self.assertEqual(self.endpoint.stat().st_ino, original_inode)
+        reserved = self.runtime / "reserved.sock"
+        reserved.write_bytes(b"unrelated file")
+        self.rejected_start(other_store, reserved)
+        self.assertEqual(reserved.read_bytes(), b"unrelated file")
+        alias = self.runtime / "alias.sock"
+        alias.symlink_to(reserved)
+        self.rejected_start(other_store, alias)
+        self.assertTrue(alias.is_symlink())
+        self.assertEqual(reserved.read_bytes(), b"unrelated file")
+
+    def test_unix_mode_refuses_exposed_storage_and_runtime_directories(self) -> None:
+        self.store.chmod(0o755)
+        self.rejected_start(self.store, self.endpoint)
+        self.assertFalse((self.store / ".kuna").exists())
+        self.assertFalse(self.endpoint.exists())
+        self.store.chmod(0o700)
+        for mode in (0o755, 0o770):
+            self.runtime.chmod(mode)
+            self.rejected_start(self.store, self.endpoint)
+            self.assertFalse(self.endpoint.exists())
 
 
 if __name__ == "__main__":

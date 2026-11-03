@@ -9,14 +9,21 @@ use kuna_core::{Config, Failure};
 
 const DISK_BYTES_DEFAULT: u64 = 1024 * 1024 * 1024;
 const CORE_POOL_BYTES_DEFAULT: usize = 64 * 1024 * 1024;
-const USAGE: &str = "expected STORAGE_DIRECTORY PORT [DISK_BYTES_MAX] [--disk-bytes-max N] [--entries-max N] [--core-pool-bytes-max N]";
+const USAGE: &str = "expected STORAGE_DIRECTORY (PORT | --unix-socket ABSOLUTE_PATH) [DISK_BYTES_MAX] [--disk-bytes-max N] [--entries-max N] [--core-pool-bytes-max N]";
+
+/// Exactly one transport. Unix-socket mode never creates a TCP listener.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Endpoint {
+    Loopback(u16),
+    Unix(PathBuf),
+}
 
 /// Validated startup settings. Core capacities fit the platform and the chosen pool budget.
 /// Defaults are 256 entries, 16 uploads, 16 readers and a 1 GiB logical storage budget.
 #[derive(Debug)]
 pub(super) struct ServerConfig {
     pub(super) storage_directory: PathBuf,
-    pub(super) port: u16,
+    pub(super) endpoint: Endpoint,
     pub(super) core: Config,
     pub(super) core_pool_bytes: usize,
     pub(super) core_pool_bytes_max: usize,
@@ -30,6 +37,7 @@ pub(super) enum Error {
     MissingValue,
     InvalidOption,
     InvalidPort,
+    InvalidSocketPath,
     InvalidDiskBytes,
     InvalidEntries,
     InvalidPoolBytes,
@@ -47,6 +55,7 @@ impl fmt::Display for Error {
             Self::MissingValue => output.write_str("missing server option value"),
             Self::InvalidOption => output.write_str("unknown or repeated server option"),
             Self::InvalidPort => output.write_str("PORT must be an unsigned 16-bit integer"),
+            Self::InvalidSocketPath => output.write_str("Unix socket path must be absolute"),
             Self::InvalidDiskBytes => {
                 output.write_str("disk bytes must be an unsigned 64-bit integer")
             }
@@ -67,18 +76,27 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Parses startup arguments without I/O or pool allocation. A directory and port are required,
-/// with optional decimal limits for bytes and entries.
+/// Parses startup arguments without I/O or pool allocation. Requires a directory and either a
+/// loopback port or `--unix-socket ABSOLUTE_PATH`, with optional byte and entry limits.
 /// Accepts the legacy third positional byte limit, but not alongside the named byte option.
 /// Repeated options and limits exceeding the Core-pool budget are errors.
 pub(super) fn parse(arguments: &[String]) -> Result<ServerConfig, Error> {
     if arguments.len() < 2 {
         return Err(Error::Usage);
     }
-    let port = arguments[1]
-        .parse::<u16>()
-        .map_err(|_| Error::InvalidPort)?;
-    let mut remaining = arguments[2..].iter().peekable();
+    let (endpoint, options_start) = if arguments[1] == "--unix-socket" {
+        let path = PathBuf::from(arguments.get(2).ok_or(Error::MissingValue)?);
+        if !path.is_absolute() || path.file_name().is_none() {
+            return Err(Error::InvalidSocketPath);
+        }
+        (Endpoint::Unix(path), 3)
+    } else {
+        let port = arguments[1]
+            .parse::<u16>()
+            .map_err(|_| Error::InvalidPort)?;
+        (Endpoint::Loopback(port), 2)
+    };
+    let mut remaining = arguments[options_start..].iter().peekable();
     let mut disk_bytes_max = None;
     if remaining
         .peek()
@@ -132,7 +150,7 @@ pub(super) fn parse(arguments: &[String]) -> Result<ServerConfig, Error> {
 
     Ok(ServerConfig {
         storage_directory: PathBuf::from(&arguments[0]),
-        port,
+        endpoint,
         core,
         core_pool_bytes,
         core_pool_bytes_max,
@@ -155,7 +173,7 @@ mod tests {
     fn unit_startup_limits_preserve_defaults_legacy_and_named_forms() {
         let default = parse(&arguments(&["cache", "0"])).unwrap();
         assert_eq!(default.storage_directory, PathBuf::from("cache"));
-        assert_eq!(default.port, 0);
+        assert_eq!(default.endpoint, Endpoint::Loopback(0));
         assert_eq!(
             (
                 default.core.entries_max,
@@ -177,9 +195,9 @@ mod tests {
                 (
                     startup.core.entries_max,
                     startup.core.disk_bytes_max,
-                    startup.port
+                    startup.endpoint
                 ),
-                (32, 4096, 8080)
+                (32, 4096, Endpoint::Loopback(8080))
             );
         }
         let minimum = parse(&arguments(&["cache", "1", "48", "--entries-max", "1"])).unwrap();
@@ -187,6 +205,32 @@ mod tests {
             (minimum.core.entries_max, minimum.core.disk_bytes_max),
             (1, 48)
         );
+    }
+
+    #[test]
+    fn unit_unix_startup_selects_one_absolute_endpoint_without_tcp_fallback() {
+        let startup = parse(&arguments(&[
+            "cache",
+            "--unix-socket",
+            "/run/kuna/http.sock",
+            "--disk-bytes-max",
+            "4096",
+        ]))
+        .unwrap();
+        assert_eq!(
+            startup.endpoint,
+            Endpoint::Unix(PathBuf::from("/run/kuna/http.sock"))
+        );
+        assert_eq!(startup.core.disk_bytes_max, 4096);
+        for values in [
+            vec!["cache", "--unix-socket"],
+            vec!["cache", "--unix-socket", "relative.sock"],
+            vec!["cache", "--unix-socket", "/"],
+            vec!["cache", "8080", "--unix-socket", "/run/kuna/http.sock"],
+            vec!["cache", "--unix-socket", "/run/kuna/http.sock", "8080", "9090"],
+        ] {
+            assert!(parse(&arguments(&values)).is_err(), "{values:?}");
+        }
     }
 
     #[test]
