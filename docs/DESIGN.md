@@ -1304,10 +1304,11 @@ it, revisit the model's boundary instead of adding seeds indefinitely.
 
 <a id="selected-remote-access-boundary"></a>
 
-Protected remote access is planned as one unprivileged Kuna service behind
-[Caddy](https://caddyserver.com/docs/), with owned local ext4 storage on SSD. The selected starting
-platform is Debian 13 Linux x86-64 with baseline CPU settings. Caddy handles TLS and authentication.
-Read-only clients, writers and operators have separate access.
+Protected remote access uses one unprivileged Kuna process behind
+[nginx](https://nginx.org/en/docs/), with owned local ext4 storage on SSD. The selected platform is
+Debian 13 Linux x86-64. nginx handles TLS and Basic authentication, with separate reader/writer and
+operator listeners. The profile is `config/protected.nginx.conf`; access qualification remains a
+separate requirement from source implementation or installed-service support.
 
 Trust every writer. Write access applies to the whole cache, so a writer can replace another
 writer's entry or supply an intact but inapplicable artifact, including an incorrect compiler
@@ -1316,30 +1317,35 @@ result. A body checksum cannot detect that mistake.
 ```text
                                                                 Kuna
                                                       ┌───────────────────────┐
-client ──TLS/auth──→ Caddy ──protected unix socket──→ │     cache routes      │
+client ──TLS/auth──→ nginx ──protected unix socket──→ │     cache routes      │
                                                       ├───────────────────────┤
 operator ── separate protected access ──────────────→ │ inspection/readiness  │
                                                       └───────────────────────┘
 ```
 
-_Figure 3. Selected access paths. Inspection and readiness stay outside the public proxy. The
-operator transport and its admission mechanism are not yet selected._
+_Figure 3. Selected access paths. A separate authenticated TLS listener exposes inspection, not
+cache mutation. Readiness and useful operator admission during data saturation remain separate
+work._
 
-Caddy provides
-[hashed Basic credentials](https://caddyserver.com/docs/caddyfile/directives/basic_auth) and
-[Unix-socket upstreams](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#upstream-addresses).
-The split introduces another failure boundary and configuration to test with the client. If that
-proves impractical, a maintained in-process library is an alternative. Custom cryptography is not.
+nginx supplies
+[hashed Basic credentials](https://nginx.org/en/docs/http/ngx_http_auth_basic_module.html) and
+[Unix upstreams with per-I/O timeouts](https://nginx.org/en/docs/http/ngx_http_proxy_module.html).
+It is a separate executable, not a Rust dependency or authentication framework in Kuna. A bounded
+Linux comparison selected it over Caddy 2.11.7 and Ferron 2.8.1: its two-second upstream read
+timeout closed stalled TCP and Unix response bodies, while the other tested configurations did not
+close stalled Unix bodies before the independent five-second observation cutoff.
 
 <a id="protect-the-proxy-and-operator-routes"></a>
 
 ### Proxy and operator routes
 
-In this selected design, read-only credentials allow GET and PROPFIND but deny PUT and MKCOL. There
-is no anonymous fallback. TLS protects credentials and payloads, and the proxy strips Authorization
-headers before forwarding. Credentials must stay out of source, logs, diagnostics and captures.
-Network clients cannot bypass Caddy. Socket and storage permissions must also prevent unprivileged
-local bypass.
+Read-only credentials allow GET and PROPFIND but deny PUT and MKCOL. A method-selected password file
+contains only trusted writers for other methods, so a reader's mutation receives 401. Writer MKCOL
+still receives Kuna's 405: authorization does not add directory creation. There is no anonymous
+fallback. TLS protects credentials and payloads. Authorization, Proxy-Authorization and
+Accept-Encoding are removed before forwarding. Credentials stay out of source, argv, logs,
+diagnostics and captures. Unserved or encoded targets are refused before authentication and never
+reach Kuna.
 
 Protected mode starts with `STORAGE_DIRECTORY --unix-socket ABSOLUTE_PATH`, never an additional TCP
 listener. Storage must belong to the effective user and deny all group/other access. Its opened
@@ -1357,9 +1363,79 @@ with `SCCACHE_WEBDAV_RW_MODE=READ_ONLY`, so read-only clients need no probe-writ
 [released configuration](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Webdav.md) and
 [startup code](https://github.com/mozilla/sccache/blob/v0.18.0/src/cache/cache.rs#L318).
 
+### Configure the protected profile
+
+The qualification input is Debian 13's nginx 1.26.3 security package. Record the exact package and
+binary digest, and requalify affected behavior after updates. The profile runs one foreground,
+unprivileged nginx process, without a master/worker supervisor or hot reload. Both TLS listeners
+share that process. Distinct credentials are not independent CPU/admission capacity under load.
+
+Provision a private nginx instance directory and a certificate/key valid for the selected hostname.
+No certificate issuer, service installation or system trust change is implicit. Copy the template to
+that directory as `nginx.conf`, replacing its literal placeholders. Do not replace nginx's
+`$request_uri` or other runtime variables.
+
+| Placeholder                                              | Meaning                                                                            |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `CERTIFICATE`, `PRIVATE_KEY`                             | Absolute PEM certificate chain and private-key paths                               |
+| `CACHE_BIND`, `CACHE_PORT`                               | Explicit cache listener address and port                                           |
+| `OPERATOR_BIND`, `OPERATOR_PORT`                         | Separate operator address and port, normally loopback or private management access |
+| `UPSTREAM_SOCKET`                                        | Absolute path to Kuna's protected Unix socket                                      |
+| `CACHE_ACCOUNTS`, `WRITER_ACCOUNTS`, `OPERATOR_ACCOUNTS` | Absolute paths to private hashed password files                                    |
+
+For example, create password files inside the private instance directory using Apache `htpasswd`.
+These commands prompt for passwords, never putting them in argv. Bcrypt cost 12 is the selected
+profile input, not a demonstrated authentication throughput budget. Use unique high-entropy
+passwords within bcrypt's 72-byte limit.
+
+```sh
+umask 077
+htpasswd -cB -C 12 writers.htpasswd writer
+cp writers.htpasswd cache.htpasswd
+htpasswd -B -C 12 cache.htpasswd reader
+htpasswd -cB -C 12 operators.htpasswd operator
+```
+
+The proxy identity owns these files and its TLS key. A typical provisioned layout has a 0700 store
+owned by Kuna, a 2750 runtime directory owned by Kuna with the dedicated proxy group, and a 0700
+nginx instance directory owned by the proxy identity. Ancestors must not let an outsider replace
+these directories. ACLs must not grant additional bypass access. Provisioning and actual
+cross-identity refusal are tested in an isolated environment, not inferred from mode-bit output.
+
+Validate with `nginx -p /absolute/instance/ -c nginx.conf -t`, then run the same command without
+`-t`. Keep it in the foreground. Start with loopback bindings. Exposing a public listener,
+installing a service or granting local identities is a separate operator action. For credential
+rotation, stop and reap this owned proxy, regenerate the affected files while preserving the writer
+entry in both cache files, validate and restart. This interrupts clients. It neither rolls back
+already-issued writes nor makes an ambiguous PUT safe to retry.
+
+The profile streams HTTP/1.1 bodies, disables response/request buffering and upstream keepalive, and
+disables retries for every method. It explicitly rejects Transfer-Encoding: nginx can otherwise
+de-chunk an already-received short body and synthesize Content-Length even with buffering disabled.
+Only length-framed uploads belong to Kuna's contract. The exact 64-MiB limit is exercised against an
+independent upstream byte counter, including header-time refusal before any upstream connection.
+
+Downstream HTTP keepalive is disabled too. nginx explicitly closes each cache/operator response,
+including authentication refusals. With short idle reuse enabled, released sccache produced
+`SendRequest: connection closed before message completed` during the parent PROPFIND, before issuing
+the artifact PUT. Explicit closure removes that reuse window at the cost of a TLS handshake per
+request. It does not add retries or extend any request wait.
+
+Selected waits are one second to connect, two seconds between upstream reads/writes, two seconds for
+client headers, ten seconds between client body reads and twelve seconds between downstream writes.
+They are inactivity/transport waits, not whole-operation bounds or physical settlement proof. Header
+storage is bounded by a 1-KiB initial buffer and two 4-KiB large-header buffers. Normal
+request/access logging is disabled and nginx diagnostics are limited to critical failures rather
+than retaining request URLs or credentials.
+
+Operators can request `GET /_inspect` and `GET /_inspect?slot=N` through the separate TLS listener.
+No cache routes or production fault controls are exposed there. Keep observation latency separate
+from workload measurements. Useful operator admission/readiness during saturation and installed
+service qualification are not established by an ordinary protected capture.
+
 <a id="distinguish-readiness-from-process-existence"></a>
 
-### Caddy transport experiment
+### Earlier Caddy transport experiment
 
 The loopback candidate in `tests/kuna_tooling/caddy.Caddyfile` uses Caddy 2.11.7. It is an
 experiment configuration, not an installer or a qualified remote-access profile. It keeps separate

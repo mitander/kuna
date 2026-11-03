@@ -23,9 +23,9 @@ their recipes or source semantics in the server. [Design](docs/DESIGN.md) explai
 and tradeoffs. [Style](STYLE.md) carries these principles into the code.
 
 > [!WARNING]
-> Experimental, with no authentication. Run only on localhost. Other local processes can read or
-> replace cached results, and cached data may disappear. Use an empty directory you own, with
-> nothing valuable inside.
+> Experimental. The standalone TCP listener has no authentication. Keep it on localhost. Other local
+> TCP clients can read or replace cached results, and cached data may disappear. Use an empty
+> directory you own, with nothing valuable inside.
 
 <a id="use-it"></a>
 <a id="run-kuna-with-sccache"></a>
@@ -117,6 +117,16 @@ obligations. It isn't a physical filesystem quota. The Core pool ceiling isn't a
 The [configuration reference](docs/DESIGN.md#protocol-and-resource-budget) covers startup syntax,
 resource bounds and the cache-loss risks of shrinking a store.
 
+### Protected access
+
+The optional [nginx profile](config/protected.nginx.conf) provides TLS and separate reader, writer
+and operator credentials. Kuna listens only on a private Unix socket, not an additional TCP port.
+The [access reference](docs/DESIGN.md#selected-remote-access-boundary) covers the account files,
+storage/socket permissions and credential rotation.
+
+This is an experimental access boundary, not an installed service. Keep the standalone loopback
+quick start for local trials. Never expose its unauthenticated TCP listener as a substitute.
+
 ## Current support and limitations
 
 | Route                       | Where it stands                                                                              |
@@ -132,8 +142,9 @@ scope and outstanding qualification.
 
 Disk work uses four bounded workers. A stuck filesystem call keeps its worker and resources, despite
 the request deadline. Unrelated keys can progress while execution capacity remains. There is no
-authentication, remote-service installer or power-loss durability promise. Use local storage without
-external writers. Backend outages can delay or fail builds.
+built-in authentication, remote-service installer or power-loss durability promise. The optional
+nginx boundary owns TLS and authorization. Use local storage without external writers. Backend
+outages can delay or fail builds.
 
 Another artifact producer starts with the existing object route and its own loopback instance/store.
 Shared-store interference is outside that first profile. The

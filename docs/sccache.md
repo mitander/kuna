@@ -29,6 +29,23 @@ Check that the statistics name WebDAV as the cache location. The compatibility r
 `rust-ci/v1` prefix. Use only this backend for the trial, without another backend or multilevel
 chain that could supply a hit.
 
+### Use the protected gateway
+
+For the optional [protected profile](DESIGN.md#selected-remote-access-boundary), point
+`SCCACHE_WEBDAV_ENDPOINT` at the HTTPS cache listener, not the operator listener. Supply
+`SCCACHE_WEBDAV_USERNAME` and `SCCACHE_WEBDAV_PASSWORD` privately in the client environment. Never
+put a password in the endpoint URL, command arguments or source.
+
+A writer uses `SCCACHE_WEBDAV_RW_MODE=READ_WRITE`. A reader uses `SCCACHE_WEBDAV_RW_MODE=READ_ONLY`,
+which skips sccache's startup write probe. Reader misses compile locally without populating the
+remote cache. sccache 0.18 counts its local read-only write refusals as cache-write errors on those
+misses. They are not successful cache writes. Trust every writer: it can replace any cache entry.
+
+Keep certificate verification enabled. Use a certificate trusted by the client or set
+`SSL_CERT_FILE` to the private CA's public certificate file. Do not copy a CA private key to a
+client. Stop and restart the owned sccache daemon after changing these settings. TLS and role
+separation do not establish installed-service support or bound whole-build outage cost.
+
 ## Check compiler reuse
 
 Give the trial its own Cargo target directory. That keeps `cargo clean` away from the build output

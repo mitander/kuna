@@ -45,6 +45,8 @@ class SccacheSession:
         skip_cache_check: bool = False,
         read_timeout_seconds: int | None = None,
         webdav_credentials: tuple[str, str] | None = None,
+        webdav_read_only: bool = False,
+        tls_ca: Path | None = None,
     ) -> None:
         if read_timeout_seconds is not None and (
             type(read_timeout_seconds) is not int or read_timeout_seconds <= 0
@@ -86,6 +88,10 @@ class SccacheSession:
                 SCCACHE_WEBDAV_USERNAME=username,
                 SCCACHE_WEBDAV_PASSWORD=password,
             )
+        if webdav_read_only:
+            self._environment["SCCACHE_WEBDAV_RW_MODE"] = "READ_ONLY"
+        if tls_ca is not None:
+            self._environment["SSL_CERT_FILE"] = str(tls_ca.resolve())
         if skip_cache_check:
             self._environment["SCCACHE_SKIP_CACHE_CHECK"] = "1"
         if read_timeout_seconds is not None:

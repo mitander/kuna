@@ -34,11 +34,19 @@ class ClientFixture:
         read_timeout_seconds: int | None = None,
         cache_endpoint: str | None = None,
         webdav_credentials: tuple[str, str] | None = None,
+        webdav_read_only: bool = False,
+        tls_ca: Path | None = None,
+        backend_socket: Path | None = None,
     ) -> None:
         """Own the supplied proxy after construction succeeds, including its serving thread.
 
         The caller retains cleanup responsibility for a supplied proxy if construction fails.
         """
+        if backend_socket is not None and (
+            proxy is not None or mode != "direct" or backend_port is not None
+        ):
+            raise ValueError("Unix backends require direct mode and no TCP destination")
+        self._backend_socket = backend_socket
         if proxy is not None and mode != "trace":
             raise ValueError("a supplied trace proxy requires trace mode")
         if proxy is not None and backend_port is not None and proxy.backend_port != backend_port:
@@ -55,6 +63,8 @@ class ClientFixture:
             skip_cache_check=skip_cache_check,
             read_timeout_seconds=read_timeout_seconds,
             webdav_credentials=webdav_credentials,
+            webdav_read_only=webdav_read_only,
+            tls_ca=tls_ca,
         )
         self._cache_endpoint = cache_endpoint
         if proxy is not None:
@@ -82,8 +92,10 @@ class ClientFixture:
         self, root_name: str, *, capacity_bytes: int = BACKEND_CAPACITY_BYTES
     ) -> None:
         cache_root = self.work / root_name
-        cache_root.mkdir(exist_ok=True)
-        self.daemon = Daemon(cache_root, disk_bytes_max=capacity_bytes)
+        cache_root.mkdir(mode=0o700, exist_ok=True)
+        self.daemon = Daemon(
+            cache_root, disk_bytes_max=capacity_bytes, unix_socket=self._backend_socket
+        )
         self.daemon.port = self.backend_port
         self.daemon.start()
         if self.daemon.process is None:
@@ -92,7 +104,7 @@ class ClientFixture:
 
     def stop_backend(self) -> None:
         if self.daemon is not None:
-            self.daemon.stop(crash=True)
+            self.daemon.stop(crash=True, remove_socket=self._backend_socket is not None)
             self.daemon = None
             self.commands.observed_pids.pop("server", None)
 

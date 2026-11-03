@@ -26,7 +26,7 @@ def source_paths(root: Path) -> list[str]:
         if (package_root / "build.rs").is_file():
             input_paths.append(str((package_root / "build.rs").relative_to(root)))
 
-    source_roots = [*root.glob("crates/*/src"), root / "xtask/src", root / "tests"]
+    source_roots = [*root.glob("crates/*/src"), root / "xtask/src", root / "tests", root / "config"]
     for source_root in source_roots:
         input_paths.extend(
             str(path.relative_to(root))

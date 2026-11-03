@@ -768,6 +768,92 @@ installed journey.
 <a id="unqualified-boundaries"></a>
 <a id="understand-the-remaining-qualification-gaps"></a>
 
+## Exercise protected TLS and Unix access
+
+Changes to this access boundary require `ci`, `native` and all three checks below, in addition to
+the independent review required by the change table.
+
+The selected profile uses nginx 1.26.3 with `htpasswd` and OpenSSL 3. Provision and verify those
+tools separately. The Linux reference executable comes from Debian's signed
+`nginx 1.26.3-3+deb13u10` package. The profile and fixtures use bcrypt cost 12. Ordinary `ci` checks
+profile rendering and credential-redaction controls offline. Neither `ci` nor `native` installs a
+proxy or treats a skipped proxy test as qualification.
+
+After the ordinary gates, run the opt-in transport and role tests with explicit tools:
+
+```sh
+export NGINX_BINARY=/absolute/path/to/verified/nginx
+export HTPASSWD_BINARY=/absolute/path/to/verified/htpasswd
+KUNA_ACCESS_RESULTS=.build/protected-access python3 tests/test_protected_access.py -v
+```
+
+The suite shares [transport cases](../tests/transport_cases.py) with the earlier Caddy experiment.
+It observes TLS trust, reader/writer/operator routing, raw request targets, stripped credentials,
+framing refusal, incomplete transfers, read/write inactivity, disconnects, no retries and rotation.
+It also requests downstream reuse explicitly, then checks `Connection: close` and physical TLS peer
+EOF on cache and operator responses, including authentication refusals. This protects the profile
+against a released-client parent-PROPFIND connection-closure failure before artifact PUT. A Unix
+upstream observer detects peer closure without draining a blocked upload. Owned storage checks
+complete bytes and the old value after rejected replacements. Client failure alone never establishes
+whether publication occurred.
+
+For the released-client journey, first prepare the pinned ripgrep/sccache fixture through the
+ordinary Linux `qualify client` procedure. Then run from that same prepared checkout:
+
+```sh
+repo=$PWD
+export KUNA_SOURCE_MANIFEST=/absolute/path/to/qualification-results/source-sha256.txt
+cd .build/client-fixture
+export PYTHONPATH="$repo/tests"
+export SCCACHE_BINARY="$PWD/.cache-client-tools/sccache-v0.18.0-x86_64-unknown-linux-musl/sccache"
+python3 -m kuna_tooling.protected_client --output /absolute/path/to/new-protected-client-results
+```
+
+This keeps the existing compiler, roots, flags, independent uncached-output reference and 33-hit
+warm build. It repeats writer population, reuse and backend restart through TLS/Unix, then checks a
+read-only reader's warm hits and cold misses. Reader output must match uncached controls, with zero
+cache writes and unchanged independently read stored bytes. The cold reader build requires 33 misses
+and 33 local read-only write refusals, which sccache 0.18 reports as `cache_write_errors`. Its
+backend rejects those writes before network I/O. Writer builds still require zero write errors.
+Operator timing includes TLS and bcrypt authentication. It isn't metadata-only latency or saturation
+evidence.
+
+### Check separate local identities
+
+Same-user fixtures cannot establish local bypass protection. Use an explicitly authorized,
+disposable Debian 13 Linux x86-64 guest with actual KVM acceleration and owned ext4 storage. Verify
+host and guest architecture, the publisher's image identity, the guest SSH host key and every
+transferred artifact digest. Do not forward an agent or share writable host directories.
+
+Provision three distinct non-root test identities: `kuna`, `kunaproxy` and `kunaoutside`. Only
+`kunaproxy` joins the dedicated `kuna-edge` socket group. The guest administrator creates the
+root-owned `/etc/kuna-access-qualification` marker. It records the guest's purpose, not permission
+to run this check on a live host. Transfer only the supplied executables, profile and standalone
+observer below. No source checkout or private fixture imports are required.
+
+Inside that guest, run:
+
+```sh
+sudo env KUNA_ISOLATED_ACCESS_TEST=1 python3 /opt/kuna-access/test_access_permissions.py \
+  --kuna /opt/kuna-access/kuna \
+  --nginx /opt/kuna-access/nginx \
+  --htpasswd /opt/kuna-access/htpasswd \
+  --profile /opt/kuna-access/protected.nginx.conf \
+  --output /absolute/path/to/new-permission-results
+```
+
+The observer creates no users or services. It runs Kuna and nginx under separate identities, checks
+real authenticated TLS/Unix publication and independently reads the complete envelope and body.
+Unprivileged subprocesses must receive `EACCES` when the outsider connects to the socket or reads
+storage, and when the proxy identity reads storage. The proxy's socket connection must succeed.
+Kernel descriptor tables must show no backend TCP listener and only the two loopback proxy
+listeners. The result records actual process identities, socket ownership and input digests.
+
+Retain the successful command exit, full logs and raw observations for each lane. Completion records
+are written only after owned processes retire. Keep fixture credentials and private keys out of
+retained artifacts. These checks do not install a service, establish operator availability under
+saturation or resolve sccache's unchanged whole-build outage requirement.
+
 ## Exercise the Caddy transport candidate
 
 The opt-in Caddy experiment uses the existing process, released-client and trace observers. It
@@ -823,8 +909,9 @@ remains unresolved even when this proxy returns a fast error.
 
 Keep the limits relevant to a result attached to that result:
 
-- **Deployment:** TLS, method authorization, Unix-socket/storage permissions, protected
-  inspection/readiness and the assembled installed journey still need testing. See the
+- **Deployment:** The protected-access checks above cover TLS, role routing and local isolation for
+  their tested profile. They do not qualify protected inspection/readiness under saturation or the
+  assembled installed journey. See the
   [implementation status](DESIGN.md#implementation-and-qualification-status) and
   [selected access boundary](DESIGN.md#selected-remote-access-boundary).
 - **Runtime:** actual-thread/poll-loop tests cover held unrelated-key progress, disconnect,

@@ -476,6 +476,25 @@ class ClientProcedureTests(unittest.TestCase):
         self.assertFalse("RUSTFLAGS" in session.environment())
         self.assertFalse(session.is_active)
 
+    def test_read_only_credentials_and_private_tls_trust_are_owned_session_configuration(
+        self,
+    ) -> None:
+        certificate = self.root / "fixture-ca.pem"
+        with patch.dict(os.environ, {"SCCACHE_BINARY": "/fixture/sccache"}):
+            session = SccacheSession(
+                self.root,
+                self.suite.commands,
+                webdav_credentials=("reader", "synthetic-password"),
+                webdav_read_only=True,
+                tls_ca=certificate,
+            )
+        environment = session.environment()
+        self.assertEqual(environment["SCCACHE_WEBDAV_RW_MODE"], "READ_ONLY")
+        self.assertEqual(environment["SCCACHE_WEBDAV_USERNAME"], "reader")
+        self.assertTrue(environment["SCCACHE_WEBDAV_PASSWORD"] == "synthetic-password")
+        self.assertEqual(environment["SSL_CERT_FILE"], str(certificate.resolve()))
+        self.assertNotIn("SCCACHE_WEBDAV_RW_MODE", self.session.environment())
+
     def test_read_timeout_rejects_nonpositive_or_boolean_values(self) -> None:
         for value in (0, -1, True):
             with (
