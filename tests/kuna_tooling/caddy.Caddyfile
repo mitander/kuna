@@ -1,0 +1,71 @@
+# Experimental loopback transport candidate, not an installed access profile.
+# The fixture supplies fresh credentials through its environment, never argv or logs.
+{
+	admin off
+	auto_https off
+	persist_config off
+	servers {
+		max_header_size 8192
+		timeouts {
+			read_header 2s
+			read_body 10s
+			write 12s
+			idle 2s
+		}
+	}
+}
+
+(transport) {
+	header_up -Authorization
+	header_up -Accept-Encoding
+	flush_interval {$KUNA_CADDY_FLUSH:0}
+	lb_retries 0
+	transport http {
+		versions 1.1
+		compression off
+		keepalive off
+		dial_timeout 1s
+		response_header_timeout 2s
+		read_timeout 2s
+		write_timeout 2s
+	}
+}
+
+http://:{$KUNA_CADDY_PORT} {
+	bind 127.0.0.1
+	route {
+		basic_auth {
+			reader {$KUNA_CADDY_READER_HASH}
+			writer {$KUNA_CADDY_WRITER_HASH}
+		}
+		@readonly expression `{http.auth.user.id} == "reader" && !({http.request.method} in ["GET", "PROPFIND"])`
+		respond @readonly 403
+		# Match the original URI, not a decoded/cleaned path. No query or encoded aliases.
+		@cache expression `{http.request.orig_uri}.matches('^(/|/rust-ci/|/rust-ci/v1/|/rust-ci/v1/([0-9a-f]/){1,3}|/rust-ci/v1/[0-9a-f]/[0-9a-f]/[0-9a-f]/[0-9a-f]{64}|/rust-ci/v1/[.]sccache_check)$')`
+		handle @cache {
+			request_body {
+				max_size 67108864
+			}
+			reverse_proxy 127.0.0.1:{$KUNA_CADDY_UPSTREAM} {
+				import transport
+			}
+		}
+		respond 404
+	}
+}
+
+http://:{$KUNA_CADDY_OPERATOR_PORT} {
+	bind 127.0.0.1
+	route {
+		basic_auth {
+			operator {$KUNA_CADDY_OPERATOR_HASH}
+		}
+		@inspection expression `{http.request.method} == "GET" && {http.request.orig_uri}.matches('^/_inspect(/[0-9]+)?$')`
+		handle @inspection {
+			reverse_proxy 127.0.0.1:{$KUNA_CADDY_UPSTREAM} {
+				import transport
+			}
+		}
+		respond 404
+	}
+}

@@ -1359,6 +1359,48 @@ with `SCCACHE_WEBDAV_RW_MODE=READ_ONLY`, so read-only clients need no probe-writ
 
 <a id="distinguish-readiness-from-process-existence"></a>
 
+### Caddy transport experiment
+
+The loopback candidate in `tests/kuna_tooling/caddy.Caddyfile` uses Caddy 2.11.7. It is an
+experiment configuration, not an installer or a qualified remote-access profile. It keeps separate
+reader/writer and operator listeners bound to loopback, authenticates before routing, checks the
+original URI against the cache-route allowlist and removes Authorization before forwarding. The
+backend remains reachable directly on loopback in this experiment. TLS and Unix-socket/storage
+permissions still need assembled access qualification.
+
+The candidate streams length-framed requests and responses without whole-body proxy buffers. It uses
+HTTP/1.1 upstream, disables upstream compression and keepalive, strips Accept-Encoding, and sets
+zero proxy retries for every method. A lost PUT reply must remain ambiguous even when its complete
+value is already visible. Repeating it could replace a newer writer's value. Downstream keepalive
+can serve more than one request, but each gets a fresh upstream connection because Kuna closes
+responses. Chunked uploads are not converted into a new length-framed storage contract. They can
+expose either the backend's 400 framing refusal or a proxy 502 when upstream transfer fails. Neither
+outcome establishes publication. The tests independently check unchanged old bytes.
+
+The initial transport settings are a one-second dial timeout, two-second upstream header/read/write
+waits, ten-second downstream body-read and twelve-second response-write waits, an 8192-byte proxy
+header limit and a 64-MiB body limit. These are experiment settings, not whole-operation guarantees.
+Read/write waits can be renewed by progress. They neither reclaim Kuna's physical obligations nor
+bound a build's repeated cache attempts.
+
+Caddy 2.11.7 enforces upstream `read_timeout` and `write_timeout` only for TCP connections. Its
+[HTTP transport](https://github.com/caddyserver/caddy/blob/v2.11.7/modules/caddyhttp/reverseproxy/httptransport.go#L361-L370)
+wraps `*net.TCPConn`, not Unix streams. A matched TLS experiment with a stalled response body closed
+the TCP upstream after two seconds but left the Unix upstream open until the observer's five-second
+cutoff. These settings must not be described as Unix-socket inactivity bounds. The Unix/TLS access
+candidate remains unqualified until this transport difference is resolved. The protected access
+regressions retain the stalled-body closure requirement rather than accepting the observer's cutoff
+as a proxy timeout.
+
+The native experiment independently observes complete file bytes, interrupted-upload cleanup,
+truncated delivery, absent versus stalled upstreams, role/route refusal, stripped credentials and
+one upstream attempt after a lost reply. Its default-flush versus `flush_interval=-1` comparison
+observes downstream-close propagation at the upstream socket for this pinned version. Both settings
+close the tested upstream response. Keep the default: negative flushing has no demonstrated benefit
+for this finite-artifact route. This is not proof of cancellation of a blocked filesystem call. Test
+credentials are fresh and loopback-only, with bcrypt cost 4 to keep transport checks cheap. Their
+cost is explicitly not deployment authentication/resource qualification.
+
 ### Readiness
 
 A live process isn't necessarily ready. Readiness must distinguish startup/recovery, healthy

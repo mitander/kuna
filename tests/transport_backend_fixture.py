@@ -1,0 +1,123 @@
+"""Owned raw upstream for Caddy fault observations, not a second proxy or cache.
+
+The listener records only bounded method/framing facts. No credentials or payloads are retained.
+Handlers have finite waits, and shutdown joins the sole serving thread before releasing storage.
+"""
+
+import select
+import socket
+import threading
+import time
+from pathlib import Path
+from typing import Literal
+
+Mode = Literal["stall_headers", "lost_reply", "short_get", "cancel", "echo", "write_stall"]
+
+
+class Upstream:
+    def __init__(self, mode: Mode, *, unix_socket: Path | None = None) -> None:
+        self.mode = mode
+        self.unix_socket = unix_socket
+        if unix_socket is None:
+            self.listener = socket.socket()
+            self.listener.bind(("127.0.0.1", 0))
+            self.port: int = self.listener.getsockname()[1]
+        else:
+            self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.listener.bind(str(unix_socket))
+            self.port = 0
+        self.listener.listen()
+        self.listener.settimeout(0.1)
+        self.stop = threading.Event()
+        self.started = threading.Event()
+        self.cancelled = threading.Event()
+        self.attempts = 0
+        self.has_authorization = False
+        self.has_compression = False
+        self.declared_bytes = 0
+        self.received_bytes = 0
+        self.close_seconds: float | None = None
+        self.error: BaseException | None = None
+        self.thread = threading.Thread(target=self.serve)
+        self.thread.start()
+
+    def serve(self) -> None:
+        try:
+            while not self.stop.is_set():
+                try:
+                    peer, _ = self.listener.accept()
+                except TimeoutError:
+                    continue
+                with peer:
+                    peer.settimeout(4)
+                    self.attempts += 1
+                    request = b""
+                    while b"\r\n\r\n" not in request and len(request) < 16384:
+                        part = peer.recv(4096)
+                        if not part:
+                            break
+                        request += part
+                    head, _, initial = request.partition(b"\r\n\r\n")
+                    self.has_authorization |= any(
+                        header in head.lower()
+                        for header in (b"\r\nauthorization:", b"\r\nproxy-authorization:")
+                    )
+                    self.has_compression |= b"\r\naccept-encoding:" in head.lower()
+                    for line in head.split(b"\r\n")[1:]:
+                        name, _, value = line.partition(b":")
+                        if name.lower() == b"content-length":
+                            self.declared_bytes = int(value)
+                    self.received_bytes = len(initial)
+                    if self.mode == "write_stall":
+                        # Do not drain queued body bytes: doing so would let the proxy keep writing
+                        # and renew its timeout. Poll closure independently of readable body data.
+                        flags = select.POLLHUP | select.POLLERR | getattr(select, "POLLRDHUP", 0)
+                        observer = select.poll()
+                        observer.register(peer, flags)
+                        started = time.monotonic()
+                        self.started.set()
+                        if any(event & flags for _, event in observer.poll(4000)):
+                            self.close_seconds = time.monotonic() - started
+                            self.cancelled.set()
+                        continue
+                    while self.received_bytes < self.declared_bytes:
+                        part = peer.recv(min(65536, self.declared_bytes - self.received_bytes))
+                        if not part:
+                            break
+                        self.received_bytes += len(part)
+                    self.started.set()
+                    if self.mode == "lost_reply":
+                        continue
+                    if self.mode == "short_get":
+                        peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nprefix")
+                        continue
+                    if self.mode == "echo":
+                        peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        continue
+                    if self.mode == "cancel":
+                        peer.sendall(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n" + b"a" * 8192
+                        )
+                    deadline = time.monotonic() + 3
+                    peer.settimeout(0.1)
+                    while not self.stop.is_set() and time.monotonic() < deadline:
+                        try:
+                            if not peer.recv(1):
+                                self.cancelled.set()
+                                break
+                        except TimeoutError:
+                            continue
+                        except ConnectionResetError:
+                            self.cancelled.set()
+                            break
+        except BaseException as error:
+            self.error = error
+
+    def close(self) -> None:
+        self.stop.set()
+        self.thread.join(timeout=5)
+        if self.thread.is_alive():
+            raise RuntimeError("transport upstream observer did not retire")
+        self.listener.close()
+        if self.error is not None:
+            raise RuntimeError("transport upstream observer failed") from self.error

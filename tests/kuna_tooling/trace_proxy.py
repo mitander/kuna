@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 from typing import TypedDict
 
+from kuna_tooling.server import UnixHTTPConnection
+
 
 class RequestEvent(TypedDict):
     phase: str
@@ -41,16 +43,36 @@ class TraceEvent(RequestEvent, total=False):
 class TraceProxy(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, backend_port: int, trace_path: Path) -> None:
+    def __init__(
+        self,
+        backend_port: int,
+        trace_path: Path,
+        *,
+        unix_socket: Path | None = None,
+        backend_socket: Path | None = None,
+    ) -> None:
+        self.unix_socket = unix_socket
+        self.backend_socket = backend_socket
+        if unix_socket is not None:
+            self.address_family = socket.AF_UNIX
         super().__init__(("127.0.0.1", 0), TraceHandler)
         self.backend_port = backend_port
         self.trace_path = trace_path
 
         self.phase = "setup"
         self.should_interrupt_next_put = False
+        self.should_drop_next_put_reply = False
 
         self.lock = threading.Lock()
         self.records: list[TraceEvent] = []
+
+    def server_bind(self) -> None:
+        if self.unix_socket is None:
+            super().server_bind()
+        else:
+            self.socket.bind(str(self.unix_socket))
+            self.server_name = "localhost"
+            self.server_port = 0
 
     def record(self, event: TraceEvent) -> None:
         with self.lock:
@@ -113,7 +135,11 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
         proxy = self.server
         if not isinstance(proxy, TraceProxy):
             raise RuntimeError("trace handler requires its owning proxy")
-        upstream = http.client.HTTPConnection("127.0.0.1", proxy.backend_port, timeout=20)
+        upstream = (
+            UnixHTTPConnection(proxy.backend_socket)
+            if proxy.backend_socket is not None
+            else http.client.HTTPConnection("127.0.0.1", proxy.backend_port, timeout=20)
+        )
         upstream_headers = {
             key: value
             for key, value in self.headers.items()
@@ -173,6 +199,17 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
             # Retain collection XML, not binary cache payloads.
             if self.command == "PROPFIND":
                 event["response_xml"] = upstream_body.decode("utf-8", errors="replace")
+
+            with proxy.lock:
+                drop_reply = proxy.should_drop_next_put_reply and self.command == "PUT"
+                if drop_reply:
+                    proxy.should_drop_next_put_reply = False
+            if drop_reply:
+                # The backend result is already observed. Losing its reply cannot imply failure.
+                event["fault"] = "lost_put_reply"
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)
+                return
 
             self.send_response(upstream_response.status)
             for key, value in upstream_response.getheaders():

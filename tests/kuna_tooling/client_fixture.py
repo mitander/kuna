@@ -32,6 +32,8 @@ class ClientFixture:
         socket_path: Path | None = None,
         skip_cache_check: bool = False,
         read_timeout_seconds: int | None = None,
+        cache_endpoint: str | None = None,
+        webdav_credentials: tuple[str, str] | None = None,
     ) -> None:
         """Own the supplied proxy after construction succeeds, including its serving thread.
 
@@ -52,7 +54,9 @@ class ClientFixture:
             socket_path=socket_path,
             skip_cache_check=skip_cache_check,
             read_timeout_seconds=read_timeout_seconds,
+            webdav_credentials=webdav_credentials,
         )
+        self._cache_endpoint = cache_endpoint
         if proxy is not None:
             self._backend_port = proxy.backend_port
         elif backend_port is not None:
@@ -92,11 +96,14 @@ class ClientFixture:
             self.daemon = None
             self.commands.observed_pids.pop("server", None)
 
-    def cache_environment(self, overrides: Mapping[str, str] | None = None) -> dict[str, str]:
-        return self.session.cache_environment(
-            f"http://127.0.0.1:{self.proxy.server_port if self.proxy else self.backend_port}",
-            overrides,
+    def cache_endpoint(self) -> str:
+        """Selected gateway, or the existing direct/trace destination. Fixed for this session."""
+        return self._cache_endpoint or (
+            f"http://127.0.0.1:{self.proxy.server_port if self.proxy else self.backend_port}"
         )
+
+    def cache_environment(self, overrides: Mapping[str, str] | None = None) -> dict[str, str]:
+        return self.session.cache_environment(self.cache_endpoint(), overrides)
 
     def start_cache(
         self, phase: str, *, overrides: Mapping[str, str] | None = None
@@ -105,7 +112,7 @@ class ClientFixture:
             self.proxy.phase = phase + "-startup"
         environment = self.session.start(
             phase,
-            f"http://127.0.0.1:{self.proxy.server_port if self.proxy else self.backend_port}",
+            self.cache_endpoint(),
             overrides=overrides,
         )
         if self.proxy:

@@ -768,6 +768,57 @@ installed journey.
 <a id="unqualified-boundaries"></a>
 <a id="understand-the-remaining-qualification-gaps"></a>
 
+## Exercise the Caddy transport candidate
+
+The opt-in Caddy experiment uses the existing process, released-client and trace observers. It
+requires an explicitly supplied Caddy 2.11.7 executable. Ordinary `ci` and `native` neither download
+Caddy nor infer a transport pass from a skipped test. Run the ordinary gates, then the actual proxy
+regressions:
+
+```sh
+export CADDY_BINARY=/absolute/path/to/verified/caddy
+KUNA_CADDY_RESULTS=.build/caddy-transport python3 tests/test_caddy_transport.py -v
+```
+
+Verify the release archive before extraction. The upstream 2.11.7 release reports SHA-256
+`727b91701a392de6ebc5027509f548bf39979e5216340d0faed8fa5e69c84f8b` for
+`caddy_2.11.7_linux_amd64.tar.gz` and
+`cda3030e5d5b13eb9f0b6fb541037f633bddd958c070c5f561d7a5cccb581665` for
+`caddy_2.11.7_mac_arm64.tar.gz`. Obtain them from the
+[versioned upstream release](https://github.com/caddyserver/caddy/releases/tag/v2.11.7), not a
+system service install. Release API/checksum agreement is not independent publisher signing.
+
+Tests own loopback listeners, disposable stores, random credentials and every child/thread. They
+exercise real Caddy framing, role/route refusal, stripping, keepalive, absent/stalled upstreams,
+partial/truncated transfers, passive cleanup, lost publication replies and both flush settings.
+Literal file bytes and a raw upstream observer check the proxy's claims independently. Raw
+observations include configuration and executable hashes. A saved observation is not execution
+proof: retain the successful command exit and full unittest log too. Failed runs may leave partial
+observations. No client payload or credential belongs in retained diagnostics.
+
+To exercise the pinned ripgrep/sccache journey through the same candidate, first run the ordinary
+Linux `qualify client` procedure in a fresh owned checkout. It prepares `.build/client-fixture`.
+Then, from that prepared fixture, use the existing conformance workload through Caddy:
+
+```sh
+# Run from the repository root after qualify client.
+repo=$PWD
+export KUNA_SOURCE_MANIFEST=/absolute/path/to/qualification-results/source-sha256.txt
+cd .build/client-fixture
+export PYTHONPATH="$repo/tests"
+export SCCACHE_BINARY="$PWD/.cache-client-tools/sccache-v0.18.0-x86_64-unknown-linux-musl/sccache"
+python3 -m kuna_tooling.caddy_client --output /absolute/path/to/new-caddy-client-results
+```
+
+The client keeps the existing compiler, roots/no-remapping, flags, uncached-output reference and
+33-hit warm-build checks. It exercises population, warm reuse, backend restart and empty-cache
+restart. The output contains the ordinary build observations and a completion record emitted only
+after client/backend retirement. Retain the enclosing command outcome separately. Its ephemeral
+bcrypt-cost-4 credentials test transport policy, not deployed authentication CPU cost. These are
+HTTP loopback experiments, not TLS, Unix-socket permissions, installed lifecycle, useful-capacity or
+whole-build outage qualification. sccache's unchanged aggregate five-second outage requirement
+remains unresolved even when this proxy returns a fast error.
+
 ## Qualification limits
 
 Keep the limits relevant to a result attached to that result:

@@ -44,6 +44,7 @@ class SccacheSession:
         socket_path: Path | None = None,
         skip_cache_check: bool = False,
         read_timeout_seconds: int | None = None,
+        webdav_credentials: tuple[str, str] | None = None,
     ) -> None:
         if read_timeout_seconds is not None and (
             type(read_timeout_seconds) is not int or read_timeout_seconds <= 0
@@ -79,6 +80,12 @@ class SccacheSession:
             SCCACHE_CACHE_SIZE="1G",
             SCCACHE_IDLE_TIMEOUT="0",
         )
+        if webdav_credentials is not None:
+            username, password = webdav_credentials
+            self._environment.update(
+                SCCACHE_WEBDAV_USERNAME=username,
+                SCCACHE_WEBDAV_PASSWORD=password,
+            )
         if skip_cache_check:
             self._environment["SCCACHE_SKIP_CACHE_CHECK"] = "1"
         if read_timeout_seconds is not None:
