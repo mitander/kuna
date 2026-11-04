@@ -76,9 +76,12 @@ def _issue_certificate(
 
 
 class ProtectedNginx:
-    def __init__(self, executable: Path, upstream_socket: Path) -> None:
+    def __init__(
+        self, executable: Path, upstream_socket: Path, *, operator_socket: Path | None = None
+    ) -> None:
         self.executable = executable.resolve()
         self.upstream_socket = upstream_socket
+        self.operator_socket = operator_socket or upstream_socket
         self.port = unused_port()
         self.operator_port = unused_port()
         self.passwords = {
@@ -204,6 +207,7 @@ class ProtectedNginx:
                 "CERTIFICATE": str(certificate),
                 "PRIVATE_KEY": str(key),
                 "UPSTREAM_SOCKET": str(self.upstream_socket),
+                "OPERATOR_SOCKET": str(self.operator_socket),
                 "CACHE_BIND": "127.0.0.1",
                 "CACHE_PORT": str(self.port),
                 "OPERATOR_BIND": "127.0.0.1",

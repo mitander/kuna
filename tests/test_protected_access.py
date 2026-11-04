@@ -7,6 +7,7 @@ private temporary storage. Distinct-account bypass checks require the separately
 import http.client
 import json
 import os
+import socket
 import ssl
 import threading
 import time
@@ -31,7 +32,11 @@ class ProtectedAccessTests(transport_cases.TransportCases):
     def daemon(self) -> Daemon:
         store = self.root / "store"
         store.mkdir(mode=0o700)
-        daemon = Daemon(store, unix_socket=self.root / "daemon.sock")
+        daemon = Daemon(
+            store,
+            unix_socket=self.root / "daemon.sock",
+            operator_socket=self.root / "operator.sock",
+        )
         self.addCleanup(daemon.stop)
         daemon.start()
         return daemon
@@ -59,7 +64,11 @@ class ProtectedAccessTests(transport_cases.TransportCases):
         )
         if endpoint is None:
             raise RuntimeError("protected tests require a Unix upstream")
-        proxy = ProtectedNginx(Path(os.environ["NGINX_BINARY"]), endpoint)
+        proxy = ProtectedNginx(
+            Path(os.environ["NGINX_BINARY"]),
+            endpoint,
+            operator_socket=upstream.operator_socket if isinstance(upstream, Daemon) else None,
+        )
         self.addCleanup(proxy.stop)
         proxy.start()
         self.observations.append(
@@ -131,6 +140,98 @@ class ProtectedAccessTests(transport_cases.TransportCases):
         )
         self.assertFalse(upstream.has_authorization)
         self.assertFalse(upstream.has_compression)
+
+    def test_saturated_operator_authentication_and_healthy_reuse(self) -> None:
+        daemon = self.daemon()
+        proxy = self.proxy(daemon)
+        self.assertNotEqual(proxy.upstream_socket, proxy.operator_socket)
+        started = time.monotonic()
+        status, body = self.request(proxy, "GET", "/_inspect", role="operator", operator=True)
+        baseline_seconds = time.monotonic() - started
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["readiness"], "ready")
+        held: list[socket.socket] = []
+        try:
+            # The trusted local fixture fills backend slots directly so proxy inactivity timers
+            # cannot release the pressure before the control request. Operator observations still
+            # traverse the real TLS/authentication/Unix route at bcrypt cost 12.
+            for index in range(16):
+                peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                held.append(peer)
+                peer.settimeout(1)
+                peer.connect(str(daemon.unix_socket))
+                peer.sendall(
+                    (
+                        f"PUT {object_path(f'{index:064x}')} HTTP/1.1\r\n"
+                        "Host: localhost\r\nContent-Length: 2\r\n\r\nx"
+                    ).encode()
+                )
+                deadline = time.monotonic() + 1
+                while True:
+                    files = list(daemon.root.glob(".upload-*"))
+                    if len(files) == index + 1 and all(path.stat().st_size == 49 for path in files):
+                        break
+                    self.assertLess(time.monotonic(), deadline, "uploads did not reach owned files")
+                    time.sleep(0.002)
+            deadline = time.monotonic() + 2
+            while True:
+                started = time.monotonic()
+                status, body = self.request(
+                    proxy, "GET", "/_inspect", role="operator", operator=True
+                )
+                saturated_seconds = time.monotonic() - started
+                self.assertEqual(status, 200)
+                capture = json.loads(body)
+                if capture["engine"]["available"] == 8:
+                    break
+                self.assertLess(time.monotonic(), deadline)
+            self.assertLess(
+                saturated_seconds, 2, "protected observation exceeded qualification bound"
+            )
+            self.assertEqual(capture["readiness"], "saturated")
+            self.assertEqual(capture["core"]["reserved_bytes"], 800)
+            self.assertEqual(sum(item is not None for item in capture["connections"]), 16)
+            self.assertEqual(capture["operator"]["connections_max"], 2)
+            physical_before = {
+                path.name: path.read_bytes() for path in daemon.root.glob(".upload-*")
+            }
+            self.assertEqual(len(physical_before), 16)
+            for role in (None, "reader", "writer"):
+                self.assertEqual(
+                    self.request(proxy, "GET", "/_inspect", role=role, operator=True)[0], 401
+                )
+            self.assertEqual(self.request(proxy, "GET", "/_inspect")[0], 404)
+            status, body = self.request(proxy, "GET", "/_inspect", role="operator", operator=True)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["core"], capture["core"])
+            self.assertEqual(
+                {path.name: path.read_bytes() for path in daemon.root.glob(".upload-*")},
+                physical_before,
+            )
+            self.observations.append(
+                {
+                    "case": "saturated_operator",
+                    "data_slots": 16,
+                    "credits_available": 8,
+                    "baseline_seconds": baseline_seconds,
+                    "saturated_seconds": saturated_seconds,
+                    "response_bound_seconds": 2,
+                    "capture": capture,
+                    "pressure_source": "owned direct Unix data peers",
+                    "authoritative_state_unchanged": True,
+                }
+            )
+        finally:
+            for peer in held:
+                peer.close()
+        deadline = time.monotonic() + 3
+        while list(daemon.root.glob(".upload-*")):
+            self.assertLess(time.monotonic(), deadline, "private uploads did not settle")
+            time.sleep(0.01)
+        path = object_path("b" * 64)
+        self.assertEqual(self.request(proxy, "PUT", path, b"healthy")[0], 201)
+        self.assertEqual(self.request(proxy, "GET", path), (200, b"healthy"))
+        self.assertEqual((daemon.root / ("b" * 64)).read_bytes()[48:], b"healthy")
 
     def test_explicit_response_closure_on_both_listeners(self) -> None:
         daemon = self.daemon()
@@ -236,7 +337,11 @@ class ProtectedAccessTests(transport_cases.TransportCases):
         self.assertEqual(self.request(proxy, "GET", "/")[0], 405)
         ports = proxy.port, proxy.operator_port
         proxy.stop()
-        replacement = ProtectedNginx(Path(os.environ["NGINX_BINARY"]), proxy.upstream_socket)
+        replacement = ProtectedNginx(
+            Path(os.environ["NGINX_BINARY"]),
+            proxy.upstream_socket,
+            operator_socket=proxy.operator_socket,
+        )
         replacement.port, replacement.operator_port = ports
         self.addCleanup(replacement.stop)
         replacement.start()

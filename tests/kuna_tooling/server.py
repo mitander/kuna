@@ -83,23 +83,24 @@ class Daemon:
         entries_max: int | None = None,
         startup_attempts: int = 100,
         unix_socket: Path | None = None,
+        operator_socket: Path | None = None,
     ) -> None:
         self.root = root
         self.disk_bytes_max = disk_bytes_max
         self.entries_max = entries_max
         self.startup_attempts = startup_attempts
         self.unix_socket = unix_socket
-        self._socket_identity: tuple[int, int] | None = None
+        self.operator_socket = operator_socket
+        self._socket_identities: dict[Path, tuple[int, int]] = {}
 
         self.port = unused_port()
         self.process: subprocess.Popen[bytes] | None = None
         self.log: BinaryIO | None = None
 
     def start(self) -> None:
-        if self.unix_socket is not None and (
-            self.unix_socket.exists() or self.unix_socket.is_symlink()
-        ):
-            raise RuntimeError("fixture Unix endpoint must be unused")
+        for endpoint in (self.unix_socket, self.operator_socket):
+            if endpoint is not None and (endpoint.exists() or endpoint.is_symlink()):
+                raise RuntimeError("fixture Unix endpoint must be unused")
         self.log = tempfile.TemporaryFile()
 
         endpoint = (
@@ -108,6 +109,8 @@ class Daemon:
             else [str(self.port)]
         )
         arguments = [str(binary_path()), str(self.root), *endpoint, str(self.disk_bytes_max)]
+        if self.operator_socket is not None:
+            arguments.extend(("--operator-socket", str(self.operator_socket)))
         if self.entries_max is not None:
             arguments.extend(("--entries-max", str(self.entries_max)))
 
@@ -120,9 +123,10 @@ class Daemon:
 
             try:
                 self.request("GET", "/_inspect")
-                if self.unix_socket is not None:
-                    metadata = self.unix_socket.stat()
-                    self._socket_identity = metadata.st_dev, metadata.st_ino
+                for endpoint in (self.unix_socket, self.operator_socket):
+                    if endpoint is not None:
+                        metadata = endpoint.stat()
+                        self._socket_identities[endpoint] = metadata.st_dev, metadata.st_ino
                 return
             except OSError:
                 time.sleep(0.01)
@@ -146,12 +150,13 @@ class Daemon:
         if self.log is not None:
             self.log.close()
             self.log = None
-        if remove_socket and self.unix_socket is not None and self._socket_identity is not None:
-            metadata = self.unix_socket.lstat()
-            if (metadata.st_dev, metadata.st_ino) != self._socket_identity:
-                raise RuntimeError("fixture Unix endpoint was replaced")
-            self.unix_socket.unlink()
-            self._socket_identity = None
+        if remove_socket:
+            for endpoint, identity in list(self._socket_identities.items()):
+                metadata = endpoint.lstat()
+                if (metadata.st_dev, metadata.st_ino) != identity:
+                    raise RuntimeError("fixture Unix endpoint was replaced")
+                endpoint.unlink()
+                del self._socket_identities[endpoint]
 
     def request(
         self,

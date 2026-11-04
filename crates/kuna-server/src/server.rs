@@ -6,6 +6,7 @@
 
 mod connection;
 mod jobs;
+mod operator;
 mod response;
 mod transport;
 
@@ -27,7 +28,10 @@ use crate::{
     configuration,
     executor::{DiskExecutor, DiskJob, Settings},
     files::{self, Files, TRANSFER_BYTES},
-    inspection::{CAPTURE_BYTES_MAX, CONNECTION_COUNT, Capture, ConnectionPhase, ConnectionView},
+    inspection::{
+        CAPTURE_BYTES_MAX, CONNECTION_COUNT, Capture, ConnectionPhase, ConnectionView,
+        OperatorView, Readiness,
+    },
     protocol::{self, HEADER_BYTES_MAX, Method, Route},
 };
 
@@ -57,6 +61,8 @@ enum ConnectionAction {
 
 struct Server {
     engine: Engine,
+    operator: Option<operator::Operator>,
+    draining: bool,
     // Retain the store even when no job owns a lease, through descriptor retirement and joins.
     #[cfg_attr(
         not(test),
@@ -91,6 +97,11 @@ pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
 
     let listener = Listener::bind(&config.endpoint)?;
     let mut server = Server::new(engine, storage, executor);
+    server.operator = config
+        .operator_socket
+        .as_deref()
+        .map(operator::Operator::bind)
+        .transpose()?;
     let mut connections = std::array::from_fn(|_| Connection::new());
     eprintln!(
         "listening {} entries_max={} disk_bytes_max={} core_pool_bytes={} core_pool_bytes_max={}",
@@ -102,8 +113,8 @@ pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
     );
     loop {
         if let Err(error) = server.poll_turn(&listener, &mut connections) {
-            eprintln!("draining: {}", error.tag());
             server.drain(&mut connections);
+            eprintln!("drained: {}", error.tag());
             return Err(error.into());
         }
     }
@@ -133,6 +144,8 @@ impl Server {
         let cleanup_remaining = engine.config().entries_max;
         Self {
             engine,
+            operator: None,
+            draining: false,
             storage,
             executor,
             pending: std::array::from_fn(|_| None),
@@ -162,10 +175,15 @@ impl Server {
         // Clearing a wake must be followed by an authoritative queue check before blocking.
         self.progress_jobs(connections)?;
         let wake = self.executor.wakeup_fd();
-        let mut poll_fds: [PollFd<'_>; CONNECTION_COUNT + 2] =
+        let mut poll_fds: [PollFd<'_>; CONNECTION_COUNT + 5] =
             std::array::from_fn(|_| PollFd::new(listener, PollFlags::empty()));
         poll_fds[0] = PollFd::new(listener, PollFlags::IN);
         poll_fds[CONNECTION_COUNT + 1] = PollFd::new(&wake, PollFlags::IN);
+        if let Some(operator) = &self.operator {
+            for (slot, fd) in operator.poll_fds().into_iter().enumerate() {
+                poll_fds[CONNECTION_COUNT + 2 + slot] = fd;
+            }
+        }
         let has_capacity = self.engine.operations().available > 0;
         let mut has_ready_work = self.cleanup_remaining > 0;
         for (index, connection) in connections.iter().enumerate() {
@@ -220,7 +238,9 @@ impl Server {
         let accept_ready = poll_fds[0].revents().contains(PollFlags::IN);
         let events: [PollFlags; CONNECTION_COUNT] =
             std::array::from_fn(|index| poll_fds[index + 1].revents());
-        if accept_ready {
+        // Operator gets a bounded turn before data admission/connection work, even at zero credits.
+        self.service_operator(connections)?;
+        if accept_ready && !self.draining {
             match listener.accept() {
                 Ok(socket) => {
                     if let Some(connection) = connections
@@ -341,6 +361,7 @@ impl Server {
         buffer: &mut [u8],
         slot: usize,
         views: &[Option<ConnectionView>; CONNECTION_COUNT],
+        operator: Option<OperatorView>,
     ) -> Result<(), Error> {
         let (allocation_count, allocated_bytes) = crate::allocation::counts();
         let operations = self.engine.operations();
@@ -348,6 +369,15 @@ impl Server {
             schema_version: 4,
             process_id: std::process::id(),
             adapter_event_position: self.event_position,
+            readiness: Readiness::classify(
+                self.draining,
+                self.closing.iter().flatten().count(),
+                views.iter().flatten().count(),
+                &operations,
+            ),
+            data_admission_open: !self.draining,
+            close_debt: self.closing.iter().flatten().count(),
+            operator,
             core: self.engine.inspect(slot),
             engine: operations,
             connections: views,
@@ -385,7 +415,13 @@ impl Server {
                 if head.method != Method::Get || body_bytes != 0 {
                     return request.respond(buffer, response::METHOD_NOT_ALLOWED);
                 }
-                self.respond_inspection(request, buffer, slot, views)
+                self.respond_inspection(
+                    request,
+                    buffer,
+                    slot,
+                    views,
+                    self.operator.as_ref().map(operator::Operator::view),
+                )
             }
             Route::Collection => {
                 if body_bytes > COLLECTION_BODY_BYTES_MAX {

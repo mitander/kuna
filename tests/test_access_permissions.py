@@ -201,6 +201,7 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
         ).strip()
         require(filesystem == "ext4", "permission qualification requires owned ext4 storage")
         endpoint = runtime / "http.sock"
+        operator_endpoint = runtime / "operator.sock"
         ca_certificate, ca_key = instance / "ca.crt", instance / "ca.key"
         certificate, key = instance / "tls.crt", instance / "tls.key"
         _issue_certificate(
@@ -268,6 +269,7 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
             "CERTIFICATE": str(certificate),
             "PRIVATE_KEY": str(key),
             "UPSTREAM_SOCKET": str(endpoint),
+            "OPERATOR_SOCKET": str(operator_endpoint),
             "CACHE_BIND": "127.0.0.1",
             "CACHE_PORT": str(ports[0]),
             "OPERATOR_BIND": "127.0.0.1",
@@ -288,7 +290,14 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                 (output / "proxy.log").open("wb") as proxy_log,
             ):
                 backend = subprocess.Popen(
-                    [str(kuna), str(store), "--unix-socket", str(endpoint)],
+                    [
+                        str(kuna),
+                        str(store),
+                        "--unix-socket",
+                        str(endpoint),
+                        "--operator-socket",
+                        str(operator_endpoint),
+                    ],
                     user=service.pw_uid,
                     group=service.pw_gid,
                     extra_groups=os.getgrouplist("kuna", service.pw_gid),
@@ -297,20 +306,24 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                     stderr=subprocess.STDOUT,
                 )
                 deadline = time.monotonic() + 5
-                while not endpoint.exists() and time.monotonic() < deadline:
+                while (
+                    not (endpoint.exists() and operator_endpoint.exists())
+                    and time.monotonic() < deadline
+                ):
                     require(backend.poll() is None, "backend exited during startup")
                     time.sleep(0.01)
                 require(
                     endpoint.exists() and stat.S_ISSOCK(endpoint.stat().st_mode),
                     "Unix endpoint missing",
                 )
-                socket_metadata = endpoint.stat()
-                require(
-                    socket_metadata.st_uid == service.pw_uid
-                    and socket_metadata.st_gid == edge
-                    and stat.S_IMODE(socket_metadata.st_mode) == 0o660,
-                    "socket ownership or mode differs",
-                )
+                for socket_endpoint in (endpoint, operator_endpoint):
+                    socket_metadata = socket_endpoint.stat()
+                    require(
+                        socket_metadata.st_uid == service.pw_uid
+                        and socket_metadata.st_gid == edge
+                        and stat.S_IMODE(socket_metadata.st_mode) == 0o660,
+                        "socket ownership or mode differs",
+                    )
                 gateway = subprocess.Popen(
                     [str(nginx), "-p", str(instance) + "/", "-c", "nginx.conf"],
                     cwd=instance,
@@ -407,15 +420,16 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                     "independent physical value differs",
                 )
                 checks = [
-                    permissions("kunaoutside", kind, path)
-                    for kind, path in (
-                        ("socket", endpoint),
-                        ("store", store),
-                        ("object", store / ("a" * 64)),
+                    {**permissions("kunaoutside", kind, path), "target": target}
+                    for target, kind, path in (
+                        ("data_socket", "socket", endpoint),
+                        ("operator_socket", "socket", operator_endpoint),
+                        ("store", "store", store),
+                        ("object", "object", store / ("a" * 64)),
                     )
                 ]
                 checks += [
-                    permissions("kunaproxy", kind, path)
+                    {**permissions("kunaproxy", kind, path), "target": kind}
                     for kind, path in (("store", store), ("object", store / ("a" * 64)))
                 ]
                 require(
@@ -427,6 +441,10 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                 )
                 allowed = permissions("kunaproxy", "socket", endpoint)
                 require(allowed["allowed"] is True, "dedicated proxy group cannot connect")
+                operator_allowed = permissions("kunaproxy", "socket", operator_endpoint)
+                require(
+                    operator_allowed["allowed"] is True, "proxy cannot connect to operator socket"
+                )
                 backend_listeners = tcp_listeners(backend.pid)
                 proxy_listeners = tcp_listeners(gateway.pid)
                 backend_uid, proxy_uid = effective_uid(backend.pid), effective_uid(gateway.pid)
@@ -443,11 +461,14 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                     "roles": observed_roles,
                     "permission_negatives": checks,
                     "proxy_socket_positive": allowed,
+                    "proxy_operator_socket_positive": operator_allowed,
                     "backend_tcp_listeners": backend_listeners,
                     "proxy_tcp_listeners": proxy_listeners,
                     "physical_body_sha256": hashlib.sha256(stored[48:]).hexdigest(),
                     "socket_mode": oct(stat.S_IMODE(endpoint.stat().st_mode)),
                     "socket_gid": endpoint.stat().st_gid,
+                    "operator_socket_mode": oct(stat.S_IMODE(operator_endpoint.stat().st_mode)),
+                    "operator_socket_gid": operator_endpoint.stat().st_gid,
                     "expected_socket_gid": edge,
                     "backend_uid": backend_uid,
                     "proxy_uid": proxy_uid,

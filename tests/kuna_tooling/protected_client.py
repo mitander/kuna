@@ -40,7 +40,11 @@ def reject_retained_credentials(evidence: Path, values: list[str]) -> None:
 def run(evidence: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="kuna-access-client-", dir="/tmp") as directory:
         work = Path(directory)
-        proxy = ProtectedNginx(Path(os.environ["NGINX_BINARY"]), work / "http.sock")
+        proxy = ProtectedNginx(
+            Path(os.environ["NGINX_BINARY"]),
+            work / "http.sock",
+            operator_socket=work / "operator.sock",
+        )
         fixture: ClientFixture | None = None
         try:
             proxy.start()
@@ -67,6 +71,7 @@ def run(evidence: Path) -> None:
                 evidence,
                 mode="direct",
                 backend_socket=proxy.upstream_socket,
+                backend_operator_socket=proxy.operator_socket,
                 cache_endpoint=f"https://127.0.0.1:{proxy.port}",
                 webdav_credentials=("writer", proxy.passwords["writer"]),
                 tls_ca=proxy.ca_certificate,

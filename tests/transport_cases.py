@@ -62,6 +62,8 @@ class TransportCases(unittest.TestCase, ABC):
                 "kuna_sha256": hashlib.sha256(binary_path().read_bytes()).hexdigest(),
                 "observations": self.observations,
             }
+            # Keep Class.method.json leaf names within portable tar's 100-byte name field.
+            # Longer diagnostic names can pass locally but prevent retrieval of the whole run.
             (directory / (type(self).__name__ + "." + self._testMethodName + ".json")).write_text(
                 json.dumps(record, indent=2) + "\n"
             )

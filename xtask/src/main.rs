@@ -113,6 +113,9 @@ fn execute() -> Result<(), String> {
                 "native_",
                 "--",
                 "--ignored",
+                // This worker fixture also has an explicitly selected TLS/authentication lane.
+                "--skip",
+                "protected_operator_diagnosis",
             ])?;
             for pattern in ["test_trace_proxy.py", "test_lookup_proxy.py"] {
                 run(Command::new("python3")

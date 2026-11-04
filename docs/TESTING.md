@@ -455,6 +455,24 @@ A drain history holds issued work while another thread runs the production drain
 completion or release the store lock before the worker returns. After release, independent
 file/charge observations require cleanup, all credits and buffers, and joined workers.
 
+`server/native_tests/workers/operator.rs` fills all 16 data slots, then independently exhausts all
+eight credits while four workers hold physically completed setups. Operator inspection must complete
+within the native one-second observation allowance without changing Core state or releasing any
+credit. File absence before setup and four real private files after execution distinguish logical
+state from physical results. Clearing pressure must settle temporary obligations and permit a fresh
+PUT/GET with literal physical bytes. Other cases check read-only operator routing, absolute expiry
+of stalled peers and healthy data progress. The namespace-pressure and drain histories also request
+operator captures while their owners are held. Drain must report `draining` with data admission
+closed, rather than claim readiness or cancellation of issued work.
+
+`server/operator/native_tests.rs` reduces a real Unix socket's send buffer and observes both unsent
+response bytes and absent kernel writability before expiry. The production poll loop must still
+serve a data request, then retire the blocked operator output at its absolute deadline. The peer
+independently observes a truncated response and EOF, not a successful full capture. A separate
+poll-loop history continues trickling header bytes across idle turns and requires closure without
+renewing the acceptance deadline. These observations supplement the simpler unread-consumer and idle
+incomplete-header cases.
+
 The release test binary also launches isolated child processes for owner panic with a surviving
 filesystem owner and worker panic after real publication. Both must terminate with SIGABRT before an
 owner-unwind marker runs. Only after process retirement may the parent reopen the child's store
@@ -797,6 +815,25 @@ upstream observer detects peer closure without draining a blocked upload. Owned 
 complete bytes and the old value after rejected replacements. Client failure alone never establishes
 whether publication occurred.
 
+The opt-in diagnosis exercise uses the existing Rust poll/worker fixture and the same nginx profile:
+
+```sh
+KUNA_OPERATOR_DIAGNOSIS_RESULTS=.build/operator-diagnosis \
+  cargo test --locked --offline --release -p kuna-server protected_operator_diagnosis \
+  -- --ignored --test-threads=1
+```
+
+Supply the same explicit `NGINX_BINARY` and `HTPASSWD_BINARY`. The ordinary `native` command
+explicitly excludes this case. It is selected separately and fails if nginx is missing. It holds
+independently known pin, cleanup and execution-capacity causes while `tests/operator_capture.py`
+makes protected read-only observations. Captures A/B/C are saved only after the helper reaps its
+proxy. The Rust fixture checks physical values/files, retained charges and healthy settlement
+independently. Diagnose the captures using the
+[operator procedure](DESIGN.md#diagnose-through-protected-inspection), before reading the fixture's
+cause injection. Record the proposed action or truthful limitation. Label author-run interpretation
+separately from independent diagnosis. Captures are evidence, not production fault controls or a new
+schema.
+
 For the released-client journey, first prepare the pinned ripgrep/sccache fixture through the
 ordinary Linux `qualify client` procedure. Then run from that same prepared checkout:
 
@@ -815,8 +852,14 @@ read-only reader's warm hits and cold misses. Reader output must match uncached 
 cache writes and unchanged independently read stored bytes. The cold reader build requires 33 misses
 and 33 local read-only write refusals, which sccache 0.18 reports as `cache_write_errors`. Its
 backend rejects those writes before network I/O. Writer builds still require zero write errors.
-Operator timing includes TLS and bcrypt authentication. It isn't metadata-only latency or saturation
-evidence.
+Operator timing includes TLS and bcrypt authentication, not just metadata capture. The separate
+saturation case fills all 16 backend slots through fixture-owned direct Unix partial uploads, then
+requires protected inspection within two seconds at bcrypt cost 12. Direct pressure prevents nginx's
+inactivity timers from releasing the load before the observation. It records that pressure source,
+baseline/control timing, the redacted capture, unauthorized refusals and unchanged physical private
+bytes. A healthy protected PUT/GET must work after pressure clears. This is backend saturation
+through the real protected control route, not authentication-flood or installed-service
+qualification.
 
 ### Check separate local identities
 
@@ -844,15 +887,17 @@ sudo env KUNA_ISOLATED_ACCESS_TEST=1 python3 /opt/kuna-access/test_access_permis
 
 The observer creates no users or services. It runs Kuna and nginx under separate identities, checks
 real authenticated TLS/Unix publication and independently reads the complete envelope and body.
-Unprivileged subprocesses must receive `EACCES` when the outsider connects to the socket or reads
-storage, and when the proxy identity reads storage. The proxy's socket connection must succeed.
-Kernel descriptor tables must show no backend TCP listener and only the two loopback proxy
-listeners. The result records actual process identities, socket ownership and input digests.
+Unprivileged subprocesses must receive `EACCES` when the outsider connects to either socket or reads
+storage, and when the proxy identity reads storage. All six negatives identify their target without
+retaining a private path. The proxy's data and operator socket connections must both succeed. Kernel
+descriptor tables must show no backend TCP listener and only the two loopback proxy listeners. The
+result records actual process identities, socket ownership and input digests.
 
 Retain the successful command exit, full logs and raw observations for each lane. Completion records
 are written only after owned processes retire. Keep fixture credentials and private keys out of
-retained artifacts. These checks do not install a service, establish operator availability under
-saturation or resolve sccache's unchanged whole-build outage requirement.
+retained artifacts. These checks do not install a service or resolve sccache's unchanged whole-build
+outage requirement. The dedicated operator socket uses the same group/mode policy and must be
+included in separate-identity bypass checks when qualifying that profile.
 
 ## Exercise the Caddy transport candidate
 

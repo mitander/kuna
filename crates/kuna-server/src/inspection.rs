@@ -39,6 +39,49 @@ pub(super) struct ConnectionView {
     pub(super) deadline_ms: u64,
 }
 
+/// Serving eligibility at the applied capture boundary, not a prediction of individual I/O.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Readiness {
+    Ready,
+    Saturated,
+    Degraded,
+    Draining,
+}
+
+impl Readiness {
+    /// Classifies only applied serving facts. Historical I/O failures and the instantaneous worker
+    /// state are not health probes. Draining takes precedence over recoverable resource pressure.
+    pub(super) fn classify(
+        draining: bool,
+        close_debt: usize,
+        connections_used: usize,
+        operations: &EngineSnapshot,
+    ) -> Self {
+        if draining {
+            Self::Draining
+        } else if close_debt != 0 {
+            Self::Degraded
+        } else if connections_used == CONNECTION_COUNT
+            || operations.available == 0
+            || operations.buffers_available == 0
+        {
+            Self::Saturated
+        } else {
+            Self::Ready
+        }
+    }
+}
+
+/// Bounded operator admission facts. Operator slots never own data credits or file resources.
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct OperatorView {
+    pub(super) connections_max: usize,
+    pub(super) connections_used: usize,
+    pub(super) request_lifetime_ms: u64,
+    pub(super) rejected_count: u64,
+}
+
 /// Schema version 4 with key-local conflict owners and reader identities. After an applied
 /// transition, the caller supplies process facts, counters and a Core page. Failure tags must be
 /// static, never formatted OS errors or user input. Allocation counters total Rust allocation
@@ -48,6 +91,10 @@ pub(super) struct Capture<'a> {
     pub(super) schema_version: u32,
     pub(super) process_id: u32,
     pub(super) adapter_event_position: u64,
+    pub(super) readiness: Readiness,
+    pub(super) data_admission_open: bool,
+    pub(super) close_debt: usize,
+    pub(super) operator: Option<OperatorView>,
     pub(super) core: CoreSnapshot,
     pub(super) engine: EngineSnapshot,
     pub(super) connections: &'a [Option<ConnectionView>; CONNECTION_COUNT],
@@ -69,6 +116,41 @@ mod tests {
 
     use super::*;
     use crate::diagnostic::encode;
+
+    #[test]
+    fn unit_readiness_distinguishes_admission_pressure_debt_and_drain() {
+        let engine =
+            kuna_engine::Engine::new(Config::standard(1024), kuna_engine::Limits::default())
+                .unwrap();
+        let mut operations = engine.operations();
+        assert_eq!(
+            Readiness::classify(false, 0, 0, &operations),
+            Readiness::Ready
+        );
+        assert_eq!(
+            Readiness::classify(false, 0, 16, &operations),
+            Readiness::Saturated
+        );
+        operations.available = 0;
+        assert_eq!(
+            Readiness::classify(false, 0, 0, &operations),
+            Readiness::Saturated
+        );
+        operations.available = 8;
+        operations.buffers_available = 0;
+        assert_eq!(
+            Readiness::classify(false, 0, 0, &operations),
+            Readiness::Saturated
+        );
+        assert_eq!(
+            Readiness::classify(false, 1, 16, &operations),
+            Readiness::Degraded
+        );
+        assert_eq!(
+            Readiness::classify(true, 1, 16, &operations),
+            Readiness::Draining
+        );
+    }
 
     #[test]
     fn unit_operation_labels_preserve_literal_wire_spelling() {
@@ -185,6 +267,10 @@ mod tests {
             schema_version: 4,
             process_id: 17,
             adapter_event_position: 18,
+            readiness: Readiness::Ready,
+            data_admission_open: true,
+            close_debt: 0,
+            operator: None,
             core: state.inspect(0),
             engine: EngineSnapshot {
                 schema_version: 4,

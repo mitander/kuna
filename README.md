@@ -120,8 +120,10 @@ resource bounds and the cache-loss risks of shrinking a store.
 ### Protected access
 
 The optional [nginx profile](config/protected.nginx.conf) provides TLS and separate reader, writer
-and operator credentials. Kuna listens only on a private Unix socket, not an additional TCP port.
-The [access reference](docs/DESIGN.md#selected-remote-access-boundary) covers the account files,
+and operator credentials. Kuna uses private data and operator Unix sockets, not an additional TCP
+port. Start it with `STORAGE_DIRECTORY --unix-socket DATA_PATH --operator-socket OPERATOR_PATH`.
+Operator inspection has its own bounded admission even when data slots or disk credits are full. The
+[access reference](docs/DESIGN.md#selected-remote-access-boundary) covers the account files,
 storage/socket permissions and credential rotation.
 
 This is an experimental access boundary, not an installed service. Keep the standalone loopback

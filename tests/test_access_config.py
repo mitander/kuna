@@ -14,6 +14,7 @@ class ProfileRenderingTests(unittest.TestCase):
             "CERTIFICATE": "/private/tls.crt",
             "PRIVATE_KEY": "/private/tls.key",
             "UPSTREAM_SOCKET": "/run/kuna/http.sock",
+            "OPERATOR_SOCKET": "/run/kuna/operator.sock",
             "CACHE_BIND": "127.0.0.1",
             "CACHE_PORT": "8443",
             "OPERATOR_BIND": "127.0.0.1",
@@ -29,6 +30,8 @@ class ProfileRenderingTests(unittest.TestCase):
         self.assertIn("listen 127.0.0.1:8443 ssl;", rendered)
         self.assertIn("listen 127.0.0.1:9443 ssl;", rendered)
         self.assertIn('server "unix:/run/kuna/http.sock";', rendered)
+        self.assertIn('server "unix:/run/kuna/operator.sock";', rendered)
+        self.assertIn("proxy_pass http://kuna_operator;", rendered)
         self.assertIn("map $request_uri $cache_route", rendered)
         self.assertIn("auth_basic_user_file $cache_accounts;", rendered)
 

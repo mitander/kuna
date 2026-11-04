@@ -2,6 +2,10 @@
   "schema_version": 4,
   "process_id": 17,
   "adapter_event_position": 18,
+  "readiness": "ready",
+  "data_admission_open": true,
+  "close_debt": 0,
+  "operator": null,
   "core": {
     "schema_version": 1,
     "event_position": 10,

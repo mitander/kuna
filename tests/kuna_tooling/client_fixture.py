@@ -37,6 +37,7 @@ class ClientFixture:
         webdav_read_only: bool = False,
         tls_ca: Path | None = None,
         backend_socket: Path | None = None,
+        backend_operator_socket: Path | None = None,
     ) -> None:
         """Own the supplied proxy after construction succeeds, including its serving thread.
 
@@ -47,6 +48,7 @@ class ClientFixture:
         ):
             raise ValueError("Unix backends require direct mode and no TCP destination")
         self._backend_socket = backend_socket
+        self._backend_operator_socket = backend_operator_socket
         if proxy is not None and mode != "trace":
             raise ValueError("a supplied trace proxy requires trace mode")
         if proxy is not None and backend_port is not None and proxy.backend_port != backend_port:
@@ -94,7 +96,10 @@ class ClientFixture:
         cache_root = self.work / root_name
         cache_root.mkdir(mode=0o700, exist_ok=True)
         self.daemon = Daemon(
-            cache_root, disk_bytes_max=capacity_bytes, unix_socket=self._backend_socket
+            cache_root,
+            disk_bytes_max=capacity_bytes,
+            unix_socket=self._backend_socket,
+            operator_socket=self._backend_operator_socket,
         )
         self.daemon.port = self.backend_port
         self.daemon.start()

@@ -1,6 +1,7 @@
 //! Actual poll-loop histories with worker-held effects, HTTP clients and independent resources.
 
 mod admission;
+mod operator;
 
 use std::{
     sync::{
@@ -553,6 +554,7 @@ fn native_worker_drain_waits_for_owned_io_then_settles_closes_and_joins() {
         ..Controls::default()
     });
     let _release = Release(Arc::clone(&gate));
+    let operator_path = operator::enable(&mut poller);
     let peer = poller.request("PUT", b'a', 100, b"part");
     poller.until(|_| gate.entered());
     drop(peer);
@@ -568,12 +570,27 @@ fn native_worker_drain_waits_for_owned_io_then_settles_closes_and_joins() {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         );
         assert!(matches!(Files::open(&path), Err(files::Error::Io)));
+        let mut operator = std::os::unix::net::UnixStream::connect(&operator_path).unwrap();
+        operator
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        operator
+            .write_all(b"GET /_inspect HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut bytes = Vec::new();
+        operator.read_to_end(&mut bytes).unwrap();
+        assert!(bytes.starts_with(b"HTTP/1.1 200 "));
+        let head_bytes = protocol::complete_head_bytes(&bytes).unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&bytes[head_bytes..]).unwrap();
+        assert_eq!(view["readiness"], "draining");
+        assert_eq!(view["data_admission_open"], false);
+        assert_eq!(view["engine"]["available"], 7);
         gate.release();
         received.recv_timeout(WAIT).unwrap();
     });
     assert_eq!(poller.settled(0), Ok(()));
     assert!(poller.fixture.server.executor.join_if_drained().unwrap());
-    assert_eq!(fs::read_dir(path).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(path).unwrap().count(), 2);
 }
 
 #[test]

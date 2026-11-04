@@ -67,6 +67,7 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
                 ..Controls::default()
             },
         );
+        let operator_path = operator::enable(&mut poller);
         let _release = Release(Arc::clone(&held));
         let _release_after = Release(Arc::clone(&after));
         let mut sender = poller.request("PUT", b'e', 50, b"keep");
@@ -92,6 +93,15 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
             .unwrap()
             .pending;
         assert!(pending.is_some());
+        let view = operator::capture(&mut poller, &operator_path);
+        assert!(!view["engine"]["pressure_admission"].is_null());
+        assert!(
+            view["engine"]["namespace_owners"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| !v.is_null())
+        );
         assert_eq!(poller.fixture.server.engine.operations().available, 7);
         assert!(poller.fixture.directory.0.join("a".repeat(64)).exists());
 

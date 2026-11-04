@@ -9,7 +9,7 @@ use kuna_core::{Config, Failure};
 
 const DISK_BYTES_DEFAULT: u64 = 1024 * 1024 * 1024;
 const CORE_POOL_BYTES_DEFAULT: usize = 64 * 1024 * 1024;
-const USAGE: &str = "expected STORAGE_DIRECTORY (PORT | --unix-socket ABSOLUTE_PATH) [DISK_BYTES_MAX] [--disk-bytes-max N] [--entries-max N] [--core-pool-bytes-max N]";
+const USAGE: &str = "expected STORAGE_DIRECTORY (PORT | --unix-socket ABSOLUTE_PATH) [DISK_BYTES_MAX] [--disk-bytes-max N] [--entries-max N] [--core-pool-bytes-max N] [--operator-socket ABSOLUTE_PATH]";
 
 /// Exactly one transport. Unix-socket mode never creates a TCP listener.
 #[derive(Debug, Eq, PartialEq)]
@@ -24,6 +24,7 @@ pub(super) enum Endpoint {
 pub(super) struct ServerConfig {
     pub(super) storage_directory: PathBuf,
     pub(super) endpoint: Endpoint,
+    pub(super) operator_socket: Option<PathBuf>,
     pub(super) core: Config,
     pub(super) core_pool_bytes: usize,
     pub(super) core_pool_bytes_max: usize,
@@ -112,6 +113,7 @@ pub(super) fn parse(arguments: &[String]) -> Result<ServerConfig, Error> {
     }
     let mut entries_max = None;
     let mut core_pool_bytes_max = None;
+    let mut operator_socket = None;
     while let Some(flag) = remaining.next() {
         let value = remaining.next().ok_or(Error::MissingValue)?;
         match flag.as_str() {
@@ -128,10 +130,22 @@ pub(super) fn parse(arguments: &[String]) -> Result<ServerConfig, Error> {
                         .map_err(|_| Error::InvalidPoolBytes)?,
                 );
             }
+            "--operator-socket" if operator_socket.is_none() => {
+                let path = PathBuf::from(value);
+                if !path.is_absolute() || path.file_name().is_none() {
+                    return Err(Error::InvalidSocketPath);
+                }
+                operator_socket = Some(path);
+            }
             _ => return Err(Error::InvalidOption),
         }
     }
 
+    if let Some(path) = &operator_socket
+        && !matches!(&endpoint, Endpoint::Unix(data) if data != path)
+    {
+        return Err(Error::InvalidOption);
+    }
     let mut core = Config::standard(disk_bytes_max.unwrap_or(DISK_BYTES_DEFAULT));
     if let Some(entries_max) = entries_max {
         core.entries_max = entries_max;
@@ -151,6 +165,7 @@ pub(super) fn parse(arguments: &[String]) -> Result<ServerConfig, Error> {
     Ok(ServerConfig {
         storage_directory: PathBuf::from(&arguments[0]),
         endpoint,
+        operator_socket,
         core,
         core_pool_bytes,
         core_pool_bytes_max,
@@ -228,6 +243,51 @@ mod tests {
             vec!["cache", "--unix-socket", "/"],
             vec!["cache", "8080", "--unix-socket", "/run/kuna/http.sock"],
             vec!["cache", "--unix-socket", "/run/kuna/http.sock", "8080", "9090"],
+        ] {
+            assert!(parse(&arguments(&values)).is_err(), "{values:?}");
+        }
+    }
+
+    #[test]
+    fn unit_operator_requires_distinct_absolute_unix_endpoint_without_tcp_fallback() {
+        let startup = parse(&arguments(&[
+            "cache",
+            "--unix-socket",
+            "/run/kuna/data.sock",
+            "--operator-socket",
+            "/run/kuna/operator.sock",
+        ]))
+        .unwrap();
+        assert_eq!(
+            startup.operator_socket,
+            Some(PathBuf::from("/run/kuna/operator.sock"))
+        );
+        for values in [
+            vec!["cache", "8080", "--operator-socket", "/run/kuna/operator.sock"],
+            vec![
+                "cache",
+                "--unix-socket",
+                "/run/kuna/data.sock",
+                "--operator-socket",
+                "relative.sock",
+            ],
+            vec![
+                "cache",
+                "--unix-socket",
+                "/run/kuna/data.sock",
+                "--operator-socket",
+                "/run/kuna/data.sock",
+            ],
+            vec!["cache", "--unix-socket", "/run/kuna/data.sock", "--operator-socket", "/"],
+            vec![
+                "cache",
+                "--unix-socket",
+                "/run/kuna/data.sock",
+                "--operator-socket",
+                "/run/kuna/operator.sock",
+                "--operator-socket",
+                "/run/kuna/another.sock",
+            ],
         ] {
             assert!(parse(&arguments(&values)).is_err(), "{values:?}");
         }

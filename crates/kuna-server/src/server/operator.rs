@@ -1,0 +1,230 @@
+//! Independently bounded, read-only operator admission on the same metadata owner.
+//!
+//! Each turn accepts at most one peer and performs one socket operation per occupied slot. No file
+//! resources or Engine credits enter this lane. Deadlines expire even when consumers never read.
+
+use std::io;
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+use super::{
+    Connection, ConnectionAction, Error, Phase, Request, Server, fatal_invariant, receive,
+    response, send, transport::Listener,
+};
+use crate::{
+    configuration,
+    inspection::{CAPTURE_BYTES_MAX, CONNECTION_COUNT, ConnectionView, OperatorView},
+    protocol::{self, HEADER_BYTES_MAX, Method, Route},
+};
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Test setup and assertions fail by panicking"
+)]
+mod native_tests;
+
+const CONNECTIONS_MAX: usize = 2;
+const LIFETIME_MS: u64 = 1_000;
+const OUTPUT_BYTES: usize = CAPTURE_BYTES_MAX + 1024;
+
+pub(super) struct Operator {
+    listener: Listener,
+    connections: [Connection; CONNECTIONS_MAX],
+    rejected_count: u64,
+}
+
+impl Operator {
+    /// Binds a trusted-proxy Unix endpoint with the same directory/group checks as the data socket.
+    /// Allocates two fixed input/output pairs once. Existing paths are never replaced.
+    pub(super) fn bind(path: &std::path::Path) -> io::Result<Self> {
+        Ok(Self {
+            listener: Listener::bind(&configuration::Endpoint::Unix(path.to_owned()))?,
+            connections: std::array::from_fn(|_| Connection {
+                request: None,
+                request_prefix: vec![0; HEADER_BYTES_MAX].into_boxed_slice(),
+                buffer: vec![0; OUTPUT_BYTES].into_boxed_slice(),
+            }),
+            rejected_count: 0,
+        })
+    }
+
+    /// Includes all operator descriptors in the serving poll without adding another scheduler.
+    pub(super) fn poll_fds(&self) -> [PollFd<'_>; CONNECTIONS_MAX + 1] {
+        std::array::from_fn(|index| {
+            if index == 0 {
+                return PollFd::new(&self.listener, PollFlags::IN);
+            }
+            match &self.connections[index - 1].request {
+                None => PollFd::new(&self.listener, PollFlags::empty()),
+                Some(request) => PollFd::new(
+                    &request.socket,
+                    if matches!(request.phase, Phase::Response(_)) {
+                        PollFlags::OUT
+                    } else {
+                        PollFlags::IN
+                    },
+                ),
+            }
+        })
+    }
+
+    pub(super) fn view(&self) -> OperatorView {
+        OperatorView {
+            connections_max: CONNECTIONS_MAX,
+            connections_used: self
+                .connections
+                .iter()
+                .filter(|c| c.request.is_some())
+                .count(),
+            request_lifetime_ms: LIFETIME_MS,
+            rejected_count: self.rejected_count,
+        }
+    }
+
+    /// Services a bounded quantum against immutable applied metadata. Ordinary peer failures close
+    /// only that slot, without logging or touching authoritative state. Listener failure propagates.
+    fn turn(
+        &mut self,
+        server: &Server,
+        views: &[Option<ConnectionView>; CONNECTION_COUNT],
+    ) -> Result<(), Error> {
+        let now_ms = server.now_ms();
+        for connection in &mut self.connections {
+            if connection
+                .request
+                .as_ref()
+                .is_some_and(|r| now_ms >= r.deadline_ms)
+            {
+                connection.request = None;
+            }
+        }
+        let mut fds = self.poll_fds();
+        match poll(&mut fds, Some(&Timespec { tv_sec: 0, tv_nsec: 0 })) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => return Ok(()),
+            Err(_) => return Err(Error::Io),
+        }
+        let accept = fds[0].revents().contains(PollFlags::IN);
+        let events: [PollFlags; CONNECTIONS_MAX] =
+            std::array::from_fn(|index| fds[index + 1].revents());
+        if accept {
+            match self.listener.accept() {
+                Ok(socket) => {
+                    if let Some(connection) =
+                        self.connections.iter_mut().find(|c| c.request.is_none())
+                    {
+                        connection.request =
+                            Some(Request::new(socket, now_ms.saturating_add(LIFETIME_MS)));
+                    } else {
+                        self.rejected_count = self.rejected_count.saturating_add(1);
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return Err(Error::Io),
+            }
+        }
+        let operator = self.view();
+        for (connection, events) in self.connections.iter_mut().zip(events) {
+            if connection.request.is_none() {
+                continue;
+            }
+            let action = Self::step(server, connection, events, views, operator);
+            if matches!(action, Err(Error::State | Error::Core(_))) {
+                fatal_invariant();
+            }
+            if !matches!(action, Ok(ConnectionAction::KeepOpen))
+                || events.intersects(PollFlags::ERR | PollFlags::NVAL | PollFlags::HUP)
+            {
+                // This lane cannot acquire resource-bearing phases.
+                connection.request = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn step(
+        server: &Server,
+        connection: &mut Connection,
+        events: PollFlags,
+        views: &[Option<ConnectionView>; CONNECTION_COUNT],
+        operator: OperatorView,
+    ) -> Result<ConnectionAction, Error> {
+        let request = connection.request.as_mut().ok_or(Error::State)?;
+        match &mut request.phase {
+            Phase::Headers { used_bytes } if events.contains(PollFlags::IN) => {
+                let Some(count) = receive(
+                    &request.socket,
+                    &mut connection.request_prefix[*used_bytes..],
+                )?
+                else {
+                    return Ok(ConnectionAction::KeepOpen);
+                };
+                if count == 0 {
+                    return Ok(ConnectionAction::Close);
+                }
+                *used_bytes += count;
+                let received = &connection.request_prefix[..*used_bytes];
+                if let Some(head_bytes) = protocol::complete_head_bytes(received) {
+                    let response = match protocol::parse(&received[..head_bytes]) {
+                        Err(_) => Some(response::INVALID_REQUEST),
+                        Ok(head) => match protocol::route(head.target) {
+                            Ok(Route::Inspection(slot)) => {
+                                if head.method != Method::Get
+                                    || head.content_length.unwrap_or(0) != 0
+                                {
+                                    Some(response::METHOD_NOT_ALLOWED)
+                                } else if received.len() != head_bytes {
+                                    Some(response::INVALID_BODY)
+                                } else {
+                                    server.respond_inspection(
+                                        request,
+                                        &mut connection.buffer,
+                                        slot,
+                                        views,
+                                        Some(operator),
+                                    )?;
+                                    None
+                                }
+                            }
+                            _ => Some(response::NOT_FOUND),
+                        },
+                    };
+                    if let Some(message) = response {
+                        request.respond(&mut connection.buffer, message)?;
+                    }
+                } else if *used_bytes == HEADER_BYTES_MAX {
+                    request.respond(&mut connection.buffer, response::HEAD_TOO_LARGE)?;
+                }
+            }
+            Phase::Response(response) if events.contains(PollFlags::OUT) => {
+                if response.output.sent_bytes == response.output.used_bytes {
+                    return Ok(ConnectionAction::Close);
+                }
+                return send(&request.socket, &connection.buffer, &mut response.output);
+            }
+            Phase::Headers { .. } | Phase::Response(_) => {}
+            _ => return Err(Error::State),
+        }
+        Ok(ConnectionAction::KeepOpen)
+    }
+}
+
+impl Server {
+    pub(super) fn service_operator(
+        &mut self,
+        connections: &[Connection; CONNECTION_COUNT],
+    ) -> Result<(), Error> {
+        let Some(mut operator) = self.operator.take() else {
+            return Ok(());
+        };
+        let views = std::array::from_fn(|slot| connections[slot].view(slot));
+        let result = operator.turn(self, &views);
+        self.operator = Some(operator);
+        result
+    }
+}

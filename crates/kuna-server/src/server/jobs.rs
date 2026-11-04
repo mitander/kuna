@@ -425,7 +425,8 @@ impl Server {
     }
 
     pub(super) fn drain(&mut self, connections: &mut [Connection; CONNECTION_COUNT]) {
-        // No new listener admission. Keep applying issued outcomes and scheduling descriptor close.
+        // Stop data admission. The bounded read-only operator lane remains available while draining.
+        self.draining = true;
         // An unknown result or broken coordination cannot be repaired by request-level cleanup.
         if self.executor.failure().is_some() {
             fatal_invariant();
@@ -436,6 +437,11 @@ impl Server {
             }
         }
         loop {
+            // A broken operator listener cannot prevent physical settlement. Its peers then see
+            // unavailability rather than a misleading successful drain observation.
+            if self.service_operator(connections).is_err() {
+                self.operator = None;
+            }
             if self.progress_jobs(connections).is_err() || self.maintenance().is_err() {
                 fatal_invariant();
             }
@@ -451,10 +457,12 @@ impl Server {
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        let executor = &mut self.executor;
-        executor.stop();
+        self.executor.stop();
         loop {
-            match executor.join_if_drained() {
+            if self.service_operator(connections).is_err() {
+                self.operator = None;
+            }
+            match self.executor.join_if_drained() {
                 Ok(true) => break,
                 Ok(false) => std::thread::sleep(std::time::Duration::from_millis(1)),
                 Err(_) => fatal_invariant(),

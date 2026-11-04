@@ -1066,7 +1066,10 @@ the recovery-record bound. Shrinking a store is not a lossless migration.
 
 | Resource                                 |                                                Current limit |
 | ---------------------------------------- | -----------------------------------------------------------: |
-| Connections / uploads / reads            |                                                 16 / 16 / 16 |
+| Data connections / uploads / reads       |                                                 16 / 16 / 16 |
+| Protected operator connections           |                                                            2 |
+| Operator absolute lifetime               |                                                     1,000 ms |
+| Operator input / output per connection   |                                         8,192 / 17,408 bytes |
 | Entries                                  |                                 `--entries-max`, default 256 |
 | Head bytes / fields per connection       |                                                  8,192 / 128 |
 | Transfer buffer per connection           |                                                 65,536 bytes |
@@ -1248,8 +1251,9 @@ Its HTTP response is 507. The separate object-size limit returns 413.
 
 Capture takes immutable Core access and caller-owned fixed buffers. Exhausting a buffer cannot
 produce partial success. Tests compare authoritative state before and after capture to check that it
-remains unchanged. Observation still costs connection capacity, CPU and scheduler time. Measure that
-cost.
+remains unchanged. Observation still costs CPU and scheduler time. The optional protected operator
+listener owns separate connection and buffer capacity. Legacy captures on the data listener still
+consume data slots. Measure observation cost separately from cache traffic.
 
 <a id="distinguish-a-capture-from-a-replay-bookmark"></a>
 
@@ -1323,9 +1327,9 @@ operator ── separate protected access ────────────�
                                                       └───────────────────────┘
 ```
 
-_Figure 3. Selected access paths. A separate authenticated TLS listener exposes inspection, not
-cache mutation. Readiness and useful operator admission during data saturation remain separate
-work._
+_Figure 3. Selected access paths. Separate authenticated TLS and backend Unix listeners carry
+inspection without borrowing data connection slots or operation credits. Both backend lanes use the
+same metadata owner. nginx still shares its process and CPU between both TLS listeners._
 
 nginx supplies
 [hashed Basic credentials](https://nginx.org/en/docs/http/ngx_http_auth_basic_module.html) and
@@ -1347,15 +1351,19 @@ Accept-Encoding are removed before forwarding. Credentials stay out of source, a
 diagnostics and captures. Unserved or encoded targets are refused before authentication and never
 reach Kuna.
 
-Protected mode starts with `STORAGE_DIRECTORY --unix-socket ABSOLUTE_PATH`, never an additional TCP
-listener. Storage must belong to the effective user and deny all group/other access. Its opened
-descriptor is checked before a marker is written. The socket parent must be a service-owned real
-directory, deny other access and group write, and have trusted ancestors and ACLs. The socket is
-created without replacing an existing entry, must inherit the provisioned directory group, and is
-set to 0660 before serving. A setgid runtime directory lets the dedicated proxy group connect while
-the store remains private to Kuna. No end user belongs to that group. Existing or stale endpoints
-are never automatically unlinked: first prove the old process is retired, then remove only its
-endpoint. Loopback mode keeps its existing trusted-local-account contract.
+The protected profile starts Kuna with
+`STORAGE_DIRECTORY --unix-socket DATA_PATH --operator-socket OPERATOR_PATH`, never an additional TCP
+listener. Both socket paths must be absolute and distinct. The optional operator socket serves only
+inspection GETs and bounded pages. It cannot admit cache operations. Omitting the option keeps the
+legacy single-listener behavior, without independent operator admission. Storage must belong to the
+effective user and deny all group/other access. Its opened descriptor is checked before a marker is
+written. The socket parent must be a service-owned real directory, deny other access and group
+write, and have trusted ancestors and ACLs. The socket is created without replacing an existing
+entry, must inherit the provisioned directory group, and is set to 0660 before serving. A setgid
+runtime directory lets the dedicated proxy group connect while the store remains private to Kuna. No
+end user belongs to that group. Existing or stale endpoints are never automatically unlinked: first
+prove the old process is retired, then remove only its endpoint. Loopback mode keeps its existing
+trusted-local-account contract.
 
 The public proxy allows cache routes explicitly and denies malformed or encoded aliases, inspection
 and readiness. Operators get a separate protected boundary. sccache 0.18.0 skips its write probe
@@ -1380,7 +1388,8 @@ that directory as `nginx.conf`, replacing its literal placeholders. Do not repla
 | `CERTIFICATE`, `PRIVATE_KEY`                             | Absolute PEM certificate chain and private-key paths                               |
 | `CACHE_BIND`, `CACHE_PORT`                               | Explicit cache listener address and port                                           |
 | `OPERATOR_BIND`, `OPERATOR_PORT`                         | Separate operator address and port, normally loopback or private management access |
-| `UPSTREAM_SOCKET`                                        | Absolute path to Kuna's protected Unix socket                                      |
+| `UPSTREAM_SOCKET`                                        | Absolute path to Kuna's protected data Unix socket                                 |
+| `OPERATOR_SOCKET`                                        | Distinct absolute path to Kuna's protected operator Unix socket                    |
 | `CACHE_ACCOUNTS`, `WRITER_ACCOUNTS`, `OPERATOR_ACCOUNTS` | Absolute paths to private hashed password files                                    |
 
 For example, create password files inside the private instance directory using Apache `htpasswd`.
@@ -1430,8 +1439,10 @@ than retaining request URLs or credentials.
 
 Operators can request `GET /_inspect` and `GET /_inspect?slot=N` through the separate TLS listener.
 No cache routes or production fault controls are exposed there. Keep observation latency separate
-from workload measurements. Useful operator admission/readiness during saturation and installed
-service qualification are not established by an ordinary protected capture.
+from workload measurements. Read the additive `readiness`, `data_admission_open`, `close_debt` and
+`operator` fields in the existing version-4 capture. HTTP 200 means a complete inspection, not
+necessarily readiness. There is no `/_ready` exception or second diagnostic schema. Installed
+service qualification is separate from source and loopback observations.
 
 <a id="distinguish-readiness-from-process-existence"></a>
 
@@ -1479,11 +1490,81 @@ cost is explicitly not deployment authentication/resource qualification.
 
 ### Readiness
 
-A live process isn't necessarily ready. Readiness must distinguish startup/recovery, healthy
-operation, data saturation, unknown physical outcomes and draining. While the owner can still run,
-operator requests need a bounded route independent of exhausted data slots and credits. If the owner
-cannot execute, a bounded external probe must report timeout or unavailability. That probe cannot
-cancel a permanently blocked syscall.
+A live process isn't necessarily ready. Listeners open only after argument validation, store
+recovery and worker startup. Before that, connection failure or timeout means unavailable, not
+healthy. Once serving, `readiness` classifies applied facts with this precedence:
+
+| Value       | Observable meaning                                                                       |
+| ----------- | ---------------------------------------------------------------------------------------- |
+| `draining`  | Data admission has stopped. The owner is settling work or joining workers.               |
+| `degraded`  | Descriptor-close debt is waiting for execution capacity. Pins and charges remain owed.   |
+| `saturated` | All data slots, operation credits or transfer buffers are occupied.                      |
+| `ready`     | Recovery finished, data admission is open and none of those resource conditions applies. |
+
+`ready` is admission eligibility, not a promise that every artifact, key or syscall will succeed.
+Individual namespace fences, reader pins and garbage entries remain visible at their existing
+Engine/Core owners. `io_failure_count` and `last_io_failure` are historical observations, not a
+current health probe. No duration threshold guesses whether an in-flight syscall is stuck. A known
+unknown physical outcome follows the existing fatal policy, never a successful ready response.
+
+`server/operator.rs` owns two slots with 8-KiB inputs and 17-KiB outputs, a total of 50 KiB of heap
+buffers plus inline records and kernel socket costs. Each poll turn gives this lane one accept and
+one nonblocking socket operation per occupied slot before data socket work. Parsing and capture are
+bounded by the existing header and 16-record page limits. It uses no Engine credit, file descriptor
+closure job or mutable worker observation. Data still receives its ordinary bounded turn. Drain
+continues servicing this lane while awaiting settlement and worker joins. Ordinary operator peer
+failures close only that slot, without request logging. Terminal drain logging occurs after drain,
+so a blocked log sink cannot strand otherwise runnable drain inspection.
+
+An operator request has a one-second absolute lifetime from backend acceptance, checked on each
+turn. Trickled headers and blocked output do not renew it. Expiry releases only the operator socket
+and buffers, never physical data obligations. If both operator slots are occupied, newcomers are
+closed rather than borrowing data capacity or growing a queue in userspace. The kernel backlog is
+not an additional admitted request pool. Dedicated upstream routing is necessary: reserving slots
+after parsing a shared listener would still let incomplete data headers consume classification
+capacity.
+
+Progress assumes the metadata owner is scheduled and its bounded turns can execute. No hard
+wall-clock service guarantee covers OS starvation, blocked logging during startup, process failure
+or a permanently blocked owner. nginx's shared authentication/CPU capacity is a separate limit. The
+native lane checks control completion within one second and the selected protected saturation
+fixture within two seconds, including TLS and bcrypt cost 12. Those qualification bounds are not
+cancellation guarantees or authentication-flood qualification. An external whole-request deadline
+must report timeout or unavailability if the owner or proxy cannot respond.
+
+#### Diagnose through protected inspection
+
+Use a private credential file, a trusted CA and a whole-request deadline, for example:
+
+```sh
+curl --silent --show-error --fail --connect-timeout 1 --max-time 3 \
+  --cacert /private/ca.pem --netrc-file /private/operator.netrc \
+  https://127.0.0.1:9443/_inspect
+```
+
+The netrc file supplies the operator principal and password and must deny group/other access. A
+nonzero exit is unavailable or refused, not a healthy empty capture. Keep the listener address and
+CA appropriate for the provisioned service. Check the capture version, process and event positions
+before combining pages. Each `?slot=N` request is a separate observation.
+
+Start with `readiness`, then distinguish the resources rather than treating every 507 as disk full:
+
+- **Pin pressure:** entry pages show retired entries with nonzero `reader_count`, and `core.readers`
+  identifies their pins. Namespace/close operation owners can explain why a pin remains. Let readers
+  finish or investigate slow consumers. A client disconnect alone does not prove physical closure.
+- **Cleanup debt:** garbage entries remain charged in `stored_bytes`. A `cleanup` operation shows
+  issued reclamation. An I/O failure and persistent garbage without useful progress warrants
+  checking storage permissions, device space and filesystem health. Do not delete files behind a
+  live owner.
+- **Unavailable execution capacity:** `engine.available` is zero, with credits retained in
+  preparing, queued, executing or unapplied work. Held returns can look like execution until their
+  notifications reach the owner. Inspect ownership across captures, not instantaneous worker
+  activity. Stop adding pressure and investigate the storage path. Increasing connections does not
+  create credits.
+
+Pages can establish the presence of a cause, not its absence across unobserved slots. A fence or pin
+is not itself a failure. If the bounded probe times out, the truthful diagnosis is unavailable, not
+proof of disk failure or permission to restart or remove storage.
 
 <a id="provisional-operating-contract"></a>
 
