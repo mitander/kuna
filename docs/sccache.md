@@ -31,10 +31,10 @@ chain that could supply a hit.
 
 ### Use the protected gateway
 
-For the optional [protected profile](DESIGN.md#selected-remote-access-boundary), point
-`SCCACHE_WEBDAV_ENDPOINT` at the HTTPS cache listener, not the operator listener. Supply
-`SCCACHE_WEBDAV_USERNAME` and `SCCACHE_WEBDAV_PASSWORD` privately in the client environment. Never
-put a password in the endpoint URL, command arguments or source.
+After [configuring the protected gateway](protected-access.md), point `SCCACHE_WEBDAV_ENDPOINT` at
+the HTTPS cache listener, not the operator listener. Supply `SCCACHE_WEBDAV_USERNAME` and
+`SCCACHE_WEBDAV_PASSWORD` privately in the client environment. Never put a password in the endpoint
+URL, command arguments or source.
 
 A writer uses `SCCACHE_WEBDAV_RW_MODE=READ_WRITE`. A reader uses `SCCACHE_WEBDAV_RW_MODE=READ_ONLY`,
 which skips sccache's startup write probe. Reader misses compile locally without populating the

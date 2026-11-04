@@ -103,15 +103,9 @@ client and measurement tests. It also verifies retained observations independent
 produced them. Node runs the contributor type checker, not the cache. Tests build their own fixtures
 and own their temporary stores and listeners.
 
-Changing a tool's implementation language is useful when it replaces a complete responsibility,
-retires the old owner and preserves independent observations. More Rust or two passing
-implementations don't by themselves reduce maintenance. A complete Rust migration isn't a V1 goal or
-release gate.
-
-Process ownership matters here too. A compiler command ending doesn't establish sccache daemon
-retirement, just as a successful cache response doesn't prove all filesystem owners have settled. A
-tooling replacement must preserve malformed-HTTP checks, store protection and locking,
-corruption/cleanup cases, post-header EOF, redaction and independently observed process/resource
-retirement. Verifiers must retain exact decoder behavior and raw negative fixtures. Keep shared
-process support until every consumer has moved, and retire duplicate implementations rather than
-maintaining two answers indefinitely.
+A tooling replacement must retire a complete responsibility while preserving its observations and
+process ownership. Compiler-command exit is not daemon retirement. Keep shared process support until
+all consumers move, and retire duplicate implementations. Preserve the
+[protocol/storage and lifecycle checks](TESTING.md#coverage-by-guarantee), credential redaction and
+verifiers' exact decoder behavior and raw negative fixtures. Implementation language or two passing
+copies do not establish reduced maintenance. A complete Rust migration is not a V1 release gate.

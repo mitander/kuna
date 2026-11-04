@@ -31,15 +31,10 @@ Engine's production coordinator run under simulation, with independent expectati
 resource lifetimes. The sccache route stays available as an experimental client, without making the
 storage engine depend on compiler formats.
 
-Complete publication, full replacement reservations, pinned-reader accounting and verification
-before HTTP 200 are implemented under the assumptions below. Production disk work uses bounded
-workers with pending HTTP continuations. A protected installed service is not implemented. Source
-and native observations do not qualify an installed assembly.
-
-Some mechanisms are deliberately still candidates: CLOCK, a capped-bucket index, resumable
-reclamation and recovery without eagerly hashing every body. Host size, useful capacity, entry
-counts and worker/buffer budgets need workload evidence too. Better builds, lower cost or simpler
-operation than another cache remain claims to measure, not consequences of using Rust.
+CLOCK, a capped-bucket index and recovery without eager body hashing remain candidates, not
+implemented requirements. Host size, useful capacity, entry counts and worker/buffer budgets need
+workload evidence. The [status table](#implementation-and-qualification-status) distinguishes
+implemented paths from remaining qualification.
 
 ### Accepted costs
 
@@ -65,41 +60,35 @@ provenance statement or proof that an artifact belongs to its inputs. Different 
 replace one another at the same key. There is no compare-and-swap, immutable-object, exactly-once
 publication or server-side recipe execution contract.
 
-The client knows the exact inputs and recipe that make work reusable. It owns the artifact's schema,
-provenance, current permissions, derivation and refresh policy. It also decides how long to spend on
-the cache before falling back. Kuna validates the key, framing and body bounds, publishes complete
-bytes, and accounts for the resources needed to store and serve them.
+The client owns reusable-work identity, artifact schema, provenance, current permissions,
+derivation, refresh and fallback. Kuna validates the key, framing and body bounds, publishes
+complete bytes and accounts for storage and execution resources.
 
-A valid checksum can protect the wrong result perfectly. The client still has to check that an
-artifact belongs to the requested inputs and is permitted for this use. Original source evidence,
-current instructions, graph/index semantics and authoritative annotations stay outside Kuna. A warm
-hit grants no new permission to disclose source material.
-
-Clients must remain correct if every cached value disappears. Kuna is not the sole home for a
-source, durable record or annotation.
+A valid checksum can protect the wrong result perfectly. Clients must still validate applicability
+and current permission on every hit. Source evidence, instructions, recipes, graph/index semantics
+and authoritative annotations stay outside Kuna. A warm hit grants no new permission. Clients must
+remain correct if the whole cache disappears, so Kuna cannot be the sole home for source or durable
+records.
 
 ### First artifact-client transport and isolation
 
-The first artifact-client trial will use the existing `/rust-ci/v1/a/b/c/KEY` object route, with
-fanout matching the first three key characters. No artifact client is qualified yet. The path is a
-compatibility spelling, not a compiler-format parser. An artifact client needs only GET with no body
-and PUT with one numeric Content-Length, under the existing
-[framing and resource limits](#protocol-and-resource-budget). A complete GET has status 200 and the
-declared body length. PUT success is 201 after publication application. Every connection closes. Do
-not infer HEAD, DELETE, conditional writes, list operations or general WebDAV compatibility. The
-sccache probe and collection methods remain compatibility behavior, not artifact requirements.
+The first artifact-client trial uses the existing `/rust-ci/v1/a/b/c/KEY` route, with fanout
+matching the first three key characters. It needs GET with no body and PUT with one numeric
+Content-Length under the [protocol limits](#protocol-and-resource-budget). GET success requires 200
+and the complete declared body. PUT returns 201 after publication application. Connections close. No
+HEAD, DELETE, conditional writes, listing or general WebDAV support is implied.
 
-A stable neutral route is the alternative. It adds parser, compatibility and qualification work
-without changing storage ownership. Defer it until a real client demonstrates a requirement the
-existing route cannot meet. No new engine, namespace or client SDK is selected for this trial.
+The route spelling is compatibility, not a compiler-format parser. A neutral route would add parser
+and qualification work without changing storage ownership. No new route, namespace or SDK is
+selected without a demonstrated client requirement. No second artifact client is qualified yet.
 
 Use a dedicated loopback instance and owned store for each client trial. Mixed-client shared-store
 interference is excluded from the first support profile, not qualified isolation. Shared entry and
 byte pools permit eviction and resource interference even when keys never collide. Clients should
 hash an unambiguous, versioned, domain-separated identity into the required key spelling to avoid
 accidental overlap. That convention supplies no authorization, provenance or per-client quota. All
-local processes that can reach the listener must be trusted. The planned
-[protected service](#transport-and-access) still trusts every writer across its cache.
+local processes that can reach the listener must be trusted. The optional
+[protected profile](#transport-and-access) still trusts every writer across its cache.
 
 ### Build-client traces
 
@@ -130,9 +119,8 @@ promise builds always succeed during cache failure. The
 
 ### Artifact-client traces
 
-Consider a tool that derives an expensive skim from a source document. The proposed Minnas
-integration is one example, not an implemented client or a storage-engine dependency. Another real
-producer can exercise the same boundary. Kuna doesn't need to know what a skim is.
+A producer of derived artifacts can use the same byte-storage boundary without teaching Kuna its
+application semantics:
 
 ```text
 exact source identity + versioned recipe/settings → domain-separated key → GET Kuna
@@ -142,13 +130,10 @@ exact source identity + versioned recipe/settings → domain-separated key → G
     valid derived artifact → optional bounded PUT, independent of returning the usable result
 ```
 
-For example, a source-local skim's client envelope must identify its schema, exact source version,
-recipe and relevant model/settings, plus the derived bytes and their evidence references. It is
-inside Kuna's opaque body and distinct from Kuna's 48-byte storage envelope. A question-dependent
-artifact also needs the query, scope and relevant corpus identity. The producer must define the
-canonical identity encoding and validate it against current source and permissions on every hit.
-Several model outputs may be valid for one recipe. The client owns selection and refresh, not a
-claim of deterministic generation.
+The producer defines the canonical identity and versioned client envelope, including all inputs that
+affect applicability, such as source version, recipe, settings and scope. This envelope is inside
+the opaque body, distinct from Kuna's storage envelope. Selection and refresh remain client policy
+even when several derived outputs are valid for one identity.
 
 ```text
 cache returns intact bytes for an old recipe → client rejects applicability → derive current result
@@ -157,13 +142,10 @@ later GET may find a complete value or miss → validate again, do not repeat a 
   merely to resolve the lost PUT reply
 ```
 
-The client must bound the entire optional-cache path, including lookup, retries and publication, not
-just renew a deadline for each request. It must define what happens when derivation itself fails or
-source evidence is unavailable. Kuna does not call a provider, recover missing evidence, interpret
-instructions or decide graph/index/annotation validity. Before recommending the separate service,
-compare isolated Kuna with both no cache and competent app-owned storage. The
-[client qualification requirements](TESTING.md#qualify-a-selected-artifact-client) define the
-comparison and its evidence.
+The client must bound the entire optional-cache path, including lookup, retries and publication, and
+define derivation/source-unavailability failures. Kuna neither executes recipes nor recovers source
+evidence. The [client qualification requirements](TESTING.md#qualify-a-selected-artifact-client)
+cover applicability, failure trials and comparison with no cache and competent app-owned storage.
 
 ### Observable results and failure domains
 
@@ -222,21 +204,12 @@ workers. Restart always goes through store recovery.
 
 ### What still needs proof
 
-The second client's producer owns the exact identity encoding, versioned envelope, applicability,
-fallback and evidence references. Its workload needs to demonstrate useful validated reuse and
-failure behavior. No particular application is a prerequisite for the storage engine.
-
-Kuna's runtime and service maintainers own useful-capacity measurements, worker execution and
-protected installation under the resource/access commitments below. Candidate capacity numbers
-aren't supported settings. The sccache integration maintainer separately owns released-client,
-aggregate whole-build outage and installed-route evidence. Its paused profile decision is unchanged.
-
-The [support matrix](../README.md#current-support-and-limitations) distinguishes compatibility from
-qualification. An artifact-only release need not wait for sccache feasibility, but must qualify its
-own real client/profile and the applicable backend/service guarantees. A release claiming sccache
-support must also meet the unchanged released-client, five-second whole-build outage and installed
-build-route requirements. The [guarantee map](TESTING.md#artifact-contract-evidence) assigns proof
-owners without introducing another test framework.
+No second producer or installed service is qualified. Each producer must establish applicability,
+useful reuse and fallback for its own profile. Server/service qualification separately establishes
+capacity, access and lifecycle behavior. An artifact-only release need not wait for sccache, but
+cannot claim build support by preserving compatibility alone. See the
+[guarantee map](TESTING.md#artifact-contract-evidence) and
+[release requirements](#qualify-the-assembled-service-before-claiming-support).
 
 ### Useful at capacity
 
@@ -275,16 +248,14 @@ or global storage capacity for unrelated work.
 
 ## Implementation and qualification status
 
-The current server runs bounded disk workers and binds loopback only. Engine alone applies metadata
-and settlement. Implementation and qualification are separate: native thread/poll-loop observations
-are not installed-service or useful-capacity qualification.
+Engine alone applies metadata and settlement. Serving supports loopback TCP or protected Unix
+sockets. Implementation is not installed-service or useful-capacity qualification.
 
-| Area               | Running today                                                                                 | Still to establish                                                          |
-| ------------------ | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| Uploads            | Engine coordinates setup, body writes, publication and passive cleanup through workers.       | Released-client and installed qualification of the integrated source.       |
-| Reads and eviction | Owned open, verification, streaming, closure and eviction retain pins and key-local ordering. | Kernel-induced failures and installed lifecycle qualification.              |
-| Disk workers       | Bounded submission/returns, pending HTTP phases, off-owner close and returning-I/O drain.     | Sustained capacity, permanently stalled syscalls and installed shutdown.    |
-| Protected service  | Loopback server, no authentication or installer.                                              | TLS/proxy permissions, protected operator access and the installed journey. |
+| Area              | Implemented                                                                                                 | Remaining qualification                                                                              |
+| ----------------- | ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Storage lifecycle | Private uploads, complete publication, verified reads, pinned replacement and bounded multi-victim eviction | Useful sustained capacity and the claimed installed/client route                                     |
+| Disk execution    | Bounded workers and returns, pending HTTP phases, off-owner close, passive cleanup and returning-I/O drain  | Installed shutdown/lifecycle and operating resource budgets. Blocked syscalls remain noncancellable. |
+| Protected access  | nginx TLS and reader/writer/operator roles, private data/operator sockets and bounded operator admission    | Installed assembly, proxy authentication/load budget and release-profile evidence                    |
 
 The mechanisms below distinguish current behavior, adopted obligations and replaceable candidates.
 [TESTING](TESTING.md) explains what each observation establishes. [README](../README.md) covers
@@ -349,10 +320,8 @@ cancelling the upload.
 
 ### Publication lifecycle
 
-A PUT brings a client key and a declared length. Although the key resembles a content hash, it
-identifies client-chosen reusable work, not necessarily the stored bytes. Two complete uploads under
-the same key can differ. Kuna records a separate SHA-256 body digest to check storage integrity.
-That digest cannot tell whether the artifact belongs to the key.
+A PUT brings a client key and declared length. Kuna computes a separate SHA-256 digest for the
+stored body. Publication proceeds in three steps:
 
 1. **Validate and reserve.** Check the path, framing and length before admission. Then reserve an
    upload record, a new entry and the full body charge, including its 48-byte envelope. No file
@@ -378,19 +347,14 @@ Publication needs no transfer buffer, but holds the namespace fence through appl
 closes publication's descriptor before returning its completion. Metadata application and HTTP
 success therefore follow physical closure without another owner round trip.
 
-Follow [`server.rs`](../crates/kuna-server/src/server.rs)'s `begin_upload`, `write_upload_chunk` and
-`publish_upload` into Engine's [upload lifecycle](../crates/kuna-engine/src/lifecycle.rs) and
-[private-write payload](../crates/kuna-engine/src/write.rs). The
-[file adapter](../crates/kuna-server/src/files.rs) writes envelopes, renames and unlinks. It does
-not decide visibility or release charges.
+Engine's [lifecycle](../crates/kuna-engine/src/lifecycle.rs) and
+[private writes](../crates/kuna-engine/src/write.rs) own coordination. The
+[file adapter](../crates/kuna-server/src/files.rs) executes I/O without deciding visibility or
+releasing charges.
 
 While the private entry exists, a second writer for its key gets 409. The previous complete value
 stays readable until publication unless admission pressure has already evicted it. An interrupted
 replacement can therefore leave the old value or a miss. It cannot leave a partial upload for GET.
-
-This requires temporary space and a full replacement reservation. The benefit is a publication
-boundary enforced by the server, rather than a hope that each client will detect and repair an
-unfinished value.
 
 <a id="cancel-an-upload-without-forgetting-its-work"></a>
 
@@ -420,10 +384,6 @@ value stays charged while pinned. Applying observed failure instead moves the re
 charge to garbage. Cleanup becomes eligible only after pending work settles and descriptors close.
 Failed unlink keeps the charge for retry. Only application of successful unlink, including confirmed
 absence, permits reaping.
-
-Controlled Engine histories can instead retain publication's descriptor in its completion. The
-caller closes any returned descriptor after application and before requesting cleanup. These
-histories observe physical execution, metadata application and descriptor closure separately.
 
 A lost completion or unknown rename outcome takes neither application path. Keep the credit, fence
 and storage obligation until recovery or a proven settlement path resolves it. A missing HTTP reply
@@ -486,9 +446,8 @@ measurements and independent qualification. It isn't just a faster implementatio
 
 Lookup scans the entry array. Before selecting an eviction victim, admission rejects a
 body-plus-envelope charge larger than the total configured logical byte budget. Eviction cannot make
-that upload fit even in an empty store, so it must not discard useful values. Core owns this budget
-calculation. The executable regression checks the 104-byte budget against a 105-byte charge,
-retained bodies, unchanged ownership and private files.
+that upload fit even in an empty store, so it must not discard useful values. This check is not a
+general side-effect-free rejection promise: other pressure attempts may evict before failing.
 
 A single-victim retry can reject a larger artifact even when several eligible values would make
 room. Engine instead owns one resumable pressure admission. Before claiming it, Core checks the key,
@@ -515,7 +474,7 @@ proven settlement.
 
 This is not a rollback transaction or a promise to find every packing. Pins, unavailable identities,
 namespace conflicts, scan exhaustion and the request deadline can still reject an upload after
-successful evictions. The pre-eviction check is not a general side-effect-free rejection promise.
+successful evictions.
 
 Serializing new admissions is the smaller capacity owner than multiple pending claims with separate
 arbitration. The cost is global admission backpressure while a pressure attempt owns reclamation. A
@@ -552,58 +511,31 @@ A work bound limits cost per operation. It doesn't establish sufficient throughp
 
 ### Confidence disciplines in Rust
 
-Rust can prevent two owners from moving the same file. It can't prove an unlink succeeded, that a
-completion was applied, or that a reader got the right version. Kuna's bounded-work and simulation
-disciplines draw on
+Rust can prevent two owners from moving the same file. It cannot prove unlink succeeded, a
+completion was applied or a reader got the right version. Kuna draws on
 [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/0450c32b2c3c3ab6114f3402cc601341cc8192aa/docs/TIGER_STYLE.md)
 and TigerBeetle's
 [simulation design](https://github.com/tigerbeetle/tigerbeetle/blob/0450c32b2c3c3ab6114f3402cc601341cc8192aa/docs/internals/vopr.md)
-to test those obligations. These are design commitments, with implementation limits called out where
-they matter.
+for bounded work, explicit invariants and independent fault histories, not its storage architecture.
 
-A lifecycle change starts with its invariant, fault assumptions and an independent observation that
-could expose a violation. Balanced accounting alone can't detect the wrong value or owner. Modeled
-effects must exercise production coordination against independently expected bytes, generations,
-pins and charges, using both targeted histories and varied inputs. A healthy suffix checks whether
-work settles after faults stop. Permanent faults still have to preserve safety.
+Resource arithmetic and conversions are checked. Release overflow checks stay enabled, generations
+never wrap, and fixed-width external identities/byte quantities convert to indices with checks.
+Saturating diagnostics cannot invalidate an ordering or snapshot-identity claim.
 
-Resource arithmetic and conversions are checked explicitly. Release overflow checks stay enabled,
-generations never wrap, and external identities and byte quantities use fixed widths with checked
-conversions to Rust slice indices. Saturating diagnostics cannot silently invalidate an ordering or
-snapshot-identity claim.
+Owned steady-state storage is preallocated. Scans, queues, captures and retries have explicit bounds
+and continuations. An allocation exception names its owner, maximum and purpose. This is not a claim
+that dependencies, the allocator or the OS never allocate.
 
-Owned steady-state storage is preallocated. Scans, queues, captures and retries each have a bound,
-with explicit continuations for longer work. An allocation exception needs a named owner, maximum
-and purpose. Measured allocation and failure paths matter more than claiming the whole process, its
-dependencies and the OS never allocate.
+Essential cheap guards remain active at the operation owning the fact, including in release builds.
+Whole-state ownership audits belong in tests, not every serving turn. Invalid input, exhaustion,
+stale notifications and known I/O failures remain handled operating conditions. Internal ownership
+contradictions follow the [process-fatal policy](#observable-results-and-failure-domains).
 
-Jobs and completions carry owned resources across the executor boundary. A copied receipt doesn't
-carry settlement authority. Dropped jobs, lost completions and implicit descriptor destruction still
-need accounted outcomes. On an internal contradiction, serving stops instead of returning a miss or
-success. A deadline, panic or disappeared request cannot resolve an unknown physical outcome.
-Recovery or proven settlement must do that. Malformed input, pressure, disconnects, stale
-notifications and filesystem errors remain ordinary handled results, not assertion failures.
-
-Essential cheap guards stay active in release builds at the operation that owns the fact. For
-example, the private-write executor asserts that a syscall cannot report more bytes than offered.
-Setup asserts that success includes a descriptor. Engine checks the completion identity, phase and
-outcome before application. These checks do not turn invalid HTTP, exhausted credits or known I/O
-failure into assertion failures. Whole-state ownership and charge audits remain test work, not a
-per-request serving requirement. The native lane separately exercises the release-configuration
-fatal-process policy with surviving worker ownership.
-
-The fault model precedes its generator. Define partial progress, delayed outcomes and legal
-completion orders; distinguish environmental failure from an executor violating its own contract.
-Challenge the checker with wrong-byte, wrong-generation, early-release and lost-completion negative
-controls. Native worker/filesystem and installed-client observations remain necessary. More seeds
-cannot repair a model that excludes the failing behavior.
-
-Kuna uses safe Rust, with the small allocator-measurement exception described in
-[STYLE](../STYLE.md#unsafe-code). Concrete state, bounded records and direct transitions make the
-ownership visible. Maintained dependencies handle parsing, hashing and OS interfaces. The influence
-is in the disciplines, not TigerBeetle's storage architecture. Kuna has no assertion-density or
-function-length quotas and no zero-dependency rule. Direct I/O and consensus aren't selected. Local
-code-expression rules remain in STYLE.
+[Test boundaries](TESTING.md#test-boundaries) and the
+[simulation contract](testing/simulation.md#simulation-contract) define independent expectations,
+fault assumptions and healthy settlement after faults stop. Balanced totals alone cannot establish
+the right value or owner. Kuna uses safe Rust with the
+[allocator-measurement exception](../STYLE.md#unsafe-code). Style owns code-expression rules.
 
 <a id="selected-coordinator-boundary"></a>
 
@@ -625,18 +557,11 @@ developer tool:
 Dependencies run `kuna-server` → `kuna-engine` → `kuna-core`. The server also uses Core's identities
 and immutable facts. It has no route around Engine for mutable metadata access.
 
-Private writes already follow this split in serving and simulation. A job owns its private
-descriptor, hash state and fixed buffer through preparation, submission, execution and application.
-A known partial or error outcome returns those resources with the actual successful prefix.
-Cancelling the request suppresses old progress delivery, not ownership of the operation or storage.
-
-Production disk execution uses the native executor below. Serving and controlled simulation use the
-same Engine jobs, completions and settlement for uploads, reads and eviction. The HTTP driver owns
-bounded continuations, not a second coordinator. Descriptor closure also uses Engine credits. The
-driver always has a disk executor. Test-only controlled execution queues the same Started/Completed
-events as native workers, without Engine or request authority. Both use the driver's pending phases
-and completion routing. Production has no absent-executor or inline-application mode. Production
-routing, disconnect, closure and fatal-process histories run in the native lane.
+Serving and simulation share Engine jobs, completions and settlement for uploads, reads and
+eviction. The HTTP driver owns bounded continuations, not another coordinator. Production always
+uses the native disk executor, including descriptor closure. Test-controlled execution queues the
+same Started/Completed events through production completion routing without metadata or request
+authority.
 
 ```text
                        ┌──────────────┐              ┌──────┐
@@ -653,18 +578,12 @@ HTTP / simulator ────→ │    Engine    │ ──calls────→
 _Figure 1. Selected architecture. Calls transfer control. Jobs and completions transfer ownership of
 files, buffers, hash state and outcomes. The independent oracle isn't shown._
 
-Each operation has an identity and phase record of its own. All disk work shares one job/completion
-envelope and one credit phase machine. Operation-specific payloads own execution and metadata
-settlement, so adding work does not require another submission or notification lifecycle. Jobs take
-files, fixed buffers and hash state into I/O. Ordinary success and failure return those resources,
-partial progress and a physical outcome. Rejected submission returns the job so admission can roll
-back. The coordinator applies each outcome exactly once, including work whose request is now
-obsolete.
-
-Real and modeled execution share a small private operation interface. Core stays concrete and
-independent of filesystem or runtime types. Put thread-specific `Send` requirements at the worker
-boundary. Additional traits, packages or backend machinery need a concrete ownership benefit or
-measured access pattern.
+All disk work shares one job/completion envelope and credit phase machine. Operation-specific
+payloads own files, buffers, hash state and physical outcomes. Known partial/error outcomes return
+resources with actual progress. Rejected submission returns the unissued job for retry or rollback.
+Engine applies each outcome once, including work whose request is obsolete. Copied receipts identify
+work without carrying its resources or settlement authority. Core remains independent of filesystem
+and runtime types, with thread-specific requirements at the worker boundary.
 
 These cross-crate Rust interfaces are private implementation contracts, not a supported SDK. The
 external interfaces are HTTP, configuration, diagnostics and installation behavior. Tests must work
@@ -699,14 +618,9 @@ candidate against those records. A fenced victim consumes scan budget but no new
 cannot claim the same key twice. If no eligible victim is found, an encountered fenced candidate
 returns Busy. With no candidate, including when all values are pinned, it returns None.
 
-A separate key map would duplicate the retained entry identity and add capacity, insertion and
-release obligations. At this operation bound, scanning the existing records is the smaller owner.
-This is not a new lookup index or eviction policy.
-
-An owned rename can finish before the coordinator applies its completion. Opening the new filename
-against old metadata in that interval could give a reader the wrong file. The coordinator therefore
-fences read-open, publication and eviction until both the filesystem result and metadata transition
-have been applied. Releasing at rename would leave the very gap the fence is meant to close.
+Scanning existing operation records avoids a second key map's capacity and release obligations. The
+fence must span metadata application, not just physical rename, or a new open could combine the new
+filename with old metadata:
 
 ```text
 acquire ─→ namespace I/O ─→ result ready ─→ apply to Core ─→ release
@@ -727,24 +641,16 @@ rollback releases its unissued fence. Acceptance moves the upload to noncancella
 Read-open claims the same fence when it pins metadata and releases it only when the adapter applies
 the open result, including failure. Eviction claims it at victim selection and releases it after
 successful metadata application or observed unlink failure. Unknown outcomes keep the fence held.
-Read-open and eviction each own an operation credit that also identifies their key-local fence.
-Cancelling an issued open retains its pin and fence until the open result is applied. Production
-then releases the open credit and fence, but retains the pin and any returned descriptor for a
-separate close job. Only application of physical closure releases that pin. Controlled Engine
-histories using `apply_read` instead close cancelled resources inline during open-result
-application. Rejected submission returns the job for rollback without issuing I/O. Failed unlink
-retains the visible value and charge, while an unapplied successful unlink keeps its charge and
-fence.
+Cancelling an issued open retains its pin and fence until open-result application. Production then
+releases the open credit/fence but retains the pin and returned descriptor for a worker close job.
+Only close application releases the pin. Failed eviction unlink retains the visible value and
+charge. Successful but unapplied unlink retains its charge and fence.
 
 <a id="credits-and-buffers"></a>
 
 <a id="budget-in-flight-operations-and-buffers"></a>
 
 ### Operation credits and buffers
-
-The disk workers share a bounded queue. Its receiver mutex protects dequeue only, never I/O or a
-Core transition. Separate round-robin queues could leave work behind a stuck worker while another
-worker has nothing to do.
 
 Taking a job out of the queue doesn't return its operation credit. The job still exists, and its
 completion may later wait for the coordinator. For Q credits, every operation must remain in the
@@ -831,12 +737,10 @@ The native executor in `crates/kuna-server/src/executor.rs` implements the produ
 return protocol. Its concrete job/completion variants execute Engine operations and the file
 adapter. There is no second metadata owner, boxed per-job callback or public executor SDK.
 
-The selected implementation uses the standard library's fixed-buffer `sync_channel`, rather than
-implementing another queue or adopting a queue dependency. The former synchronous callback needed no
-queue, wakeup or thread lifecycle, but could not return to polling during filesystem work. The
-bounded standard-library channel supplies owned message transport and disconnection. Kuna still owns
-return reservations, start/result ordering, wakeup and settlement. A different channel would need
-evidence that it removes one of those responsibilities or solves a measured problem.
+Standard-library `sync_channel` supplies bounded owned transport and disconnection without a custom
+queue. Kuna still owns return reservations, notification order, wakeup and settlement. A shared
+receiver holds its mutex only for dequeue, never I/O, so a free worker can take queued work even if
+another worker is stuck.
 
 Startup takes an already validated Engine with no pending work, readers or uploads. It checks
 `0 < queue_max <= operations_max`, `0 < workers_max <= operations_max`, and a requested per-worker
@@ -900,15 +804,10 @@ stop and cleanup receives fair scheduling. No elapsed deadline is a successful d
 or permanent unlink failure leaves the process draining with its store locked. Signals still end the
 process rather than initiating this drain. Safe Rust and `join` cannot cancel a stuck syscall.
 
-Every accepted job needs reserved return capacity so an occupied submission queue cannot deadlock
-the owner that must drain outcomes. Queue occupancy alone cannot establish this. Descriptor close
-also belongs in the executor ownership analysis: cancellation or an error-path `File` drop must not
-silently put blocking store work back on the owner. Closing precedes releasing the corresponding
-pin. Keep the store lock until every worker filesystem owner retires or the whole process ends;
-owner unwind or a supervisor's kill request alone does not prove retirement. The return-queue and
-worker-failure protocol above and the driver's process-fatal policy preserve this lock obligation.
-`File` destruction runs on workers during ordinary serving. Fatal owner paths abort instead of
-unwinding file-bearing resources onto the metadata thread.
+Reserved returns prevent a full submission queue from deadlocking drain. Ordinary descriptor closure
+stays on workers and precedes pin release. The store lock remains held until every filesystem owner
+retires or the process ends. A kill request or owner unwind alone does not prove retirement. Fatal
+owner paths abort instead of unwinding file-bearing locals onto the metadata thread.
 
 <a id="vocabulary"></a>
 
@@ -1048,13 +947,15 @@ the connection buffer. Running out of output space is an error, never partial su
 The server accepts:
 
 ```text
-kuna STORAGE_DIRECTORY PORT [DISK_BYTES_MAX]
+kuna STORAGE_DIRECTORY (PORT | --unix-socket ABSOLUTE_PATH) [DISK_BYTES_MAX]
      [--disk-bytes-max N] [--entries-max N] [--core-pool-bytes-max N]
+     [--operator-socket ABSOLUTE_PATH]
 ```
 
 Startup validates the arguments before allocating pools, recovering storage or binding a listener:
 
-- Named limits may follow the directory and port in any order.
+- Named options may follow the directory and data endpoint in any order.
+- `--operator-socket` requires Unix data mode and a distinct absolute socket path.
 - Repeated options and mixing named with positional byte limits are errors.
 - Counts must be nonzero u32 values with representable allocation layouts.
 - Storage must fit at least one 48-byte envelope. The Core-pool ceiling must be positive.
@@ -1144,24 +1045,22 @@ M_heap_pools = E * sizeof(Entry) + U * sizeof(Upload) + R * sizeof(Read)
 
 ### Worker memory qualification model
 
-**Design commitment:** count every simultaneous owner. **Qualification target:** the first worker
-candidate retains the current bounded connection output copy and adds queues and worker stacks. With
-C data connections, T operation buffers, Q credits and W workers, count:
+Count every simultaneous owner, including the implemented worker and operator paths. Add to the pool
+payloads above:
 
 ```text
-M_owned = Core pools + index/policy records
-        + C * (connection records + header_bytes + output_bytes)
-        + T * (buffer-slot records + transfer_bytes) + Q * operation records
-        + submission/return storage + operator storage + W * configured_stack_bytes
+M_owned = M_heap_pools + inline driver/connection records
+        + submission/return transport + operator buffers + W * configured_stack_bytes
 ```
 
-Count embedded fields once. T/Q count preparing, queued, issued and completion-pending owners.
-Sixteen 64 KiB connection outputs cost 1 MiB; eight operation buffers cost another 512 KiB.
-Returning a read completion can free its operation buffer while unsent bytes remain in the
-connection copy. Removing that copy is a separate proposal requiring explicit ownership until socket
-completion or close. Host RAM, cache size, entry count and W/Q/T remain qualification targets, not
-universal minimums or optimal constants. Operator admission has its own bounded budget. Worker
-stacks and runtime overhead still need measurement.
+Count embedded fields once and include any future index/policy storage. Sixteen 64-KiB connection
+outputs cost 1 MiB, eight operation buffers another 512 KiB, and the operator lane 50 KiB of
+buffers. Four requested 2-MiB worker stacks, channel/runtime overhead and OS stack rounding are
+additional. An applied read can release its operation buffer while unsent output remains
+connection-owned. Removing that copy would require another owner until socket completion or close.
+
+These owned-storage equations are not RSS bounds. Host size, cache size, entry count and worker,
+credit and buffer counts still need workload qualification, not just representable allocations.
 
 One starting profile to qualify is a 2-vCPU, 2-GiB host with 32 GiB of logical cache on local ext4
 SSD and 65,536 entry slots. These are candidate settings, not measured minimums, optimal values or
@@ -1217,10 +1116,9 @@ The versions describe distinct parts of the response:
 
 - Aggregate and Engine operation/credit records use version 4. Core's nested schema remains
   version 1.
-- `namespace_owners` replaces the single nullable `namespace` owner. Its 16 entries correspond to
-  operation slots. Each non-null publication, read-open, eviction or private-close owner identifies
-  an operation, not a reader or entry slot. Other work and unused slots are null. Keys remain
-  redacted.
+- `namespace_owners` has 16 entries corresponding to operation slots. Each non-null publication,
+  read-open, eviction or private-close owner identifies an operation, not a reader or entry slot.
+  Other work and unused slots are null. Keys remain redacted.
 - Operation records include a nullable reader identity and lifecycle kind. Read jobs retain their
   originating read/request identities after cancellation. Eviction and cleanup have no request,
   upload or reader identity. Body writes have a null lifecycle kind.
@@ -1229,9 +1127,9 @@ The versions describe distinct parts of the response:
 - Pool identities retain the spelling `{slot, generation}`. Operation identities remain separate
   from request and pool identities.
 - Available credits exclude work that is preparing, queued, executing or awaiting application.
-- The additive `pressure_admission` field reports the single admission identity, body length,
-  remaining victim-scan slots, pending unlink and cancellation flag. Null means no pressure owner.
-  It reports no key or payload, and is separate from physical operation credits.
+- `pressure_admission` reports the single admission identity, body length, remaining victim-scan
+  slots, pending unlink and cancellation flag. Null means no pressure owner. It reports no key or
+  payload, and is separate from physical operation credits.
 
 These records describe applied state, not executor scheduling at the instant of the request. HTTP
 captures can observe pending jobs while workers run or hold results. Close jobs use kind `close`.
@@ -1269,17 +1167,11 @@ remain outside the runtime.
 
 ### Driving, observing and judging
 
-The test driver, observer and judge have different jobs. Production Engine coordinates legitimate
-operations. Modeled execution supplies legal outcomes and virtual time. A native driver owns its
-child process, store, sockets and deadlines. Neither driver gets arbitrary mutable Core access.
-
-Inspection reports bounded immutable applied state. Native observations check actual bytes,
-descriptors and process/listener/store retirement. A driver's success receipt alone isn't proof that
-its resources retired.
-
-Independent expectations judge whether values, generations, charges and lifetimes are correct. They
-can share transport records or configuration, not the producer's acceptance predicate, serializer
-assumptions or eviction choices. Otherwise a producer and checker can agree on the same mistake.
+Drivers supply work and legal external outcomes through production Engine. Inspection reports
+immutable applied state. Independent expectations judge values, generations, charges and lifetimes.
+Native observers establish actual bytes, descriptors and process retirement. Sharing configuration
+or transport is fine, sharing production answers is not. [Testing](TESTING.md#test-boundaries)
+assigns these boundaries.
 
 <a id="tooling-replacement-policy"></a>
 
@@ -1293,8 +1185,8 @@ that a replacement must preserve.
 Simulation runs production Engine/Core transitions against a simpler, independent model of values
 and resources. The oracle must expose ownership defects even when production assertions don't fire.
 The [simulation contract](testing/simulation.md#simulation-contract) defines the independent
-observations and fixed-history requirements. Its
-[coverage inventory](TESTING.md#coverage-by-guarantee) lists the operation and fault histories.
+observations and fixed-history requirements. Its [guarantee map](TESTING.md#coverage-by-guarantee)
+connects contracts to their observations.
 
 Modeled execution lets tests hold physical outcomes before metadata application, but cannot supply
 kernel behavior or qualify real worker scheduling and delivery. If native defects repeatedly escape
@@ -1351,19 +1243,17 @@ Accept-Encoding are removed before forwarding. Credentials stay out of source, a
 diagnostics and captures. Unserved or encoded targets are refused before authentication and never
 reach Kuna.
 
-The protected profile starts Kuna with
-`STORAGE_DIRECTORY --unix-socket DATA_PATH --operator-socket OPERATOR_PATH`, never an additional TCP
-listener. Both socket paths must be absolute and distinct. The optional operator socket serves only
-inspection GETs and bounded pages. It cannot admit cache operations. Omitting the option keeps the
-legacy single-listener behavior, without independent operator admission. Storage must belong to the
-effective user and deny all group/other access. Its opened descriptor is checked before a marker is
-written. The socket parent must be a service-owned real directory, deny other access and group
-write, and have trusted ancestors and ACLs. The socket is created without replacing an existing
-entry, must inherit the provisioned directory group, and is set to 0660 before serving. A setgid
-runtime directory lets the dedicated proxy group connect while the store remains private to Kuna. No
-end user belongs to that group. Existing or stale endpoints are never automatically unlinked: first
-prove the old process is retired, then remove only its endpoint. Loopback mode keeps its existing
-trusted-local-account contract.
+The protected profile uses distinct private data and operator Unix sockets, with no backend TCP
+listener. The operator socket admits only inspection GETs/pages. Its separate admission cannot be
+obtained by reserving slots after parsing on a shared listener, where incomplete data headers could
+already exhaust classification capacity. Omitting the operator socket keeps legacy single-listener
+behavior without independent operator capacity.
+
+Store ownership, private modes, trusted socket parents and group-restricted 0660 sockets prevent
+local bypass. End users must not join the proxy group. Kuna never replaces existing socket entries
+or automatically removes stale endpoints. The
+[setup guide](protected-access.md#prepare-storage-and-sockets) specifies the enforced checks and
+provisioning layout. Loopback mode retains its trusted-local-account contract.
 
 The public proxy allows cache routes explicitly and denies malformed or encoded aliases, inspection
 and readiness. Operators get a separate protected boundary. sccache 0.18.0 skips its write probe
@@ -1371,122 +1261,43 @@ with `SCCACHE_WEBDAV_RW_MODE=READ_ONLY`, so read-only clients need no probe-writ
 [released configuration](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Webdav.md) and
 [startup code](https://github.com/mozilla/sccache/blob/v0.18.0/src/cache/cache.rs#L318).
 
-### Configure the protected profile
+<a id="configure-the-protected-profile"></a>
 
-The qualification input is Debian 13's nginx 1.26.3 security package. Record the exact package and
-binary digest, and requalify affected behavior after updates. The profile runs one foreground,
-unprivileged nginx process, without a master/worker supervisor or hot reload. Both TLS listeners
-share that process. Distinct credentials are not independent CPU/admission capacity under load.
+### Proxy transport choices
 
-Provision a private nginx instance directory and a certificate/key valid for the selected hostname.
-No certificate issuer, service installation or system trust change is implicit. Copy the template to
-that directory as `nginx.conf`, replacing its literal placeholders. Do not replace nginx's
-`$request_uri` or other runtime variables.
+The [configuration guide](protected-access.md) owns account files, certificates, socket
+provisioning, startup and credential rotation. The selected nginx profile runs unprivileged in the
+foreground, without a master/worker supervisor or hot reload.
 
-| Placeholder                                              | Meaning                                                                            |
-| -------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `CERTIFICATE`, `PRIVATE_KEY`                             | Absolute PEM certificate chain and private-key paths                               |
-| `CACHE_BIND`, `CACHE_PORT`                               | Explicit cache listener address and port                                           |
-| `OPERATOR_BIND`, `OPERATOR_PORT`                         | Separate operator address and port, normally loopback or private management access |
-| `UPSTREAM_SOCKET`                                        | Absolute path to Kuna's protected data Unix socket                                 |
-| `OPERATOR_SOCKET`                                        | Distinct absolute path to Kuna's protected operator Unix socket                    |
-| `CACHE_ACCOUNTS`, `WRITER_ACCOUNTS`, `OPERATOR_ACCOUNTS` | Absolute paths to private hashed password files                                    |
+Requests/responses stream over HTTP/1.1 without whole-body proxy buffers, upstream keepalive or
+retries. Transfer-Encoding is explicitly rejected because nginx can otherwise de-chunk an already
+received body and synthesize Content-Length. Length framing remains Kuna's contract.
 
-For example, create password files inside the private instance directory using Apache `htpasswd`.
-These commands prompt for passwords, never putting them in argv. Bcrypt cost 12 is the selected
-profile input, not a demonstrated authentication throughput budget. Use unique high-entropy
-passwords within bcrypt's 72-byte limit.
+Downstream connections close explicitly, including authentication refusals. Short idle reuse caused
+released sccache to fail a parent PROPFIND before artifact PUT. Closure removes that reuse window at
+the cost of a TLS handshake per request, not by retrying or extending waits.
 
-```sh
-umask 077
-htpasswd -cB -C 12 writers.htpasswd writer
-cp writers.htpasswd cache.htpasswd
-htpasswd -B -C 12 cache.htpasswd reader
-htpasswd -cB -C 12 operators.htpasswd operator
-```
-
-The proxy identity owns these files and its TLS key. A typical provisioned layout has a 0700 store
-owned by Kuna, a 2750 runtime directory owned by Kuna with the dedicated proxy group, and a 0700
-nginx instance directory owned by the proxy identity. Ancestors must not let an outsider replace
-these directories. ACLs must not grant additional bypass access. Provisioning and actual
-cross-identity refusal are tested in an isolated environment, not inferred from mode-bit output.
-
-Validate with `nginx -p /absolute/instance/ -c nginx.conf -t`, then run the same command without
-`-t`. Keep it in the foreground. Start with loopback bindings. Exposing a public listener,
-installing a service or granting local identities is a separate operator action. For credential
-rotation, stop and reap this owned proxy, regenerate the affected files while preserving the writer
-entry in both cache files, validate and restart. This interrupts clients. It neither rolls back
-already-issued writes nor makes an ambiguous PUT safe to retry.
-
-The profile streams HTTP/1.1 bodies, disables response/request buffering and upstream keepalive, and
-disables retries for every method. It explicitly rejects Transfer-Encoding: nginx can otherwise
-de-chunk an already-received short body and synthesize Content-Length even with buffering disabled.
-Only length-framed uploads belong to Kuna's contract. The exact 64-MiB limit is exercised against an
-independent upstream byte counter, including header-time refusal before any upstream connection.
-
-Downstream HTTP keepalive is disabled too. nginx explicitly closes each cache/operator response,
-including authentication refusals. With short idle reuse enabled, released sccache produced
-`SendRequest: connection closed before message completed` during the parent PROPFIND, before issuing
-the artifact PUT. Explicit closure removes that reuse window at the cost of a TLS handshake per
-request. It does not add retries or extend any request wait.
-
-Selected waits are one second to connect, two seconds between upstream reads/writes, two seconds for
+The profile sets one second to connect, two seconds between upstream reads/writes, two seconds for
 client headers, ten seconds between client body reads and twelve seconds between downstream writes.
-They are inactivity/transport waits, not whole-operation bounds or physical settlement proof. Header
-storage is bounded by a 1-KiB initial buffer and two 4-KiB large-header buffers. Normal
-request/access logging is disabled and nginx diagnostics are limited to critical failures rather
-than retaining request URLs or credentials.
-
-Operators can request `GET /_inspect` and `GET /_inspect?slot=N` through the separate TLS listener.
-No cache routes or production fault controls are exposed there. Keep observation latency separate
-from workload measurements. Read the additive `readiness`, `data_admission_open`, `close_debt` and
-`operator` fields in the existing version-4 capture. HTTP 200 means a complete inspection, not
-necessarily readiness. There is no `/_ready` exception or second diagnostic schema. Installed
-service qualification is separate from source and loopback observations.
-
-<a id="distinguish-readiness-from-process-existence"></a>
+These are transport/inactivity waits, not whole-operation bounds or settlement proof. Header storage
+uses a 1-KiB initial buffer and two 4-KiB large buffers. Normal access/request logging is disabled
+and nginx diagnostics are critical-only to avoid retaining URLs or credentials.
 
 ### Earlier Caddy transport experiment
 
-The loopback candidate in `tests/kuna_tooling/caddy.Caddyfile` uses Caddy 2.11.7. It is an
-experiment configuration, not an installer or a qualified remote-access profile. It keeps separate
-reader/writer and operator listeners bound to loopback, authenticates before routing, checks the
-original URI against the cache-route allowlist and removes Authorization before forwarding. The
-backend remains reachable directly on loopback in this experiment. TLS and Unix-socket/storage
-permissions still need assembled access qualification.
-
-The candidate streams length-framed requests and responses without whole-body proxy buffers. It uses
-HTTP/1.1 upstream, disables upstream compression and keepalive, strips Accept-Encoding, and sets
-zero proxy retries for every method. A lost PUT reply must remain ambiguous even when its complete
-value is already visible. Repeating it could replace a newer writer's value. Downstream keepalive
-can serve more than one request, but each gets a fresh upstream connection because Kuna closes
-responses. Chunked uploads are not converted into a new length-framed storage contract. They can
-expose either the backend's 400 framing refusal or a proxy 502 when upstream transfer fails. Neither
-outcome establishes publication. The tests independently check unchanged old bytes.
-
-The initial transport settings are a one-second dial timeout, two-second upstream header/read/write
-waits, ten-second downstream body-read and twelve-second response-write waits, an 8192-byte proxy
-header limit and a 64-MiB body limit. These are experiment settings, not whole-operation guarantees.
-Read/write waits can be renewed by progress. They neither reclaim Kuna's physical obligations nor
-bound a build's repeated cache attempts.
-
-Caddy 2.11.7 enforces upstream `read_timeout` and `write_timeout` only for TCP connections. Its
+Caddy 2.11.7's
 [HTTP transport](https://github.com/caddyserver/caddy/blob/v2.11.7/modules/caddyhttp/reverseproxy/httptransport.go#L361-L370)
-wraps `*net.TCPConn`, not Unix streams. A matched TLS experiment with a stalled response body closed
-the TCP upstream after two seconds but left the Unix upstream open until the observer's five-second
-cutoff. These settings must not be described as Unix-socket inactivity bounds. The Unix/TLS access
-candidate remains unqualified until this transport difference is resolved. The protected access
-regressions retain the stalled-body closure requirement rather than accepting the observer's cutoff
-as a proxy timeout.
+wraps TCP connections, not Unix streams, for upstream read/write timeouts. A matched TLS experiment
+closed a stalled TCP body after two seconds but left the Unix body open until the independent
+five-second cutoff. That cutoff is not a proxy timeout. This difference ruled out the tested Caddy
+profile for the selected access boundary without weakening stalled-body closure requirements.
 
-The native experiment independently observes complete file bytes, interrupted-upload cleanup,
-truncated delivery, absent versus stalled upstreams, role/route refusal, stripped credentials and
-one upstream attempt after a lost reply. Its default-flush versus `flush_interval=-1` comparison
-observes downstream-close propagation at the upstream socket for this pinned version. Both settings
-close the tested upstream response. Keep the default: negative flushing has no demonstrated benefit
-for this finite-artifact route. This is not proof of cancellation of a blocked filesystem call. Test
-credentials are fresh and loopback-only, with bcrypt cost 4 to keep transport checks cheap. Their
-cost is explicitly not deployment authentication/resource qualification.
+The retained [loopback experiment](TESTING.md#exercise-the-caddy-transport-candidate) reproduces
+transport and compiler observations. Both default flush and `flush_interval=-1` propagated the
+tested downstream closure, so the fixture keeps default flushing. These observations establish
+neither blocked-syscall cancellation nor a qualified remote service.
+
+<a id="distinguish-readiness-from-process-existence"></a>
 
 ### Readiness
 
@@ -1507,64 +1318,33 @@ Engine/Core owners. `io_failure_count` and `last_io_failure` are historical obse
 current health probe. No duration threshold guesses whether an in-flight syscall is stuck. A known
 unknown physical outcome follows the existing fatal policy, never a successful ready response.
 
-`server/operator.rs` owns two slots with 8-KiB inputs and 17-KiB outputs, a total of 50 KiB of heap
-buffers plus inline records and kernel socket costs. Each poll turn gives this lane one accept and
-one nonblocking socket operation per occupied slot before data socket work. Parsing and capture are
-bounded by the existing header and 16-record page limits. It uses no Engine credit, file descriptor
-closure job or mutable worker observation. Data still receives its ordinary bounded turn. Drain
-continues servicing this lane while awaiting settlement and worker joins. Ordinary operator peer
-failures close only that slot, without request logging. Terminal drain logging occurs after drain,
-so a blocked log sink cannot strand otherwise runnable drain inspection.
+[Operator admission](../crates/kuna-server/src/server/operator.rs) owns two slots, each with an
+8-KiB input and 17-KiB output, totalling 50 KiB of heap buffers plus inline records and kernel
+costs. Each poll turn grants one accept and one nonblocking operation per occupied operator slot
+before ordinary bounded data work. Parsing/capture use existing header/page bounds, no Engine
+credit, file-close job or mutable worker observation. Drain continues servicing inspection while
+settling work and joining workers. Peer failure closes only its slot without request logging.
+Terminal drain logging follows drain so a blocked sink cannot strand runnable drain inspection.
 
 An operator request has a one-second absolute lifetime from backend acceptance, checked on each
 turn. Trickled headers and blocked output do not renew it. Expiry releases only the operator socket
 and buffers, never physical data obligations. If both operator slots are occupied, newcomers are
 closed rather than borrowing data capacity or growing a queue in userspace. The kernel backlog is
-not an additional admitted request pool. Dedicated upstream routing is necessary: reserving slots
-after parsing a shared listener would still let incomplete data headers consume classification
-capacity.
+not an additional admitted request pool.
 
-Progress assumes the metadata owner is scheduled and its bounded turns can execute. No hard
-wall-clock service guarantee covers OS starvation, blocked logging during startup, process failure
-or a permanently blocked owner. nginx's shared authentication/CPU capacity is a separate limit. The
-native lane checks control completion within one second and the selected protected saturation
-fixture within two seconds, including TLS and bcrypt cost 12. Those qualification bounds are not
-cancellation guarantees or authentication-flood qualification. An external whole-request deadline
-must report timeout or unavailability if the owner or proxy cannot respond.
+Progress assumes a scheduled, runnable metadata owner. OS starvation, blocked startup logging,
+process failure, a wedged owner and nginx's shared authentication/CPU capacity can prevent service.
+The [native and protected checks](TESTING.md#integrated-worker-driver) use finite fixture
+allowances, not production latency or cancellation guarantees. External probes need a whole-request
+deadline that reports timeout or unavailability when the owner or proxy cannot respond.
 
-#### Diagnose through protected inspection
+<a id="diagnose-through-protected-inspection"></a>
 
-Use a private credential file, a trusted CA and a whole-request deadline, for example:
-
-```sh
-curl --silent --show-error --fail --connect-timeout 1 --max-time 3 \
-  --cacert /private/ca.pem --netrc-file /private/operator.netrc \
-  https://127.0.0.1:9443/_inspect
-```
-
-The netrc file supplies the operator principal and password and must deny group/other access. A
-nonzero exit is unavailable or refused, not a healthy empty capture. Keep the listener address and
-CA appropriate for the provisioned service. Check the capture version, process and event positions
-before combining pages. Each `?slot=N` request is a separate observation.
-
-Start with `readiness`, then distinguish the resources rather than treating every 507 as disk full:
-
-- **Pin pressure:** entry pages show retired entries with nonzero `reader_count`, and `core.readers`
-  identifies their pins. Namespace/close operation owners can explain why a pin remains. Let readers
-  finish or investigate slow consumers. A client disconnect alone does not prove physical closure.
-- **Cleanup debt:** garbage entries remain charged in `stored_bytes`. A `cleanup` operation shows
-  issued reclamation. An I/O failure and persistent garbage without useful progress warrants
-  checking storage permissions, device space and filesystem health. Do not delete files behind a
-  live owner.
-- **Unavailable execution capacity:** `engine.available` is zero, with credits retained in
-  preparing, queued, executing or unapplied work. Held returns can look like execution until their
-  notifications reach the owner. Inspect ownership across captures, not instantaneous worker
-  activity. Stop adding pressure and investigate the storage path. Increasing connections does not
-  create credits.
-
-Pages can establish the presence of a cause, not its absence across unobserved slots. A fence or pin
-is not itself a failure. If the bounded probe times out, the truthful diagnosis is unavailable, not
-proof of disk failure or permission to restart or remove storage.
+The [operator guide](protected-access.md#diagnose-pressure) shows bounded authenticated captures and
+how to distinguish pin pressure, cleanup debt and execution exhaustion. HTTP 200 means a complete
+inspection, not necessarily readiness. The version-4 `readiness`, `data_admission_open`,
+`close_debt` and `operator` fields supplement existing ownership records. There is no separate
+`/_ready` endpoint or diagnostic schema.
 
 <a id="provisional-operating-contract"></a>
 
@@ -1597,42 +1377,30 @@ aggregate whole-build backend-failure cost. Independent server, artifact-client 
 work can continue. The five-second whole-build allowance, no-companion policy and selected sccache
 0.18.0 profile pin are unchanged. This pause does not gate an artifact-only support profile.
 
-The matching-path Myran pilot reused 108 of 108 eligible compilations per variant, with exploratory
-compilation-only savings of 42–45%. Full CI showed no speedup at 256 entries and 1 GiB. That pilot
-established neither a useful larger capacity nor outage feasibility. The upstream timeout experiment
-then added 8.35 seconds and 7.99 seconds on successive clean builds in the same daemon, already
-exceeding the whole-build allowance before startup and final retirement costs. Increasing capacity
-cannot fix repeated backend-failure waits. Neither 512 entries at 1 GiB nor a larger envelope is
-qualified. See the [pilot's scope](testing/measurements.md#matching-path-myran-pilot) and the
-[upstream timeout observations](testing/client-qualification.md#investigate-configurable-upstream-timeouts).
-
-Reopen profile and capacity work only for a credible upstream path that bounds aggregate failure
-cost while preserving healthy reuse, later recovery and unknown PUT outcomes. That path must still
-pass workflow feasibility and released-client qualification. A proposed mechanism, a faster healthy
-build or a single bounded lookup is not enough.
+The [matching-path pilot](testing/measurements.md#matching-path-myran-pilot) demonstrated warm
+compiler reuse, not a full-CI win or qualified larger capacity. The
+[upstream timeout experiment](testing/client-qualification.md#investigate-configurable-upstream-timeouts)
+then exceeded the whole-build allowance on successive clean builds. More capacity cannot fix renewed
+backend-failure waits. Reopening requires a credible aggregate bound that preserves healthy reuse,
+recovery and unknown PUT outcomes, followed by workflow and released-client qualification.
 
 <a id="keep-worker-local-artifact-references"></a>
 
 ### Worker-local artifact references
 
-The starting workload is a clean ripgrep 15.2.0 debug build with Rust 1.98.0 and sccache 0.18.0,
-without path remapping. Compare each worker's cached artifacts with that worker's own uncached
-reference. They must match. Byte equality between workers is not required.
-
-The pinned Rust client hashes the compilation working directory and most Cargo environment values,
-including path inputs. Matching source at different worker roots therefore loses reuse. Kuna does
-not rewrite client keys to conceal this. Matching compiler-visible paths and the other key inputs
-needs separate qualification.
+Compare cached artifacts with each worker's own uncached reference, not byte equality across
+workers. sccache hashes the working directory and relevant Cargo path inputs, so identical source at
+different roots need not reuse keys. Kuna does not rewrite them. The
+[client reference](testing/client-qualification.md#worker-root-reuse) owns the pinned workload,
+artifact controls and cross-root limits.
 
 <a id="keep-ordinary-builds-free-of-a-companion"></a>
 
 ### Client companion boundary
 
-A normal build uses sccache directly with its configured backend. Kuna requires no client companion.
-Python fixtures and `xtask` are optional external qualification and measurement tools. Making a
-relay part of ordinary builds would add deployment, failure and maintenance obligations, whatever
-language it used. That requires an explicit product decision. An experimental fault relay is a
-fixture, not a supported build route.
+A normal build uses sccache directly, with no Kuna companion. Python fixtures and `xtask` are
+external development tools. A required relay would change deployment and failure responsibilities
+and needs an explicit product decision. Fault relays remain fixtures, not supported build routes.
 
 <a id="bound-the-whole-build-not-each-request"></a>
 
@@ -1641,7 +1409,7 @@ fixture, not a supported build route.
 For a release claiming sccache support, the selected outage allowance is still five seconds of
 additional whole-build cost against each trial's matched uncached reference. Count startup, cache
 attempts, retries, local compilation and client retirement. A renewable per-request timeout can't
-establish that bound. Neither server nor Caddy deadlines bound repeated client waits or attempts to
+establish that bound. Server and proxy deadlines do not bound repeated client waits or attempts to
 reach an unavailable backend.
 
 Direct sccache has not met this allowance. Relay-assisted experiments don't resolve the gap.

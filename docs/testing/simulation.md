@@ -28,8 +28,8 @@ beginning and executes one more event. A bookmark binds source SHA-256, compiler
 configuration, the two-value initial store, scheduler version, seed and prefix.
 
 Version 4 uses source-owned SplitMix64 with an FNV semantic signature. It includes owned upload
-lifecycle jobs and the shared namespace fence, which affects which operations can proceed. Refactors
-must preserve operation choice order, coverage bits and RNG draw order.
+lifecycle jobs and namespace ordering, which affects which operations can proceed. Refactors must
+preserve operation choice order, coverage bits and RNG draw order.
 
 Before seeded execution, the CLI and seeded tests flush a `simulation-reproduction` JSON record to
 stderr. It includes source SHA-256, executable-file digest, compiler, target, profile, optimization,
@@ -90,9 +90,9 @@ histories stop in Preparing, Queued, Executing and AwaitingApplication to challe
 buffer, pin or fence release. The cancellation history also retains its reviewed semantic snapshot.
 
 Native observations establish real bytes, inodes and descriptor lifetimes under controlled syscall
-outcomes. The executable has separate wire, restart and storage tests. Concurrent workers still need
-scheduling, completion delivery, fatal-failure, store-lock-retention and shutdown tests. Those paths
-remain unimplemented and unqualified.
+outcomes. [Executor and integrated worker tests](../TESTING.md#native-executor-protocol) exercise
+real scheduling, completion delivery, fatal paths, lock retention and drain. Executable tests cover
+wire behavior and restart. Those observations do not qualify an installed service.
 
 Receiving a completion doesn't make its resources available. These layers check that rule at
 different boundaries, with different evidence.
@@ -109,22 +109,15 @@ every event it checks:
 - Complete reservation/live/retired/garbage charges and the resource inequality.
 - The values lookup and pinned reads are expected to return.
 
-In [seeded.rs](../../crates/kuna-server/src/simulation/seeded.rs), `History::check` derives resource
-kind from each `Model.pending` intent: no owner for an absent record, one private file for idle
-intent, a write job for pending writes or a publication job for pending publication.
-`Model::check_credits` derives expected queued writes and publications from the same semantic
-intent, not the execution inventory. Writes hold a buffer. Publications don't. Cancellation retains
-the resource kind implied by still-pending I/O.
+[seeded.rs](../../crates/kuna-server/src/simulation/seeded.rs) derives resource kinds and credits
+from semantic pending intents, not the execution inventory. Writes hold buffers, publications do
+not, and cancellation retains the resource kind implied by still-pending I/O. Negative controls swap
+resource kinds or release/assign credits and buffers while totals remain balanced. The independent
+oracle must reject them without relying on a production assertion.
 
-Negative controls reject missing, extra and misclassified owners. A publication/private-file swap
-must fail even when aggregate counts and private bytes match. Forged captures also keep totals
-balanced while incorrectly releasing or adding a publication credit, or assigning it a buffer. These
-checks observe after-event ownership under the seeded scheduler's atomic rename/application
-boundary. Fixed held-result histories cover the gap that atomicity leaves.
-
-The oracle must find defects even when no production assertion fires. Its controls must challenge
-observations, not just provoke a panic. Fixed schedules and snapshots preserve semantic values,
-owners, charges and pending work. Private pool layout isn't a snapshot contract.
+These are after-event observations under atomic rename/application. Fixed held-result histories
+cover the gap that atomicity leaves. Snapshots preserve values, owners, charges and pending work,
+not private pool layout.
 
 ### Failure, overlap and healthy progress
 
@@ -152,11 +145,10 @@ or overflow changes also need a short declared seed set in the optimized executa
 seeds 0, 7 and 19 at 1,000 events with `cargo xtask explore`. Preserve stdout and stderr. Coverage
 and targeted mutation remain diagnostics without percentage gates.
 
-Every semantic counter must be nonzero across the fixed seeds. Healthy-window publications have a
-separate internal counter, outside replay JSON. A fault-only interval must not advance it. A seeded
-test checks that distinction with a fault-only interval that really publishes. Separate
-[observer controls](../TESTING.md#negative-controls-for-the-observers) reject wrong values and
-unowned pins.
+Every semantic counter must be nonzero across the fixed seeds. A separate healthy-window publication
+counter must not advance during fault-only intervals, even if they publish. See
+[observer controls](../TESTING.md#negative-controls-for-the-observers) for wrong-value and owner
+checks.
 
 ### Progress assumptions
 

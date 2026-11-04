@@ -187,11 +187,9 @@ settings. `http.jsonl` records the external fault. Successful artifacts, includi
 match the uncached reference. Daemon startup and retirement are outside these command timings. This
 experiment does not establish the five-second whole-build allowance.
 
-The investigation owns its response-free fixture in `lookup_proxy.py` and the watchdog lifecycle in
-`client_lookup.py`. The shared trace proxy retains only transport, redacted observations and its
-maintained interrupted-upload control. Removing the investigation does not require deleting stall
-policy from that shared owner. `test_lookup_proxy.py` observes the stall over real transport and
-handler retirement, while `test_client.py` checks that watchdog assistance fails.
+`lookup_proxy.py` owns the response-free fault and `client_lookup.py` its watchdog lifecycle,
+separate from shared trace transport. Native transport checks observe handler retirement. Offline
+client checks reject watchdog-assisted success.
 
 The fault normally stays held until cleanup. A 90-second watchdog releases it only as a fixture
 safeguard. That assistance produces `watchdog-release.json` and fails the experiment instead of
@@ -206,8 +204,8 @@ Upstream [#2953](https://github.com/mozilla/sccache/pull/2953) adds
 `SCCACHE_CACHE_READ_TIMEOUT_SECS`. It accepts positive whole seconds and defaults to 60. The timeout
 renews for each lookup. It does not bound startup, writes or the sum of waits along a build's
 dependency graph. The 29 October 2026 upstream check found `main` at the merge revision
-`dac6c807c65f5c9009efe492f458288a3c16248a`. The latest release, v0.19.0, predates it. This research
-revision does not replace the supported 0.18.0 pin.
+`dac6c807c65f5c9009efe492f458288a3c16248a`. The latest release at that check, v0.19.0, predates it.
+This research revision does not replace the supported 0.18.0 pin.
 
 Build that exact, unpatched source with Rust 1.98.0 on Linux x86-64. The research build used
 `CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --no-default-features --features webdav -j 2`. Keep

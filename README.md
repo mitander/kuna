@@ -16,11 +16,11 @@ survives without building a second cache.
 - Bound resource use and work before admitting a request.
 - Keep code direct, name the domain facts, and challenge guarantees with independent tests.
 
-Disk workers let unrelated keys progress while one operation waits, provided workers and capacity
-remain available. Next comes useful service under sustained pressure, better admission at capacity
-and protected operation. Other artifact clients can use the same storage lifecycle without putting
-their recipes or source semantics in the server. [Design](docs/DESIGN.md) explains the mechanisms
-and tradeoffs. [Style](STYLE.md) carries these principles into the code.
+Bounded disk workers, multi-victim admission and a protected operator lane keep unrelated work
+moving while resources remain available. Useful sustained capacity and an installed service still
+need qualification. Other artifact clients can use the same lifecycle without putting their recipes
+or source semantics in the server. [Design](docs/DESIGN.md) explains the mechanisms and tradeoffs.
+[Style](STYLE.md) carries these principles into the code.
 
 > [!WARNING]
 > Experimental. The standalone TCP listener has no authentication. Keep it on localhost. Other local
@@ -121,10 +121,9 @@ resource bounds and the cache-loss risks of shrinking a store.
 
 The optional [nginx profile](config/protected.nginx.conf) provides TLS and separate reader, writer
 and operator credentials. Kuna uses private data and operator Unix sockets, not an additional TCP
-port. Start it with `STORAGE_DIRECTORY --unix-socket DATA_PATH --operator-socket OPERATOR_PATH`.
-Operator inspection has its own bounded admission even when data slots or disk credits are full. The
-[access reference](docs/DESIGN.md#selected-remote-access-boundary) covers the account files,
-storage/socket permissions and credential rotation.
+port. Operator inspection has its own bounded admission even when data slots or disk credits are
+full. The [protected-access guide](docs/protected-access.md) covers startup, account files,
+storage/socket permissions, credential rotation and pressure diagnosis.
 
 This is an experimental access boundary, not an installed service. Keep the standalone loopback
 quick start for local trials. Never expose its unauthenticated TCP listener as a substitute.
@@ -137,10 +136,8 @@ quick start for local trials. Never expose its unauthenticated TCP listener as a
 | Other artifact producers    | Client boundary designed. A real second client and workload still need testing.              |
 | Qualified installed service | Not available yet.                                                                           |
 
-The sccache integration stays as Kuna grows beyond build artifacts. Released-client trials have
-exercised ripgrep 15.2.0 debug builds on Debian 13 Linux x86-64 with Rust 1.98.0 and sccache 0.18.0,
-in trace and direct modes. The [client reference](docs/testing/client-qualification.md) keeps their
-scope and outstanding qualification.
+The [client reference](docs/testing/client-qualification.md) describes the pinned Linux/ripgrep
+trials, output controls and remaining outage qualification. Compatibility is not a support claim.
 
 Disk work uses four bounded workers. A stuck filesystem call keeps its worker and resources, despite
 the request deadline. Unrelated keys can progress while execution capacity remains. There is no

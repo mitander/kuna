@@ -122,10 +122,14 @@ counts and bytes from the observed store, not offered-key counts. The two varian
 pilot useful set, not ordinary team demand. One worker pair is exploratory, not a tail-latency or
 performance qualification.
 
-This is a matching-path, loopback reproduction of a hosted-runner layout. Store transfer and backend
-restart do not establish protected cross-host reachability, credentials, writer trust, whole-build
-outage behavior or an installed service. No Myran CI workflow or native gate is changed. Arbitrary
-checkout-root portability remains outside this experiment.
+The recorded pilot reused 108 of 108 eligible compilations per variant, with exploratory
+compilation-only savings of 42–45%. Full CI showed no speedup at 256 entries and 1 GiB. Neither 512
+entries at 1 GiB nor a larger capacity is qualified by that result.
+
+This matching-path loopback reproduction establishes neither cross-host access, installed service,
+whole-build outage behavior nor arbitrary checkout-root portability. The
+[workflow feasibility decision](../DESIGN.md#workflow-feasibility-decision) explains why profile and
+capacity qualification is paused. No Myran CI workflow or native gate is changed.
 
 <a id="benchmark-workloads-and-outcomes"></a>
 <a id="measure-http-workloads"></a>
