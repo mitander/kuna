@@ -1292,10 +1292,11 @@ closed a stalled TCP body after two seconds but left the Unix body open until th
 five-second cutoff. That cutoff is not a proxy timeout. This difference ruled out the tested Caddy
 profile for the selected access boundary without weakening stalled-body closure requirements.
 
-The retained [loopback experiment](TESTING.md#exercise-the-caddy-transport-candidate) reproduces
-transport and compiler observations. Both default flush and `flush_interval=-1` propagated the
-tested downstream closure, so the fixture keeps default flushing. These observations establish
-neither blocked-syscall cancellation nor a qualified remote service.
+The [retired loopback campaign](TESTING.md#historical-caddy-results) observed transport and compiler
+behavior. Both default flush and `flush_interval=-1` propagated the tested downstream closure, so
+that experiment used default flushing. Its results remain historical evidence tied to their
+producing source, not current Caddy regression qualification. These observations establish neither
+blocked-syscall cancellation nor a qualified remote service.
 
 <a id="distinguish-readiness-from-process-existence"></a>
 

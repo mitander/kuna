@@ -25,9 +25,6 @@ from transport_backend_fixture import Upstream
 class ProtectedAccessTests(transport_cases.TransportCases):
     config_path = CONFIG
     proxy_binary_environment = "NGINX_BINARY"
-    reader_mutation_status = 401
-    downstream_keepalive = False
-    temporary_directory_parent = "/tmp"
 
     def daemon(self) -> Daemon:
         store = self.root / "store"

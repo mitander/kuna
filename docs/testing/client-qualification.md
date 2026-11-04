@@ -125,6 +125,13 @@ ripgrep builds.
 
 ## Whole-build outage qualification
 
+The lookup and outage commands below are bounded reproducers for the unresolved client contract, not
+additional recurring Kuna qualification lanes. Retain their independent compiler outputs,
+response-free faults, watchdog-failure controls and explicit process retirement. Revisit them for a
+credible upstream mechanism that could change aggregate failure cost, not after every server edit.
+Their pinned historical results need no new standalone saved-evidence verifier or automatic support
+for newer client formats. A new experiment must redeclare its question and inputs.
+
 Direct sccache has not met the
 [five-second additional whole-build outage allowance](../DESIGN.md#provisional-operating-contract).
 A relay-assisted experiment cannot establish acceptance for ordinary builds. Kuna doesn't provide a

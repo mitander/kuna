@@ -1,4 +1,4 @@
-"""Owned raw upstream for Caddy fault observations, not a second proxy or cache.
+"""Owned raw Unix upstream for protected transport faults, not a second proxy or cache.
 
 The listener records only bounded method/framing facts. No credentials or payloads are retained.
 Handlers have finite waits, and shutdown joins the sole serving thread before releasing storage.
@@ -15,17 +15,11 @@ Mode = Literal["stall_headers", "lost_reply", "short_get", "cancel", "echo", "wr
 
 
 class Upstream:
-    def __init__(self, mode: Mode, *, unix_socket: Path | None = None) -> None:
+    def __init__(self, mode: Mode, *, unix_socket: Path) -> None:
         self.mode = mode
         self.unix_socket = unix_socket
-        if unix_socket is None:
-            self.listener = socket.socket()
-            self.listener.bind(("127.0.0.1", 0))
-            self.port: int = self.listener.getsockname()[1]
-        else:
-            self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self.listener.bind(str(unix_socket))
-            self.port = 0
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(unix_socket))
         self.listener.listen()
         self.listener.settimeout(0.1)
         self.stop = threading.Event()

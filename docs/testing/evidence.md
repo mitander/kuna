@@ -7,6 +7,51 @@ proof that a job actually ran.
 Use the [testing guide](../TESTING.md#required-checks-for-a-change) to choose checks, and its
 [run and suite definitions](../TESTING.md#runs-suites-and-ci-lanes) when interpreting a summary.
 
+## Maintained evidence checks
+
+Keep standalone verification for assembled `client`, `reuse`, `history` and `bench` runs. These have
+recurring consumers and an explicit saved-result acceptance boundary. `run.py` checks observations
+before completion. The public `verify` command separately requires a passed persisted summary and
+verification status. The hosted lane's final invocation checks that completed handoff, rather than
+supplying a second workload oracle.
+
+| Producer and retained records                                                                                 | Independent saved-file acceptance                                                        | Dedicated offline controls                                    |
+| ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `run.py`: schema-version-2 summary, source/executable identities, replay and logs                             | `verify_evidence.py`, `evidence_identity.py`, `evidence_files.py` and `evidence_json.py` | `test_evidence.py`, `test_files_evidence.py`, `test_linux.py` |
+| `client.py`: trace/direct results, uncached controls and completion                                           | `client_evidence.py` and `sccache_evidence.py`                                           | `test_client_evidence.py`, `test_client.py`                   |
+| `client_reuse.py`: two worker records/artifact controls and direct completion                                 | `reuse_evidence.py` and the direct-client checker                                        | `test_reuse_evidence.py`, `test_client.py`                    |
+| `client_history.py`: canonical build results, version-1 history references and independent store observations | `history_evidence.py`, with trace conformance checked separately                         | `test_history_evidence.py`                                    |
+| `benchmark.py`: window observations, identity and repetition completion                                       | `benchmark_evidence.py`                                                                  | `test_benchmark_evidence.py`, `test_benchmark.py`             |
+
+These checkers remain independent of producer schemas and acceptance predicates. Shared raw
+statistics, identities and process support are not a reason to merge the observations. History
+already retains each build payload once and derives display counters. Do not repeat that cleanup or
+introduce another observation format. Keep wrong-output, impossible-counter, missing/reference
+order, resource and unsafe-file negative controls.
+
+Protected transport, client and separate-identity permission checks retain their own raw
+observations, identities, logs and command outcomes. Lookup/outage investigations retain compiler
+outputs, traces, timing and watchdog observations. The Myran pilot retains worker-local controls,
+trials and store inventories. None has a standalone capability in `cargo xtask verify`, and none
+needs a new offline verifier merely to keep historical results. Their executing observers and
+independent source-bound review remain necessary. A completion JSON file alone cannot establish a
+pass. The [retired Caddy campaign](../TESTING.md#retired-caddy-campaign) no longer produces
+dedicated transport or compiler-route records. Its existing observations and producing source remain
+unchanged. No Caddy-specific saved verifier existed, and the assembled-run checkers above remain.
+
+Commands and cleanup remain with their execution owners. `cli.py`, `run.py` and the hosted workflow
+dispatch the four assembled suites. `client_fixture.py`, `client_command.py`, `sccache.py` and
+`server.py` own shared client/backend retirement. Workloads and proxy/investigation owners close and
+join their own listeners, handlers and watchdogs before completion. Retain those mechanisms for
+their remaining consumers. Removing the Caddy-only wrapper/configuration leaves nginx's wire/file
+observers and client controls with their existing owners.
+
+Historical evidence does not create an indefinite current-decoder obligation. Keep its bytes,
+producing source and observed command outcome together. Use that source's verifier where one
+existed, or inspect the original raw observations and execution receipt where none did. Do not
+rewrite old records, backfill a new verifier or silently qualify current source from historical
+consistency.
+
 <a id="verify-retained-evidence"></a>
 
 ## Check saved results

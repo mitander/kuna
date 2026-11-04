@@ -251,6 +251,12 @@ class AssembledEvidenceTests(EvidenceFixture):
             self.verify()
 
         (self.source / "tests/new.py").unlink()
+        fixture_path.unlink()
+
+        with self.assertRaisesRegex(ValueError, "inventory differs"):
+            self.verify()
+
+        fixture_path.write_bytes(original_source_bytes)
         self.write("kuna", b"wrong executable")
 
         with self.assertRaisesRegex(ValueError, "executable digest differs"):

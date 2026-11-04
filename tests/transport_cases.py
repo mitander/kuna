@@ -1,6 +1,6 @@
-"""Shared wire/resource observations for proxy experiments and protected access qualification.
+"""Wire/resource observations for protected access qualification.
 
-Concrete suites select the executable and composition. These cases observe the actual upstream,
+The concrete suite owns the TLS/Unix composition. These cases observe the actual upstream,
 complete stored bytes and socket retirement rather than implementing cache or authorization policy.
 """
 
@@ -14,7 +14,6 @@ import threading
 import time
 import unittest
 from abc import ABC, abstractmethod
-from contextlib import ExitStack
 from pathlib import Path
 from typing import Protocol
 
@@ -36,21 +35,16 @@ class ProxyEndpoint(Protocol):
 class TransportCases(unittest.TestCase, ABC):
     config_path: Path
     proxy_binary_environment: str
-    reader_mutation_status = 403
-    downstream_keepalive = True
-    temporary_directory_parent: str | None = None
 
     def setUp(self) -> None:
-        self.directory = tempfile.TemporaryDirectory(
-            prefix="kuna-transport-", dir=self.temporary_directory_parent
-        )
+        self.directory = tempfile.TemporaryDirectory(prefix="kuna-transport-", dir="/tmp")
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         self.observations: list[dict[str, object]] = []
         self.addCleanup(self.save_observations)
 
     def save_observations(self) -> None:
-        if output := os.environ.get("KUNA_ACCESS_RESULTS") or os.environ.get("KUNA_CADDY_RESULTS"):
+        if output := os.environ.get("KUNA_ACCESS_RESULTS"):
             directory = Path(output)
             directory.mkdir(parents=True, exist_ok=True)
             record = {
@@ -73,24 +67,20 @@ class TransportCases(unittest.TestCase, ABC):
         """Start an owned proxy for this suite's selected upstream transport."""
         raise NotImplementedError
 
+    @abstractmethod
     def daemon(self) -> Daemon:
-        store = self.root / "store"
-        store.mkdir()
-        daemon = Daemon(store)
-        self.addCleanup(daemon.stop)
-        daemon.start()
-        return daemon
+        """Start an owned cache with protected Unix listeners."""
+        raise NotImplementedError
 
+    @abstractmethod
     def upstream(self, mode: str) -> Upstream:
-        # Deliberate finite fixture selection, not an arbitrary handler callback.
-        if mode not in ("echo", "stall_headers", "lost_reply", "short_get", "cancel"):
-            raise ValueError("unknown upstream mode")
-        upstream = Upstream(mode)
-        self.addCleanup(upstream.close)
-        return upstream
+        """Start an owned raw Unix upstream for a finite fault scenario."""
+        raise NotImplementedError
 
+    @abstractmethod
     def trace(self, daemon: Daemon) -> TraceProxy:
-        return TraceProxy(daemon.port, self.root / "trace.jsonl")
+        """Observe and interrupt publication through the cache's Unix listener."""
+        raise NotImplementedError
 
     def request(
         self,
@@ -126,8 +116,8 @@ class TransportCases(unittest.TestCase, ABC):
             self.assertEqual((daemon.root / ("a" * 64)).read_bytes()[48:], body)
         matrix = [
             ("GET", path, None, False, 401),
-            ("PUT", path, "reader", False, self.reader_mutation_status),
-            ("MKCOL", "/rust-ci/v1/", "reader", False, self.reader_mutation_status),
+            ("PUT", path, "reader", False, 401),
+            ("MKCOL", "/rust-ci/v1/", "reader", False, 401),
             ("MKCOL", "/rust-ci/v1/", "writer", False, 405),
             ("PROPFIND", "/rust-ci/v1/", "reader", False, 207),
             ("GET", "/_inspect", "writer", False, 404),
@@ -294,16 +284,13 @@ class TransportCases(unittest.TestCase, ABC):
             }
         )
 
-    def test_keepalive_and_stalled_response_body(self) -> None:
+    def test_downstream_closure_and_stalled_response_body(self) -> None:
         upstream = self.upstream("echo")
         proxy = self.proxy(upstream)
-        # HTTPConnection can silently reconnect. Reuse one raw socket only when the selected
-        # profile allows it, otherwise open the next connection explicitly after server closure.
-        with ExitStack() as peers:
-            peer = peers.enter_context(proxy.connect())
-            for request_index in range(2):
-                if request_index and not self.downstream_keepalive:
-                    peer = peers.enter_context(proxy.connect())
+        # HTTPConnection can silently reconnect. Open each raw connection explicitly because the
+        # protected profile closes responses. The TLS suite separately observes physical peer EOF.
+        for _ in range(2):
+            with proxy.connect() as peer:
                 peer.sendall(
                     (
                         f"GET {object_path('b' * 64)} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
@@ -313,7 +300,7 @@ class TransportCases(unittest.TestCase, ABC):
                 response = http.client.HTTPResponse(peer)
                 try:
                     response.begin()
-                    self.assertEqual(response.will_close, not self.downstream_keepalive)
+                    self.assertTrue(response.will_close)
                     self.assertEqual((response.status, response.read()), (200, b"ok"))
                 finally:
                     response.close()
@@ -321,7 +308,7 @@ class TransportCases(unittest.TestCase, ABC):
         self.observations.append(
             {
                 "case": "downstream_keepalive",
-                "reuse_allowed": self.downstream_keepalive,
+                "reuse_allowed": False,
                 "upstream_connections": 2,
             }
         )

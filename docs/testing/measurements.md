@@ -23,6 +23,13 @@ cargo xtask experiment bench --output .build/bench-results
 `history` includes trace conformance and the complete two-repetition build-history sweep. Allow more
 than twenty minutes on a prepared machine. `bench` measures HTTP workloads.
 
+Both remain recurring development measurements under the
+[selected qualification scope](../TESTING.md#maintained-qualification-scope). Use history to decide
+whether entry/byte limits and retention policy preserve reuse under changing inputs. Use bench to
+compare transfer/worker, admission-pressure or inspection costs. State the changed policy and the
+comparison before judging timings. Neither campaign has an automatic speed threshold or qualifies a
+workload/release profile by itself. The existing full opt-in hosted request still runs both.
+
 <a id="build-history-experiment"></a>
 <a id="measure-retention-across-build-history"></a>
 
@@ -70,6 +77,12 @@ retention loss from failed writes for this history. It doesn't predict arbitrary
 rates or production latency tails.
 
 ## Matching-path Myran pilot
+
+This is a finite, pinned investigation, not recurring Myran compatibility qualification. Its
+recorded result informs the paused build-profile decision. Retain the current reproducer and
+historical observations, but do not chase Myran/compiler versions or larger capacities without
+explicitly reopening that question and redeclaring inputs and acceptance. No standalone saved-file
+verifier or Myran CI integration is selected.
 
 This opt-in Linux experiment compares an uncached clean build, a fresh local sccache and a shared
 Kuna store on successive workers. Supply a pristine Myran source export with its lockfile. The

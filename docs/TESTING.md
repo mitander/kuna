@@ -39,6 +39,56 @@ client/reuse lane contains one run with two suites.
 A pass covers the selected work, not unselected suites, an installed service or a performance win.
 [Retained evidence](testing/evidence.md) distinguishes saved-file consistency from command success.
 
+## Maintained qualification scope
+
+Keep correctness qualification at the boundary that can observe the guarantee. Retain measurements
+when they inform a named engineering decision, not as implied performance acceptance. A completed
+investigation can remain source-bound evidence without becoming a permanent current-format gate.
+
+| Work                                            | Guarantee or question and consumer                                                                                 | Recurrence trigger                                                              | Observation owner                                                                                                                                                  |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Units, simulation, native and executable checks | Publication, recovery, resource ownership and progress for server changes                                          | The change-to-check table above                                                 | [Test boundaries](#test-boundaries)                                                                                                                                |
+| Client/reuse                                    | Released sccache interoperability, correct outputs and worker-local reuse controls for client/server maintainers   | Client recipe, wire or exact-artifact changes, or requested Linux qualification | [Client qualification](testing/client-qualification.md), `client.py` and `client_reuse.py`                                                                         |
+| Protected access                                | Actual TLS/Unix roles, transport, local bypass protection and client behavior for access maintainers and operators | Access policy, proxy, transport or permission changes                           | [Access checks](#exercise-protected-tls-and-unix-access), `transport_cases.py`, `test_protected_access.py`, `protected_client.py` and `test_access_permissions.py` |
+| Build history                                   | How byte/entry limits and churn affect retained reuse, informing retention/admission choices                       | A retention-policy question or requested full Linux qualification               | [History measurements](testing/measurements.md#build-history-retention), `client_history.py`                                                                       |
+| HTTP benchmark                                  | Transfer, pressure and inspection costs, informing worker/I/O/admission and inspection choices                     | A relevant performance comparison or requested full Linux qualification         | [HTTP workloads](testing/measurements.md#http-workloads), `benchmark.py`                                                                                           |
+| Lookup/outage reproducers                       | Whether an upstream client mechanism can bound accumulated waits for the unresolved direct-client contract         | A credible changed upstream failure-budget mechanism, not ordinary Kuna edits   | [Client investigations](testing/client-qualification.md#whole-build-outage-qualification), `client_lookup.py`, `client_outage.py` and `lookup_proxy.py`            |
+| Myran pilot                                     | Matching-path build/CI usefulness under the recorded profile, informing the paused build-profile decision          | Explicit reopening of that profile with redeclared inputs                       | [Pinned pilot](testing/measurements.md#matching-path-myran-pilot), `myran_runner.py`                                                                               |
+
+The first three rows are maintained correctness/component qualification. History and HTTP benchmarks
+remain recurring development measurements without a numerical speed threshold or new release gate.
+Lookup/outage and Myran are bounded investigations. Their existing pinned reproducers remain, but
+new client, compiler or Myran versions do not acquire automatic compatibility or campaign
+obligations. Redeclare a concrete question before updating or rerunning them. The Myran pilot does
+not change Myran's CI. The optional [operator diagnosis exercise](#operator-diagnosis-exercise) and
+[coverage/mutation diagnostics](#optional-diagnostics) retain their existing opt-in scope.
+
+<a id="selected-simplification"></a>
+
+### Retired Caddy campaign
+
+The standalone Caddy transport/client experiment is retired. nginx is the maintained protected route
+and consumes the wire, file and fault observers. The Caddy configuration, executable/version check,
+ephemeral credentials, process lifecycle, client wrapper and policy expectations are no longer
+maintained. There is no replacement Caddy command or hosted lane.
+
+The transport cases, raw Unix upstream, trace proxy, client/output controls and their cleanup remain
+with their retained consumers. Retirement withdraws ongoing Caddy TCP keepalive, flush-setting
+comparison and Caddy compiler-route regression evidence. nginx evidence does not reproduce those
+facts. Keep old results and the producing source unchanged, including the timeout finding that
+explains the proxy selection. Reopening Caddy would require a newly selected experiment.
+
+Retaining everything would preserve that comparative reproduction, but the protected-access change
+already required reconciling both proxies' different connection policies. Consolidating native,
+client and saved-evidence acceptance instead would remove distinct observations, not duplicate
+responsibility. Neither alternative justifies weakening those retained boundaries. A stronger
+simulator cannot establish real client interoperability, installed permissions or hardware costs.
+
+The [saved-evidence scope](testing/evidence.md#maintained-evidence-checks) accounts for formats,
+verifiers and offline tests. The sccache outage limitation/pause, future artifact-workload support
+selection and assembled-service requirements remain unchanged. The assembled-run dispatch, saved
+formats and acceptance checks remain intact.
+
 <a id="running-checks"></a>
 <a id="run-the-development-checks"></a>
 <a id="setup-and-commands"></a>
@@ -545,35 +595,18 @@ settlement. Diagnose saved captures A/B/C with the
 Record the proposed action or truthful limitation. Distinguish author interpretation from
 independent diagnosis. Captures are read-only evidence, not production fault controls.
 
-## Exercise the Caddy transport candidate
+<a id="exercise-the-caddy-transport-candidate"></a>
 
-Caddy 2.11.7 remains a reproducible loopback experiment, not the selected protected profile. Its
-[Unix timeout limitation](DESIGN.md#earlier-caddy-transport-experiment) explains the nginx
-selection. Verify the archive from the
-[versioned release](https://github.com/caddyserver/caddy/releases/tag/v2.11.7) before extraction.
-Release checksum agreement is not independent publisher signing. With an explicit verified
-executable, run the ordinary gates, then:
+## Historical Caddy results
 
-```sh
-export CADDY_BINARY=/absolute/path/to/verified/caddy
-KUNA_CADDY_RESULTS=.build/caddy-transport python3 tests/test_caddy_transport.py -v
-```
+The [Caddy campaign is retired](#retired-caddy-campaign). Current source no longer produces its
+configuration/executable identities, transport-case JSON or compiler-route identity/completion
+records. Retained results remain tied to the original source and command receipts. For reproduction,
+use that source's instructions rather than adapting old manifests to the smaller current inventory.
 
-The tests own listeners, stores, credentials and children. Raw upstream/file observations cover
-framing, roles, stripping, waits, incomplete transfers, cleanup, lost replies and flush settings.
-Retain command success and logs with executable/configuration hashes. `ci` and `native` do not infer
-a pass from a skipped proxy test.
-
-For the pinned compiler journey, prepare `qualify client`, then use the same fixture environment as
-the protected-client command above, replacing its last line with:
-
-```sh
-python3 -m kuna_tooling.caddy_client --output /absolute/path/to/new-caddy-client-results
-```
-
-This checks population, reuse and retained/empty restart against uncached output. Its HTTP loopback
-route and bcrypt-cost-4 credentials do not qualify TLS, local isolation, deployed authentication
-cost, installed lifecycle, useful capacity or whole-build outage behavior.
+The [Unix timeout limitation](DESIGN.md#earlier-caddy-transport-experiment) still explains the nginx
+selection. The old HTTP loopback/compiler observations did not qualify TLS, local isolation,
+deployed authentication cost, installed lifecycle, useful capacity or whole-build outage behavior.
 
 ## Qualification limits
 
