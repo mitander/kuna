@@ -4,16 +4,10 @@ import hashlib
 import json
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TypedDict
 
 from kuna_tooling.evidence_files import FILES_MAX, TOTAL_BYTES_MAX, EvidenceFiles
 from kuna_tooling.evidence_json import digest, object_record, records, require, text
 from kuna_tooling.source import source_paths
-
-
-class CommonReport(TypedDict):
-    source_files: int
-    binary_sha256: str
 
 
 def measurement(
@@ -38,7 +32,7 @@ def measurement(
 
 def verify_source(
     files: EvidenceFiles, source: EvidenceFiles, summary: Mapping[str, object]
-) -> int:
+) -> None:
     manifest_bytes = files.read("source-sha256.txt")
     require(
         hashlib.sha256(manifest_bytes).hexdigest() == digest(summary["source_manifest_sha256"]),
@@ -57,7 +51,6 @@ def verify_source(
     )
     for relative, expected_sha256 in source_checksums.items():
         require(source.sha256(relative) == expected_sha256, "source contents differ: " + relative)
-    return len(source_checksums)
 
 
 def replay_integer(value: object, bits: int) -> int:
@@ -117,7 +110,7 @@ def verify_replay(files: EvidenceFiles, source: EvidenceFiles) -> None:
 
 def verify_run_files(
     files: EvidenceFiles, source_root: Path, summary: Mapping[str, object], phases: list[str]
-) -> CommonReport:
+) -> str:
     require(
         [phase["name"] for phase in records(summary["phases"])] == phases,
         "phase inventory differs",
@@ -135,7 +128,7 @@ def verify_run_files(
         with files.file(text(phase["log"]), TOTAL_BYTES_MAX):
             pass
     source = EvidenceFiles(source_root)
-    source_file_count = verify_source(files, source, summary)
+    verify_source(files, source, summary)
     binary_sha256 = files.sha256("kuna", 128 * 1024 * 1024)
     require(
         binary_sha256 == digest(summary["binary_sha256"])
@@ -143,4 +136,4 @@ def verify_run_files(
         "retained executable digest differs",
     )
     verify_replay(files, source)
-    return CommonReport(source_files=source_file_count, binary_sha256=binary_sha256)
+    return binary_sha256

@@ -3,7 +3,7 @@
 //! Run `cargo xtask help` for commands. `fmt` writes canonical formatting, while `ci` runs the
 //! deterministic completion gate without opening sockets. `native` adds real files and loopback
 //! sockets. Only explicit `setup` installs contributor tools and fetches Cargo dependencies.
-//! Client qualification and evidence commands forward to the maintained Python tooling.
+//! Client qualification and measurement commands forward to the maintained Python tooling.
 
 mod documentation;
 mod tools;
@@ -41,7 +41,7 @@ fn execute() -> Result<(), String> {
     if !lane_arguments.is_empty()
         && !matches!(
             lane.as_str(),
-            "explore" | "qualify" | "experiment" | "verify" | "coverage" | "setup" | "mutants"
+            "explore" | "qualify" | "experiment" | "coverage" | "setup" | "mutants"
         )
     {
         return Err(format!("{lane} does not accept arguments"));
@@ -158,14 +158,14 @@ fn execute() -> Result<(), String> {
                 .args(&lane_arguments)
                 .env("PYTHONDONTWRITEBYTECODE", "1"))
         }
-        "qualify" | "experiment" | "verify" => run(Command::new("python3")
+        "qualify" | "experiment" => run(Command::new("python3")
             .arg("tests/tooling.py")
             .arg(&lane)
             .args(&lane_arguments)
             .env("PYTHONDONTWRITEBYTECODE", "1")),
         "help" => {
             eprintln!(
-                "cargo xtask <setup [coverage|mutants]|fmt|fmt-check|python-check|docs-check|ci|unit|sim|native|mutants [--list]|coverage [--output DIR]|explore [OPTIONS]|qualify [client reuse] --output DIR|experiment SUITE --output DIR|verify DIR --expect [SUITES] [--source-root ROOT]>"
+                "cargo xtask <setup [coverage|mutants]|fmt|fmt-check|python-check|docs-check|ci|unit|sim|native|mutants [--list]|coverage [--output DIR]|explore [OPTIONS]|qualify [client reuse] --output DIR|experiment SUITE --output DIR>"
             );
             Ok(())
         }

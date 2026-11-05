@@ -10,15 +10,15 @@ Run commands from the repository root after [setup](DEVELOPMENT.md#setup).
 
 ## Required checks for a change
 
-| Change                                                               | Required checks                                                                                                                                                    |
-| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Ordinary code or documentation                                       | `cargo xtask ci`                                                                                                                                                   |
-| Mutation selection or command                                        | `ci` and `cargo xtask mutants`                                                                                                                                     |
-| File/socket work or cross-cutting runtime behavior                   | `ci` and `cargo xtask native`                                                                                                                                      |
-| Client procedures, benchmark workloads or exact-artifact behavior    | `ci`, `native` and the applicable Linux qualification or experiment run                                                                                            |
-| Retained-evidence verifier, its offline tests and documentation only | `ci` and the changed verifier against matching completed results. See [verifier-only changes](testing/evidence.md#verifier-only-changes).                          |
-| Recovery, publication, access control or hostile-input handling      | The applicable checks above, plus independent read-only review                                                                                                     |
-| An existing binary or installed package                              | [Test that artifact](#exact-artifact-checks) without rebuilding it. Run the applicable Linux checks and use an authorized disposable environment for installation. |
+| Change                                                            | Required checks                                                                                                                                                                         |
+| ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ordinary code or documentation                                    | `cargo xtask ci`                                                                                                                                                                        |
+| Mutation selection or command                                     | `ci` and `cargo xtask mutants`                                                                                                                                                          |
+| File/socket work or cross-cutting runtime behavior                | `ci` and `cargo xtask native`                                                                                                                                                           |
+| Client procedures, benchmark workloads or exact-artifact behavior | `ci`, `native` and the applicable Linux qualification or experiment run                                                                                                                 |
+| Qualification acceptance                                          | `ci`, `native`, applicable finished-source Linux runs and independent read-only oracle/evidence/input-boundary review. See [acceptance changes](testing/evidence.md#change-acceptance). |
+| Recovery, publication, access control or hostile-input handling   | The applicable checks above, plus independent read-only review                                                                                                                          |
+| An existing binary or installed package                           | [Test that artifact](#exact-artifact-checks) without rebuilding it. Run the applicable Linux checks and use an authorized disposable environment for installation.                      |
 
 Use focused checks while editing, then finish with the required checks on the finished inputs. Check
 that test filters actually ran tests. Missing required checks or review leaves work incomplete.
@@ -32,12 +32,13 @@ whole-build outage bound. Artifact-only profiles can qualify independently.
 ## Runs, suites and CI lanes
 
 A **suite** selects a workload, such as `client`, `reuse` or `bench`. A **run** prepares an
-executable, performs common checks and replay, executes the selected suites and verifies saved
-results. A hosted **CI lane** executes a run and an explicit evidence-verification command. The
+executable, performs common checks and replay, executes the selected suites and independently checks
+observations before success. A hosted **CI lane** executes that run and retains its outputs. The
 client/reuse lane contains one run with two suites.
 
 A pass covers the selected work, not unselected suites, an installed service or a performance win.
-[Retained evidence](testing/evidence.md) distinguishes saved-file consistency from command success.
+[Qualification observations](testing/evidence.md) distinguishes executing acceptance from saved
+reports and command outcomes.
 
 ## Maintained qualification scope
 
@@ -95,10 +96,9 @@ client and saved-evidence acceptance instead would remove distinct observations,
 responsibility. Neither alternative justifies weakening those retained boundaries. A stronger
 simulator cannot establish real client interoperability, installed permissions or hardware costs.
 
-The [saved-evidence scope](testing/evidence.md#maintained-evidence-checks) accounts for formats,
-verifiers and offline tests. The sccache outage limitation/pause, future artifact-workload support
-selection and assembled-service requirements remain unchanged. The assembled-run dispatch, saved
-formats and acceptance checks remain intact.
+The [acceptance scope](testing/evidence.md#maintained-evidence-checks) accounts for independent
+observations and offline controls. The sccache outage limitation/pause, future artifact-workload
+support selection and assembled-service requirements remain unchanged.
 
 <a id="running-checks"></a>
 <a id="run-the-development-checks"></a>
@@ -158,8 +158,8 @@ requests full qualification for the selected ref without a special subject.
 Pull requests select from the PR head subject but execute GitHub's normal merge checkout, covering
 the proposed combined source. After both ordinary jobs pass, requested Linux lanes run in parallel
 from fresh checkouts. Each prepares and checks its own executable, runs its complete maintained
-workloads and explicitly verifies retained evidence. No cached pass or another job's binary
-substitutes for that work.
+workloads and checks independent observations before reporting success. No cached pass or another
+job's binary substitutes for that work. There is no separate post-run saved-report verifier.
 
 <a id="interpret-required-checks-and-artifacts"></a>
 
@@ -404,9 +404,11 @@ Schema-version-3 summaries report only executed phases. Combined client/reuse ru
 Standalone reuse retains `reuse-workers` followed by `reuse-direct` and its
 `reuse/direct/client-completed.json`.
 
-The output retains the executable, identities and `verification.json`. Verification reports do not
-replace raw observations or actual command success. `KUNA_RUN_ID` and `KUNA_SOURCE_ID` are caller
-labels, not verified identities.
+The output retains the executable, identities, raw observations and verification phase status in
+`summary.json`. There is no separate `verification.json` certification report or public saved-report
+verifier. Preserve actual command success separately. Later report corruption or incomplete copied
+handoffs are no longer automatically checked. `KUNA_RUN_ID` and `KUNA_SOURCE_ID` are caller labels,
+not verified identities.
 
 <a id="tooling-ownership"></a>
 <a id="where-the-qualification-tools-live"></a>
@@ -423,8 +425,8 @@ labels, not verified identities.
 separate compiler-command and daemon retirement. Workloads own inputs and independent output
 controls, scenarios own fault order, and [measurement.py](../tests/kuna_tooling/measurement.py)
 records shared observations. [verify_evidence.py](../tests/kuna_tooling/verify_evidence.py) composes
-independent capability checkers. Offline tests challenge these owners in `ci` without a live
-compiler campaign.
+independent checks as part of execution, not a public saved-format interface. Offline tests
+challenge these owners in `ci` without a live compiler campaign.
 
 ## Testing references
 
@@ -493,8 +495,8 @@ plus the retired build-history, matching-path pilot and backend-comparison campa
 
 ### Retained evidence
 
-[Retained evidence](testing/evidence.md) owns verification commands, source identity, read limits,
-older formats and verifier-only changes. Consistent saved files alone do not prove execution.
+[Qualification observations](testing/evidence.md) owns executing acceptance, source identity, read
+limits and historical-report limits. Consistent saved files alone do not prove execution.
 
 <a id="exact-artifact-checks"></a>
 

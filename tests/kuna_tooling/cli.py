@@ -56,11 +56,6 @@ def run_selected(parser: argparse.ArgumentParser, suites: list[str], output: Pat
 
 def main(arguments: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if arguments is None else arguments
-    if arguments and arguments[0] == "verify":
-        from kuna_tooling.verify_evidence import main as verify_main
-
-        return verify_main(arguments[1:])
-
     if arguments and arguments[0] == "coverage":
         from kuna_tooling.coverage_run import main as coverage_main
 
@@ -76,7 +71,6 @@ def main(arguments: list[str] | None = None) -> int:
     experiment = commands.add_parser("experiment", help="common checks and one complete experiment")
     experiment.add_argument("suite", choices=("bench",))
     experiment.add_argument("--output", required=True, type=Path)
-    commands.add_parser("verify", help="verify retained evidence without executing it")
     commands.add_parser("coverage", help="measure tests with isolated builds and retained reports")
 
     args = parser.parse_args(arguments)

@@ -247,8 +247,7 @@ class QualificationRun:
         self.summary["verification"] = record
 
         with self.observe("verify", record):
-            result = verify_assembled_data(self.artifacts, self.root, self.summary)
-            (self.artifacts / "verification.json").write_text(json.dumps(result, indent=2) + "\n")
+            verify_assembled_data(self.artifacts, self.root, self.summary)
 
     def execute(self) -> None:
         self.prepare()

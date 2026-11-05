@@ -67,10 +67,9 @@ class QualificationRunTests(unittest.TestCase):
                     source: Path,
                     summary: RunSummary,
                     observations: list[str] = observations,
-                ) -> dict[str, str]:
+                ) -> None:
                     observations.append(summary["status"])
                     self.assertTrue(all(p["status"] == "passed" for p in summary["phases"]))
-                    return {"evidence": "consistent"}
 
                 with (
                     patch.object(run, "identify_source"),
@@ -179,7 +178,7 @@ class QualificationRunTests(unittest.TestCase):
             patch.object(run, "identify_source"),
             patch("kuna_tooling.run.subprocess.run", side_effect=self.fake_command) as commands,
             patch("kuna_tooling.run.prepare_ripgrep", return_value=profile) as prepare,
-            patch("kuna_tooling.verify_evidence.verify_assembled_data", return_value={}),
+            patch("kuna_tooling.verify_evidence.verify_assembled_data"),
         ):
             run.execute()
 
@@ -373,6 +372,16 @@ class QualificationRunTests(unittest.TestCase):
                 main(arguments)
             self.assertEqual(error.exception.code, 2)
 
+    def test_retired_verifier_is_not_a_command(self) -> None:
+        with (
+            patch("kuna_tooling.cli.run_selected") as selected,
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as error,
+        ):
+            main(["verify", "retained-results", "--expect", "client"])
+        self.assertEqual(error.exception.code, 2)
+        selected.assert_not_called()
+
     def test_retired_history_selection_stops_before_running_work(self) -> None:
         for operation, expected_error in (
             ("qualify", "qualification suites are client and reuse"),
@@ -400,10 +409,8 @@ class QualificationRunTests(unittest.TestCase):
             re.findall(r"^            command: (.+)$", workflow, re.MULTILINE),
             ["qualify client reuse", "experiment bench"],
         )
-        self.assertEqual(
-            re.findall(r"^            expected: (.+)$", workflow, re.MULTILINE),
-            ["client reuse", "bench"],
-        )
+        self.assertNotIn("cargo xtask verify", workflow)
+        self.assertNotIn("matrix.expected", workflow)
 
     def test_nonempty_artifacts_and_existing_fixture_are_preserved(self) -> None:
         marker = self.artifacts / "summary.json"

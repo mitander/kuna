@@ -1,170 +1,117 @@
-# Retained evidence
+# Qualification observations
 
-Saved results preserve observations after a run's processes are gone. The verifier checks that those
-files agree with the tested source and the requested work. It doesn't turn consistent files into
-proof that a job actually ran.
+A qualification run checks raw observations before reporting success. Keep its source manifest,
+executable, logs, observations and actual command outcome together. A successful command covers the
+selected work, not an installed service or a performance claim.
 
-Use the [testing guide](../TESTING.md#required-checks-for-a-change) to choose checks, and its
-[run and suite definitions](../TESTING.md#runs-suites-and-ci-lanes) when interpreting a summary.
+Use the [testing guide](../TESTING.md#required-checks-for-a-change) to select checks and the
+[run summary](../TESTING.md#run-summaries) to find their results.
 
 ## Maintained evidence checks
 
-Keep standalone verification for assembled `client`, `reuse` and `bench` runs. These have recurring
-consumers and an explicit saved-result acceptance boundary. `run.py` checks observations before
-completion. The public `verify` command separately requires a passed persisted summary and
-verification status. The hosted lane's final invocation checks that completed handoff, rather than
-supplying a second workload oracle.
+`QualificationRun.verify()` calls the independent checker in `verify_evidence.py` after selected
+commands finish and before the run becomes `passed`. The checker does not import producer schemas,
+workloads or acceptance predicates. It supplies observations that command success alone cannot:
+matching empty worker artifact inventories and successful startups with no HTTP traffic both fail.
+Keeping that central owner avoids copying its independent expectations into several producers.
 
-| Producer and retained records                                                     | Independent saved-file acceptance                                                        | Dedicated offline controls                                    |
-| --------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| `run.py`: schema-version-3 summary, source/executable identities, replay and logs | `verify_evidence.py`, `evidence_identity.py`, `evidence_files.py` and `evidence_json.py` | `test_evidence.py`, `test_files_evidence.py`, `test_linux.py` |
-| `client.py`: trace/direct results, uncached controls and completion               | `client_evidence.py` and `sccache_evidence.py`                                           | `test_client_evidence.py`, `test_client.py`                   |
-| `client_reuse.py`: two worker records/artifact controls                           | `reuse_evidence.py`, with direct conformance composed by `verify_evidence.py`            | `test_reuse_evidence.py`, `test_client.py`                    |
-| `benchmark.py`: window observations, identity and repetition completion           | `benchmark_evidence.py`                                                                  | `test_benchmark_evidence.py`, `test_benchmark.py`             |
+The public `cargo xtask verify` command and the hosted post-run verification step are retired. There
+is no replacement certification command or `verification.json` report. The summary still records
+whether executing verification passed, but current tooling does not accept saved summaries as a
+public input format or promise compatibility with historical layouts.
 
-These checkers remain independent of producer schemas and acceptance predicates. Shared raw
-statistics, identities and process support are not a reason to merge the observations. Keep
-wrong-output, impossible-counter, missing-observation, resource and unsafe-file negative controls.
+| Observations                                                                                                 | Responsibility and owner                                                                                                                                                                                                                       | Offline controls                                                                                                                 |
+| ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Exact selected phases, successful commands, completion and process retirement                                | `run.py` owns command outcomes. `verify_evidence.py` independently expects selected work. Component completion follows cleanup in the client/backend owners. Neither child exit nor a completion marker substitutes for workload observations. | `test_linux.py`, `test_evidence.py`, `test_client.py`                                                                            |
+| Source, executable, configuration and replay identities                                                      | `evidence_identity.py` binds observations to the full source inventory and exact executable. Equal replay captures and bookmark parameters bind the requested execution, not simulation semantics.                                             | `test_evidence.py` and component identity controls                                                                               |
+| Client builds, output, hits, interrupted writes, repair, invalid source and fallback                         | `client_evidence.py` checks independently specified build inventories and outputs. Producer checks also fail early. Live byte/fault observations stay in the client and trace owners.                                                          | `test_client_evidence.py`, `test_client.py`, native trace tests                                                                  |
+| Worker-local executable, rlib, metadata and dep-info output, warm hits and real simultaneous startup GET/PUT | `reuse_evidence.py` owns independent artifact cardinalities and startup traffic acceptance, including conflicts backed by another worker's matching successful write. Producer equality checks alone are insufficient.                         | `test_reuse_evidence.py`, plus healthy and empty-inventory/absent-traffic controls through the real runner in `test_evidence.py` |
+| Benchmark workload/repetition inventories, outcome accounting and healthy progress                           | `benchmark_evidence.py` checks independently specified windows. The producer observes response bytes, resource usage and workload execution. Unknown admission/publication outcomes remain unknown, not failed or settled work.                | `test_benchmark_evidence.py`, `test_benchmark.py`                                                                                |
+| Bounded, stationary, regular-file reads                                                                      | `evidence_files.py` still reads subprocess output and source files. Removing the public command does not remove that input boundary. `evidence_json.py` also supplies scalar parsing to coverage.                                              | `test_files_evidence.py`, component malformed-input controls, `test_coverage.py`                                                 |
 
-The pinned [build-history campaign](measurements.md#build-history-retention) and its acceptance
-format are retired. Current selection and verification reject `history`, including old assembled
-history runs. Its version-1 build/reference/store records and completion files remain historical
-with their producing source and command outcome. Use that revision's verifier without rewriting the
-evidence. The existing canonical-record cleanup is not a reason to add another schema, preserve a
-current history decoder or run a newly retired campaign.
+Some predicates deliberately overlap producer checks, such as output equality, hit counts and replay
+byte equality. The producer detects failure promptly. Independent acceptance additionally detects
+missing work and incomplete observation inventories. Those checks are not replaced by sharing the
+producer's expected answers. Configuration digests and reuse-summary comparisons check consistency
+inside the executing run. They do not establish a later handoff's integrity.
 
-Protected transport, client and separate-identity permission checks retain their own raw
-observations, identities, logs and command outcomes. Their executing observers remain necessary,
-without a standalone capability in `cargo xtask verify`. A completion JSON file alone cannot
-establish a pass. The retired lookup/outage investigations and Myran pilot keep their compiler
-outputs, traces, timing, watchdog observations, worker-local controls and store inventories as
-historical evidence with their producing source. Their producers, commands and exclusive lifecycle
-controls are no longer maintained. No standalone saved-file verifier existed for these
-investigations, and none is added for their historical results. The
-[retired Caddy campaign](../TESTING.md#retired-caddy-campaign) no longer produces dedicated
-transport or compiler-route records. Its existing observations and producing source remain
-unchanged. No Caddy-specific saved verifier existed, and the assembled-run checkers above remain.
+Protected access keeps its executing TLS/Unix transport, parallel strict-writer, reader nonmutation
+and separate-identity observers. It never depended on the removed public command. The relevant
+[access checks](../TESTING.md#exercise-protected-tls-and-unix-access) still own those guarantees.
 
-Commands and cleanup remain with their execution owners. `cli.py`, `run.py` and the hosted workflow
-dispatch the three retained assembled suites. `client_fixture.py`, `client_command.py`, `sccache.py`
-and `server.py` own shared client/backend retirement. Retained workload and proxy owners close and
-join their own listeners and handlers before completion. Retain those mechanisms for their remaining
-consumers. Removing the Caddy-only wrapper/configuration leaves nginx's wire/file observers and
-client controls with their existing owners.
-
-Historical evidence does not create an indefinite current-decoder obligation. Keep its bytes,
-producing source and observed command outcome together. Use that source's verifier where one
-existed, or inspect the original raw observations and execution receipt where none did. Do not
-rewrite old records, backfill a new verifier or silently qualify current source from historical
-consistency.
+A change to simultaneous startup conflict acceptance still touches the scenario when its behavior
+changes, `reuse_evidence.py` and independent healthy/negative fixtures. Removing the public command
+does not reduce those semantic sites. It removes the separate completed-summary/label decoder,
+certification report types and assertions, public CLI controls and CI dispatch. No new receipt
+format or second acceptance implementation replaces them. Capability fixtures remain because they
+challenge the executing oracle, not because a saved-report API needs a synthetic success family.
 
 <a id="verify-retained-evidence"></a>
-
-## Check saved results
-
-Use the verifier with completed results and the source inputs that produced them. It reads saved
-files only. It doesn't execute the retained binary, rerun clients, start CI jobs or download tools.
-Run this command from the repository root after [setup](../DEVELOPMENT.md#setup):
-
-```sh
-cargo xtask verify /path/to/linux-results --expect client reuse
-```
-
+<a id="check-saved-results"></a>
 <a id="choose-which-suites-to-check"></a>
-
-### Expected suites
-
-Name the exact ordered suites you expect. Otherwise a shorter run could satisfy a larger request.
-With no names, `--expect` checks common work only.
-
-For standalone reuse results, use `--expect reuse`. It requires both workers' artifact controls,
-warm-hit checks and invalid-source checks, plus simultaneous startup probes and the separate
-direct-client completion. With `--expect client reuse` or `--expect reuse client`, direct
-conformance comes from the selected client suite's three repetitions instead. Missing client direct
-work fails even when worker observations are complete. Suite order and executed phase order must
-match the request. Passing reuse does not satisfy whole-build outage acceptance.
-
+<a id="expected-suites"></a>
 <a id="understand-what-a-pass-means"></a>
+<a id="what-verification-establishes"></a>
 
-### What verification establishes
+## Read completed results
 
-A pass means the saved evidence is consistent with the selected source. It does not prove the
-original job ran or succeeded. Confirm the original command or CI job outcome separately. The JSON
-makes the distinction explicit with `evidence: consistent` and `queue_outcome: not_verified`.
+Check the original command or CI job outcome, then inspect `summary.json` and the selected suites'
+raw observations. Common preparation runs `ci`, `native` and exact-executable replay. Standalone
+reuse includes one direct-client journey. Combined client/reuse runs get direct conformance from the
+client's three repetitions. A successful common-only run qualifies neither suite.
 
-The verifier checks these parts of the saved run:
+Current tooling no longer automatically detects corruption introduced after execution, inconsistent
+persisted summaries or incomplete copied handoffs. The executing checker cannot reproduce those
+post-hoc properties. A saved `passed` field alone does not prove that a command ran or succeeded,
+and a successful artifact transfer does not establish qualification.
 
-- **Run and inputs:** the exact phase inventory and logs, complete source-path inventory and SHA-256
-  of local inputs.
-- **Executable and replay:** the executable against both retained digests, equal bounded captures
-  marked passed, and a supported bookmark with the requested seed, event prefix and debug stage. The
-  bookmark's source identity must match the selected product inputs, and its compiler and target
-  identities must be present.
-- **Client:** measurement/configuration identities, uncached output controls, warm hits, invalid
-  compilation and recorded interruption, repair and fallback.
-- **Benchmark:** repetition/window inventories, workload controls, outcomes, healthy progress, page
-  advice and the inspection pair.
-
-Rust's simulation tests own semantic expectations, including the fixed cancellation snapshot. The
-saved-file verifier does not interpret simulation results or Core debug-page layouts. This keeps
-internal diagnostic changes from creating a second semantic checker in Python. Equal captures still
-include all diagnostic bytes, even fields the verifier does not interpret.
-
-Backend-comparison verification is retired along with its commands. Use the matching source
-revision's verifier for historical comparison results. See the
-[retired comparison scope](measurements.md#backend-comparisons).
+Retain historical reports unchanged with their producing source and original command outcomes. If
+that revision had a public verifier, its original command can check its own saved format. Do not
+rewrite records or manifests to fit today's checker. Retired build-history, backend-comparison,
+Caddy, lookup/outage and Myran investigations remain historical. Their acceptance formats and
+reproduction procedures are not reinstated here.
 
 <a id="match-the-tested-source-inputs"></a>
+<a id="source-identity-and-older-formats"></a>
 
-### Source identity and older formats
+## Source identity
 
-For an older run, point `--source-root /path/to/tested-checkout` at matching inputs. Their contents
-must match, including which paths exist. A different Git HEAD is acceptable if those inputs are
-identical. Qualification remains specific to the tested inputs, not automatically to later commits.
-A matching source root does not add support for older inventory rules or result layouts. Use the
-producer revision's verifier when those differ.
+The executing check compares every source path and digest with the run manifest. Broad provenance is
+intentional: preparation runs CI across all inventoried tests. It is not a dependency-inventory
+system and does not narrow identity to a suite's imports.
 
-Replay identity covers every product package's source, manifest/build script, the workspace
+Replay identity covers product package sources, manifests/build scripts, the workspace
 manifest/lockfile, Cargo configuration and formatter/lint configuration hashed by the server build
-script. Linux evidence also includes maintained fixtures, xtask, the local exec-plugin descriptor
-and Python type-check configuration. Paths are workspace-relative, independent of checkout and Cargo
-target directories.
+script. Qualification also includes maintained fixtures, xtask and Python type-check configuration.
+Paths are workspace-relative, independent of checkout and Cargo target directories.
 
-The current verifier accepts schema-version-3 assembled runs only. Version 3 omits `reuse-direct`
-and `reuse/direct/` from combined client/reuse runs. Standalone client still has trace conformance
-and three direct repetitions. Standalone reuse still has worker observations and one direct journey.
-The retained benchmark layout is unchanged. `history` is no longer an accepted suite, and reports no
-longer emit a history-step count. The shared run schema marks the selected-work contract, not a
-change to the retained component observation formats.
-
-Version-2 assembled runs and original lane-format results remain historical evidence. Verify them
-with the verifier and source inputs from their matching source revision, using that revision's
-documented command. Do not convert retained files to satisfy the current verifier. This keeps old
-orchestration formats out of current acceptance checks. Retired campaigns also require their
-producing revision's verifier, even when their assembled summary used version 3. `--run-id` and
-`--source-id` check labels, not content or execution success.
+`KUNA_RUN_ID` and `KUNA_SOURCE_ID` remain optional caller labels. They do not supply content
+identity or prove execution. A different Git HEAD with identical inputs does not change those
+inputs, but historical results never automatically qualify changed source.
 
 <a id="know-what-the-saved-records-cannot-prove"></a>
+<a id="limits-of-saved-observations"></a>
 
-### Limits of saved observations
+## Observation limits
 
-Pressure errors must remain separate from successes. Saved windows omit response bodies, so the
-verifier can check a recorded 507 error/rejection split but cannot independently prove rejection
-before admission.
+Rust's simulation tests own semantic expectations, including fixed cancellation snapshots. The
+qualification checker does not interpret simulation or Core debug-page layouts. Equal captures still
+compare every diagnostic byte.
 
-Consistent files don't establish an honest producer. They cannot reconstruct missing compilers,
-replay historical responses or replace a run that never happened.
+Benchmark windows omit response bodies. The checker can validate the recorded 507 error/rejection
+split, not independently prove rejection before admission. Live response observers remain necessary.
+Consistent records cannot establish an honest producer, replay historical responses or reconstruct
+work that never ran.
 
 <a id="read-limits-and-safety"></a>
+<a id="verifier-inputs-and-read-limits"></a>
 
-### Verifier inputs and read limits
+## Input safety
 
-Read completed evidence that is no longer changing, with a trusted source root that is also
-stationary. Component-relative descriptor reads reject traversal, symlinks, hard links and
-nonregular files. Detected size or timestamp changes fail the check. This is not an atomic snapshot
-and does not support hostile concurrent writers.
-
-The reader enforces these budgets:
+After child retirement, the checker reads stationary output with a trusted, stationary source root.
+Component-relative descriptor reads reject traversal, symlinks, hard links and nonregular files.
+Detected size or timestamp changes fail acceptance. This is not an atomic snapshot and does not
+support hostile concurrent writers.
 
 | Read scope            | Limit                                           |
 | --------------------- | ----------------------------------------------- |
@@ -173,34 +120,18 @@ The reader enforces these budgets:
 | Executable            | 128 MiB                                         |
 | Phase logs            | Remaining root budget, without parsing contents |
 
-Filesystem calls have no hard wall-clock deadline. Invalid or incomplete evidence exits nonzero,
-without modifying the directory. `evidence_files.py` owns these reads independently of capability
-acceptance. Offline reader checks in `tests/test_files_evidence.py` and capability corruption checks
-in `tests/test_*_evidence.py` run in `ci`. `tests/test_evidence.py` keeps public assembled-path,
-identity and suite-isolation checks. Synthetic fixtures do not import producer orchestration or
-acceptance predicates.
+Filesystem calls have no hard wall-clock deadline. Invalid or incomplete observations fail the run.
+Reader and malformed-input controls remain in `ci`. Coverage collection still requires execution of
+`verify_evidence.py`, because it remains the qualification oracle.
 
 <a id="verifier-only-completion"></a>
 <a id="validate-a-verifier-only-change"></a>
+<a id="verifier-only-changes"></a>
 
-## Verifier-only changes
+## Change acceptance
 
-A change confined to the retained-evidence verifier, its offline tests and their documentation
-doesn't need fresh compiler builds. Run `cargo xtask ci`, including independent corruption
-regressions. Then run the changed verifier on completed results for every affected qualification or
-experiment run:
-
-```sh
-cargo xtask verify /path/to/completed-results --expect bench \
-  --source-root /path/to/original-producer-checkout
-```
-
-Choose results that exercise the changed check. The producer checkout must exactly match the
-retained source manifest. Leave the source checks, saved files and independently observed run
-outcome unchanged. A pass establishes consistency for that old run. It does not qualify a new binary
-or producer. Evidence-boundary changes still require independent read-only review.
-
-Run the full applicable Linux qualification or experiment when producer code, workloads, client
-procedures, source identity rules or saved formats change. Do the same if matching source or
-suitable completed evidence is unavailable. Do not edit old evidence or its source manifest to make
-the verifier pass.
+Changes to qualification acceptance require `cargo xtask ci`, `cargo xtask native`, the applicable
+finished-source Linux runs and independent read-only oracle/evidence/input-boundary review. There is
+no verifier-only shortcut using historical results. Preserve independent wrong-output, missing-work,
+retirement and unsafe-input controls alongside healthy acceptance. Ordinary gates and old reports
+cannot substitute for a changed procedure's live observations.

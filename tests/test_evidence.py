@@ -1,12 +1,13 @@
-"""Test evidence verification with independent saved files, without Linux lanes or clients."""
+"""Challenge executing qualification acceptance with independently specified observations."""
 
 import io
+import json
 import os
 import shutil
 import subprocess
 import sys
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stdout
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
@@ -14,11 +15,9 @@ from unittest.mock import patch
 from benchmark_evidence_fixture import write_benchmark
 from client_evidence_fixture import write_client, write_client_identity
 from evidence_fixture import EvidenceFixture, sha256
-from kuna_tooling.evidence_json import (
-    array,
-    object_record,
-)
-from kuna_tooling.verify_evidence import AssembledReport, main, verify_assembled
+from kuna_tooling.evidence_json import array, object_record
+from kuna_tooling.run import PhaseRecord, QualificationRun
+from kuna_tooling.verify_evidence import verify_assembled_data
 from reuse_evidence_fixture import write_reuse
 
 
@@ -32,7 +31,6 @@ class AssembledEvidenceTests(EvidenceFixture):
         phase_names = ["bootstrap", "setup", "ci", "native", "replay", "replay-again", "versions"]
         if any(suite != "bench" for suite in suites):
             phase_names += ["client-clone", "client-identity", "client-prepare"]
-
         for suite in suites:
             self.artifacts = self.run_root / suite
             self.artifacts.mkdir(exist_ok=True)
@@ -42,7 +40,6 @@ class AssembledEvidenceTests(EvidenceFixture):
                         self, "client-identity.json", {"mode": "trace", "repetitions": 1}
                     )
                     write_client(self)
-                if suite == "client":
                     write_client_identity(
                         self, "direct/client-identity.json", {"mode": "direct", "repetitions": 3}
                     )
@@ -75,28 +72,19 @@ class AssembledEvidenceTests(EvidenceFixture):
                 phase["output"] = name + ".json"
             phases.append(phase)
             self.write(name + ".log", b"phase output\n")
-        self.json(
-            "summary.json",
-            {
-                "schema_version": 3,
-                "suites": suites,
-                "status": "passed",
-                "verification": {"status": "passed"},
-                "run_id": "run-label",
-                "source_id": "source-label",
-                "source_manifest_sha256": self.source_sha256,
-                "binary_sha256": self.binary_sha256,
-                "phases": phases,
-            },
-        )
+        self.summary: dict[str, object] = {
+            "suites": suites,
+            "source_manifest_sha256": self.source_sha256,
+            "binary_sha256": self.binary_sha256,
+            "phases": phases,
+        }
 
     def fixture(self, suite: str | None = None) -> None:
         self.assembled([suite] if suite is not None else [])
-        # Corrupt suite observations locally. Shared identities and summaries stay at run_root.
         self.artifacts = self.run_root / suite if suite is not None else self.run_root
 
-    def verify(self, suite: str | None = None) -> AssembledReport:
-        return verify_assembled(self.run_root, self.source, [suite] if suite is not None else [])
+    def verify(self) -> None:
+        verify_assembled_data(self.run_root, self.source, self.summary)
 
     def test_acceptance_imports_do_not_load_producer_or_workload_modules(self) -> None:
         result = subprocess.run(
@@ -117,7 +105,7 @@ class AssembledEvidenceTests(EvidenceFixture):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_assembled_suites_preserve_each_evidence_contract(self) -> None:
+    def test_selected_suites_accept_complete_independent_observations(self) -> None:
         for suites in (
             [],
             ["client"],
@@ -128,31 +116,8 @@ class AssembledEvidenceTests(EvidenceFixture):
         ):
             with self.subTest(suites=suites):
                 self.assembled(suites)
-
-                result = verify_assembled(self.artifacts, self.source, suites)
-
-                self.assertEqual(result["evidence"], "consistent")
-                self.assertEqual(list(result["suites"]), suites)
-                self.assertEqual(result["queue_outcome"], "not_verified")
-                self.assertEqual(result["source_files"], 15)
-                self.assertEqual(result["binary_sha256"], self.binary_sha256)
-                self.assertEqual(
-                    result["suites"],
-                    {
-                        suite: {
-                            "evidence": "consistent",
-                            "lane": suite,
-                            "benchmark_windows": 18 if suite == "bench" else 0,
-                            "reuse_workers": 2 if suite == "reuse" else 0,
-                            "queue_outcome": "not_verified",
-                        }
-                        for suite in suites
-                    },
-                )
+                self.verify()
                 if "reuse" in suites:
-                    reuse_report = result["suites"]["reuse"]
-                    assert reuse_report["evidence"] == "consistent"
-                    self.assertEqual(reuse_report["reuse_workers"], 2)
                     self.assertEqual(
                         (self.artifacts / "reuse/direct").exists(), "client" not in suites
                     )
@@ -171,7 +136,6 @@ class AssembledEvidenceTests(EvidenceFixture):
                 with self.subTest(suites=suites, missing=missing):
                     self.assembled(suites)
                     if len(suites) == 2:
-                        # An unrelated direct journey cannot replace selected client work.
                         self.artifacts = self.run_root / "reuse"
                         write_client_identity(
                             self,
@@ -182,20 +146,17 @@ class AssembledEvidenceTests(EvidenceFixture):
                         self.artifacts = self.run_root
                     (self.run_root / missing).unlink()
                     with self.assertRaises(OSError):
-                        verify_assembled(self.run_root, self.source, suites)
+                        self.verify()
 
             self.assembled(suites)
-            summary = self.read_record("summary.json")
             direct_phase = "client-direct" if "client" in suites else "reuse-direct"
-            summary["phases"] = [
+            self.summary["phases"] = [
                 phase
-                for phase in array(summary["phases"])
+                for phase in array(self.summary["phases"])
                 if object_record(phase)["name"] != direct_phase
             ]
-            self.json("summary.json", summary)
-            with self.subTest(suites=suites, missing=direct_phase):
-                with self.assertRaisesRegex(ValueError, "phase inventory"):
-                    verify_assembled(self.run_root, self.source, suites)
+            with self.assertRaisesRegex(ValueError, "phase inventory"):
+                self.verify()
 
     def test_worker_observations_remain_required_with_or_without_client(self) -> None:
         required_files = ["reuse/reuse/identity.json", "reuse/reuse/completed.json"]
@@ -210,45 +171,39 @@ class AssembledEvidenceTests(EvidenceFixture):
                     self.assembled(suites)
                     (self.run_root / missing).unlink()
                     with self.assertRaises(OSError):
-                        verify_assembled(self.run_root, self.source, suites)
+                        self.verify()
 
-    def test_assembled_success_requires_selection_phases_and_verification(self) -> None:
+    def test_missing_failed_or_wrong_selection_cannot_complete(self) -> None:
         self.assembled(["client", "reuse"])
-        original_summary = self.read_record("summary.json")
+        original = deepcopy(self.summary)
+        phases = array(original["phases"])
         changes_to_check: list[dict[str, object]] = [
             {"suites": ["client"]},
-            {"status": "running"},
-            {"verification": {"status": "running"}},
-            {"verification": {"status": "failed"}},
-            {"schema_version": 2},
-            {"schema_version": 4},
-            {"phases": array(original_summary["phases"])[:-1]},
-            {"phases": [*array(original_summary["phases"]), array(original_summary["phases"])[0]]},
+            {"phases": []},
+            {"phases": phases[:-1]},
+            {"phases": [*phases, phases[0]]},
         ]
         for changes in changes_to_check:
             with self.subTest(changes=changes):
-                self.json("summary.json", {**original_summary, **changes})
-
+                self.summary = {**original, **changes}
                 with self.assertRaises(ValueError):
-                    verify_assembled(self.artifacts, self.source, ["client", "reuse"])
-
-        self.json("summary.json", original_summary)
-        (self.artifacts / "reuse/reuse/completed.json").unlink()
-
+                    self.verify()
+        self.summary = deepcopy(original)
+        object_record(array(self.summary["phases"])[0])["status"] = "failed"
+        with self.assertRaisesRegex(ValueError, "incomplete phase"):
+            self.verify()
+        self.summary = original
+        (self.run_root / "ci.log").unlink()
         with self.assertRaises(OSError):
-            verify_assembled(self.artifacts, self.source, ["client", "reuse"])
-        # A complete neighboring suite cannot satisfy the missing reuse observations.
-        self.assertTrue((self.artifacts / "client/client-completed.json").exists())
+            self.verify()
 
     def test_assembled_paths_and_source_remain_bounded(self) -> None:
         self.assembled(["client"])
         client_directory = self.artifacts / "client"
         client_directory.rename(self.artifacts / "elsewhere")
         client_directory.symlink_to(self.artifacts / "elsewhere", target_is_directory=True)
-
         with self.assertRaises(OSError):
-            verify_assembled(self.artifacts, self.source, ["client"])
-
+            self.verify()
         for suites in (
             ["../elsewhere"],
             ["client", "client"],
@@ -259,130 +214,37 @@ class AssembledEvidenceTests(EvidenceFixture):
             ["history", "reuse"],
             ["client", "bench"],
         ):
-            summary = self.read_record("summary.json")
-            summary["suites"] = suites
-            self.json("summary.json", summary)
-
-            with self.assertRaises(ValueError):
-                verify_assembled(self.artifacts, self.source, suites)
-
-    def test_retired_history_evidence_is_rejected_without_interpreting_its_records(self) -> None:
-        self.assembled([])
-        summary = self.read_record("summary.json")
-        summary["suites"] = ["history"]
-        self.json("summary.json", summary)
-
-        with self.assertRaisesRegex(ValueError, "unknown suite"):
-            verify_assembled(self.run_root, self.source, ["history"])
-        with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
-            self.assertEqual(
-                main(
-                    [str(self.run_root), "--expect", "history", "--source-root", str(self.source)]
-                ),
-                1,
-            )
-        self.assertEqual(stdout.getvalue(), "")
-        self.assertIn("unknown suite", stderr.getvalue())
-
-    def test_historical_summaries_require_their_matching_verifier(self) -> None:
-        self.fixture()
-        summary = self.read_record("summary.json")
-        del summary["schema_version"]
-        del summary["suites"]
-        summary["lane"] = "fast"
-        self.json("summary.json", summary)
-
-        with self.assertRaisesRegex(ValueError, "unsupported run schema.*matching source revision"):
-            self.verify()
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as stderr:
-            self.assertEqual(
-                main([str(self.run_root), "--expect", "--source-root", str(self.source)]), 1
-            )
-        self.assertIn("matching source revision", stderr.getvalue())
-
-    def test_missing_failed_or_wrong_selection_cannot_complete(self) -> None:
-        self.fixture()
-        original_summary = self.read_record("summary.json")
-        fields_to_check: list[dict[str, object]] = [
-            {"status": "running"},
-            {"status": "failed"},
-            {"suites": ["client"]},
-            {"schema_version": 2},
-            {"schema_version": 4},
-            {"phases": []},
-            {"phases": array(original_summary["phases"])[:-1]},
-        ]
-        for fields in fields_to_check:
-            with self.subTest(fields=fields):
-                self.json("summary.json", dict(original_summary, **fields))
-
-                with self.assertRaises(ValueError):
-                    self.verify()
-
-        self.json("summary.json", original_summary)
-        (self.artifacts / "ci.log").unlink()
-
-        with self.assertRaises(OSError):
-            self.verify()
+            self.summary["suites"] = suites
+            with self.subTest(suites=suites), self.assertRaises(ValueError):
+                self.verify()
 
     def test_source_bytes_inventory_and_binary_are_independent_of_labels(self) -> None:
         self.fixture()
         fixture_path = self.source / "tests/fixture.py"
         original_source_bytes = fixture_path.read_bytes()
-
         fixture_path.write_bytes(b"changed source")
-
         with self.assertRaisesRegex(ValueError, "source contents differ"):
             self.verify()
-
         fixture_path.write_bytes(original_source_bytes)
         (self.source / "tests/new.py").write_text("not in tested snapshot")
-
         with self.assertRaisesRegex(ValueError, "inventory differs"):
             self.verify()
-
         (self.source / "tests/new.py").unlink()
         fixture_path.unlink()
-
         with self.assertRaisesRegex(ValueError, "inventory differs"):
             self.verify()
-
         fixture_path.write_bytes(original_source_bytes)
         self.write("kuna", b"wrong executable")
-
         with self.assertRaisesRegex(ValueError, "executable digest differs"):
             self.verify()
 
     def test_source_manifest_omission_cannot_be_hidden_by_rehashing_summary(self) -> None:
         self.fixture()
-        manifest_lines = (
-            (self.artifacts / "source-sha256.txt").read_bytes().splitlines(keepends=True)
-        )
-        incomplete_manifest_bytes = b"".join(manifest_lines[1:])
-        self.write("source-sha256.txt", incomplete_manifest_bytes)
-        self.json(
-            "summary.json",
-            dict(
-                self.read_record("summary.json"),
-                source_manifest_sha256=sha256(incomplete_manifest_bytes),
-            ),
-        )
-
+        lines = (self.artifacts / "source-sha256.txt").read_bytes().splitlines(keepends=True)
+        incomplete_manifest = b"".join(lines[1:])
+        self.write("source-sha256.txt", incomplete_manifest)
+        self.summary["source_manifest_sha256"] = sha256(incomplete_manifest)
         with self.assertRaisesRegex(ValueError, "inventory differs"):
-            self.verify()
-
-    def test_labels_can_be_bound_but_do_not_supply_source_or_success(self) -> None:
-        self.fixture()
-        verify_assembled(
-            self.run_root, self.source, [], run_id="run-label", source_id="source-label"
-        )
-        for values in [{"run_id": "wrong"}, {"source_id": "wrong"}]:
-            with self.assertRaisesRegex(ValueError, "label differs"):
-                verify_assembled(self.run_root, self.source, [], **values)
-
-        self.write("replay-again.json", b"different")
-
-        with self.assertRaisesRegex(ValueError, "replay differs"):
             self.verify()
 
     def test_replay_leaves_simulation_and_core_diagnostics_to_rust(self) -> None:
@@ -394,9 +256,7 @@ class AssembledEvidenceTests(EvidenceFixture):
             config={"producer_owned": True}, initial_state="producer_owned", scheduler_version=99
         )
         self.write_replays(capture)
-
-        self.assertEqual(self.verify()["evidence"], "consistent")
-
+        self.verify()
         capture["debug"] = {"producer_owned": False}
         self.json("replay-again.json", capture)
         with self.assertRaisesRegex(ValueError, "replay differs"):
@@ -422,26 +282,23 @@ class AssembledEvidenceTests(EvidenceFixture):
             (("bookmark", "event_prefix"), True),
             (("bookmark", "debug_stage"), "slot_reused"),
         ]
-
         for field_path, value in corruptions:
             capture = deepcopy(self.replay)
-            parent_record = capture
+            parent = capture
             for key in field_path[:-1]:
-                parent_record = object_record(parent_record[key])
+                parent = object_record(parent[key])
             if value is None:
-                del parent_record[field_path[-1]]
+                del parent[field_path[-1]]
             else:
-                parent_record[field_path[-1]] = value
+                parent[field_path[-1]] = value
             self.write_replays(capture)
-
             with (
                 self.subTest(path=field_path, value=value),
                 self.assertRaises((ValueError, KeyError)),
             ):
                 self.verify()
-
         self.write_replays(self.replay)
-        self.assertEqual(self.verify()["evidence"], "consistent")
+        self.verify()
 
     def test_completion_and_measurement_identity_controls(self) -> None:
         for suite, name, fields in [
@@ -452,13 +309,9 @@ class AssembledEvidenceTests(EvidenceFixture):
             ("client", "client-identity.json", {"configuration_sha256": "0" * 64}),
         ]:
             self.fixture(suite)
-            original_record = self.read_record(name)
-            self.json(name, dict(original_record, **fields))
-
+            self.json(name, {**self.read_record(name), **fields})
             with self.subTest(suite=suite, name=name), self.assertRaises(ValueError):
-                self.verify(suite)
-
-            self.json(name, original_record)
+                self.verify()
 
     def test_probe_reference_digest_must_agree_with_its_artifact_inventory(self) -> None:
         for suite, prefix in [("client", ""), ("reuse", "reuse/a/")]:
@@ -479,35 +332,68 @@ class AssembledEvidenceTests(EvidenceFixture):
                 ):
                     record["artifact_manifest"] = reference["artifact_manifest"]
             self.json(prefix + "results.json", records)
-
             with (
                 self.subTest(suite=suite),
                 self.assertRaisesRegex(ValueError, "uncached probe reference"),
             ):
-                self.verify(suite)
+                self.verify()
 
-    def test_cli_corruption_is_nonzero_and_never_runs_evidence(self) -> None:
-        self.fixture()
-        self.write("summary.json", b"{corrupt")
+    def test_runner_cannot_complete_with_empty_artifacts_or_absent_startup_traffic(self) -> None:
+        for defect in (None, "empty-artifacts", "absent-traffic"):
+            with self.subTest(defect=defect):
+                self.assembled(["reuse"])
+                if defect == "empty-artifacts":
+                    for worker in ("a", "b"):
+                        path = f"reuse/reuse/{worker}/results.json"
+                        builds = self.read_records(path)
+                        for build in builds[:3]:
+                            build["artifact_manifest"] = {}
+                        self.json(path, builds)
+                elif defect == "absent-traffic":
+                    for worker in ("a", "b"):
+                        self.write(f"reuse/reuse/{worker}/http.jsonl", b"")
 
-        with (
-            patch(
-                "sys.argv",
-                [
-                    "verify_evidence.py",
-                    str(self.artifacts),
-                    "--expect",
-                    "--source-root",
-                    str(self.source),
-                ],
-            ),
-            redirect_stdout(io.StringIO()) as stdout,
-            redirect_stderr(io.StringIO()) as stderr,
-        ):
-            self.assertEqual(main(), 1)
+                run = QualificationRun(self.source, self.run_root, ["reuse"])
+                run.summary.update(
+                    source_manifest_sha256=self.source_sha256, binary_sha256=self.binary_sha256
+                )
 
-        self.assertEqual(stdout.getvalue(), "")
-        self.assertIn("Inconsistent or incomplete", stderr.getvalue())
+                # Substitute command execution only, not final acceptance. The complete
+                # observations and phase expectations above are independent of dispatch.
+                def prepare(run: QualificationRun = run) -> None:
+                    for value in array(self.summary["phases"]):
+                        phase = object_record(value)
+                        record: PhaseRecord = {
+                            "name": str(phase["name"]),
+                            "log": str(phase["log"]),
+                            "status": "passed",
+                        }
+                        if "output" in phase:
+                            record["output"] = str(phase["output"])
+                        run.summary["phases"].append(record)
+
+                with (
+                    patch.object(run, "prepare", side_effect=prepare),
+                    patch.object(run, "suite"),
+                    patch("kuna_tooling.run.prepare_ripgrep"),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    if defect is None:
+                        run.execute()
+                        self.assertEqual(run.summary["status"], "passed")
+                    else:
+                        message = (
+                            "artifact inventory" if defect == "empty-artifacts" else "simultaneous"
+                        )
+                        with self.assertRaisesRegex(ValueError, message):
+                            run.execute()
+                        self.assertEqual(run.summary["status"], "failed")
+                        self.assertEqual(
+                            run.summary.get("verification", {}).get("status"), "failed"
+                        )
+                saved = json.loads((self.run_root / "summary.json").read_text())
+                self.assertEqual(saved["status"], run.summary["status"])
+                self.assertFalse((self.run_root / "verification.json").exists())
 
 
 if __name__ == "__main__":

@@ -95,10 +95,8 @@ jobs:
         include:
           - suite: client-reuse
             command: qualify client reuse
-            expected: client reuse
           - suite: bench
             command: experiment bench
-            expected: bench
     env:
       KUNA_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}
       KUNA_SOURCE_ID: ${{ github.sha }}
@@ -110,11 +108,6 @@ jobs:
       - run: cargo fetch --locked
       - name: Run the complete lane
         run: cargo xtask ${{ matrix.command }} --output "$RUNNER_TEMP/qualification"
-      - name: Verify retained evidence
-        run: >-
-          cargo xtask verify "$RUNNER_TEMP/qualification"
-          --expect ${{ matrix.expected }}
-          --run-id "$KUNA_RUN_ID" --source-id "$KUNA_SOURCE_ID"
       - name: Retain results and failure logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

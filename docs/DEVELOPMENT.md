@@ -91,20 +91,21 @@ lint policy and caller-documentation requirements.
 [Testing](TESTING.md#run-linux-qualification) covers Linux prerequisites, suite selection and run
 summaries. [Hosted CI](TESTING.md#hosted-ci) explains ordinary jobs and opt-in qualification.
 Detailed procedures live in the [client](testing/client-qualification.md),
-[measurement](testing/measurements.md) and [retained-evidence](testing/evidence.md) references. The
-[artifact-client requirements](TESTING.md#qualify-a-selected-artifact-client) cover a future second
-client. There isn't a separate artifact-client SDK or suite to install.
+[measurement](testing/measurements.md) and [qualification-observation](testing/evidence.md)
+references. The [artifact-client requirements](TESTING.md#qualify-a-selected-artifact-client) cover
+a future second client. There isn't a separate artifact-client SDK or suite to install.
 
 ## Contributor tooling
 
 The server and storage coordinator are Rust. Standard-library Python drives executable, released
-client and measurement tests. It also verifies retained observations independently of the tools that
-produced them. Node runs the contributor type checker, not the cache. Tests build their own fixtures
-and own their temporary stores and listeners.
+client and measurement tests. Qualification checks observations independently of the tools that
+produced them before reporting success. Node runs the contributor type checker, not the cache. Tests
+build their own fixtures and own their temporary stores and listeners.
 
 A tooling replacement must retire a complete responsibility while preserving its observations and
 process ownership. Compiler-command exit is not daemon retirement. Keep shared process support until
 all consumers move, and retire duplicate implementations. Preserve the
 [protocol/storage and lifecycle checks](TESTING.md#coverage-by-guarantee), credential redaction and
-verifiers' exact decoder behavior and raw negative fixtures. Implementation language or two passing
-copies do not establish reduced maintenance. A complete Rust migration is not a V1 release gate.
+the executing checkers' input safety and raw negative fixtures. Implementation language or two
+passing copies do not establish reduced maintenance. A complete Rust migration is not a V1 release
+gate.
