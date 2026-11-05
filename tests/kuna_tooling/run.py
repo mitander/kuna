@@ -197,7 +197,7 @@ class QualificationRun:
         source_root = profile.source_root if profile else None
         environment = profile.environment if profile else None
         suite_evidence_root = self.artifacts / name
-        if name in ("client", "history"):
+        if name == "client":
             self.phase(
                 f"{name}-trace",
                 [sys.executable, "-m", "kuna_tooling.client", "--mode", "trace"],
@@ -230,14 +230,6 @@ class QualificationRun:
                 ],
                 cwd=source_root,
                 evidence=suite_evidence_root / "direct",
-                environment=environment,
-            )
-        elif name == "history":
-            self.phase(
-                "history-sweep",
-                [sys.executable, "-m", "kuna_tooling.client_history", "--repetitions", "2"],
-                cwd=source_root,
-                evidence=suite_evidence_root / "history",
                 environment=environment,
             )
         elif name == "bench":

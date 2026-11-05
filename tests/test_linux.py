@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import re
 import subprocess
 import tempfile
 import unittest
@@ -12,8 +13,7 @@ from typing import BinaryIO
 from unittest.mock import patch
 
 from kuna_tooling.cli import main
-from kuna_tooling.history_inputs import Revision
-from kuna_tooling.ripgrep_profile import PreparedRipgrep, prepare_revisions
+from kuna_tooling.ripgrep_profile import PreparedRipgrep
 from kuna_tooling.run import QualificationRun, RunSummary
 
 
@@ -54,7 +54,6 @@ class QualificationRunTests(unittest.TestCase):
                 ["reuse-workers", "client-trace", "client-direct"],
             ),
             (["bench"], ["benchmark"]),
-            (["history"], ["history-trace", "history-sweep"]),
         ]
         for index, (suites, selected_phases) in enumerate(cases):
             with self.subTest(suites=suites):
@@ -118,8 +117,6 @@ class QualificationRunTests(unittest.TestCase):
                         expected_output = artifacts / suite
                         if name.endswith("-direct"):
                             expected_output /= "direct"
-                        elif name == "history-sweep":
-                            expected_output /= "history"
                     call = by_name[name]
                     self.assertEqual(call.kwargs["env"]["KUNA_ARTIFACT_DIR"], str(expected_output))
                     self.assertEqual(call.kwargs["env"]["KUNA_BINARY"], str(artifacts / "kuna"))
@@ -129,8 +126,6 @@ class QualificationRunTests(unittest.TestCase):
                         "client-direct": "client",
                         "reuse-workers": "client_reuse",
                         "reuse-direct": "client",
-                        "history-trace": "client",
-                        "history-sweep": "client_history",
                         "benchmark": "benchmark",
                     }[name]
                     self.assertEqual(call.args[0][1:3], ["-m", "kuna_tooling." + module])
@@ -152,7 +147,6 @@ class QualificationRunTests(unittest.TestCase):
                 for name, repetitions in [
                     ("client-direct", "3"),
                     ("reuse-direct", "1"),
-                    ("history-sweep", "2"),
                 ]:
                     if name in by_name:
                         self.assertEqual(by_name[name].args[0][-2:], ["--repetitions", repetitions])
@@ -244,7 +238,6 @@ class QualificationRunTests(unittest.TestCase):
                 "tests/kuna_tooling/__init__.py",
                 "tests/kuna_tooling/run.py",
                 "tests/kuna_tooling/server.py",
-                "tests/kuna_tooling/client_history.py",
                 "tests/kuna_tooling/client_command.py",
                 "tests/kuna_tooling/sccache.py",
                 "tests/kuna_tooling/client_fixture.py",
@@ -365,14 +358,13 @@ class QualificationRunTests(unittest.TestCase):
             (["qualify", "reuse", "--output", "out"], ["reuse"]),
             (["qualify", "client", "reuse", "--output", "out"], ["client", "reuse"]),
             (["qualify", "reuse", "client", "--output", "out"], ["reuse", "client"]),
-            (["experiment", "history", "--output", "out"], ["history"]),
+            (["experiment", "bench", "--output", "out"], ["bench"]),
         ]:
             with patch("kuna_tooling.cli.run_selected", return_value=0) as selected:
                 self.assertEqual(main(arguments), 0)
                 self.assertEqual(selected.call_args.args[1:], (expected, Path("out")))
 
         for arguments in (
-            ["qualify", "history", "--output", "out"],
             ["qualify", "client", "client", "--output", "out"],
             ["experiment", "comparison-baseline", "--output", "out"],
             ["experiment", "comparison-all", "--output", "out"],
@@ -380,6 +372,38 @@ class QualificationRunTests(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                 main(arguments)
             self.assertEqual(error.exception.code, 2)
+
+    def test_retired_history_selection_stops_before_running_work(self) -> None:
+        for operation, expected_error in (
+            ("qualify", "qualification suites are client and reuse"),
+            ("experiment", "invalid choice: 'history'"),
+        ):
+            with (
+                self.subTest(operation=operation),
+                patch("kuna_tooling.cli.run_selected") as selected,
+                redirect_stderr(io.StringIO()) as error_output,
+                self.assertRaises(SystemExit) as error,
+            ):
+                main([operation, "history", "--output", "out"])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn(expected_error, error_output.getvalue())
+            selected.assert_not_called()
+
+    def test_hosted_request_keeps_only_complete_client_reuse_and_benchmark_lanes(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        workflow = (root / ".github/workflows/check.yml").read_text()
+        self.assertEqual(
+            re.findall(r"^          - suite: (.+)$", workflow, re.MULTILINE),
+            ["client-reuse", "bench"],
+        )
+        self.assertEqual(
+            re.findall(r"^            command: (.+)$", workflow, re.MULTILINE),
+            ["qualify client reuse", "experiment bench"],
+        )
+        self.assertEqual(
+            re.findall(r"^            expected: (.+)$", workflow, re.MULTILINE),
+            ["client reuse", "bench"],
+        )
 
     def test_nonempty_artifacts_and_existing_fixture_are_preserved(self) -> None:
         marker = self.artifacts / "summary.json"
@@ -409,75 +433,6 @@ class QualificationRunTests(unittest.TestCase):
             run.execute()
 
         self.assertEqual((fixture / "marker").read_text(), "owned elsewhere")
-
-
-class ProfilePreparationTests(unittest.TestCase):
-    def test_history_preparation_uses_the_selected_root_for_every_revision(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            source = root / "selected-source"
-            evidence = root / "evidence"
-            source.mkdir()
-            evidence.mkdir()
-            (source / "Cargo.lock").write_bytes(b"selected lockfile")
-            lockfile_sha256 = hashlib.sha256(b"selected lockfile").hexdigest()
-            revisions = [
-                Revision("a", "commit-a", lockfile_sha256),
-                Revision("b", "commit-b", lockfile_sha256),
-            ]
-            with patch("kuna_tooling.ripgrep_profile.subprocess.run") as commands:
-                prepare_revisions(source, evidence, revisions)
-
-            self.assertEqual(
-                [call.args[0] for call in commands.call_args_list],
-                [
-                    ["git", "diff", "--exit-code"],
-                    ["git", "diff", "--cached", "--exit-code"],
-                    ["git", "fetch", "--quiet", "--depth", "1", "origin", "commit-a"],
-                    ["git", "checkout", "--quiet", "--detach", "commit-a"],
-                    ["cargo", "fetch", "--locked"],
-                    ["git", "fetch", "--quiet", "--depth", "1", "origin", "commit-b"],
-                    ["git", "checkout", "--quiet", "--detach", "commit-b"],
-                    ["cargo", "fetch", "--locked"],
-                ],
-            )
-            self.assertTrue(
-                all(
-                    call.kwargs["cwd"] == source and call.kwargs["check"]
-                    for call in commands.call_args_list
-                )
-            )
-            self.assertEqual(
-                {path.name for path in evidence.iterdir()}, {"fetch-a.log", "fetch-b.log"}
-            )
-
-    def test_history_preparation_stops_before_fetching_dependencies_for_wrong_inputs(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            source = root / "source"
-            evidence = root / "evidence"
-            source.mkdir()
-            evidence.mkdir()
-            (source / "Cargo.lock").write_bytes(b"wrong input")
-            revisions = [Revision("a", "commit-a", "a" * 64)]
-            with (
-                patch("kuna_tooling.ripgrep_profile.subprocess.run") as commands,
-                self.assertRaisesRegex(RuntimeError, "lockfile identity differs"),
-            ):
-                prepare_revisions(source, evidence, revisions)
-            self.assertEqual(len(commands.call_args_list), 4)
-            self.assertFalse(any(call.args[0][0] == "cargo" for call in commands.call_args_list))
-            self.assertEqual((source / "Cargo.lock").read_bytes(), b"wrong input")
-
-            with (
-                patch(
-                    "kuna_tooling.ripgrep_profile.subprocess.run",
-                    side_effect=subprocess.CalledProcessError(1, ["git", "diff"]),
-                ) as commands,
-                self.assertRaises(subprocess.CalledProcessError),
-            ):
-                prepare_revisions(source, evidence, revisions)
-            commands.assert_called_once_with(["git", "diff", "--exit-code"], cwd=source, check=True)
 
 
 if __name__ == "__main__":

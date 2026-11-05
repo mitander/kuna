@@ -8,35 +8,28 @@ import os
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 from collections.abc import Callable
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from kuna_tooling.benchmark import (
+    AllocationCapture,
     ExpectedValue,
     ResponseObservation,
     WorkloadResult,
     benchmark,
     capture,
     request,
+    require_bounded_allocations,
     response_outcome,
     workload,
 )
 from kuna_tooling.client import ClientSuite
 from kuna_tooling.client_fixture import ClientFixture
-from kuna_tooling.client_history import (
-    ObservedWorkload,
-    build_history,
-    history_observation,
-    measure_history,
-    observed_workload,
-)
-from kuna_tooling.measurement import BinaryOutput, StoreSnapshot, require_output, store_snapshot
+from kuna_tooling.measurement import BinaryOutput, require_output, store_snapshot
 from kuna_tooling.server import Daemon
-from kuna_tooling.trace_proxy import TraceEvent
 
 
 class OutputWithHitCount(BinaryOutput):
@@ -50,7 +43,7 @@ class BenchmarkScheduleTests(unittest.TestCase):
                 sys.executable,
                 "-c",
                 "import sys; import kuna_tooling.benchmark; "
-                "unexpected = {'kuna_tooling.client', 'kuna_tooling.client_history', "
+                "unexpected = {'kuna_tooling.client', "
                 "'kuna_tooling.trace_proxy'} & sys.modules.keys(); "
                 "raise SystemExit(str(unexpected) if unexpected else 0)",
             ],
@@ -89,6 +82,69 @@ class BenchmarkScheduleTests(unittest.TestCase):
             self.assertEqual(daemon.return_value.stop.call_count, 4)
             self.assertEqual(workload_records[-1]["comparison"], "inspection_pair")
             self.assertTrue((evidence / "inspection-True-capture.json").exists())
+
+    def test_allocation_failure_retains_captures_and_retires_the_daemon(self) -> None:
+        initial: AllocationCapture = {
+            "application_allocations": 100,
+            "application_allocated_bytes": 1000,
+        }
+        final: AllocationCapture = {
+            "application_allocations": 105,
+            "application_allocated_bytes": 1256,
+        }
+
+        def successful(*arguments: object, **_options: object) -> dict[str, object]:
+            return {"successful": arguments[4]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)
+            with (
+                patch("kuna_tooling.benchmark.Daemon") as daemon,
+                patch("kuna_tooling.benchmark.capture", side_effect=[initial, final]),
+                patch("kuna_tooling.benchmark.workload", side_effect=successful) as workloads,
+                self.assertRaisesRegex(
+                    RuntimeError, "allocator delta outside bounded runtime budget"
+                ),
+            ):
+                benchmark(evidence)
+
+            # All 15 non-pressure windows share one daemon and one total allocation budget.
+            self.assertEqual(workloads.call_count, 15)
+            daemon.return_value.stop.assert_called_once()
+            self.assertEqual(
+                json.loads((evidence / "bench-initial-capture-False.json").read_text()), initial
+            )
+            self.assertEqual(json.loads((evidence / "bench-capture-False.json").read_text()), final)
+            self.assertFalse((evidence / "benchmark.json").exists())
+
+    def test_allocation_budget_allows_only_bounded_cached_worker_contexts(self) -> None:
+        initial: AllocationCapture = {
+            "application_allocations": 100,
+            "application_allocated_bytes": 1000,
+        }
+        for calls, requested_bytes in ((0, 0), (3, 192), (4, 256)):
+            with self.subTest(calls=calls, requested_bytes=requested_bytes):
+                require_bounded_allocations(
+                    initial,
+                    {
+                        "application_allocations": 100 + calls,
+                        "application_allocated_bytes": 1000 + requested_bytes,
+                    },
+                )
+        for calls, requested_bytes in ((5, 256), (4, 257), (-1, 0), (0, -1)):
+            with (
+                self.subTest(calls=calls, requested_bytes=requested_bytes),
+                self.assertRaisesRegex(
+                    RuntimeError, "allocator delta outside bounded runtime budget"
+                ),
+            ):
+                require_bounded_allocations(
+                    initial,
+                    {
+                        "application_allocations": 100 + calls,
+                        "application_allocated_bytes": 1000 + requested_bytes,
+                    },
+                )
 
 
 class DaemonLifecycleTests(unittest.TestCase):
@@ -656,194 +712,7 @@ class BenchmarkObserverTests(unittest.TestCase):
         self.assertIsNotNone(result["inspection_p99_ms"])
 
 
-class HistoryObserverTests(unittest.TestCase):
-    def test_history_retains_raw_builds_stores_and_reference_workloads_once(self) -> None:
-        build_input = build_history()[0]
-        build_name = f"step-00-{build_input.name}"
-        key = "a" * 64
-        expected_workload: ObservedWorkload = {
-            "offered_keys": [key],
-            "uploads": {},
-            "get_statuses": {"200": 1},
-        }
-        for mode in ("trace", "direct"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                cache_root = root / "cache"
-                cache_root.mkdir()
-                evidence = root / "observations"
-                with patch("kuna_tooling.server.unused_port", return_value=12345):
-                    daemon = Daemon(cache_root)
-                suite = Mock(daemon=daemon)
-                suite.proxy = Mock(
-                    lock=threading.Lock(),
-                    records=[
-                        {
-                            "phase": build_name,
-                            "method": "GET",
-                            "path": f"/rust-ci/v1/a/a/a/{key}",
-                            "status": 200,
-                        }
-                    ],
-                )
-
-                def build(
-                    name: str,
-                    *,
-                    expected_hits: int | None,
-                    rustflags: str,
-                    mode: str = mode,
-                    evidence: Path = evidence,
-                    cache_root: Path = cache_root,
-                ) -> dict[str, object]:
-                    self.assertIsNone(expected_hits)
-                    self.assertEqual(rustflags, "")
-                    body = b"abc"
-                    (cache_root / key).write_bytes(
-                        b"KUNA0001"
-                        + (3).to_bytes(8, "little")
-                        + hashlib.sha256(body).digest()
-                        + body
-                    )
-                    result: dict[str, object] = {
-                        "name": name,
-                        "mode": mode,
-                        "binary_sha256": "b" * 64,
-                        "stats": {
-                            "stats": {
-                                "cache_hits": {"counts": {"Rust": 1}},
-                                "cache_misses": {"counts": {"Rust": 0}},
-                                "cache_writes": 0,
-                                "cache_write_errors": 0,
-                            }
-                        },
-                    }
-                    # Model the existing client's persistence boundary, not history's serializer.
-                    (evidence / "results.json").write_text(json.dumps([result]))
-                    return result
-
-                suite.build.side_effect = build
-                with (
-                    patch("kuna_tooling.client_history.ClientFixture", return_value=suite),
-                    patch("kuna_tooling.client_history.RipgrepWorkload", return_value=suite),
-                    patch("kuna_tooling.client_history.select_input"),
-                    redirect_stdout(io.StringIO()) as output,
-                ):
-                    workloads = measure_history(
-                        root,
-                        evidence,
-                        [build_input],
-                        {build_input.name: "b" * 64},
-                        mode=mode,
-                        quota_bytes=1073741824,
-                        reference=[expected_workload],
-                    )
-
-                records = json.loads((evidence / "history.json").read_text())
-                self.assertEqual(len(records), 1)
-                self.assertEqual(records[0]["build"], build_name)
-                self.assertEqual(
-                    set(records[0]),
-                    {"build", "store", "workload"} if mode == "trace" else {"build", "store"},
-                )
-                self.assertEqual(records[0]["store"]["charged_bytes"], 51)
-                self.assertEqual(
-                    records[0]["store"]["objects"][key]["sha256"],
-                    hashlib.sha256(b"abc").hexdigest(),
-                )
-                if mode == "trace":
-                    self.assertEqual(records[0]["workload"], expected_workload)
-                self.assertEqual(workloads, [expected_workload] if mode == "trace" else [])
-                self.assertFalse(list(evidence.glob("step-*-store.json")))
-                self.assertEqual(
-                    json.loads((evidence / "results.json").read_text())[0]["binary_sha256"],
-                    "b" * 64,
-                )
-                summary = json.loads(output.getvalue().split(" ", 1)[1])
-                self.assertEqual((summary["first_seen_keys"], summary["cache_hits"]), (1, 1))
-                suite.close.assert_called_once()
-
-    def test_history_separates_real_releases_from_bounded_invalidation(self) -> None:
-        steps = build_history()
-        self.assertEqual(
-            [step.revision.version for step in steps[:4]], ["15.0.0", "15.1.0", "15.2.0", "15.0.0"]
-        )
-        self.assertEqual([step.variant for step in steps[4:12]], list(range(1, 9)))
-        self.assertTrue(
-            all(step.rustflags.startswith("--cfg=kuna_history_") for step in steps[4:12])
-        )
-        self.assertEqual(steps[-1], steps[-2])
-
-    def test_workload_uses_client_requests_and_ignores_the_probe(self) -> None:
-        key = "a" * 64
-        download_event: TraceEvent = {
-            "phase": "test",
-            "time": 0.0,
-            "headers": {},
-            "auth_scheme": "",
-            "method": "GET",
-            "path": f"/rust-ci/v1/a/a/a/{key}",
-            "status": 404,
-            "request_bytes": 0,
-            "request_sha256": hashlib.sha256(b"").hexdigest(),
-        }
-        workload_observation = observed_workload(
-            [
-                {**download_event, "path": "/rust-ci/v1/.sccache_check"},
-                download_event,
-                {
-                    **download_event,
-                    "method": "PUT",
-                    "status": 201,
-                    "request_bytes": 3,
-                    "request_sha256": "independent-client-digest",
-                },
-            ]
-        )
-        self.assertEqual(
-            workload_observation,
-            {
-                "offered_keys": [key],
-                "uploads": {key: {"body_bytes": 3, "sha256": "independent-client-digest"}},
-                "get_statuses": {"404": 1},
-            },
-        )
-
-    def test_reuse_and_eviction_come_from_independent_key_sets(self) -> None:
-        store_before: StoreSnapshot = {
-            "objects": {
-                "a": {"body_bytes": 1, "sha256": hashlib.sha256(b"a").hexdigest()},
-                "b": {"body_bytes": 1, "sha256": hashlib.sha256(b"b").hexdigest()},
-            },
-            "probe": None,
-            "metadata_records": 2,
-            "body_bytes": 2,
-            "charged_bytes": 98,
-            "allocated_file_bytes": 8192,
-        }
-        store_after: StoreSnapshot = {
-            "objects": {
-                "b": {"body_bytes": 1, "sha256": hashlib.sha256(b"b").hexdigest()},
-                "c": {"body_bytes": 1, "sha256": hashlib.sha256(b"c").hexdigest()},
-            },
-            "probe": {"body_bytes": 9, "sha256": hashlib.sha256(b"123456789").hexdigest()},
-            "metadata_records": 3,
-            "body_bytes": 11,
-            "charged_bytes": 155,
-            "allocated_file_bytes": 12288,
-        }
-
-        observation = history_observation(store_before, store_after, {"a", "c"}, {"a", "b"})
-
-        self.assertEqual(observation["first_seen_keys"], 1)
-        self.assertEqual(observation["reused_keys"], 1)
-        self.assertEqual(observation["requested_resident_before"], 1)
-        self.assertEqual(observation["requested_absent_before"], 1)
-        self.assertEqual(observation["evicted_keys"], ["a"])
-        self.assertEqual(observation["added_resident_keys"], 1)
-        self.assertEqual(observation["resident_objects"], 2)
-        self.assertEqual(observation["charged_bytes"], 155)
-
+class StoreObserverTests(unittest.TestCase):
     def test_store_observer_checks_literal_envelopes_and_body_corruption(self) -> None:
         digest = bytes.fromhex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         envelope = b"KUNA0001" + (3).to_bytes(8, "little") + digest

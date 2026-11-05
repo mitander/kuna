@@ -18,11 +18,9 @@ from unittest.mock import Mock, patch
 from kuna_tooling.client import ClientSuite
 from kuna_tooling.client_command import ClientCommands
 from kuna_tooling.client_fixture import ClientFixture
-from kuna_tooling.client_history import build_input_record
 from kuna_tooling.client_records import BuildArtifacts
 from kuna_tooling.client_reuse import prepare_workers, require_output
 from kuna_tooling.compiler_probe import CompilerProbe, require_probe_output
-from kuna_tooling.history_inputs import BuildInput, Revision
 from kuna_tooling.measurement import process_usage, require_artifacts, store_snapshot
 from kuna_tooling.ripgrep import RipgrepWorkload, artifact_manifest
 from kuna_tooling.sccache import SccacheSession, client_processes
@@ -872,22 +870,7 @@ class ClientProcedureTests(unittest.TestCase):
                 self.session.stats("invalid", {})
 
 
-class HistoryStoreObserverTests(unittest.TestCase):
-    def test_input_record_preserves_the_existing_nested_serialization(self) -> None:
-        build = BuildInput(Revision("release", "commit", "lock digest"), variant=3)
-        self.assertEqual(
-            build_input_record(build),
-            {
-                "revision": {
-                    "version": "release",
-                    "commit": "commit",
-                    "lockfile_sha256": "lock digest",
-                },
-                "variant": 3,
-                "rustflags": "--cfg=kuna_history_3",
-            },
-        )
-
+class StoreObserverTests(unittest.TestCase):
     def test_empty_snapshot_has_no_probe_or_charge(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(

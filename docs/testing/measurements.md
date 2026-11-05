@@ -1,8 +1,8 @@
 # Measurements and experiments
 
-Fast GETs don't necessarily make a useful cache. These experiments look at both: HTTP serving costs
-and reuse across changing build inputs. Matched uncached outputs keep a faster wrong answer from
-counting as a win.
+The maintained HTTP benchmark measures transfer, pressure and inspection costs with independently
+expected bytes. Earlier compiler-key retention and backend comparisons remain source-bound
+historical evidence, not current qualification campaigns.
 
 Use the [testing guide](../TESTING.md#required-checks-for-a-change) to choose checks. Its
 [Linux preparation](../TESTING.md#run-linux-qualification) and
@@ -13,68 +13,50 @@ Use the [testing guide](../TESTING.md#required-checks-for-a-change) to choose ch
 ## Run an experiment
 
 Use a fresh owned Linux x86-64 checkout and a new or empty output directory. Run commands from the
-repository root. Each experiment runs the common checks once, then its full workload:
+repository root. The HTTP experiment runs the common checks once, then its full workload:
 
 ```sh
-cargo xtask experiment history --output .build/history-results
 cargo xtask experiment bench --output .build/bench-results
 ```
 
-`history` includes trace conformance and the complete two-repetition build-history sweep. Allow more
-than twenty minutes on a prepared machine. `bench` measures HTTP workloads.
-
-Both remain recurring development measurements under the
-[selected qualification scope](../TESTING.md#maintained-qualification-scope). Use history to decide
-whether entry/byte limits and retention policy preserve reuse under changing inputs. Use bench to
-compare transfer/worker, admission-pressure or inspection costs. State the changed policy and the
-comparison before judging timings. Neither campaign has an automatic speed threshold or qualifies a
-workload/release profile by itself. The existing full opt-in hosted request still runs both.
+`bench` remains a recurring development measurement under the
+[selected qualification scope](../TESTING.md#maintained-qualification-scope). Use it to compare
+transfer/worker, admission-pressure or inspection costs. State the changed policy and comparison
+before judging timings. It has no automatic speed threshold and does not qualify a workload/release
+profile by itself. A full opt-in hosted request runs client/reuse qualification and this benchmark.
 
 <a id="build-history-experiment"></a>
 <a id="measure-retention-across-build-history"></a>
 
-## Build-history retention
-
-After the gates and trace conformance, `client_history.py` uses `ClientSuite` to build pinned
-ripgrep 15.0.0, 15.1.0 and 15.2.0, then revisit the oldest revision. Eight unused compiler-cfg
-variants create separate key churn. Revisiting old and new inputs and repeating the newest build
-exposes retained and warm reuse.
-
+<a id="build-history-retention"></a>
 <a id="run-matched-build-sequences"></a>
-
-### Matched build sequences
-
-An untimed trace records offered keys and sizes. Uncached builds provide each input's independent
-executable hash and search-output reference. Direct runs repeat the sequence twice at 1 GiB and 16
-MiB, reversing quota order on the second repetition. The server keeps its default 256 entries.
-
 <a id="interpret-the-retention-records"></a>
+<a id="retention-records-and-limits"></a>
 
-### Retention records and limits
+## Retired build-history campaign
 
-Read each run's `results.json` for build times, client statistics and executable hashes. Its
-`history.json` links each build name to the independently observed store snapshot. Only the
-reference trace retains a workload description for each step. Direct runs reuse that description in
-the configured input order instead of saving another copy. Uncached output controls live in
-`controls/results.json`.
+The pinned ripgrep sweep, its producer, history-specific saved-file verifier and hosted lane are
+retired. There is no current `experiment history` command or replacement wrapper. The sweep used
+ripgrep 15.0.0, 15.1.0 and 15.2.0, revisits and eight unused cfg variants at fixed byte and entry
+limits. That answered a particular compiler-key retention question, not universal cache correctness
+or representative team activity. Retirement withdraws ongoing reproduction across those releases.
+Native retention checks, generated churn and the HTTP benchmark do not reproduce that finding.
+Future useful-capacity or retention claims still need an explicitly selected representative workload
+with matched controls and declared budgets and acceptance.
 
-The sweep derives first-seen/reused keys, requested resident keys, namespace losses and retained
-bytes from these observations. It prints those summaries alongside cache hits, misses and write
-errors. In an assembled run, they appear in `history-sweep.log`. The verifier reads the canonical
-records, not the printed summaries. Build results, per-step inputs and cache statistics are not
-embedded again in history records. Shared inputs remain in `history-identity.json`.
+Keep original results, source identities and command outcomes unchanged. The final observation
+layout kept each build once in `results.json`, linked ordered history steps to independent store
+snapshots and shared the reference trace's workload descriptions. Its history completion record used
+schema version 1. Use the producing revision's instructions and verifier for those records, not the
+current command. Do not convert old records or revive a decoder merely to keep historical evidence
+current. Source inspection of that canonical layout does not establish that a historical
+qualification command completed. Retirement does not turn missing evidence into a pass.
 
-Filesystem observations run outside timing. Because they read bodies, they warm pages between steps.
-Offered keys include unsuccessful probes, and metadata counts include the startup probe. A
-before/after namespace comparison doesn't count every eviction that occurred during a build. The
-synthetic churn isn't an estimate of ordinary team activity.
-
-Every build must match its own uncached control. A valid envelope alone says nothing about compiler
-correctness. `history/history-completed.json` appears only when all controls and runs pass. Its
-`schema_version: 1` identifies this observation layout. Older history results need their matching
-source revision's verifier, without converting the retained files. The experiment distinguishes
-retention loss from failed writes for this history. It doesn't predict arbitrary fresh-worker hit
-rates or production latency tails.
+Client/reuse and protected-route qualification retain their own output, trace and store observers
+and client/backend retirement. A future client/profile change no longer needs the multi-release pins
+and revision switching, synthetic history inputs, history serialization/acceptance fixtures or
+history hosted-lane dispatch. Server publication, recovery and physical settlement checks remain
+unchanged.
 
 ## Matching-path Myran pilot
 
@@ -172,8 +154,8 @@ swapped keys, streaming, hashing and outcome accounting as part of `ci`.
 
 Backend-comparison commands and qualification are retired. Maintaining the Dufs and Redis profiles,
 including their provisioning, authentication and lifecycle checks, is outside the current tooling
-scope. HTTP and build-history measurements remain maintained development tools. They do not replace
-the comparison's exploratory large-resident, mixed-churn or restart measurements.
+scope. HTTP measurements remain a maintained development tool. They do not replace the comparison's
+exploratory large-resident, mixed-churn or restart measurements.
 
 Historical results retain their original meaning. Use their matching source revision's commands and
 verifier without converting the saved files. A completed comparison established that its
@@ -217,10 +199,15 @@ own. Per-object traces are available only in trace mode.
 
 ### Allocation counts and page-cache state
 
-Rust allocation deltas omit libc, stacks, kernel buffers and page cache. Populated GETs are likely
-warm. `DONTNEED` asks the kernel to evict pages without checking that it did. There is no global
-page flush, and restarting the process doesn't make the files cold. Short samples don't establish
-production-tail latency.
+Rust allocation deltas omit libc, stacks, kernel buffers and page cache. Each fresh benchmark daemon
+retains its initial and final captures, including on allocation-check failure. The check uses
+[DESIGN's runtime allowance](../DESIGN.md#current-memory-accounting): at most four cached worker
+channel-wait allocations and 256 requested bytes across the daemon's entire workload, not per
+operation or window. Growth beyond either bound fails the run.
+
+Populated GETs are likely warm. `DONTNEED` asks the kernel to evict pages without checking that it
+did. There is no global page flush, and restarting the process doesn't make the files cold. Short
+samples don't establish production-tail latency.
 
 <a id="record-the-conditions-behind-a-measurement"></a>
 

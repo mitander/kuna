@@ -18,7 +18,6 @@ from kuna_tooling.evidence_identity import (  # noqa: E402
     verify_run_files,
 )
 from kuna_tooling.evidence_json import array, digest, object_record, require, text  # noqa: E402
-from kuna_tooling.history_evidence import verify_history  # noqa: E402
 from kuna_tooling.reuse_evidence import verify_reuse  # noqa: E402
 from kuna_tooling.source import ROOT  # noqa: E402
 
@@ -29,7 +28,6 @@ class SuiteReport(TypedDict):
     evidence: Literal["consistent"]
     lane: str
     benchmark_windows: int
-    history_steps: int
     reuse_workers: int
     queue_outcome: Literal["not_verified"]
 
@@ -45,19 +43,13 @@ class AssembledReport(CommonReport):
 def verify_suite(
     files: EvidenceFiles, lane: str, binary_sha256: str, source_sha256: str
 ) -> SuiteReport:
-    if lane in ("client", "history"):
+    if lane == "client":
         verify_trace(files, binary_sha256, source_sha256)
-        if lane == "client":
-            verify_direct(files, binary_sha256, source_sha256, repetitions=3)
+        verify_direct(files, binary_sha256, source_sha256, repetitions=3)
     benchmark_window_count = 0
     if lane == "bench":
         benchmark_window_count = verify_benchmark(
             files, measurement(files, "benchmark-identity.json", binary_sha256, source_sha256)
-        )
-    history_step_count = 0
-    if lane == "history":
-        history_step_count = verify_history(
-            files, measurement(files, "history/history-identity.json", binary_sha256, source_sha256)
         )
     reuse_worker_count = 0
     if lane == "reuse":
@@ -68,7 +60,6 @@ def verify_suite(
         evidence="consistent",
         lane=lane,
         benchmark_windows=benchmark_window_count,
-        history_steps=history_step_count,
         reuse_workers=reuse_worker_count,
         queue_outcome="not_verified",
     )
@@ -98,7 +89,6 @@ def verify_assembled_data(
     suite_phases = {
         "client": ["client-trace", "client-direct"],
         "reuse": ["reuse-workers"] + ([] if "client" in suite_names else ["reuse-direct"]),
-        "history": ["history-trace", "history-sweep"],
         "bench": ["benchmark"],
     }
     require(all(suite in suite_phases for suite in suite_names), "unknown suite")

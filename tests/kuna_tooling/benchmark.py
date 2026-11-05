@@ -8,7 +8,7 @@ import os
 import tempfile
 import time
 from pathlib import Path
-from typing import NamedTuple, TypedDict, TypeGuard
+from typing import Literal, NamedTuple, TypedDict, TypeGuard
 
 from kuna_tooling.measurement import ProcessUsage, measurement_identity, process_usage, write_json
 from kuna_tooling.server import Daemon, object_path
@@ -331,13 +331,23 @@ def capture(port: int) -> AllocationCapture:
         connection.close()
 
 
-def require_stable_allocations(
+def require_bounded_allocations(
     initial_capture: AllocationCapture, final_capture: AllocationCapture
 ) -> None:
-    for field in ("application_allocations", "application_allocated_bytes"):
-        if initial_capture[field] != final_capture[field]:
+    # DESIGN permits one cached std channel-wait context per worker: four calls, 256 bytes.
+    # Apply this budget once across the daemon's whole workload, not per operation or window.
+    limits: tuple[
+        tuple[Literal["application_allocations", "application_allocated_bytes"], int], ...
+    ] = (
+        ("application_allocations", 4),
+        ("application_allocated_bytes", 256),
+    )
+    for field, limit in limits:
+        delta = final_capture[field] - initial_capture[field]
+        if not 0 <= delta <= limit:
             raise RuntimeError(
-                f"steady allocator growth: {field}: {initial_capture[field]} -> {final_capture[field]}"
+                f"allocator delta outside bounded runtime budget: {field}: "
+                f"{initial_capture[field]} -> {final_capture[field]} (limit {limit})"
             )
 
 
@@ -401,8 +411,8 @@ def benchmark(evidence: Path) -> None:
                     results.append(result)
 
                 final_capture = capture(daemon.port)
-                require_stable_allocations(initial_capture, final_capture)
                 write_json(evidence / f"bench-capture-{pressure}.json", final_capture)
+                require_bounded_allocations(initial_capture, final_capture)
                 write_json(evidence / "benchmark.json", results)
             finally:
                 daemon.stop()
@@ -440,10 +450,10 @@ def benchmark(evidence: Path) -> None:
                 )
 
                 final_capture = capture(daemon.port)
-                require_stable_allocations(initial_capture, final_capture)
                 write_json(
                     evidence / f"inspection-{is_inspection_enabled}-capture.json", final_capture
                 )
+                require_bounded_allocations(initial_capture, final_capture)
                 write_json(evidence / "benchmark.json", results)
             finally:
                 daemon.stop()

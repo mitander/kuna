@@ -14,7 +14,6 @@ from unittest.mock import patch
 from benchmark_evidence_fixture import write_benchmark
 from client_evidence_fixture import write_client, write_client_identity
 from evidence_fixture import EvidenceFixture, sha256
-from history_evidence_fixture import write_history
 from kuna_tooling.evidence_json import (
     array,
     object_record,
@@ -26,7 +25,7 @@ from reuse_evidence_fixture import write_reuse
 class AssembledEvidenceTests(EvidenceFixture):
     def assembled(self, suites: list[str]) -> None:
         self.artifacts = self.run_root
-        for suite in ("client", "reuse", "history", "bench"):
+        for suite in ("client", "reuse", "bench"):
             if (self.run_root / suite).exists():
                 shutil.rmtree(self.run_root / suite)
         # Specify current phases and records independently of producer dispatch.
@@ -38,7 +37,7 @@ class AssembledEvidenceTests(EvidenceFixture):
             self.artifacts = self.run_root / suite
             self.artifacts.mkdir(exist_ok=True)
             try:
-                if suite in ("client", "history"):
+                if suite == "client":
                     write_client_identity(
                         self, "client-identity.json", {"mode": "trace", "repetitions": 1}
                     )
@@ -61,9 +60,6 @@ class AssembledEvidenceTests(EvidenceFixture):
                         )
                         write_client(self, "direct/", "direct")
                         phase_names += ["reuse-direct"]
-                elif suite == "history":
-                    write_history(self)
-                    phase_names += ["history-trace", "history-sweep"]
                 elif suite == "bench":
                     write_benchmark(self)
                     phase_names += ["benchmark"]
@@ -108,7 +104,7 @@ class AssembledEvidenceTests(EvidenceFixture):
                 sys.executable,
                 "-c",
                 "import sys; from kuna_tooling import verify_evidence; "
-                "unexpected = {'kuna_tooling.client', 'kuna_tooling.client_history', "
+                "unexpected = {'kuna_tooling.client', "
                 "'kuna_tooling.client_reuse', 'kuna_tooling.benchmark', 'kuna_tooling.ripgrep', "
                 "'kuna_tooling.compiler_probe', 'kuna_tooling.client_fixture', "
                 "'kuna_tooling.run'} & sys.modules.keys(); assert not unexpected, unexpected",
@@ -129,7 +125,6 @@ class AssembledEvidenceTests(EvidenceFixture):
             ["client", "reuse"],
             ["reuse", "client"],
             ["bench"],
-            ["history"],
         ):
             with self.subTest(suites=suites):
                 self.assembled(suites)
@@ -141,10 +136,19 @@ class AssembledEvidenceTests(EvidenceFixture):
                 self.assertEqual(result["queue_outcome"], "not_verified")
                 self.assertEqual(result["source_files"], 15)
                 self.assertEqual(result["binary_sha256"], self.binary_sha256)
-                if suites == ["bench"]:
-                    self.assertEqual(result["suites"]["bench"].get("benchmark_windows"), 18)
-                if suites == ["history"]:
-                    self.assertEqual(result["suites"]["history"].get("history_steps"), 45)
+                self.assertEqual(
+                    result["suites"],
+                    {
+                        suite: {
+                            "evidence": "consistent",
+                            "lane": suite,
+                            "benchmark_windows": 18 if suite == "bench" else 0,
+                            "reuse_workers": 2 if suite == "reuse" else 0,
+                            "queue_outcome": "not_verified",
+                        }
+                        for suite in suites
+                    },
+                )
                 if "reuse" in suites:
                     reuse_report = result["suites"]["reuse"]
                     assert reuse_report["evidence"] == "consistent"
@@ -251,6 +255,7 @@ class AssembledEvidenceTests(EvidenceFixture):
             ["unknown"],
             ["comparison-baseline"],
             ["comparison-all"],
+            ["history"],
             ["history", "reuse"],
             ["client", "bench"],
         ):
@@ -260,6 +265,24 @@ class AssembledEvidenceTests(EvidenceFixture):
 
             with self.assertRaises(ValueError):
                 verify_assembled(self.artifacts, self.source, suites)
+
+    def test_retired_history_evidence_is_rejected_without_interpreting_its_records(self) -> None:
+        self.assembled([])
+        summary = self.read_record("summary.json")
+        summary["suites"] = ["history"]
+        self.json("summary.json", summary)
+
+        with self.assertRaisesRegex(ValueError, "unknown suite"):
+            verify_assembled(self.run_root, self.source, ["history"])
+        with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(
+                main(
+                    [str(self.run_root), "--expect", "history", "--source-root", str(self.source)]
+                ),
+                1,
+            )
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("unknown suite", stderr.getvalue())
 
     def test_historical_summaries_require_their_matching_verifier(self) -> None:
         self.fixture()

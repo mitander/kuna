@@ -98,7 +98,7 @@ Each cached rlib, metadata and dependency-info file must match that worker's unc
 Every executable also needs an independent search-output check. Valid population and warm probe
 controls run before invalid-source rejection.
 
-Only this suite collects and compares full Cargo artifact inventories. Client and history runs keep
+Only this suite collects and compares full Cargo artifact inventories. Client conformance runs keep
 executable hashes and search-output controls without those inventories.
 
 <a id="do-not-infer-portable-keys-from-identical-sources"></a>

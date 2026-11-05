@@ -31,8 +31,8 @@ whole-build outage bound. Artifact-only profiles can qualify independently.
 
 ## Runs, suites and CI lanes
 
-A **suite** selects a workload, such as `client`, `reuse`, `history` or `bench`. A **run** prepares
-an executable, performs common checks and replay, executes the selected suites and verifies saved
+A **suite** selects a workload, such as `client`, `reuse` or `bench`. A **run** prepares an
+executable, performs common checks and replay, executes the selected suites and verifies saved
 results. A hosted **CI lane** executes a run and an explicit evidence-verification command. The
 client/reuse lane contains one run with two suites.
 
@@ -50,12 +50,19 @@ investigation can remain source-bound evidence without becoming a permanent curr
 | Units, simulation, native and executable checks | Publication, recovery, resource ownership and progress for server changes                                          | The change-to-check table above                                                 | [Test boundaries](#test-boundaries)                                                                                                                                |
 | Client/reuse                                    | Released sccache interoperability, correct outputs and worker-local reuse controls for client/server maintainers   | Client recipe, wire or exact-artifact changes, or requested Linux qualification | [Client qualification](testing/client-qualification.md), `client.py` and `client_reuse.py`                                                                         |
 | Protected access                                | Actual TLS/Unix roles, transport, local bypass protection and client behavior for access maintainers and operators | Access policy, proxy, transport or permission changes                           | [Access checks](#exercise-protected-tls-and-unix-access), `transport_cases.py`, `test_protected_access.py`, `protected_client.py` and `test_access_permissions.py` |
-| Build history                                   | How byte/entry limits and churn affect retained reuse, informing retention/admission choices                       | A retention-policy question or requested full Linux qualification               | [History measurements](testing/measurements.md#build-history-retention), `client_history.py`                                                                       |
 | HTTP benchmark                                  | Transfer, pressure and inspection costs, informing worker/I/O/admission and inspection choices                     | A relevant performance comparison or requested full Linux qualification         | [HTTP workloads](testing/measurements.md#http-workloads), `benchmark.py`                                                                                           |
 
-The first three rows are maintained correctness/component qualification. History and HTTP benchmarks
-remain recurring development measurements without a numerical speed threshold or new release gate.
-The completed lookup/outage and Myran investigations are retired. Their producers, commands,
+The first three rows are maintained correctness/component qualification. HTTP benchmarks remain
+recurring development measurements without a numerical speed threshold or new release gate.
+
+The pinned multi-release [build-history campaign](testing/measurements.md#build-history-retention)
+is retired, including its producer, acceptance format and hosted lane. It no longer reproduces
+compiler-key retention across those releases. Native retention checks and generated churn are not
+substitutes for that finding. Future useful-capacity or retention claims need an explicitly selected
+representative workload, inputs, budgets and acceptance. Retirement does not select a supported
+build profile or relax the existing capacity and workload requirements.
+
+The completed lookup/outage and Myran investigations are also retired. Their producers, commands,
 exclusive watchdog/configuration controls and paired-worker workflow are no longer maintained.
 Historical findings remain with the producing source and raw evidence in the
 [client investigation](testing/client-qualification.md#historical-configurable-timeout-finding) and
@@ -139,10 +146,10 @@ engine: clarify worker names
 qualify: change engine write ordering
 ```
 
-Only the second subject requests all three Linux lanes: client/reuse, history and benchmark.
-`qualify:` is an exception to component-oriented subjects, not a release declaration. Selection
-ignores commit bodies and earlier commits. Tags use the tagged commit's subject. Manual **Run
-workflow** dispatch requests full qualification for the selected ref without a special subject.
+Only the second subject requests both maintained Linux lanes: client/reuse and benchmark. `qualify:`
+is an exception to component-oriented subjects, not a release declaration. Selection ignores commit
+bodies and earlier commits. Tags use the tagged commit's subject. Manual **Run workflow** dispatch
+requests full qualification for the selected ref without a special subject.
 
 <a id="understand-selection-and-execution"></a>
 
@@ -471,8 +478,8 @@ reuse, uncached output controls and the unresolved whole-build outage limit.
 
 ### Measurements
 
-[Measurements](testing/measurements.md) covers build-history retention, the matching-path pilot,
-HTTP workloads, timing/resource interpretation and the retired backend comparison.
+[Measurements](testing/measurements.md) covers HTTP workloads and timing/resource interpretation,
+plus the retired build-history, matching-path pilot and backend-comparison campaigns.
 
 <a id="verify-retained-evidence"></a>
 <a id="check-saved-results"></a>

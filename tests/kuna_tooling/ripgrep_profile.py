@@ -4,14 +4,9 @@ Preparation owns checkout identity, tool pins and fixture paths. It reports phas
 through the run's observer but does not select suites or decide their acceptance.
 """
 
-import hashlib
-import subprocess
-from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
-
-from kuna_tooling.history_inputs import Revision
 
 
 class PreparationPhase(Protocol):
@@ -30,36 +25,6 @@ class PreparationPhase(Protocol):
 class PreparedRipgrep:
     source_root: Path
     environment: dict[str, str]
-
-
-def select_revision(source_root: Path, revision: Revision) -> None:
-    subprocess.run(
-        ["git", "checkout", "--quiet", "--detach", revision.commit], cwd=source_root, check=True
-    )
-    if (
-        hashlib.sha256((source_root / "Cargo.lock").read_bytes()).hexdigest()
-        != revision.lockfile_sha256
-    ):
-        raise RuntimeError("history fixture lockfile identity differs")
-
-
-def prepare_revisions(source_root: Path, evidence: Path, revisions: Sequence[Revision]) -> None:
-    # Only the run's fresh fixture may be changed. Refuse tracked edits before checkout.
-    subprocess.run(["git", "diff", "--exit-code"], cwd=source_root, check=True)
-    subprocess.run(["git", "diff", "--cached", "--exit-code"], cwd=source_root, check=True)
-    for revision in revisions:
-        with (evidence / f"fetch-{revision.version}.log").open("wb") as log:
-            subprocess.run(
-                ["git", "fetch", "--quiet", "--depth", "1", "origin", revision.commit],
-                cwd=source_root,
-                stdout=log,
-                stderr=log,
-                check=True,
-            )
-            select_revision(source_root, revision)
-            subprocess.run(
-                ["cargo", "fetch", "--locked"], cwd=source_root, stdout=log, stderr=log, check=True
-            )
 
 
 def prepare(root: Path, artifacts: Path, phase: PreparationPhase) -> PreparedRipgrep:

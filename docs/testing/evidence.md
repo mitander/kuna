@@ -9,25 +9,29 @@ Use the [testing guide](../TESTING.md#required-checks-for-a-change) to choose ch
 
 ## Maintained evidence checks
 
-Keep standalone verification for assembled `client`, `reuse`, `history` and `bench` runs. These have
-recurring consumers and an explicit saved-result acceptance boundary. `run.py` checks observations
-before completion. The public `verify` command separately requires a passed persisted summary and
+Keep standalone verification for assembled `client`, `reuse` and `bench` runs. These have recurring
+consumers and an explicit saved-result acceptance boundary. `run.py` checks observations before
+completion. The public `verify` command separately requires a passed persisted summary and
 verification status. The hosted lane's final invocation checks that completed handoff, rather than
 supplying a second workload oracle.
 
-| Producer and retained records                                                                                 | Independent saved-file acceptance                                                        | Dedicated offline controls                                    |
-| ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| `run.py`: schema-version-3 summary, source/executable identities, replay and logs                             | `verify_evidence.py`, `evidence_identity.py`, `evidence_files.py` and `evidence_json.py` | `test_evidence.py`, `test_files_evidence.py`, `test_linux.py` |
-| `client.py`: trace/direct results, uncached controls and completion                                           | `client_evidence.py` and `sccache_evidence.py`                                           | `test_client_evidence.py`, `test_client.py`                   |
-| `client_reuse.py`: two worker records/artifact controls                                                       | `reuse_evidence.py`, with direct conformance composed by `verify_evidence.py`            | `test_reuse_evidence.py`, `test_client.py`                    |
-| `client_history.py`: canonical build results, version-1 history references and independent store observations | `history_evidence.py`, with trace conformance checked separately                         | `test_history_evidence.py`                                    |
-| `benchmark.py`: window observations, identity and repetition completion                                       | `benchmark_evidence.py`                                                                  | `test_benchmark_evidence.py`, `test_benchmark.py`             |
+| Producer and retained records                                                     | Independent saved-file acceptance                                                        | Dedicated offline controls                                    |
+| --------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `run.py`: schema-version-3 summary, source/executable identities, replay and logs | `verify_evidence.py`, `evidence_identity.py`, `evidence_files.py` and `evidence_json.py` | `test_evidence.py`, `test_files_evidence.py`, `test_linux.py` |
+| `client.py`: trace/direct results, uncached controls and completion               | `client_evidence.py` and `sccache_evidence.py`                                           | `test_client_evidence.py`, `test_client.py`                   |
+| `client_reuse.py`: two worker records/artifact controls                           | `reuse_evidence.py`, with direct conformance composed by `verify_evidence.py`            | `test_reuse_evidence.py`, `test_client.py`                    |
+| `benchmark.py`: window observations, identity and repetition completion           | `benchmark_evidence.py`                                                                  | `test_benchmark_evidence.py`, `test_benchmark.py`             |
 
 These checkers remain independent of producer schemas and acceptance predicates. Shared raw
-statistics, identities and process support are not a reason to merge the observations. History
-already retains each build payload once and derives display counters. Do not repeat that cleanup or
-introduce another observation format. Keep wrong-output, impossible-counter, missing/reference
-order, resource and unsafe-file negative controls.
+statistics, identities and process support are not a reason to merge the observations. Keep
+wrong-output, impossible-counter, missing-observation, resource and unsafe-file negative controls.
+
+The pinned [build-history campaign](measurements.md#build-history-retention) and its acceptance
+format are retired. Current selection and verification reject `history`, including old assembled
+history runs. Its version-1 build/reference/store records and completion files remain historical
+with their producing source and command outcome. Use that revision's verifier without rewriting the
+evidence. The existing canonical-record cleanup is not a reason to add another schema, preserve a
+current history decoder or run a newly retired campaign.
 
 Protected transport, client and separate-identity permission checks retain their own raw
 observations, identities, logs and command outcomes. Their executing observers remain necessary,
@@ -42,9 +46,9 @@ transport or compiler-route records. Its existing observations and producing sou
 unchanged. No Caddy-specific saved verifier existed, and the assembled-run checkers above remain.
 
 Commands and cleanup remain with their execution owners. `cli.py`, `run.py` and the hosted workflow
-dispatch the four assembled suites. `client_fixture.py`, `client_command.py`, `sccache.py` and
-`server.py` own shared client/backend retirement. Retained workload and proxy owners close and join
-their own listeners and handlers before completion. Retain those mechanisms for their remaining
+dispatch the three retained assembled suites. `client_fixture.py`, `client_command.py`, `sccache.py`
+and `server.py` own shared client/backend retirement. Retained workload and proxy owners close and
+join their own listeners and handlers before completion. Retain those mechanisms for their remaining
 consumers. Removing the Caddy-only wrapper/configuration leaves nginx's wire/file observers and
 client controls with their existing owners.
 
@@ -100,9 +104,6 @@ The verifier checks these parts of the saved run:
   compilation and recorded interruption, repair and fallback.
 - **Benchmark:** repetition/window inventories, workload controls, outcomes, healthy progress, page
   advice and the inspection pair.
-- **History:** canonical build records matched to the configured inputs and shared reference
-  workloads, store bounds and enough distinct offered keys to create metadata pressure. Each output
-  must match its own input's control.
 
 Rust's simulation tests own semantic expectations, including the fixed cancellation snapshot. The
 saved-file verifier does not interpret simulation results or Core debug-page layouts. This keeps
@@ -132,14 +133,15 @@ target directories.
 The current verifier accepts schema-version-3 assembled runs only. Version 3 omits `reuse-direct`
 and `reuse/direct/` from combined client/reuse runs. Standalone client still has trace conformance
 and three direct repetitions. Standalone reuse still has worker observations and one direct journey.
-Other suite layouts are unchanged. The shared run schema marks this selected-work contract, not a
-change to the component observation formats.
+The retained benchmark layout is unchanged. `history` is no longer an accepted suite, and reports no
+longer emit a history-step count. The shared run schema marks the selected-work contract, not a
+change to the retained component observation formats.
 
 Version-2 assembled runs and original lane-format results remain historical evidence. Verify them
 with the verifier and source inputs from their matching source revision, using that revision's
 documented command. Do not convert retained files to satisfy the current verifier. This keeps old
-orchestration formats out of current acceptance checks. History additionally uses its own
-[versioned observation layout](measurements.md#retention-records-and-limits). `--run-id` and
+orchestration formats out of current acceptance checks. Retired campaigns also require their
+producing revision's verifier, even when their assembled summary used version 3. `--run-id` and
 `--source-id` check labels, not content or execution success.
 
 <a id="know-what-the-saved-records-cannot-prove"></a>
@@ -189,7 +191,7 @@ regressions. Then run the changed verifier on completed results for every affect
 experiment run:
 
 ```sh
-cargo xtask verify /path/to/completed-results --expect history \
+cargo xtask verify /path/to/completed-results --expect bench \
   --source-root /path/to/original-producer-checkout
 ```
 

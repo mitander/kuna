@@ -96,9 +96,6 @@ jobs:
           - suite: client-reuse
             command: qualify client reuse
             expected: client reuse
-          - suite: history
-            command: experiment history
-            expected: history
           - suite: bench
             command: experiment bench
             expected: bench
