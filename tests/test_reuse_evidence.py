@@ -1,5 +1,6 @@
 """Test evidence verification with independent saved files, without Linux lanes or clients."""
 
+import json
 import unittest
 
 from evidence_fixture import EvidenceFixture
@@ -24,6 +25,82 @@ class ReuseEvidenceTests(EvidenceFixture):
             files, measurement(files, "reuse/identity.json", self.binary_sha256, self.source_sha256)
         )
         return {"evidence": "consistent"}
+
+    def change_startup_probe(self, worker: str, method: str, changes: dict[str, object]) -> None:
+        path = f"reuse/{worker}/http.jsonl"
+        records = [
+            object_record(json.loads(line))
+            for line in (self.artifacts / path).read_bytes().splitlines()
+        ]
+        next(record for record in records if record["method"] == method).update(changes)
+        self.write(path, b"".join((json.dumps(record) + "\n").encode() for record in records))
+
+    def test_simultaneous_probe_conflict_requires_a_matching_successful_write(self) -> None:
+        for worker, other in (("a", "b"), ("b", "a")):
+            with self.subTest(worker=worker):
+                self.fixture()
+                self.change_startup_probe(worker, "PUT", {"status": 409})
+                self.assertEqual(self.verify(), {"evidence": "consistent"})
+
+                self.change_startup_probe(other, "PUT", {"status": 409})
+                with self.assertRaisesRegex(ValueError, "missing successful"):
+                    self.verify()
+
+                self.change_startup_probe(other, "PUT", {"status": 201})
+                self.change_startup_probe(worker, "PUT", {"request_sha256": "f" * 64})
+                with self.assertRaisesRegex(ValueError, "no matching successful"):
+                    self.verify()
+
+                self.change_startup_probe(
+                    other, "PUT", {"request_sha256": "f" * 64, "request_bytes": 6}
+                )
+                with self.assertRaisesRegex(ValueError, "no matching successful"):
+                    self.verify()
+
+    def test_probe_conflict_cannot_use_its_own_success_as_the_other_workers_write(self) -> None:
+        self.fixture()
+        for worker in ("a", "b"):
+            self.change_startup_probe(worker, "PUT", {"status": 409})
+        path = "reuse/a/http.jsonl"
+        records = [
+            object_record(json.loads(line))
+            for line in (self.artifacts / path).read_bytes().splitlines()
+        ]
+        records.append({**records[-1], "status": 201})
+        self.write(path, b"".join((json.dumps(record) + "\n").encode() for record in records))
+        with self.assertRaisesRegex(ValueError, "no matching successful"):
+            self.verify()
+
+    def test_simultaneous_probes_still_require_each_workers_get_and_put(self) -> None:
+        self.fixture()
+        for worker in ("a", "b"):
+            for missing in ("GET", "PUT"):
+                with self.subTest(worker=worker, missing=missing):
+                    write_reuse(self)
+                    path = f"reuse/{worker}/http.jsonl"
+                    records = [
+                        object_record(json.loads(line))
+                        for line in (self.artifacts / path).read_bytes().splitlines()
+                    ]
+                    self.write(
+                        path,
+                        b"".join(
+                            (json.dumps(record) + "\n").encode()
+                            for record in records
+                            if record["method"] != missing
+                        ),
+                    )
+                    with self.assertRaisesRegex(ValueError, "missing simultaneous"):
+                        self.verify()
+
+    def test_failed_startup_responses_cannot_become_conflict_or_success(self) -> None:
+        self.fixture()
+        for method, status in (("GET", 503), ("PUT", 403), ("PUT", 500)):
+            with self.subTest(method=method, status=status):
+                write_reuse(self)
+                self.change_startup_probe("b", method, {"status": status})
+                with self.assertRaisesRegex(ValueError, "unexpected response"):
+                    self.verify()
 
     def test_reuse_requires_warm_hits_and_each_workers_own_artifacts(self) -> None:
         self.fixture("reuse")

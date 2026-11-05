@@ -201,6 +201,93 @@ impl Drop for PollFixture {
 
 #[test]
 #[ignore = "real workers and HTTP: cargo xtask native"]
+fn native_worker_same_key_get_waits_for_open_settlement_and_retires_unprepared_waiters() {
+    for expires in [false, true] {
+        let mut fixture = Fixture::new(4096);
+        fixture.put(b"old");
+        let gate = Arc::new(Gate::default());
+        let held = Arc::clone(&gate);
+        let issued = AtomicUsize::new(0);
+        let mut poller = PollFixture::start(
+            fixture,
+            Controls {
+                after_started: Some(Arc::new(move |_| {
+                    if issued.fetch_add(1, Ordering::Relaxed) == 0 {
+                        held.hold();
+                    }
+                })),
+                ..Controls::default()
+            },
+        );
+        let _release = Release(Arc::clone(&gate));
+        let first = poller.request("GET", b'a', 0, b"");
+        poller.until(|_| gate.entered());
+        let waiting = poller.request("GET", b'a', 0, b"");
+        poller.until(|poller| {
+            poller.connections.iter().any(|connection| {
+                matches!(
+                    connection.request.as_ref().map(|request| &request.phase),
+                    Some(Phase::OpeningRead(_))
+                )
+            })
+        });
+        let slot = poller
+            .connections
+            .iter()
+            .position(|connection| {
+                matches!(
+                    connection.request.as_ref().map(|request| &request.phase),
+                    Some(Phase::OpeningRead(_))
+                )
+            })
+            .unwrap();
+        assert_eq!(poller.fixture.server.engine.operations().available, 7);
+        assert_eq!(poller.fixture.server.engine.readers().count(), 1);
+        assert_eq!(poller.fixture.server.engine.inspect(0).stored_bytes, 51);
+        if expires {
+            poller.connections[slot]
+                .request
+                .as_mut()
+                .unwrap()
+                .deadline_ms = 0;
+            poller.until(|poller| poller.connections[slot].request.is_none());
+            drop(waiting);
+        } else {
+            drop(waiting);
+            poller.until(|poller| poller.connections[slot].request.is_none());
+        }
+        // Closing a not-yet-prepared read cannot release the other request's issued work.
+        assert_eq!(poller.fixture.server.engine.operations().available, 7);
+        assert_eq!(poller.fixture.server.engine.readers().count(), 1);
+        assert!(!*gate.released.lock().unwrap());
+
+        let surviving = poller.request("GET", b'a', 0, b"");
+        poller.until(|poller| {
+            poller.connections.iter().any(|connection| {
+                matches!(
+                    connection.request.as_ref().map(|request| &request.phase),
+                    Some(Phase::OpeningRead(_))
+                )
+            })
+        });
+        let unrelated = poller.request("GET", b'b', 0, b"");
+        assert!(poller.response(unrelated).starts_with(b"HTTP/1.1 404 "));
+        gate.release();
+        for peer in [first, surviving] {
+            let response = poller.response(peer);
+            assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            assert!(response.ends_with(b"\r\n\r\nold"));
+        }
+        poller.until(|poller| poller.settled(51).is_ok());
+        assert_eq!(
+            &fs::read(poller.fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
+            b"old"
+        );
+    }
+}
+
+#[test]
+#[ignore = "real workers and HTTP: cargo xtask native"]
 fn native_worker_held_setup_allows_other_http_then_disconnect_settles_without_traffic() {
     let gate = Arc::new(Gate::default());
     let count = Arc::new(AtomicUsize::new(0));

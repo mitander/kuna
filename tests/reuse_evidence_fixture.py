@@ -1,5 +1,6 @@
 """Independent synthetic reuse evidence, without producer imports."""
 
+import hashlib
 import json
 
 from evidence_fixture import EvidenceFixture
@@ -103,6 +104,10 @@ def write_reuse(fixture: EvidenceFixture) -> None:
                             "method": method,
                             "path": "/rust-ci/v1/.sccache_check",
                             "status": 200 if method == "GET" else 201,
+                            "request_bytes": 0 if method == "GET" else 5,
+                            "request_sha256": hashlib.sha256(
+                                b"" if method == "GET" else b"probe"
+                            ).hexdigest(),
                         }
                     )
                     + "\n"

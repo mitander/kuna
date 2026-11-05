@@ -266,9 +266,10 @@ impl Server {
                 continue;
             };
             let expired = self.now_ms() >= request.deadline_ms;
-            // Pending incomplete uploads must notice EOF without spinning on buffered body input.
-            // A finite poll timeout supplies this check even when disk work emits no wake.
-            let disconnected = self.pending_incomplete_upload(request)
+            // Pending uploads and unprepared reads must notice EOF without spinning on buffered
+            // input. A finite poll timeout supplies this check even when disk work emits no wake.
+            let disconnected = (self.pending_incomplete_upload(request)
+                || matches!(request.phase, Phase::OpeningRead(_)))
                 && matches!(request.socket.peek(&mut [0; 1]), Ok(0));
             let views = if matches!(request.phase, Phase::Headers { .. }) {
                 std::array::from_fn(|slot| connections[slot].view(slot))
@@ -589,11 +590,16 @@ impl Server {
         let job = match self.engine.prepare_read(key) {
             Ok(Some(job)) => job,
             Ok(None) => return request.respond(buffer, response::OBJECT_NOT_FOUND),
-            Err(
-                OperationError::OperationsFull
-                | OperationError::BuffersFull
-                | OperationError::Core(Failure::Busy),
-            ) => return request.respond(buffer, response::READ_UNAVAILABLE),
+            Err(OperationError::Core(Failure::Busy)) => {
+                // Even two startup-probe GETs can overlap a key's open fence. Keep the existing
+                // slot and deadline until settlement permits preparation, without claiming a pin
+                // or credit. Worker wakes and the bounded idle poll drive another attempt.
+                request.phase = Phase::OpeningRead(key);
+                return Ok(());
+            }
+            Err(OperationError::OperationsFull | OperationError::BuffersFull) => {
+                return request.respond(buffer, response::READ_UNAVAILABLE);
+            }
             Err(OperationError::Core(failure)) => {
                 return request.respond(buffer, read_rejection(failure)?);
             }
@@ -717,6 +723,10 @@ impl Server {
                 }
             }
             Phase::Admitting(_) => self.continue_admission(request, buffer)?,
+            Phase::OpeningRead(key) => {
+                let key = *key;
+                self.begin_read(request, buffer, key)?;
+            }
             Phase::CreatingUpload(_) => self.create_upload(request)?,
             Phase::Upload(upload) => {
                 if upload.written_bytes == upload.body_bytes {

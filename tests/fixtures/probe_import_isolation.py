@@ -1,6 +1,5 @@
 """Exercise probe imports and outputs in a fresh interpreter without loading workloads."""
 
-import importlib
 import os
 import sys
 import tempfile
@@ -9,7 +8,6 @@ from unittest.mock import patch
 
 
 def main() -> None:
-    importlib.import_module("kuna_tooling.client_lookup")
     from kuna_tooling.client_fixture import ClientFixture
     from kuna_tooling.compiler_probe import CompilerProbe
 
@@ -38,7 +36,7 @@ def main() -> None:
             fixture.close()
 
     if {"kuna_tooling.client", "kuna_tooling.ripgrep"} & sys.modules.keys():
-        raise RuntimeError("probe or lookup loaded a workload scenario")
+        raise RuntimeError("probe loaded a workload scenario")
 
 
 if __name__ == "__main__":

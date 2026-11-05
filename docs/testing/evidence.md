@@ -30,21 +30,23 @@ introduce another observation format. Keep wrong-output, impossible-counter, mis
 order, resource and unsafe-file negative controls.
 
 Protected transport, client and separate-identity permission checks retain their own raw
-observations, identities, logs and command outcomes. Lookup/outage investigations retain compiler
-outputs, traces, timing and watchdog observations. The Myran pilot retains worker-local controls,
-trials and store inventories. None has a standalone capability in `cargo xtask verify`, and none
-needs a new offline verifier merely to keep historical results. Their executing observers and
-independent source-bound review remain necessary. A completion JSON file alone cannot establish a
-pass. The [retired Caddy campaign](../TESTING.md#retired-caddy-campaign) no longer produces
-dedicated transport or compiler-route records. Its existing observations and producing source remain
+observations, identities, logs and command outcomes. Their executing observers remain necessary,
+without a standalone capability in `cargo xtask verify`. A completion JSON file alone cannot
+establish a pass. The retired lookup/outage investigations and Myran pilot keep their compiler
+outputs, traces, timing, watchdog observations, worker-local controls and store inventories as
+historical evidence with their producing source. Their producers, commands and exclusive lifecycle
+controls are no longer maintained. No standalone saved-file verifier existed for these
+investigations, and none is added for their historical results. The
+[retired Caddy campaign](../TESTING.md#retired-caddy-campaign) no longer produces dedicated
+transport or compiler-route records. Its existing observations and producing source remain
 unchanged. No Caddy-specific saved verifier existed, and the assembled-run checkers above remain.
 
 Commands and cleanup remain with their execution owners. `cli.py`, `run.py` and the hosted workflow
 dispatch the four assembled suites. `client_fixture.py`, `client_command.py`, `sccache.py` and
-`server.py` own shared client/backend retirement. Workloads and proxy/investigation owners close and
-join their own listeners, handlers and watchdogs before completion. Retain those mechanisms for
-their remaining consumers. Removing the Caddy-only wrapper/configuration leaves nginx's wire/file
-observers and client controls with their existing owners.
+`server.py` own shared client/backend retirement. Retained workload and proxy owners close and join
+their own listeners and handlers before completion. Retain those mechanisms for their remaining
+consumers. Removing the Caddy-only wrapper/configuration leaves nginx's wire/file observers and
+client controls with their existing owners.
 
 Historical evidence does not create an indefinite current-decoder obligation. Keep its bytes,
 producing source and observed command outcome together. Use that source's verifier where one

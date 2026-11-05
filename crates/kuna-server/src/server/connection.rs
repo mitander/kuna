@@ -40,6 +40,8 @@ pub(super) enum Phase {
         used_bytes: usize,
     },
     Admitting(Admission),
+    /// A validated GET awaiting namespace settlement, with no issued read, pin or credit.
+    OpeningRead(Key),
     CreatingUpload(UploadStart),
     Upload(Upload),
     Pending {
@@ -223,7 +225,7 @@ impl Request {
 
     fn view(&self, slot: usize) -> ConnectionView {
         let (phase, upload, reader) = match &self.phase {
-            Phase::Headers { .. } => (ConnectionPhase::Headers, None, None),
+            Phase::Headers { .. } | Phase::OpeningRead(_) => (ConnectionPhase::Headers, None, None),
             Phase::Admitting(_) => (ConnectionPhase::Headers, None, None),
             Phase::CreatingUpload(upload) => (ConnectionPhase::Headers, Some(upload.id), None),
             Phase::Upload(upload) => (ConnectionPhase::Upload, Some(upload.id), None),
@@ -262,7 +264,7 @@ impl Phase {
     /// before releasing its pin.
     pub(super) fn into_owner(self) -> Owner {
         match self {
-            Self::Headers { .. } => Owner::None,
+            Self::Headers { .. } | Self::OpeningRead(_) => Owner::None,
             Self::Admitting(admission) => admission.pressure.map_or(Owner::None, Owner::Admission),
             Self::CreatingUpload(upload) => Owner::Reservation(upload.id),
             Self::Upload(upload) => Owner::Upload(upload),
@@ -275,7 +277,7 @@ impl Phase {
 
     fn transferred_bytes(&self) -> u64 {
         match self {
-            Self::Headers { .. } | Self::Admitting(_) => 0,
+            Self::Headers { .. } | Self::OpeningRead(_) | Self::Admitting(_) => 0,
             Self::CreatingUpload(upload) => upload.written_bytes,
             Self::Pending { progress, .. } => *progress,
             Self::Upload(upload) => upload.written_bytes,

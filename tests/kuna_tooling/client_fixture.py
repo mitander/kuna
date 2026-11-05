@@ -27,11 +27,8 @@ class ClientFixture:
         *,
         mode: str = "trace",
         source_root: Path | None = None,
-        proxy: TraceProxy | None = None,
         backend_port: int | None = None,
         socket_path: Path | None = None,
-        skip_cache_check: bool = False,
-        read_timeout_seconds: int | None = None,
         cache_endpoint: str | None = None,
         webdav_credentials: tuple[str, str] | None = None,
         webdav_read_only: bool = False,
@@ -39,20 +36,10 @@ class ClientFixture:
         backend_socket: Path | None = None,
         backend_operator_socket: Path | None = None,
     ) -> None:
-        """Own the supplied proxy after construction succeeds, including its serving thread.
-
-        The caller retains cleanup responsibility for a supplied proxy if construction fails.
-        """
-        if backend_socket is not None and (
-            proxy is not None or mode != "direct" or backend_port is not None
-        ):
+        if backend_socket is not None and (mode != "direct" or backend_port is not None):
             raise ValueError("Unix backends require direct mode and no TCP destination")
         self._backend_socket = backend_socket
         self._backend_operator_socket = backend_operator_socket
-        if proxy is not None and mode != "trace":
-            raise ValueError("a supplied trace proxy requires trace mode")
-        if proxy is not None and backend_port is not None and proxy.backend_port != backend_port:
-            raise ValueError("supplied proxy and backend destination differ")
         self.source_root = (source_root or Path.cwd()).resolve()
         self.mode = mode
         self.work = work
@@ -62,25 +49,17 @@ class ClientFixture:
             work,
             self.commands,
             socket_path=socket_path,
-            skip_cache_check=skip_cache_check,
-            read_timeout_seconds=read_timeout_seconds,
             webdav_credentials=webdav_credentials,
             webdav_read_only=webdav_read_only,
             tls_ca=tls_ca,
         )
         self._cache_endpoint = cache_endpoint
-        if proxy is not None:
-            self._backend_port = proxy.backend_port
-        elif backend_port is not None:
-            self._backend_port = backend_port
-        else:
-            self._backend_port = unused_port()
+        self._backend_port = backend_port if backend_port is not None else unused_port()
         self.daemon: Daemon | None = None
-        self.proxy = proxy
+        self.proxy: TraceProxy | None = None
         self.proxy_thread: threading.Thread | None = None
         if mode == "trace":
-            if self.proxy is None:
-                self.proxy = TraceProxy(self.backend_port, evidence / "http.jsonl")
+            self.proxy = TraceProxy(self.backend_port, evidence / "http.jsonl")
             self.proxy_thread = threading.Thread(target=self.proxy.serve_forever, daemon=True)
             self.proxy_thread.start()
         self.results: list[dict[str, object]] = []

@@ -8,7 +8,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from collections.abc import Mapping
@@ -20,9 +19,6 @@ from kuna_tooling.client import ClientSuite
 from kuna_tooling.client_command import ClientCommands
 from kuna_tooling.client_fixture import ClientFixture
 from kuna_tooling.client_history import build_input_record
-from kuna_tooling.client_lookup import run as lookup_run
-from kuna_tooling.client_outage import BuildObservation, prepare_workload
-from kuna_tooling.client_outage import require_output as require_outage_output
 from kuna_tooling.client_records import BuildArtifacts
 from kuna_tooling.client_reuse import prepare_workers, require_output
 from kuna_tooling.compiler_probe import CompilerProbe, require_probe_output
@@ -32,52 +28,8 @@ from kuna_tooling.ripgrep import RipgrepWorkload, artifact_manifest
 from kuna_tooling.sccache import SccacheSession, client_processes
 
 
-class OutageWorkloadTests(unittest.TestCase):
-    def test_graph_contains_four_independent_eight_library_chains(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            with patch("kuna_tooling.client_outage.subprocess.run") as cargo:
-                prepare_workload(root)
-            cargo.assert_called_once_with(
-                ["cargo", "generate-lockfile", "--offline"], cwd=root, check=True, timeout=30
-            )
-            self.assertEqual(len(list(root.glob("lane*/src/lib.rs"))), 32)
-            for lane in range(4):
-                self.assertEqual(
-                    (root / f"lane{lane}_level0/src/lib.rs").read_text(),
-                    "pub fn value() -> u32 { 1 }\n",
-                )
-                for level in range(1, 8):
-                    previous = f"lane{lane}_level{level - 1}"
-                    self.assertIn(
-                        f"{previous}::value() + 1",
-                        (root / f"lane{lane}_level{level}/src/lib.rs").read_text(),
-                    )
-                    self.assertIn(
-                        f'{previous} = {{ path = "../{previous}" }}',
-                        (root / f"lane{lane}_level{level}/Cargo.toml").read_text(),
-                    )
-
-    def test_output_control_rejects_executable_and_compiler_artifact_changes(self) -> None:
-        reference: BuildObservation = {
-            "settled_seconds": 1,
-            "binary_sha256": "a" * 64,
-            "artifact_manifest": {"debug/deps/crate.d": "b" * 64},
-            "daemon_pid": None,
-        }
-        require_outage_output(reference, reference)
-        changed = reference.copy()
-        changed["binary_sha256"] = "c" * 64
-        with self.assertRaisesRegex(RuntimeError, "uncached control"):
-            require_outage_output(changed, reference)
-        changed = reference.copy()
-        changed["artifact_manifest"] = {}
-        with self.assertRaisesRegex(RuntimeError, "crate.d"):
-            require_outage_output(changed, reference)
-
-
 class ClientWorkerTests(unittest.TestCase):
-    def test_lookup_and_probe_run_without_loading_ripgrep_or_conformance(self) -> None:
+    def test_probe_runs_without_loading_ripgrep_or_conformance(self) -> None:
         program = Path(__file__).resolve().parent / "fixtures/probe_import_isolation.py"
         result = subprocess.run(
             [sys.executable, str(program)],
@@ -423,15 +375,21 @@ class ClientProcedureTests(unittest.TestCase):
         ):
             ClientFixture(self.root, self.suite.evidence)
 
-    def test_conflicting_proxy_destination_is_rejected_before_session_acquisition(self) -> None:
-        proxy = Mock(backend_port=12345)
-        with (
-            patch("kuna_tooling.client_fixture.SccacheSession") as session,
-            self.assertRaisesRegex(ValueError, "backend destination differ"),
-        ):
-            ClientFixture(self.root, self.suite.evidence, proxy=proxy, backend_port=54321)
-        session.assert_not_called()
-        proxy.server_close.assert_not_called()
+    def test_conflicting_unix_destination_is_rejected_before_session_acquisition(self) -> None:
+        for mode, backend_port in (("trace", None), ("direct", 54321)):
+            with (
+                self.subTest(mode=mode, backend_port=backend_port),
+                patch("kuna_tooling.client_fixture.SccacheSession") as session,
+                self.assertRaisesRegex(ValueError, "direct mode and no TCP destination"),
+            ):
+                ClientFixture(
+                    self.root,
+                    self.suite.evidence,
+                    backend_socket=self.root / "backend.sock",
+                    mode=mode,
+                    backend_port=backend_port,
+                )
+            session.assert_not_called()
 
     def test_session_configuration_is_fixed_before_start_and_survives_returned_copy_mutation(
         self,
@@ -442,16 +400,11 @@ class ClientProcedureTests(unittest.TestCase):
                 self.root,
                 self.suite.commands,
                 socket_path=socket_path,
-                skip_cache_check=True,
-                read_timeout_seconds=1,
             )
         snapshot = session.environment()
         snapshot["SCCACHE_SERVER_UDS"] = "/different/socket"
         snapshot["RUSTFLAGS"] = "leaked"
         self.assertEqual(session.environment()["SCCACHE_SERVER_UDS"], str(socket_path))
-        self.assertEqual(session.environment()["SCCACHE_SKIP_CACHE_CHECK"], "1")
-        self.assertEqual(session.environment()["SCCACHE_CACHE_READ_TIMEOUT_SECS"], "1")
-        self.assertNotIn("SCCACHE_CACHE_READ_TIMEOUT_SECS", self.session.environment())
         # Failed assertions must not print inherited credentials with the whole environment.
         self.assertFalse("RUSTFLAGS" in session.environment())
 
@@ -495,20 +448,12 @@ class ClientProcedureTests(unittest.TestCase):
         self.assertEqual(environment["SSL_CERT_FILE"], str(certificate.resolve()))
         self.assertNotIn("SCCACHE_WEBDAV_RW_MODE", self.session.environment())
 
-    def test_read_timeout_rejects_nonpositive_or_boolean_values(self) -> None:
-        for value in (0, -1, True):
-            with (
-                self.subTest(value=value),
-                self.assertRaisesRegex(ValueError, "positive integer"),
-            ):
-                SccacheSession(self.root, self.suite.commands, read_timeout_seconds=value)
-
     def test_operation_overrides_cannot_change_owned_client_configuration(self) -> None:
         for name in (
             "SCCACHE_SERVER_UDS",
             "SCCACHE_CONF",
             "SCCACHE_WEBDAV_ENDPOINT",
-            "SCCACHE_CACHE_READ_TIMEOUT_SECS",
+            "SCCACHE_WEBDAV_RW_MODE",
         ):
             with (
                 self.subTest(name=name),
@@ -580,21 +525,6 @@ class ClientProcedureTests(unittest.TestCase):
         self.assertEqual(self.session.pid, 321)
         self.assertTrue(self.session.is_active)
         self.assertFalse("SCCACHE_WEBDAV_ENDPOINT" in self.session.environment())
-
-    def test_local_session_has_no_remote_backend_and_keeps_its_own_disk_cache(self) -> None:
-        with (
-            patch.object(self.session, "command") as command,
-            patch("kuna_tooling.sccache.client_processes", return_value=[321]),
-        ):
-            environment = self.session.start("local", None)
-
-        self.assertFalse("SCCACHE_WEBDAV_ENDPOINT" in environment)
-        self.assertFalse("SCCACHE_WEBDAV_KEY_PREFIX" in environment)
-        self.assertEqual(environment["SCCACHE_DIR"], str(self.root / "disk-cache"))
-        command.assert_called_once_with(
-            ["/fixture/sccache", "--start-server"], "local-start", environment=environment
-        )
-        self.assertTrue(self.session.is_active)
 
     def test_failed_command_assertion_does_not_capture_inherited_credentials(self) -> None:
         original_start = SccacheSession.start
@@ -940,66 +870,6 @@ class ClientProcedureTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "invalid sccache statistics"),
             ):
                 self.session.stats("invalid", {})
-
-
-class LookupDiagnosticTests(unittest.TestCase):
-    def test_watchdog_assistance_fails_even_when_probe_artifacts_match(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            binary = root / "sccache"
-            binary.write_bytes(b"client identity")
-            proxy = Mock(stall_release=threading.Event())
-            fixture = Mock(work=root)
-            fixture.session.binary = str(binary)
-            fixture.cache_environment.return_value = {}
-            probe = Mock()
-            reference: dict[str, object] = {
-                "artifact_sha256": "a" * 64,
-                "artifact_manifest": {"libcache_probe.rlib": "a" * 64},
-                "seconds": 1.0,
-            }
-
-            def prepare_reference() -> dict[str, object]:
-                (root / "probe.rs").write_text("pub fn cached_value() -> u32 { 42 }\n")
-                return reference
-
-            def compile_probe(name: str) -> dict[str, object]:
-                if name == "stalled-lookup":
-                    self.assertTrue(proxy.stall_release.wait(5))
-                return reference
-
-            probe.reference.side_effect = prepare_reference
-            probe.run.side_effect = compile_probe
-            with (
-                patch("kuna_tooling.client_lookup.unused_port", return_value=12345),
-                patch("kuna_tooling.client_lookup.LookupProxy", return_value=proxy),
-                patch("kuna_tooling.client_lookup.ClientFixture", return_value=fixture),
-                patch("kuna_tooling.client_lookup.CompilerProbe", return_value=probe),
-                patch("kuna_tooling.client_lookup.subprocess.check_output", return_value="tool"),
-                patch("kuna_tooling.client_lookup.STALL_WATCHDOG_SECONDS", 0.01),
-                self.assertRaisesRegex(RuntimeError, "watchdog assistance"),
-            ):
-                lookup_run(root)
-
-            self.assertTrue((root / "watchdog-release.json").is_file())
-            self.assertFalse((root / "observations-completed.json").exists())
-            fixture.close.assert_called_once_with()
-            proxy.server_close.assert_called_once_with()
-
-    def test_fixture_construction_failure_closes_the_investigation_proxy(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            proxy = Mock()
-            with (
-                patch("kuna_tooling.client_lookup.unused_port", return_value=12345),
-                patch("kuna_tooling.client_lookup.LookupProxy", return_value=proxy),
-                patch(
-                    "kuna_tooling.client_lookup.ClientFixture",
-                    side_effect=RuntimeError("fixture construction failed"),
-                ),
-                self.assertRaisesRegex(RuntimeError, "fixture construction failed"),
-            ):
-                lookup_run(Path(directory))
-            proxy.server_close.assert_called_once_with()
 
 
 class HistoryStoreObserverTests(unittest.TestCase):

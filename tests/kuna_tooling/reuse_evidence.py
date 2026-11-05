@@ -167,22 +167,41 @@ def verify_reuse(files: EvidenceFiles, configuration: Mapping[str, object]) -> i
             == hit_count / (hit_count + miss_count),
             "reuse observations differ",
         )
+    probe_writes: list[tuple[str, dict[str, object]]] = []
     for worker in ("a", "b"):
-        http_probes = [
+        http_records = [
             object_record(json.loads(line))
             for line in files.read(prefix + worker + "/http.jsonl").splitlines()
         ]
-        require(
-            all(
-                any(
-                    record["phase"] == "simultaneous-probe-startup"
-                    and record["method"] == method
-                    and record["path"] == "/rust-ci/v1/.sccache_check"
-                    and record["status"] in statuses
-                    for record in http_probes
-                )
-                for method, statuses in (("GET", {200, 404}), ("PUT", {200, 201, 204}))
-            ),
-            "missing simultaneous worker probes",
-        )
+        http_probes = [
+            record
+            for record in http_records
+            if record["phase"] == "simultaneous-probe-startup"
+            and record["path"] == "/rust-ci/v1/.sccache_check"
+        ]
+        for method, statuses in (("GET", {200, 404}), ("PUT", {200, 201, 204, 409})):
+            attempts = [record for record in http_probes if record["method"] == method]
+            require(
+                bool(attempts) and all(record["status"] in statuses for record in attempts),
+                "missing simultaneous worker probes or unexpected response",
+            )
+            if method == "PUT":
+                probe_writes.extend((worker, record) for record in attempts)
+
+    # Simultaneous clients share the fixed startup key. A legitimate 409 is not publication:
+    # require a matching successful write in this same startup pair, not merely client exit zero.
+    published = {
+        (worker, count(record["request_bytes"]), digest(record["request_sha256"]))
+        for worker, record in probe_writes
+        if record["status"] in {200, 201, 204}
+    }
+    require(bool(published), "missing successful simultaneous probe write")
+    for worker, record in probe_writes:
+        if record["status"] == 409:
+            other = "b" if worker == "a" else "a"
+            require(
+                (other, count(record["request_bytes"]), digest(record["request_sha256"]))
+                in published,
+                "simultaneous probe conflict has no matching successful write",
+            )
     return len(workers)

@@ -600,6 +600,14 @@ no separate fence table. One metadata owner still applies global byte and slot a
 work on other keys can proceed when its execution resources and global capacity are available.
 Same-key work stays ordered from preparation through physical-result application.
 
+A GET encountering a key-local namespace conflict waits in its existing server connection slot
+before claiming a read pin or operation credit. Worker completion and the bounded poll turn retry
+preparation without another client request. This also handles concurrent sccache startup probes of
+the same key. The original absolute request deadline still applies, and disconnect retires an
+unprepared waiter without releasing another request's work. Operation, buffer or reader exhaustion
+still produces read-unavailable responses. Waiting does not relax Engine's fences or prove physical
+settlement from elapsed time.
+
 For example, prepare a replacement for key A, then hold its successful rename result. The filename
 already names new A, while Core still names old A. A new read-open or publication for A returns
 Busy, and eviction skips A. With a spare credit and sufficient capacity, B can admit an upload,
@@ -1378,12 +1386,13 @@ aggregate whole-build backend-failure cost. Independent server, artifact-client 
 work can continue. The five-second whole-build allowance, no-companion policy and selected sccache
 0.18.0 profile pin are unchanged. This pause does not gate an artifact-only support profile.
 
-The [matching-path pilot](testing/measurements.md#matching-path-myran-pilot) demonstrated warm
-compiler reuse, not a full-CI win or qualified larger capacity. The
+The historical [matching-path pilot](testing/measurements.md#matching-path-myran-pilot) demonstrated
+warm compiler reuse, not a full-CI win or qualified larger capacity. The
 [upstream timeout experiment](testing/client-qualification.md#investigate-configurable-upstream-timeouts)
-then exceeded the whole-build allowance on successive clean builds. More capacity cannot fix renewed
-backend-failure waits. Reopening requires a credible aggregate bound that preserves healthy reuse,
-recovery and unknown PUT outcomes, followed by workflow and released-client qualification.
+then exceeded the whole-build allowance on successive clean builds. Both campaigns are retired, with
+findings tied to their producing source, not current-client qualification. More capacity cannot fix
+renewed backend-failure waits. Reopening requires a credible aggregate bound that preserves healthy
+reuse, recovery and unknown PUT outcomes, followed by workflow and released-client qualification.
 
 <a id="keep-worker-local-artifact-references"></a>
 

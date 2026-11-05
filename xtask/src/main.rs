@@ -85,7 +85,6 @@ fn execute() -> Result<(), String> {
                 "test_*_evidence.py",
                 "test_client.py",
                 "test_access_config.py",
-                "test_myran_runner.py",
                 "test_coverage.py",
             ] {
                 run(Command::new("python3")
@@ -117,11 +116,9 @@ fn execute() -> Result<(), String> {
                 "--skip",
                 "protected_operator_diagnosis",
             ])?;
-            for pattern in ["test_trace_proxy.py", "test_lookup_proxy.py"] {
-                run(Command::new("python3")
-                    .args(["-m", "unittest", "discover", "-s", "tests", "-p", pattern])
-                    .env("PYTHONDONTWRITEBYTECODE", "1"))?;
-            }
+            run(Command::new("python3")
+                .args(["-m", "unittest", "discover", "-s", "tests", "-p", "test_trace_proxy.py"])
+                .env("PYTHONDONTWRITEBYTECODE", "1"))?;
             Ok(())
         }
         "explore" => {

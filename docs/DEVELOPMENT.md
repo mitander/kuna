@@ -61,10 +61,9 @@ cargo xtask native
 ```
 
 This exercises the built release executable with real files and loopback sockets. It also runs
-ignored adapter tests in an optimized Rust test binary, maintained trace-proxy checks for partial
-uploads, complete downloads and credential redaction, and the lookup investigation's transport
-checks. Tests own their storage and listeners. Report the command, tested source/artifact and
-result. A workflow definition is not evidence that it ran.
+ignored adapter tests in an optimized Rust test binary and maintained trace-proxy checks for partial
+uploads, complete downloads and credential redaction. Tests own their storage and listeners. Report
+the command, tested source/artifact and result. A workflow definition is not evidence that it ran.
 
 Cargo artifact messages locate the `kuna` executable from `kuna-server`, even with a custom target
 directory. The path is saved in `.build/binary-path`. Python launchers use `KUNA_BINARY` or that

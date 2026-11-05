@@ -52,15 +52,19 @@ investigation can remain source-bound evidence without becoming a permanent curr
 | Protected access                                | Actual TLS/Unix roles, transport, local bypass protection and client behavior for access maintainers and operators | Access policy, proxy, transport or permission changes                           | [Access checks](#exercise-protected-tls-and-unix-access), `transport_cases.py`, `test_protected_access.py`, `protected_client.py` and `test_access_permissions.py` |
 | Build history                                   | How byte/entry limits and churn affect retained reuse, informing retention/admission choices                       | A retention-policy question or requested full Linux qualification               | [History measurements](testing/measurements.md#build-history-retention), `client_history.py`                                                                       |
 | HTTP benchmark                                  | Transfer, pressure and inspection costs, informing worker/I/O/admission and inspection choices                     | A relevant performance comparison or requested full Linux qualification         | [HTTP workloads](testing/measurements.md#http-workloads), `benchmark.py`                                                                                           |
-| Lookup/outage reproducers                       | Whether an upstream client mechanism can bound accumulated waits for the unresolved direct-client contract         | A credible changed upstream failure-budget mechanism, not ordinary Kuna edits   | [Client investigations](testing/client-qualification.md#whole-build-outage-qualification), `client_lookup.py`, `client_outage.py` and `lookup_proxy.py`            |
-| Myran pilot                                     | Matching-path build/CI usefulness under the recorded profile, informing the paused build-profile decision          | Explicit reopening of that profile with redeclared inputs                       | [Pinned pilot](testing/measurements.md#matching-path-myran-pilot), `myran_runner.py`                                                                               |
 
 The first three rows are maintained correctness/component qualification. History and HTTP benchmarks
 remain recurring development measurements without a numerical speed threshold or new release gate.
-Lookup/outage and Myran are bounded investigations. Their existing pinned reproducers remain, but
-new client, compiler or Myran versions do not acquire automatic compatibility or campaign
-obligations. Redeclare a concrete question before updating or rerunning them. The Myran pilot does
-not change Myran's CI. The optional [operator diagnosis exercise](#operator-diagnosis-exercise) and
+The completed lookup/outage and Myran investigations are retired. Their producers, commands,
+exclusive watchdog/configuration controls and paired-worker workflow are no longer maintained.
+Historical findings remain with the producing source and raw evidence in the
+[client investigation](testing/client-qualification.md#historical-configurable-timeout-finding) and
+[Myran pilot](testing/measurements.md#matching-path-myran-pilot) references. Retirement withdraws
+ongoing reproduction against changed environments, not the aggregate outage contract, build-profile
+pause or future selected-client fault qualification. Reopening needs a selected question and
+redeclared inputs and acceptance. Myran's CI is unchanged.
+
+The optional [operator diagnosis exercise](#operator-diagnosis-exercise) and
 [coverage/mutation diagnostics](#optional-diagnostics) retain their existing opt-in scope.
 
 <a id="selected-simplification"></a>
@@ -292,9 +296,10 @@ checks establish executor transport, not HTTP scheduling or installed lifecycle 
 The [worker histories](../crates/kuna-server/src/server/native_tests/workers.rs) hold physical work
 or return delivery while unrelated HTTP requests progress. They observe cancellation/slot reuse,
 off-owner closure, retained pins and charges, passive cleanup without new traffic, and drain before
-lock release and worker joins. Isolated child processes check abort before owner unwind on internal
-fatal paths. The executable also observes passive removal without inspection traffic at small and
-larger entry counts.
+lock release and worker joins. A held read-open also checks same-key GET deferral, deadline and
+disconnect retirement before preparation, unrelated-key progress and exact bytes after settlement.
+Isolated child processes check abort before owner unwind on internal fatal paths. The executable
+also observes passive removal without inspection traffic at small and larger entry counts.
 
 [Operator histories](../crates/kuna-server/src/server/native_tests/workers/operator.rs) require
 inspection within a one-second native observation allowance under full data slots or exhausted

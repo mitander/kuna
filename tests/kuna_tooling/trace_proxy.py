@@ -1,8 +1,8 @@
 """Loopback-only HTTP trace proxy for a disposable client test.
 
 This is measurement tooling, not a cache server. It buffers bodies and adds latency.
-Only selected non-secret headers are recorded. Its maintained fault interrupts
-an upload. Investigations own any additional request policy and handler lifetime.
+Only selected non-secret headers are recorded. Its maintained faults interrupt
+an upload or drop a publication reply without changing the backend's physical outcome.
 """
 
 import hashlib

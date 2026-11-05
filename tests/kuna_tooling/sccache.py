@@ -42,16 +42,10 @@ class SccacheSession:
         commands: ClientCommands,
         *,
         socket_path: Path | None = None,
-        skip_cache_check: bool = False,
-        read_timeout_seconds: int | None = None,
         webdav_credentials: tuple[str, str] | None = None,
         webdav_read_only: bool = False,
         tls_ca: Path | None = None,
     ) -> None:
-        if read_timeout_seconds is not None and (
-            type(read_timeout_seconds) is not int or read_timeout_seconds <= 0
-        ):
-            raise ValueError("cache read timeout must be a positive integer")
         self.commands = commands
         self.pid: int | None = None
         self.is_active = False
@@ -92,10 +86,6 @@ class SccacheSession:
             self._environment["SCCACHE_WEBDAV_RW_MODE"] = "READ_ONLY"
         if tls_ca is not None:
             self._environment["SSL_CERT_FILE"] = str(tls_ca.resolve())
-        if skip_cache_check:
-            self._environment["SCCACHE_SKIP_CACHE_CHECK"] = "1"
-        if read_timeout_seconds is not None:
-            self._environment["SCCACHE_CACHE_READ_TIMEOUT_SECS"] = str(read_timeout_seconds)
         (work / "sccache.toml").write_text("")
 
     def environment(self, overrides: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -134,14 +124,10 @@ class SccacheSession:
         return environment
 
     def start(
-        self, phase: str, endpoint: str | None, *, overrides: Mapping[str, str] | None = None
+        self, phase: str, endpoint: str, *, overrides: Mapping[str, str] | None = None
     ) -> dict[str, str]:
-        """Start WebDAV at endpoint, or the fixture-local disk cache when endpoint is None."""
-        environment = (
-            self.cache_environment(endpoint, overrides)
-            if endpoint is not None
-            else self.environment(overrides)
-        )
+        """Start the fixture-owned WebDAV session at the selected endpoint."""
+        environment = self.cache_environment(endpoint, overrides)
         self.command([self.binary, "--start-server"], phase + "-start", environment=environment)
         self.is_active = True
         observed_pids = client_processes(self._socket_path)
