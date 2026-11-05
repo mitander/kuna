@@ -371,7 +371,10 @@ history twice and prepares the pinned client fixture once. It runs each complete
 verifies evidence and reports phase timings:
 
 - `client`: trace conformance and three fresh-cache direct repetitions.
-- `reuse`: two worker roots with independent artifact controls, then one direct-client run.
+- `reuse`: two worker roots with independent artifact controls. When selected alone, it also runs
+  one direct-client journey.
+- `client reuse` or `reuse client`: the selected suite order, with direct conformance supplied only
+  by `client`'s three repetitions. Both orders retain all worker-root observations.
 - No suites: common checks/replay only, qualifying neither a client nor an experiment.
 
 [Experiments](testing/measurements.md#run-an-experiment) are separate. There is no implicit `all`.
@@ -388,6 +391,11 @@ status `running`. Main completion records include:
 client/direct/repeat-N/client-completed.json
 reuse/reuse/completed.json
 ```
+
+Schema-version-3 summaries report only executed phases. Combined client/reuse runs contain
+`client-trace`, `client-direct` and `reuse-workers` in selected suite order, without `reuse-direct`.
+Standalone reuse retains `reuse-workers` followed by `reuse-direct` and its
+`reuse/direct/client-completed.json`.
 
 The output retains the executable, identities and `verification.json`. Verification reports do not
 replace raw observations or actual command success. `KUNA_RUN_ID` and `KUNA_SOURCE_ID` are caller

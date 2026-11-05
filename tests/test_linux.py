@@ -47,11 +47,11 @@ class QualificationRunTests(unittest.TestCase):
             (["reuse"], ["reuse-workers", "reuse-direct"]),
             (
                 ["client", "reuse"],
-                ["client-trace", "client-direct", "reuse-workers", "reuse-direct"],
+                ["client-trace", "client-direct", "reuse-workers"],
             ),
             (
                 ["reuse", "client"],
-                ["reuse-workers", "reuse-direct", "client-trace", "client-direct"],
+                ["reuse-workers", "client-trace", "client-direct"],
             ),
             (["bench"], ["benchmark"]),
             (["history"], ["history-trace", "history-sweep"]),
@@ -96,6 +96,7 @@ class QualificationRunTests(unittest.TestCase):
                     expected += ["client-clone", "client-identity", "client-prepare"]
 
                 self.assertEqual([p["name"] for p in summary["phases"]], expected + selected_phases)
+                self.assertEqual(summary["schema_version"], 3)
                 self.assertEqual(summary["status"], "passed")
                 self.assertEqual(summary["verification"]["status"], "passed")
                 self.assertEqual(observations, ["running"])
@@ -155,6 +156,19 @@ class QualificationRunTests(unittest.TestCase):
                 ]:
                     if name in by_name:
                         self.assertEqual(by_name[name].args[0][-2:], ["--repetitions", repetitions])
+                direct_commands = [
+                    call.args[0][3:]
+                    for call in commands.call_args_list
+                    if call.args[0][1:3] == ["-m", "kuna_tooling.client"]
+                    and "direct" in call.args[0]
+                ]
+                if "client" in suites:
+                    expected_direct_commands = [["--mode", "direct", "--repetitions", "3"]]
+                elif suites == ["reuse"]:
+                    expected_direct_commands = [["--mode", "direct", "--repetitions", "1"]]
+                else:
+                    expected_direct_commands = []
+                self.assertEqual(direct_commands, expected_direct_commands)
                 if "client-prepare" in by_name:
                     self.assertEqual(
                         by_name["client-prepare"].args[0],
@@ -260,6 +274,7 @@ class QualificationRunTests(unittest.TestCase):
             "client-identity",
             "client-prepare",
             "client-trace",
+            "client-direct",
             "reuse-workers",
             "verify",
             "verify-interrupted",
@@ -346,7 +361,10 @@ class QualificationRunTests(unittest.TestCase):
     def test_cli_separates_conformance_from_experiments(self) -> None:
         for arguments, expected in [
             (["qualify", "--output", "out"], []),
+            (["qualify", "client", "--output", "out"], ["client"]),
+            (["qualify", "reuse", "--output", "out"], ["reuse"]),
             (["qualify", "client", "reuse", "--output", "out"], ["client", "reuse"]),
+            (["qualify", "reuse", "client", "--output", "out"], ["reuse", "client"]),
             (["experiment", "history", "--output", "out"], ["history"]),
         ]:
             with patch("kuna_tooling.cli.run_selected", return_value=0) as selected:

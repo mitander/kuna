@@ -60,7 +60,7 @@ class QualificationRun:
         self.root = root
         self.artifacts = artifacts
         self.summary: RunSummary = {
-            "schema_version": 2,
+            "schema_version": 3,
             "suites": suites,
             "status": "running",
             "run_id": os.environ.get("KUNA_RUN_ID"),
@@ -206,15 +206,17 @@ class QualificationRun:
                 environment=environment,
             )
 
-        if name in ("client", "reuse"):
-            if name == "reuse":
-                self.phase(
-                    "reuse-workers",
-                    [sys.executable, "-m", "kuna_tooling.client_reuse"],
-                    cwd=source_root,
-                    evidence=suite_evidence_root,
-                    environment=environment,
-                )
+        if name == "reuse":
+            self.phase(
+                "reuse-workers",
+                [sys.executable, "-m", "kuna_tooling.client_reuse"],
+                cwd=source_root,
+                evidence=suite_evidence_root,
+                environment=environment,
+            )
+
+        # Selection, not execution order, determines who supplies direct conformance.
+        if name == "client" or (name == "reuse" and "client" not in self.summary["suites"]):
             self.phase(
                 f"{name}-direct",
                 [

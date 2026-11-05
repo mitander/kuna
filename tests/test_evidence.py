@@ -2,6 +2,7 @@
 
 import io
 import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -25,6 +26,9 @@ from reuse_evidence_fixture import write_reuse
 class AssembledEvidenceTests(EvidenceFixture):
     def assembled(self, suites: list[str]) -> None:
         self.artifacts = self.run_root
+        for suite in ("client", "reuse", "history", "bench"):
+            if (self.run_root / suite).exists():
+                shutil.rmtree(self.run_root / suite)
         # Specify current phases and records independently of producer dispatch.
         phase_names = ["bootstrap", "setup", "ci", "native", "replay", "replay-again", "versions"]
         if any(suite != "bench" for suite in suites):
@@ -48,11 +52,15 @@ class AssembledEvidenceTests(EvidenceFixture):
                     phase_names += ["client-trace", "client-direct"]
                 elif suite == "reuse":
                     write_reuse(self)
-                    write_client_identity(
-                        self, "direct/client-identity.json", {"mode": "direct", "repetitions": 1}
-                    )
-                    write_client(self, "direct/", "direct")
-                    phase_names += ["reuse-workers", "reuse-direct"]
+                    phase_names += ["reuse-workers"]
+                    if "client" not in suites:
+                        write_client_identity(
+                            self,
+                            "direct/client-identity.json",
+                            {"mode": "direct", "repetitions": 1},
+                        )
+                        write_client(self, "direct/", "direct")
+                        phase_names += ["reuse-direct"]
                 elif suite == "history":
                     write_history(self)
                     phase_names += ["history-trace", "history-sweep"]
@@ -74,7 +82,7 @@ class AssembledEvidenceTests(EvidenceFixture):
         self.json(
             "summary.json",
             {
-                "schema_version": 2,
+                "schema_version": 3,
                 "suites": suites,
                 "status": "passed",
                 "verification": {"status": "passed"},
@@ -137,10 +145,68 @@ class AssembledEvidenceTests(EvidenceFixture):
                     self.assertEqual(result["suites"]["bench"].get("benchmark_windows"), 18)
                 if suites == ["history"]:
                     self.assertEqual(result["suites"]["history"].get("history_steps"), 45)
-                if suites == ["client", "reuse"]:
+                if "reuse" in suites:
                     reuse_report = result["suites"]["reuse"]
                     assert reuse_report["evidence"] == "consistent"
                     self.assertEqual(reuse_report["reuse_workers"], 2)
+                    self.assertEqual(
+                        (self.artifacts / "reuse/direct").exists(), "client" not in suites
+                    )
+
+    def test_selected_direct_work_cannot_be_omitted_or_borrowed_from_reuse(self) -> None:
+        for suites in (["client"], ["reuse"], ["client", "reuse"], ["reuse", "client"]):
+            direct_root = "client/direct" if "client" in suites else "reuse/direct"
+            required_files = [direct_root + "/client-identity.json"]
+            if "client" in suites:
+                required_files += [
+                    direct_root + f"/repeat-{index}/client-completed.json" for index in range(3)
+                ]
+            else:
+                required_files += [direct_root + "/client-completed.json"]
+            for missing in required_files:
+                with self.subTest(suites=suites, missing=missing):
+                    self.assembled(suites)
+                    if len(suites) == 2:
+                        # An unrelated direct journey cannot replace selected client work.
+                        self.artifacts = self.run_root / "reuse"
+                        write_client_identity(
+                            self,
+                            "direct/client-identity.json",
+                            {"mode": "direct", "repetitions": 1},
+                        )
+                        write_client(self, "direct/", "direct")
+                        self.artifacts = self.run_root
+                    (self.run_root / missing).unlink()
+                    with self.assertRaises(OSError):
+                        verify_assembled(self.run_root, self.source, suites)
+
+            self.assembled(suites)
+            summary = self.read_record("summary.json")
+            direct_phase = "client-direct" if "client" in suites else "reuse-direct"
+            summary["phases"] = [
+                phase
+                for phase in array(summary["phases"])
+                if object_record(phase)["name"] != direct_phase
+            ]
+            self.json("summary.json", summary)
+            with self.subTest(suites=suites, missing=direct_phase):
+                with self.assertRaisesRegex(ValueError, "phase inventory"):
+                    verify_assembled(self.run_root, self.source, suites)
+
+    def test_worker_observations_remain_required_with_or_without_client(self) -> None:
+        required_files = ["reuse/reuse/identity.json", "reuse/reuse/completed.json"]
+        required_files += [
+            f"reuse/reuse/{worker}/{name}"
+            for worker in ("a", "b")
+            for name in ("results.json", "probe-reference.json", "invalid-source.log", "http.jsonl")
+        ]
+        for suites in (["reuse"], ["client", "reuse"], ["reuse", "client"]):
+            for missing in required_files:
+                with self.subTest(suites=suites, missing=missing):
+                    self.assembled(suites)
+                    (self.run_root / missing).unlink()
+                    with self.assertRaises(OSError):
+                        verify_assembled(self.run_root, self.source, suites)
 
     def test_assembled_success_requires_selection_phases_and_verification(self) -> None:
         self.assembled(["client", "reuse"])
@@ -150,7 +216,8 @@ class AssembledEvidenceTests(EvidenceFixture):
             {"status": "running"},
             {"verification": {"status": "running"}},
             {"verification": {"status": "failed"}},
-            {"schema_version": 3},
+            {"schema_version": 2},
+            {"schema_version": 4},
             {"phases": array(original_summary["phases"])[:-1]},
             {"phases": [*array(original_summary["phases"]), array(original_summary["phases"])[0]]},
         ]
@@ -217,7 +284,8 @@ class AssembledEvidenceTests(EvidenceFixture):
             {"status": "running"},
             {"status": "failed"},
             {"suites": ["client"]},
-            {"schema_version": 3},
+            {"schema_version": 2},
+            {"schema_version": 4},
             {"phases": []},
             {"phases": array(original_summary["phases"])[:-1]},
         ]

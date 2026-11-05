@@ -17,9 +17,9 @@ supplying a second workload oracle.
 
 | Producer and retained records                                                                                 | Independent saved-file acceptance                                                        | Dedicated offline controls                                    |
 | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| `run.py`: schema-version-2 summary, source/executable identities, replay and logs                             | `verify_evidence.py`, `evidence_identity.py`, `evidence_files.py` and `evidence_json.py` | `test_evidence.py`, `test_files_evidence.py`, `test_linux.py` |
+| `run.py`: schema-version-3 summary, source/executable identities, replay and logs                             | `verify_evidence.py`, `evidence_identity.py`, `evidence_files.py` and `evidence_json.py` | `test_evidence.py`, `test_files_evidence.py`, `test_linux.py` |
 | `client.py`: trace/direct results, uncached controls and completion                                           | `client_evidence.py` and `sccache_evidence.py`                                           | `test_client_evidence.py`, `test_client.py`                   |
-| `client_reuse.py`: two worker records/artifact controls and direct completion                                 | `reuse_evidence.py` and the direct-client checker                                        | `test_reuse_evidence.py`, `test_client.py`                    |
+| `client_reuse.py`: two worker records/artifact controls                                                       | `reuse_evidence.py`, with direct conformance composed by `verify_evidence.py`            | `test_reuse_evidence.py`, `test_client.py`                    |
 | `client_history.py`: canonical build results, version-1 history references and independent store observations | `history_evidence.py`, with trace conformance checked separately                         | `test_history_evidence.py`                                    |
 | `benchmark.py`: window observations, identity and repetition completion                                       | `benchmark_evidence.py`                                                                  | `test_benchmark_evidence.py`, `test_benchmark.py`             |
 
@@ -75,7 +75,10 @@ With no names, `--expect` checks common work only.
 
 For standalone reuse results, use `--expect reuse`. It requires both workers' artifact controls,
 warm-hit checks and invalid-source checks, plus simultaneous startup probes and the separate
-direct-client completion. Passing reuse does not satisfy whole-build outage acceptance.
+direct-client completion. With `--expect client reuse` or `--expect reuse client`, direct
+conformance comes from the selected client suite's three repetitions instead. Missing client direct
+work fails even when worker observations are complete. Suite order and executed phase order must
+match the request. Passing reuse does not satisfy whole-build outage acceptance.
 
 <a id="understand-what-a-pass-means"></a>
 
@@ -126,11 +129,16 @@ script. Linux evidence also includes maintained fixtures, xtask, the local exec-
 and Python type-check configuration. Paths are workspace-relative, independent of checkout and Cargo
 target directories.
 
-The current verifier accepts schema-version-2 assembled runs only. Original lane-format results
-remain historical evidence. Verify them with the verifier and source inputs from their matching
-source revision, using that revision's documented command. Do not convert retained files to satisfy
-the current verifier. This keeps old orchestration formats out of current acceptance checks. History
-additionally uses its own
+The current verifier accepts schema-version-3 assembled runs only. Version 3 omits `reuse-direct`
+and `reuse/direct/` from combined client/reuse runs. Standalone client still has trace conformance
+and three direct repetitions. Standalone reuse still has worker observations and one direct journey.
+Other suite layouts are unchanged. The shared run schema marks this selected-work contract, not a
+change to the component observation formats.
+
+Version-2 assembled runs and original lane-format results remain historical evidence. Verify them
+with the verifier and source inputs from their matching source revision, using that revision's
+documented command. Do not convert retained files to satisfy the current verifier. This keeps old
+orchestration formats out of current acceptance checks. History additionally uses its own
 [versioned observation layout](measurements.md#retention-records-and-limits). `--run-id` and
 `--source-id` check labels, not content or execution success.
 

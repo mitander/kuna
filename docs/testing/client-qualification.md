@@ -55,8 +55,11 @@ load ripgrep or client conformance. `ClientSuite` owns trace mode's explicit fau
 arranges faults after client startup.
 
 Direct runs retain the build/output checks but omit those fault schedules. The `client` suite runs
-trace mode first, then three matched direct repetitions, each with a fresh cache. Passing these
-checks does not establish the whole-build outage allowance described below.
+trace mode first, then three matched direct repetitions, each with a fresh cache. Combined
+`qualify client reuse` and `qualify reuse client` runs keep that direct work once, in the requested
+suite order. Standalone `qualify reuse` supplies its own single direct journey. No prior run is a
+prerequisite. Passing these checks does not establish the whole-build outage allowance described
+below.
 
 ### Rerun in a prepared checkout
 
@@ -119,10 +122,12 @@ contract. That response is not publication: the observer requires a successful w
 byte count and digest from the other worker in the same startup pair. Missing traffic, two
 conflicts, different bytes and other errors still fail qualification.
 
-Require `reuse/completed.json`, a passed run summary, `direct/client-completed.json`, a passing
-retained-evidence check and actual command success. Offline `test_client.py` checks worker selection
-and artifact observers. Same-key conflicts and publication belong to native executable tests, not
-ripgrep builds.
+Require `reuse/completed.json`, a passed run summary, a passing retained-evidence check and actual
+command success. Standalone reuse also requires `direct/client-completed.json` under its suite root.
+Combined runs instead require all three `client/direct/repeat-N/client-completed.json` records under
+the run root. The worker suite keeps its own independent observations in either case. Offline
+`test_client.py` checks worker selection and artifact observers. Same-key conflicts and publication
+belong to native executable tests, not ripgrep builds.
 
 <a id="whole-build-outage-qualification-gap"></a>
 <a id="understand-the-whole-build-outage-limit"></a>

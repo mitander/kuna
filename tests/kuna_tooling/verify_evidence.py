@@ -64,7 +64,6 @@ def verify_suite(
         reuse_worker_count = verify_reuse(
             files, measurement(files, "reuse/identity.json", binary_sha256, source_sha256)
         )
-        verify_direct(files, binary_sha256, source_sha256, repetitions=1)
     return SuiteReport(
         evidence="consistent",
         lane=lane,
@@ -91,14 +90,14 @@ def verify_assembled_data(
     requires a passed summary and completed verification. Expectations below are
     specified independently of the coordinator's dispatch.
     """
-    require(summary.get("schema_version") == 2, "unsupported run schema")
+    require(summary.get("schema_version") == 3, "unsupported run schema")
     selected_suites = array(summary["suites"])
     require(len(selected_suites) <= 2, "invalid suite inventory")
     suite_names = [text(suite) for suite in selected_suites]
     require(len(set(suite_names)) == len(suite_names), "duplicate suite selection")
     suite_phases = {
         "client": ["client-trace", "client-direct"],
-        "reuse": ["reuse-workers", "reuse-direct"],
+        "reuse": ["reuse-workers"] + ([] if "client" in suite_names else ["reuse-direct"]),
         "history": ["history-trace", "history-sweep"],
         "bench": ["benchmark"],
     }
@@ -116,12 +115,20 @@ def verify_assembled_data(
     common_report = verify_run_files(files, source_root, summary, expected_phases)
     suite_observations: dict[str, SuiteReport] = {}
     for suite in suite_names:
+        suite_files = EvidenceFiles(artifacts / suite)
         suite_observations[suite] = verify_suite(
-            EvidenceFiles(artifacts / suite),
+            suite_files,
             suite,
             common_report["binary_sha256"],
             digest(summary["source_manifest_sha256"]),
         )
+        if suite == "reuse" and "client" not in suite_names:
+            verify_direct(
+                suite_files,
+                common_report["binary_sha256"],
+                digest(summary["source_manifest_sha256"]),
+                repetitions=1,
+            )
     return AssembledReport(
         evidence="consistent",
         suites=suite_observations,
@@ -139,7 +146,7 @@ def verify_assembled(
 ) -> AssembledReport:
     summary = EvidenceFiles(artifacts).json("summary.json")
     require(
-        summary.get("schema_version") == 2,
+        summary.get("schema_version") == 3,
         "unsupported run schema; verify historical evidence with its matching source revision",
     )
     require(summary["status"] == "passed", "run did not complete")
