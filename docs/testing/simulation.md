@@ -27,9 +27,13 @@ The random scheduler can stop at an event prefix. Asking for N+1 reruns the hist
 beginning and executes one more event. A bookmark binds source SHA-256, compiler, target,
 configuration, the two-value initial store, scheduler version, seed and prefix.
 
-Version 4 uses source-owned SplitMix64 with an FNV semantic signature. It includes owned upload
-lifecycle jobs and namespace ordering, which affects which operations can proceed. Refactors must
-preserve operation choice order, coverage bits and RNG draw order.
+Version 5 uses source-owned SplitMix64 with an FNV semantic signature. Publication execution, result
+notification and metadata application are separate scheduler choices. Physical namespace values can
+therefore differ from applied visibility while an owned completion is held. Reader release
+opportunities are spaced 16 events apart to retain pinned-replacement overlap across these longer
+publications. Refactors must preserve operation choice order, coverage bits and RNG draw order
+unless deliberately changing the scheduler version. Historical captures stay bound to their
+producing source and scheduler, not regenerated for version 5.
 
 Before seeded execution, the CLI and seeded tests flush a `simulation-reproduction` JSON record to
 stderr. It includes source SHA-256, executable-file digest, compiler, target, profile, optimization,
@@ -115,23 +119,35 @@ not, and cancellation retains the resource kind implied by still-pending I/O. Ne
 resource kinds or release/assign credits and buffers while totals remain balanced. The independent
 oracle must reject them without relying on a production assertion.
 
-These are after-event observations under atomic rename/application. Fixed held-result histories
-cover the gap that atomicity leaves. Snapshots preserve values, owners, charges and pending work,
-not private pool layout.
+The generator retains actual publication jobs, then completions, across separate execution,
+notification and application events. Its independent intent records specify the operation identity,
+credit phase and key-local fence until application. The modeled physical namespace changes at
+successful execution, while expected lookup visibility changes only at application. Competing
+read/admission attempts must remain fenced, and eviction must skip the pending key. Unrelated keys
+can progress with spare resources. A modeled read-open compares the physical semantic version with
+metadata, and an existing descriptor retains its pinned version through replacement.
+
+Cleanup can fail and return its operation credit without releasing the garbage charge. Successful
+retry must remove that obligation. These checks remain semantic value and resource observations, not
+verified download bytes or filesystem recovery. Fixed byte/digest, rollback, unknown-outcome and
+native histories remain. Snapshots preserve values, owners, charges and pending work, not private
+pool layout.
 
 ### Failure, overlap and healthy progress
 
-The scheduler issues writes separately from completion delivery. It can split or duplicate a
-completion, cancel pending work, deliver stale outcomes after reuse, fail writes or renames, hold
-readers through replacement/eviction and restart from the modeled complete namespace.
+The scheduler issues writes separately from completion delivery. It can duplicate notifications,
+cancel pending writes, deliver stale outcomes after reuse, fail writes, renames or cleanup, hold
+readers through replacement/eviction and restart from the modeled complete namespace. Publication
+results can wait before notification and again before application. Setup, body-write returns,
+read-open, eviction and cleanup still execute and apply within one selected event.
 
 Histories start with two specified complete values, so reads and eviction don't depend on a new
 upload succeeding. Two hot keys, long-held readers and a four-entry pool create overlap and metadata
 pressure. Separate byte properties exercise reservation pressure. Fault-heavy intervals alternate
 with healthy ones.
 
-The fixed run repeats 32 seeds of 1,000 events exactly. All 13 operation classes and six overlaps
-must execute:
+The fixed run repeats 32 seeds of 1,000 events exactly. All 15 operation classes and 13 semantic
+counters must execute. The original overlap requirements remain:
 
 - Cancellation with pending I/O.
 - Stale completion after reuse.
@@ -139,6 +155,10 @@ must execute:
 - Replacement with a pinned reader.
 - Metadata exhaustion.
 - Failed write after a partial write.
+
+The additional counters require publication execution and notification, fenced reads and admissions,
+unrelated-key work while a result is held, one publication applying while another result is held,
+and failed cleanup. Coverage comes only from the random prefix, not settlement.
 
 This fixed set runs in routine CI. Longer campaigns are opt-in or separately budgeted. Release-guard
 or overflow changes also need a short declared seed set in the optimized executable, for example
@@ -150,9 +170,49 @@ counter must not advance during fault-only intervals, even if they publish. See
 [observer controls](../TESTING.md#negative-controls-for-the-observers) for wrong-value and owner
 checks.
 
-### Progress assumptions
+<a id="progress-assumptions"></a>
 
-Progress depends on returning I/O, continuing cleanup retries, retiring readers and enabled
-operations being selected. Permanent faults or pins can prevent admission. A bounded history isn't
-an exhaustive search or a promise that every request finishes. Native tests still need to observe
-rename, reader lifetimes and cleanup on real storage.
+### Per-history settlement
+
+Every generated prefix, including an empty prefix, must settle under supplied recovery conditions.
+The tail stops arrivals and restarts, releases all readers, supplies returning successful I/O and
+cleanup retries, and serves pending intents round-robin. Already executed failures remain failures
+and must take their cleanup path. No timeout changes an unknown outcome into success.
+
+The allowance is 84 attempted events for the current small model. Each of four pending uploads can
+need four issue/return pairs, five sealing/publication steps and one cleanup attempt. Add two reader
+releases, bounded eviction/admission attempts, and one fresh upload followed by read/close. The
+named budgets live beside `SETTLEMENT_EVENT_ALLOWANCE` in `seeded.rs`. Failed attempts consume the
+allowance too, so suppressed cleanup cannot spin indefinitely or borrow another history's progress.
+
+At settlement the independent model and Engine must agree on remaining live values and charges, with
+no uploads, pins, private/retired/garbage entries, held jobs/completions, credits, buffers or
+namespace fences left over. Bounded successful eviction then makes room if needed for a fresh
+admission, publication and semantic read. That work must also settle. The capture's
+`settlement_events` reports tail work separately from prefix signature and coverage.
+
+Permanent I/O failure, permanently held readers and lost/unknown physical outcomes do not meet these
+recovery conditions. Fixed degraded/recovery histories retain their fences, credits, pins and
+charges rather than claiming successful settlement. A bounded history isn't an exhaustive search or
+a promise that every request finishes. Native tests still need to observe rename, reader lifetimes
+and cleanup on real storage.
+
+### Challenge the generated observers
+
+```sh
+cargo test --locked --offline -p kuna-server sim_generated_ -- --nocapture
+```
+
+The controls use ordinary generated choices, not a hand-authored failure schedule. Across seeds 0–31
+at 1,000 events, they challenge retained publication ownership before notification and before
+application. Removing a fence or returning a credit in an otherwise balanced observation must fail
+the independent oracle. At the existing 640-event fault-window boundary, a second control suppresses
+cleanup for naturally reached garbage. The history must exhaust its allowance even after every
+credit and buffer returns. Restoring cleanup must then settle it.
+
+Each control reports reached and rejected counts. An unexercised fault fails separately from an
+exercised mistake accepted by the oracle. Forged observations validate the observer, not production
+fault reachability. Disposable Engine mutations can separately test that distinction. Preserve their
+patch, source/artifact reproduction records, command and failure observation. A production assertion
+alone is not independent defect detection. The existing
+[mutation diagnostic](diagnostics.md#challenge-accounting-and-ownership-tests) remains opt-in.

@@ -7,9 +7,12 @@ use std::io::{self, Write as _};
 
 use kuna_core::{Digest, EntryId, EntryState, Key, UploadId};
 use kuna_engine::{
-    AppliedLifecycle, AppliedWrite, Engine, Job, LifecycleCompletion, OpenResult, PinnedRead,
-    PrivateFile, SetupResult, Submission, WriteJob, inspection::EngineSnapshot,
+    AppliedLifecycle, AppliedWrite, Engine, Job, LifecycleCompletion, PrivateFile, SetupResult,
+    Submission, WriteJob, inspection::EngineSnapshot,
 };
+
+#[cfg(test)]
+use kuna_engine::{OpenResult, PinnedRead};
 
 use super::{EXPECTED_ENVELOPE_BYTES, Error, ModelFile, PENDING_UPLOADS_MAX, require};
 
@@ -87,15 +90,15 @@ pub(super) fn audit_core_records(state: &Engine) -> Result<(), Error> {
 // Expected owners come from the driver's pending jobs/completions, never Engine's counters.
 #[cfg(test)]
 fn check_credits(capture: &EngineSnapshot, expected: [usize; 4]) -> Result<(), Error> {
-    check_credits_with_publications(capture, expected, 0)
+    check_credits_with_publications(capture, expected, [0; 4])
 }
 
 pub(super) fn check_credits_with_publications(
     capture: &EngineSnapshot,
     writes: [usize; 4],
-    publications: usize,
+    publications: [usize; 4],
 ) -> Result<(), Error> {
-    check_owned_credits(capture, writes, [0, publications, 0, 0])
+    check_owned_credits(capture, writes, publications)
 }
 
 fn check_owned_credits(
@@ -128,7 +131,7 @@ pub(super) fn issue_write(
     bytes: &[u8],
     other_queued: usize,
 ) -> Result<WriteJob<ModelFile>, Error> {
-    issue_write_with_publications(state, upload, private, bytes, other_queued, 0)
+    issue_write_with_publications(state, upload, private, bytes, other_queued, [0; 4])
 }
 
 pub(super) fn issue_write_with_publications(
@@ -137,7 +140,7 @@ pub(super) fn issue_write_with_publications(
     private: PrivateFile<ModelFile>,
     bytes: &[u8],
     other_queued: usize,
-    publications: usize,
+    publications: [usize; 4],
 ) -> Result<WriteJob<ModelFile>, Error> {
     let job = state
         .prepare_write(upload, private, bytes)
@@ -158,7 +161,7 @@ pub(super) fn complete_write(
     should_fail: bool,
     other_queued: usize,
 ) -> Result<AppliedWrite<ModelFile>, Error> {
-    complete_write_with_publications(state, job, should_fail, other_queued, 0)
+    complete_write_with_publications(state, job, should_fail, other_queued, [0; 4])
 }
 
 pub(super) fn complete_write_with_publications(
@@ -166,7 +169,7 @@ pub(super) fn complete_write_with_publications(
     job: WriteJob<ModelFile>,
     should_fail: bool,
     other_queued: usize,
-    publications: usize,
+    publications: [usize; 4],
 ) -> Result<AppliedWrite<ModelFile>, Error> {
     state.executing(job.id())?;
     check_credits_with_publications(&state.operations(), [0, other_queued, 1, 0], publications)?;
@@ -233,12 +236,22 @@ pub(super) fn setup(state: &mut Engine, upload: UploadId) -> Result<PrivateFile<
 }
 
 pub(super) fn cleanup(state: &mut Engine, entry: EntryId) -> Result<(), Error> {
+    cleanup_outcome(state, entry, true)
+}
+
+pub(super) fn cleanup_outcome(
+    state: &mut Engine,
+    entry: EntryId,
+    succeeds: bool,
+) -> Result<(), Error> {
     let job = state.prepare_cleanup(entry)?;
     let job = submit_job(state, job)?;
     state.executing(job.id())?;
-    let completion = job.cleanup(|_| true);
-    apply_lifecycle(state, completion)?;
-    Ok(())
+    let completion = job.cleanup(|_| succeeds);
+    require(
+        apply_lifecycle(state, completion)?.succeeded == succeeds,
+        "cleanup outcome",
+    )
 }
 
 pub(super) fn finish_publication(
@@ -256,6 +269,7 @@ pub(super) fn finish_publication(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn open_model_read(
     state: &mut Engine,
     key: Key,
@@ -276,6 +290,7 @@ pub(super) fn open_model_read(
 
 // This driver writes zero-filled bodies but seals with semantic version digests. It checks value
 // identity and ownership, not byte integrity. The fixed read histories use real body digests.
+#[cfg(test)]
 pub(super) fn publish(
     state: &mut Engine,
     key: Key,

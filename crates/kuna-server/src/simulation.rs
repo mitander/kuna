@@ -56,7 +56,7 @@ pub(super) const MODEL_CONFIG: Config = Config {
 pub(super) const INITIAL_STATE_ID: &str = "two_complete_values_v1";
 
 /// Version of operation selection and RNG draw order, recorded with the source and seed.
-pub(super) const SCHEDULER_VERSION: u32 = 4;
+pub(super) const SCHEDULER_VERSION: u32 = 5;
 
 /// Largest event prefix accepted by both exploration and its CLI adapter.
 pub(super) const EVENT_COUNT_MAX: u32 = 1_000_000;
@@ -141,7 +141,7 @@ pub(super) struct DebugResult {
 }
 
 /// Counts important operation overlaps in one event prefix. This is not an exhaustive safety proof.
-#[derive(Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub(super) struct SemanticCoverage {
     cancel_with_pending_io: u32,
     stale_completion_after_reuse: u32,
@@ -149,17 +149,26 @@ pub(super) struct SemanticCoverage {
     replacement_with_pinned_reader: u32,
     metadata_exhaustion: u32,
     failed_write_after_partial: u32,
+    publication_executed: u32,
+    publication_notified: u32,
+    fenced_read: u32,
+    fenced_admission: u32,
+    unrelated_work_while_result_held: u32,
+    publication_applied_while_other_held: u32,
+    failed_cleanup: u32,
 }
 
-/// Semantic signature, operation coverage and progress for one seeded event prefix.
-/// Pair this with the source and configuration identities before using it as replay evidence.
-#[derive(Debug, Eq, PartialEq, Serialize)]
+/// Semantic signature and coverage for one seeded prefix, plus its required settlement event count.
+/// Prefix counters exclude the fair tail. Pair this with source and configuration identities before
+/// using it as replay evidence.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(super) struct RunResult {
     signature: u64,
     events: u32,
     coverage: u16,
     published_count: u32,
     semantic_coverage: SemanticCoverage,
+    settlement_events: u32,
 
     // Internal progress assertion, deliberately excluded from the versioned replay output.
     #[serde(skip)]

@@ -286,9 +286,12 @@ progress, generations, pins, credits, buffers, fences and charges through cancel
 rejection and lost outcomes. Native adapter histories add real descriptor/inode and byte
 observations, failed cleanup and healthy retry.
 
-The seeded scheduler makes rename/application atomic. Its after-event oracle cannot replace those
-held-result histories, regardless of seed count. See the
-[simulation contract](testing/simulation.md#simulation-contract).
+The seeded scheduler also holds publication completions before notification and application,
+interleaving competing and unrelated-key work. Every recoverable prefix must settle its temporary
+obligations within a declared fair tail and admit/read a fresh value. Generated negative controls
+challenge early fence/credit release and suppressed cleanup. These semantic value/owner checks do
+not replace fixed literal-byte/digest or unknown-outcome histories, native descriptors or actual
+filesystem recovery. See the [simulation contract](testing/simulation.md#simulation-contract).
 
 ### Native executor protocol
 
