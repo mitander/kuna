@@ -93,8 +93,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - suite: client-reuse
-            command: qualify client reuse
+          - suite: client
+            command: qualify client
           - suite: bench
             command: experiment bench
     env:

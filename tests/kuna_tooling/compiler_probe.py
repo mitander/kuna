@@ -10,16 +10,10 @@ import shutil
 from typing import Literal, overload
 
 from kuna_tooling.client_fixture import ClientFixture
-from kuna_tooling.client_records import CachedProbeResult, ProbeOutput, ProbeResult
-from kuna_tooling.measurement import require_artifacts, write_json
+from kuna_tooling.client_records import CachedProbeResult, ProbeResult
+from kuna_tooling.measurement import write_json
 
 PROBE_SOURCE = "pub fn cached_value() -> u32 { 42 }\n"
-
-
-def require_probe_output(result: ProbeOutput, reference: ProbeOutput) -> None:
-    if result["artifact_sha256"] != reference["artifact_sha256"]:
-        raise RuntimeError("cached probe differs from its uncached reference")
-    require_artifacts(result["artifact_manifest"], reference["artifact_manifest"])
 
 
 class CompilerProbe:
@@ -34,19 +28,13 @@ class CompilerProbe:
         (self.fixture.work / "probe.rs").write_text(PROBE_SOURCE)
         return self.run("probe-uncached-reference", cached=False)
 
-    def qualify_invalid_source(self) -> None:
+    def invalid_source(self) -> None:
         source = self.fixture.work / "probe.rs"
         source.write_text("pub fn cached_value() -> u32 { not_valid_rust }\n")
-        invalid = self.run("invalid-source", expect_success=False)
-        if (
-            invalid["exit_code"] == 0
-            or invalid["artifact_sha256"] is not None
-            or any(name.endswith((".rlib", ".rmeta")) for name in invalid["artifact_manifest"])
-            or sum(invalid["stats"]["stats"]["cache_hits"]["counts"].values()) != 0
-            or "E0425" not in (self.fixture.evidence / "invalid-source.log").read_text()
-        ):
-            raise RuntimeError("invalid source did not produce an independent compiler failure")
-        source.write_text(PROBE_SOURCE)
+        try:
+            self.run("invalid-source", expect_success=False)
+        finally:
+            source.write_text(PROBE_SOURCE)
 
     @overload
     def run(

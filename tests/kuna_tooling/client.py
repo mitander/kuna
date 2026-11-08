@@ -1,19 +1,33 @@
-"""Check released sccache against Kuna in a disposable Linux fixture.
+"""Run one pinned two-worker client journey in a disposable Linux fixture.
 
-Run setup-client.sh inside the pinned ripgrep checkout. Conformance owns the
-ordered restart and failure scenarios, not the workloads or resource mechanisms.
+The writer recipe is also used through the protected route. Workloads collect
+facts, client_evidence owns independent expectations, and this module owns order
+and live fault observations. Completion follows retirement of all owned resources.
 """
 
 import argparse
 import hashlib
 import json
 import os
+import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 
+from kuna_tooling.client_evidence import (
+    verify_faults,
+    verify_startup,
+    verify_worker,
+    verify_workers,
+    verify_writer,
+)
 from kuna_tooling.client_fixture import BACKEND_CAPACITY_BYTES, ClientFixture
-from kuna_tooling.compiler_probe import CompilerProbe, require_probe_output
+from kuna_tooling.client_records import BuildResult, ProbeResult
+from kuna_tooling.compiler_probe import CompilerProbe
+from kuna_tooling.evidence_files import EvidenceFiles
 from kuna_tooling.measurement import measurement_identity, write_json
 from kuna_tooling.ripgrep import BUILD_JOBS, RipgrepWorkload
 
@@ -37,130 +51,195 @@ class ClientSuite:
         fixture = self.fixture
         if fixture.daemon is None:
             raise RuntimeError("interrupted upload cleanup requires a running backend")
-        # A client write failure precedes backend cancellation and physical cleanup.
-        # Observe that boundary before offering a new upload for the same key. This
-        # never retries a compiler or treats a missing reply as publication failure.
+        # Client failure does not settle backend work. Observe physical cleanup before
+        # the single repair, never retrying a compiler against its previous outputs.
         deadline_seconds = time.monotonic() + 2
         while any(fixture.daemon.root.glob(".upload-*")):
             if time.monotonic() >= deadline_seconds:
                 raise RuntimeError("interrupted upload did not retire before repair")
             time.sleep(0.01)
 
-    def run(self) -> None:
+    def run(self) -> BuildResult:
+        """Run and check the writer recipe, leaving its backend available for readers."""
         fixture = self.fixture
         fixture.start_backend("cache")
-        self.workload.build("uncached-clean", cached=False)
+        reference = self.workload.build("uncached-clean", cached=False)
         self.workload.build("populate")
-        self.workload.build("warm", expected_hits=33)
+        self.workload.build("warm")
         self.capture("warm")
-
         fixture.stop_backend()
         fixture.start_backend("cache")
-        self.workload.build("crash-restart", expected_hits=33)
+        self.workload.build("crash-restart")
         fixture.stop_backend()
         fixture.start_backend("empty-cache")
         self.workload.build("empty-restart")
+        verify_writer(fixture.results)
+        return reference
 
-        if fixture.mode == "direct":
-            clean_build_results = [
-                result for result in fixture.results if "binary_sha256" in result
-            ]
-            if len({result["binary_sha256"] for result in clean_build_results}) != 1:
-                raise RuntimeError("direct clean-build executable hashes differ")
-            write_json(
-                fixture.evidence / "client-completed.json",
-                {"completed": True, "mode": fixture.mode},
-            )
-            return
-
-        probe_reference = self.probe.reference()
+    def faults(self) -> ProbeResult:
+        fixture = self.fixture
+        reference = self.probe.reference()
         environment = fixture.start_cache("interrupted", overrides=self.probe.compiler_settings())
         if fixture.proxy is None or fixture.daemon is None:
-            raise RuntimeError("trace conformance requires a proxy and Kuna backend")
+            raise RuntimeError("client faults require a proxy and Kuna backend")
         fixture.proxy.should_interrupt_next_put = True
-        interrupted_probe = self.probe.run("interrupted", environment=environment)
-        if interrupted_probe["stats"]["stats"]["cache_write_errors"] != 1:
-            raise RuntimeError("interruption did not produce the expected client write failure")
-
+        self.probe.run("interrupted", environment=environment)
         upload_faults = [record for record in fixture.proxy.records if record.get("fault")]
         if len(upload_faults) != 1:
             raise RuntimeError("expected one interrupted upload")
-        upload_fault = upload_faults[0]
-        status, body = fixture.daemon.request("GET", upload_fault["path"])
+        status, body = fixture.daemon.request("GET", upload_faults[0]["path"])
         if status != 404:
             raise RuntimeError(f"incomplete object was visible: {status}, {len(body)} bytes")
         self.capture("interrupted")
         self.wait_for_interrupted_upload()
 
         fixture.proxy.should_interrupt_next_put = False
-        repaired_probe = self.probe.run("repaired")
-        warm_probe = self.probe.run("probe-warm")
-        for result in (interrupted_probe, repaired_probe, warm_probe):
-            require_probe_output(result, probe_reference)
-        if sum(warm_probe["stats"]["stats"]["cache_hits"]["counts"].values()) != 1:
-            raise RuntimeError("repaired probe did not hit")
-        self.probe.qualify_invalid_source()
-
+        self.probe.run("repaired")
+        self.probe.run("probe-warm")
+        self.probe.invalid_source()
         environment = fixture.start_cache(
             "unavailable-runtime", overrides=self.probe.compiler_settings()
         )
         fixture.stop_backend()
-        unavailable_probe = self.probe.run("unavailable-runtime", environment=environment)
-        require_probe_output(unavailable_probe, probe_reference)
-        startup_command = fixture.session.command(
+        self.probe.run("unavailable-runtime", environment=environment)
+        startup = fixture.session.command(
             [fixture.session.binary, "--start-server"],
             "unavailable-startup",
             environment=fixture.cache_environment(self.probe.compiler_settings()),
             expect_success=False,
         )
-        if startup_command["exit_code"] == 0:
+        if startup["exit_code"] == 0:
             fixture.session.is_active = True
-            raise RuntimeError("unexpected startup success against absent server")
-        fixture.save_result("unavailable-startup", startup_command)
+        fixture.save_result("unavailable-startup", startup)
+        return reference
 
-        clean_build_results = [result for result in fixture.results if "binary_sha256" in result]
-        if len({result["binary_sha256"] for result in clean_build_results}) != 1:
-            raise RuntimeError("clean-build executable hashes differ")
-        write_json(
-            fixture.evidence / "client-completed.json",
-            {"completed": True, "builds": len(clean_build_results), "fault": upload_fault},
+
+def prepare_workers(fixture: Path, evidence: Path, cleanup: ExitStack) -> list[ClientFixture]:
+    worker_workspace = Path(
+        cleanup.enter_context(
+            tempfile.TemporaryDirectory(prefix="client-workers-", dir=fixture.parent)
         )
+    )
+    workers: list[ClientFixture] = []
+    backend_port: int | None = None
+    for worker_name in ("a", "b"):
+        source_root = worker_workspace / worker_name / "ripgrep"
+        source_root.parent.mkdir()
+        subprocess.run(
+            ["git", "clone", "--quiet", "--no-hardlinks", str(fixture), str(source_root)],
+            check=True,
+        )
+        runtime_root = source_root / ".kuna-client"
+        runtime_root.mkdir()
+        worker_evidence = evidence / worker_name
+        worker_evidence.mkdir()
+        socket_root = cleanup.enter_context(
+            tempfile.TemporaryDirectory(prefix=f"kuna-{worker_name}-")
+        )
+        worker = ClientFixture(
+            runtime_root,
+            worker_evidence,
+            source_root=source_root,
+            socket_path=Path(socket_root) / "sccache.sock",
+            backend_port=backend_port,
+        )
+        cleanup.callback(worker.close)
+        backend_port = worker.backend_port
+        workers.append(worker)
+    return workers
+
+
+def simultaneous_probes(a: ClientFixture, b: ClientFixture) -> None:
+    barrier = threading.Barrier(2)
+
+    def start(fixture: ClientFixture) -> dict[str, str]:
+        barrier.wait(timeout=5)
+        return fixture.start_cache(
+            "simultaneous-probe", overrides=CompilerProbe(fixture).compiler_settings()
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        startups = [executor.submit(start, worker) for worker in (a, b)]
+        for startup in startups:
+            startup.result(timeout=20)
+    for worker in (a, b):
+        worker.session.stop("simultaneous-probe")
+
+
+def run(evidence: Path) -> None:
+    with ExitStack() as cleanup:
+        a, b = prepare_workers(Path.cwd().resolve(), evidence, cleanup)
+        layouts: list[dict[str, object]] = []
+        for worker in (a, b):
+            environment = worker.session.environment(RipgrepWorkload(worker).compiler_settings())
+            layouts.append(
+                {
+                    "source_root": str(worker.source_root),
+                    "source_commit": subprocess.check_output(
+                        ["git", "rev-parse", "HEAD"], cwd=worker.source_root, text=True
+                    ).strip(),
+                    "lockfile_sha256": hashlib.sha256(
+                        (worker.source_root / "Cargo.lock").read_bytes()
+                    ).hexdigest(),
+                    "target": environment["CARGO_TARGET_DIR"],
+                    "client_socket": environment["SCCACHE_SERVER_UDS"],
+                    "client_configuration": environment["SCCACHE_CONF"],
+                    "environment": {
+                        name: environment.get(name)
+                        for name in (
+                            "CARGO_HOME",
+                            "CARGO_TARGET_DIR",
+                            "CARGO_INCREMENTAL",
+                            "RUSTUP_TOOLCHAIN",
+                            "RUSTFLAGS",
+                            "CARGO_ENCODED_RUSTFLAGS",
+                        )
+                    },
+                }
+            )
+        verify_workers(layouts)
+        write_json(
+            evidence / "client-identity.json",
+            measurement_identity(
+                evidence,
+                {
+                    "build_jobs": BUILD_JOBS,
+                    "incremental": False,
+                    "backend_quota_bytes": BACKEND_CAPACITY_BYTES,
+                    "key_prefix": "rust-ci/v1",
+                    "sccache_sha256": hashlib.sha256(
+                        Path(a.session.binary).read_bytes()
+                    ).hexdigest(),
+                    "workers": layouts,
+                },
+            ),
+        )
+        suite = ClientSuite(a)
+        suite.run()
+        workload = RipgrepWorkload(b)
+        workload.build("uncached-clean", cached=False)
+        workload.build("populate")
+        workload.build("warm")
+        verify_worker(b.results)
+        simultaneous_probes(a, b)
+        reference = suite.faults()
+
+    # The independent final inventory also catches omitted work. No completion can
+    # precede client/backend/proxy retirement or bypass these live observations.
+    if a.proxy is None or b.proxy is None:
+        raise RuntimeError("client journey requires both observed routes")
+    verify_faults(
+        a.results, reference, a.proxy.records, EvidenceFiles(a.evidence).read("invalid-source.log")
+    )
+    verify_startup([a.proxy.records, b.proxy.records])
+    write_json(evidence / "client-completed.json", {"completed": True})
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("trace", "direct"), default="trace")
-    parser.add_argument("--repetitions", type=int, choices=range(1, 6), default=1)
-    arguments = parser.parse_args()
+    argparse.ArgumentParser(description=__doc__).parse_args()
     evidence = Path(os.environ["KUNA_ARTIFACT_DIR"]).resolve()
     evidence.mkdir(parents=True, exist_ok=True)
-    write_json(
-        evidence / "client-identity.json",
-        measurement_identity(
-            evidence,
-            {
-                **vars(arguments),
-                "build_jobs": BUILD_JOBS,
-                "incremental": False,
-                "backend_quota_bytes": BACKEND_CAPACITY_BYTES,
-                "key_prefix": "rust-ci/v1",
-                "sccache_sha256": hashlib.sha256(
-                    Path(os.environ["SCCACHE_BINARY"]).read_bytes()
-                ).hexdigest(),
-            },
-        ),
-    )
-    for repetition in range(arguments.repetitions):
-        repetition_evidence = (
-            evidence if arguments.repetitions == 1 else evidence / f"repeat-{repetition}"
-        )
-        repetition_evidence.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="kuna-client-") as work_directory:
-            fixture = ClientFixture(Path(work_directory), repetition_evidence, mode=arguments.mode)
-            try:
-                ClientSuite(fixture).run()
-            finally:
-                fixture.close()
+    run(evidence)
 
 
 if __name__ == "__main__":

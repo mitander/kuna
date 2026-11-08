@@ -1,128 +1,292 @@
-"""Test evidence verification with independent saved files, without Linux lanes or clients."""
+"""Challenge live client expectations with small facts, not serialized campaign replicas."""
 
 import unittest
 from copy import deepcopy
 
-from client_evidence_fixture import write_client, write_client_identity
-from evidence_fixture import EvidenceFixture
-from kuna_tooling.client_evidence import verify_direct, verify_trace
-from kuna_tooling.evidence_files import EvidenceFiles
-from kuna_tooling.evidence_json import (
-    object_record,
+from kuna_tooling.client_evidence import (
+    require_output,
+    verify_faults,
+    verify_reader,
+    verify_startup,
+    verify_worker,
+    verify_workers,
+    verify_writer,
 )
+from kuna_tooling.evidence_json import object_record
 
 
-class ClientEvidenceTests(EvidenceFixture):
-    def fixture(self, suite: str = "client") -> None:
-        self.assertEqual(suite, "client")
-        write_client_identity(self, "client-identity.json", {"mode": "trace", "repetitions": 1})
-        write_client(self)
-        write_client_identity(
-            self, "direct/client-identity.json", {"mode": "direct", "repetitions": 3}
-        )
-        for repetition in range(3):
-            write_client(self, f"direct/repeat-{repetition}/", "direct")
+def build(name: str, *, worker: str = "a", hits: int = 0, errors: int = 0) -> dict[str, object]:
+    return {
+        "name": name,
+        "exit_code": 0,
+        "argv": ["cargo", "build", "--locked", "--offline", "-j", "4", "--bin", "rg"],
+        "binary_sha256": worker * 64,
+        "artifact_manifest": {
+            f"debug/deps/{prefix}{index}{suffix}": worker * 64
+            for prefix, suffix, count in (
+                ("lib", ".rlib", 33),
+                ("lib", ".rmeta", 33),
+                ("", ".d", 34),
+            )
+            for index in range(count)
+        },
+        "stats": {
+            "stats": {
+                "cache_hits": {"counts": {"Rust": hits}},
+                "cache_misses": {"counts": {"Rust": 33 - hits}},
+                "cache_writes": 33 - hits - errors,
+                "cache_write_errors": errors,
+            }
+        },
+    }
 
-    def verify(self, suite: str = "client") -> dict[str, str]:
-        self.assertEqual(suite, "client")
-        files = EvidenceFiles(self.artifacts)
-        verify_trace(files, self.binary_sha256, self.source_sha256)
-        verify_direct(files, self.binary_sha256, self.source_sha256, repetitions=3)
-        return {"evidence": "consistent"}
 
-    def test_client_baseline_and_invalid_compiler_controls(self) -> None:
-        self.fixture("client")
-        original_results = self.read_records("results.json")
+def startup_trace(status: int = 201) -> list[dict[str, object]]:
+    return [
+        {
+            "phase": "simultaneous-probe-startup",
+            "path": "/rust-ci/v1/.sccache_check",
+            "method": method,
+            "status": 200 if method == "GET" else status,
+            "request_bytes": 5,
+            "request_sha256": "c" * 64,
+        }
+        for method in ("GET", "PUT")
+    ]
 
-        for index, fields in [
-            (2, {"binary_sha256": "f" * 64}),
-            (8, {"exit_code": 0}),
-            (8, {"artifact_sha256": "f" * 64}),
-        ]:
-            records = deepcopy(original_results)
-            records[index].update(fields)
-            self.json("results.json", records)
 
-            with self.subTest(index=index, fields=fields), self.assertRaises(ValueError):
-                self.verify("client")
+class ClientObservationTests(unittest.TestCase):
+    def writer(self) -> list[dict[str, object]]:
+        return [
+            build(name, hits=33 if name in ("warm", "crash-restart") else 0)
+            for name in (
+                "uncached-clean",
+                "populate",
+                "warm",
+                "crash-restart",
+                "empty-restart",
+            )
+        ]
 
-        self.json("results.json", original_results)
-        self.write("invalid-source.log", b"no independent compiler failure")
+    def test_writer_requires_all_builds_and_worker_local_nonempty_artifacts(self) -> None:
+        healthy = self.writer()
+        verify_writer(healthy)
+        for index in range(5):
+            with self.subTest(missing=index), self.assertRaisesRegex(ValueError, "inventory"):
+                verify_writer(healthy[:index] + healthy[index + 1 :])
+        for defect in (
+            "empty",
+            "wrong-binary",
+            "wrong-artifact",
+            "missing-metadata",
+            "failed-command",
+        ):
+            records = deepcopy(healthy)
+            if defect == "empty":
+                for record in records:
+                    record["artifact_manifest"] = {}
+            elif defect == "wrong-binary":
+                records[2]["binary_sha256"] = "b" * 64
+            elif defect == "wrong-artifact":
+                object_record(records[2]["artifact_manifest"])["debug/deps/lib0.rlib"] = "b" * 64
+            elif defect == "missing-metadata":
+                del object_record(records[2]["artifact_manifest"])["debug/deps/lib0.rmeta"]
+            else:
+                records[2]["exit_code"] = 1
+            with self.subTest(defect=defect), self.assertRaises(ValueError):
+                verify_writer(records)
+        with self.assertRaisesRegex(ValueError, "this worker"):
+            require_output(build("warm", worker="b"), healthy[0])
 
-        with self.assertRaisesRegex(ValueError, "invalid source control"):
-            self.verify("client")
+    def test_writer_checks_population_restart_and_strict_writes(self) -> None:
+        for index in range(1, 5):
+            for change in ("hit", "write-error", "unsettled-write"):
+                records = self.writer()
+                counters = object_record(object_record(records[index]["stats"])["stats"])
+                if change == "hit":
+                    counters["cache_hits"] = {"counts": {"Rust": 1}}
+                elif change == "write-error":
+                    counters["cache_write_errors"] = 1
+                else:
+                    counters["cache_writes"] = 1
+                with self.subTest(index=index, change=change), self.assertRaises(ValueError):
+                    verify_writer(records)
+        worker = [
+            build("uncached-clean", worker="b"),
+            build("populate", worker="b", hits=10),
+            build("warm", worker="b", hits=33),
+        ]
+        verify_worker(worker)
+        worker[-1] = build("warm", worker="b", hits=32)
+        with self.assertRaises(ValueError):
+            verify_worker(worker)
 
-    def test_trace_probes_require_their_uncached_reference_not_only_mutual_agreement(self) -> None:
-        self.fixture("client")
-        original_results = self.read_records("results.json")
+    def test_worker_paths_source_and_compiler_environment_are_independent_expectations(
+        self,
+    ) -> None:
+        layouts: list[dict[str, object]] = [
+            {
+                "source_root": f"/{worker}/source",
+                "target": f"/{worker}/target",
+                "client_socket": f"/{worker}/socket",
+                "client_configuration": f"/{worker}/config",
+                "source_commit": "e89fff89ac9af12e8d4ce9d5fd07beb408ca730f",
+                "lockfile_sha256": "7a7d39cda8a03930e578f1dbb724e055771901842eca239e03b01e19da946a64",
+                "environment": {
+                    "RUSTFLAGS": None,
+                    "CARGO_ENCODED_RUSTFLAGS": None,
+                    "CARGO_INCREMENTAL": "0",
+                    "RUSTUP_TOOLCHAIN": "1.98.0",
+                },
+            }
+            for worker in ("a", "b")
+        ]
+        verify_workers(layouts)
+        for field in ("source_root", "target", "client_socket", "client_configuration"):
+            changed = deepcopy(layouts)
+            changed[1][field] = changed[0][field]
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify_workers(changed)
+        for field, value in (
+            ("source_commit", "different"),
+            ("lockfile_sha256", "a" * 64),
+            (
+                "environment",
+                {
+                    "RUSTFLAGS": "--cfg=changed",
+                    "CARGO_ENCODED_RUSTFLAGS": None,
+                    "CARGO_INCREMENTAL": "0",
+                    "RUSTUP_TOOLCHAIN": "1.98.0",
+                },
+            ),
+        ):
+            changed = deepcopy(layouts)
+            changed[0][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify_workers(changed)
 
-        for field, value in [
-            ("artifact_sha256", "d" * 64),
-            ("artifact_manifest", {"libcache_probe.rlib": "d" * 64}),
-        ]:
-            records = deepcopy(original_results)
-            for record in records:
-                if record["name"] in (
-                    "interrupted",
-                    "repaired",
-                    "probe-warm",
-                    "unavailable-runtime",
+    def test_startup_requires_both_workers_actual_get_and_put(self) -> None:
+        verify_startup([startup_trace(), startup_trace()])
+        for worker in (0, 1):
+            for missing in ("GET", "PUT", "both"):
+                traces = [startup_trace(), startup_trace()]
+                traces[worker] = [
+                    record
+                    for record in traces[worker]
+                    if record["method"] != missing and missing != "both"
+                ]
+                with (
+                    self.subTest(worker=worker, missing=missing),
+                    self.assertRaisesRegex(ValueError, "simultaneous"),
                 ):
-                    record[field] = value
-            self.json("results.json", records)
+                    verify_startup(traces)
+        for method, status in (("GET", 503), ("PUT", 403), ("PUT", 500)):
+            traces = [startup_trace(), startup_trace()]
+            next(record for record in traces[1] if record["method"] == method)["status"] = status
+            with self.subTest(method=method, status=status), self.assertRaises(ValueError):
+                verify_startup(traces)
 
-            with (
-                self.subTest(field=field),
-                self.assertRaisesRegex(ValueError, "independent output"),
+    def test_conflict_needs_other_workers_matching_publication_in_this_pair(self) -> None:
+        for worker in (0, 1):
+            traces = [startup_trace(), startup_trace()]
+            traces[worker][1]["status"] = 409
+            verify_startup(traces)
+            other = 1 - worker
+            for change in (
+                {"status": 409},
+                {"request_sha256": "d" * 64},
+                {"request_bytes": 6},
+                {"phase": "earlier-startup"},
             ):
-                self.verify("client")
+                changed = deepcopy(traces)
+                changed[other][1].update(change)
+                with self.subTest(worker=worker, change=change), self.assertRaises(ValueError):
+                    verify_startup(changed)
+        traces = [startup_trace(409), startup_trace(409)]
+        traces[0].append({**traces[0][1], "status": 201})
+        with self.assertRaisesRegex(ValueError, "matching successful"):
+            verify_startup(traces)
 
-        self.json("results.json", original_results)
-        self.assertEqual(self.verify("client")["evidence"], "consistent")
-
-    def test_population_and_empty_restart_require_zero_hits_and_write_errors(self) -> None:
-        self.fixture("client")
-        for prefix in ("", "direct/repeat-1/"):
-            name = prefix + "results.json"
-            original_results = self.read_records(name)
-
-            for index in (1, 4):
-                for changed_stats in (
-                    {"cache_write_errors": 1},
-                    {"cache_hits": {"counts": {"Rust": 1}}},
-                ):
-                    records = deepcopy(original_results)
-                    object_record(object_record(records[index]["stats"])["stats"]).update(
-                        changed_stats
-                    )
-                    self.json(name, records)
-
-                    with (
-                        self.subTest(prefix=prefix, index=index, changed_stats=changed_stats),
-                        self.assertRaisesRegex(ValueError, "hit/write control"),
-                    ):
-                        self.verify("client")
-
-            self.json(name, original_results)
-
-    def test_client_statistics_reject_wrong_shapes_and_noninteger_counts(self) -> None:
-        self.fixture("client")
-        original = self.read_records("results.json")
-        corruptions: list[object] = [None, [], {"stats": []}, {"stats": {"cache_hits": []}}]
-        corruptions.extend(
-            {"stats": {"cache_hits": {"counts": {"Rust": value}}}}
-            for value in (True, -1, 1.5, "33", 2**63)
+    def test_faults_use_uncached_probe_not_mutual_agreement_and_reject_invalid_output(self) -> None:
+        reference = {
+            "exit_code": 0,
+            "artifact_sha256": "c" * 64,
+            "artifact_manifest": {"libcache_probe.rlib": "c" * 64, "cache_probe.d": "d" * 64},
+        }
+        records = self.writer()
+        for name in (
+            "interrupted",
+            "repaired",
+            "probe-warm",
+            "invalid-source",
+            "unavailable-runtime",
+            "unavailable-startup",
+        ):
+            records.append(
+                {
+                    "name": name,
+                    **deepcopy(reference),
+                    "stats": {
+                        "stats": {
+                            "cache_hits": {"counts": {"Rust": int(name == "probe-warm")}},
+                            "cache_write_errors": int(name == "interrupted"),
+                            "cache_misses": {"counts": {"Rust": int(name != "probe-warm")}},
+                            "cache_writes": int(name == "repaired"),
+                        }
+                    },
+                }
+            )
+        records[8].update(
+            exit_code=1, artifact_sha256=None, artifact_manifest={"cache_probe.d": "d" * 64}
         )
-        for statistics in corruptions:
-            records = deepcopy(original)
-            records[1]["stats"] = statistics
-            self.json("results.json", records)
+        records[10]["exit_code"] = 1
+        fault = {
+            "fault": "interrupted_upstream_put",
+            "method": "PUT",
+            "phase": "interrupted",
+            "forwarded_bytes": 1,
+            "request_bytes": 2,
+        }
+        verify_faults(records, reference, [fault], b"error[E0425]")
+        for change in (
+            {"exit_code": 0},
+            {"artifact_sha256": "c" * 64},
+            {"artifact_manifest": {"lib.rmeta": "c" * 64}},
+            {"stats": {"stats": {"cache_hits": {"counts": {"Rust": 1}}}}},
+        ):
+            changed = deepcopy(records)
+            changed[8].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_faults(changed, reference, [fault], b"error[E0425]")
+        changed = deepcopy(records)
+        for record in changed[5:]:
+            if record["name"] in ("interrupted", "repaired", "probe-warm", "unavailable-runtime"):
+                record["artifact_sha256"] = "e" * 64
+        with self.assertRaisesRegex(ValueError, "uncached control"):
+            verify_faults(changed, reference, [fault], b"error[E0425]")
+        for observed, log in (([], b"E0425"), ([fault], b"backend error")):
+            with self.assertRaises(ValueError):
+                verify_faults(records, reference, observed, log)
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            verify_faults(records[:-1], reference, [fault], b"E0425")
 
-            with self.subTest(statistics=statistics), self.assertRaises(ValueError):
-                self.verify("client")
-
-        self.json("results.json", original)
-        self.assertEqual(self.verify("client")["evidence"], "consistent")
+    def test_reader_exception_does_not_relax_writers_or_allow_changed_artifacts(self) -> None:
+        records = [
+            build("reader-warm", hits=33),
+            build("reader-miss-control"),
+            build("reader-miss", errors=33),
+        ]
+        verify_reader(records, build("writer-reference"))
+        records[2]["binary_sha256"] = "b" * 64
+        with self.assertRaises(ValueError):
+            verify_reader(records, build("writer-reference"))
+        records[2] = build("reader-miss", errors=32)
+        with self.assertRaises(ValueError):
+            verify_reader(records, build("writer-reference"))
+        writer = self.writer()
+        writer[1] = build("populate", errors=33)
+        with self.assertRaises(ValueError):
+            verify_writer(writer)
 
 
 if __name__ == "__main__":

@@ -199,37 +199,10 @@ class QualificationRun:
         suite_evidence_root = self.artifacts / name
         if name == "client":
             self.phase(
-                f"{name}-trace",
-                [sys.executable, "-m", "kuna_tooling.client", "--mode", "trace"],
+                "client-journey",
+                [sys.executable, "-m", "kuna_tooling.client"],
                 cwd=source_root,
                 evidence=suite_evidence_root,
-                environment=environment,
-            )
-
-        if name == "reuse":
-            self.phase(
-                "reuse-workers",
-                [sys.executable, "-m", "kuna_tooling.client_reuse"],
-                cwd=source_root,
-                evidence=suite_evidence_root,
-                environment=environment,
-            )
-
-        # Selection, not execution order, determines who supplies direct conformance.
-        if name == "client" or (name == "reuse" and "client" not in self.summary["suites"]):
-            self.phase(
-                f"{name}-direct",
-                [
-                    sys.executable,
-                    "-m",
-                    "kuna_tooling.client",
-                    "--mode",
-                    "direct",
-                    "--repetitions",
-                    "3" if name == "client" else "1",
-                ],
-                cwd=source_root,
-                evidence=suite_evidence_root / "direct",
                 environment=environment,
             )
         elif name == "bench":

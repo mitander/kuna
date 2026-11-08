@@ -26,7 +26,6 @@ from kuna_tooling.benchmark import (
     response_outcome,
     workload,
 )
-from kuna_tooling.client import ClientSuite
 from kuna_tooling.client_fixture import ClientFixture
 from kuna_tooling.measurement import BinaryOutput, require_output, store_snapshot
 from kuna_tooling.server import Daemon
@@ -608,103 +607,6 @@ class BenchmarkObserverTests(unittest.TestCase):
                 )
             finally:
                 fixture.close()
-
-    def test_direct_client_runs_build_checks_without_fault_schedule(self) -> None:
-        suite = ClientSuite.__new__(ClientSuite)
-        suite.fixture = Mock(
-            mode="direct",
-            evidence=Path("unused"),
-            results=[{"binary_sha256": "independent-expected-binary"}],
-        )
-        suite.workload = Mock()
-        suite.capture = Mock()
-        suite.probe = Mock()
-        suite.probe.reference.side_effect = AssertionError("direct mode must not run faults")
-
-        with patch("kuna_tooling.client.write_json") as write:
-            suite.run()
-
-        self.assertEqual(
-            [call.args[0] for call in suite.workload.build.call_args_list],
-            ["uncached-clean", "populate", "warm", "crash-restart", "empty-restart"],
-        )
-        write.assert_called_once_with(
-            Path("unused/client-completed.json"), {"completed": True, "mode": "direct"}
-        )
-        suite.probe.reference.assert_not_called()
-
-    def test_trace_faults_follow_startup_and_leave_probe_mechanisms_fault_free(self) -> None:
-        fixture = Mock(
-            mode="trace",
-            evidence=Path("unused"),
-            results=[{"binary_sha256": "independent-expected-binary"}],
-        )
-        fixture.proxy.records = [{"fault": "interrupted_upstream_put", "path": "/incomplete"}]
-        fixture.proxy.should_interrupt_next_put = False
-        fixture.daemon.request.return_value = (404, b"")
-        fixture.daemon.root.glob.return_value = []
-        fixture.session.command.return_value = {"exit_code": 1}
-        suite = ClientSuite.__new__(ClientSuite)
-        suite.fixture = fixture
-        suite.workload = Mock()
-        suite.probe = Mock()
-        suite.capture = Mock()
-        suite.probe.reference.return_value = {"artifact_sha256": "a" * 64, "artifact_manifest": {}}
-        suite.probe.compiler_settings.return_value = {
-            "CARGO_TARGET_DIR": "/fixture/target",
-            "CARGO_INCREMENTAL": "0",
-        }
-        events: list[str] = []
-
-        def start(phase: str, *, overrides: dict[str, str]) -> dict[str, str]:
-            self.assertEqual(
-                overrides, {"CARGO_TARGET_DIR": "/fixture/target", "CARGO_INCREMENTAL": "0"}
-            )
-            self.assertFalse(fixture.proxy.should_interrupt_next_put)
-            events.append("start-" + phase)
-            return {"started": phase}
-
-        def compile_probe(name: str, **kwargs: object) -> dict[str, object]:
-            events.append("compile-" + name)
-            if name in {"interrupted", "unavailable-runtime"}:
-                self.assertEqual(kwargs, {"environment": {"started": name}})
-            else:
-                self.assertEqual(kwargs, {})
-            self.assertEqual(fixture.proxy.should_interrupt_next_put, name == "interrupted")
-            return {
-                "artifact_sha256": "a" * 64,
-                "artifact_manifest": {},
-                "stats": {
-                    "stats": {
-                        "cache_write_errors": int(name == "interrupted"),
-                        "cache_hits": {"counts": {"Rust": int(name == "probe-warm")}},
-                    }
-                },
-            }
-
-        fixture.start_cache.side_effect = start
-        fixture.stop_backend.side_effect = lambda: events.append("backend-stopped")
-        suite.probe.run.side_effect = compile_probe
-        suite.probe.qualify_invalid_source.side_effect = lambda: events.append("invalid-source")
-        with patch("kuna_tooling.client.write_json"):
-            suite.run()
-
-        self.assertEqual(
-            events,
-            [
-                "backend-stopped",
-                "backend-stopped",
-                "start-interrupted",
-                "compile-interrupted",
-                "compile-repaired",
-                "compile-probe-warm",
-                "invalid-source",
-                "start-unavailable-runtime",
-                "backend-stopped",
-                "compile-unavailable-runtime",
-            ],
-        )
-        fixture.daemon.request.assert_called_once_with("GET", "/incomplete")
 
     def test_inspection_uses_the_same_request_contract(self) -> None:
         result = self.run_workload("PUT", pressure=True, include_inspection=True)

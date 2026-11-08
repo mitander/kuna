@@ -31,10 +31,10 @@ whole-build outage bound. Artifact-only profiles can qualify independently.
 
 ## Runs, suites and CI lanes
 
-A **suite** selects a workload, such as `client`, `reuse` or `bench`. A **run** prepares an
-executable, performs common checks and replay, executes the selected suites and independently checks
-observations before success. A hosted **CI lane** executes that run and retains its outputs. The
-client/reuse lane contains one run with two suites.
+A **suite** selects the client journey or HTTP benchmark. A **run** prepares an executable, performs
+common checks and replay, executes selected work and checks its observations before success. A
+hosted **CI lane** executes that run and retains its outputs. The client lane contains one
+two-worker journey, not separately complete client/reuse campaigns.
 
 A pass covers the selected work, not unselected suites, an installed service or a performance win.
 [Qualification observations](testing/evidence.md) distinguishes executing acceptance from saved
@@ -46,12 +46,12 @@ Keep correctness qualification at the boundary that can observe the guarantee. R
 when they inform a named engineering decision, not as implied performance acceptance. A completed
 investigation can remain source-bound evidence without becoming a permanent current-format gate.
 
-| Work                                            | Guarantee or question and consumer                                                                                 | Recurrence trigger                                                              | Observation owner                                                                                                                                                  |
-| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Units, simulation, native and executable checks | Publication, recovery, resource ownership and progress for server changes                                          | The change-to-check table above                                                 | [Test boundaries](#test-boundaries)                                                                                                                                |
-| Client/reuse                                    | Released sccache interoperability, correct outputs and worker-local reuse controls for client/server maintainers   | Client recipe, wire or exact-artifact changes, or requested Linux qualification | [Client qualification](testing/client-qualification.md), `client.py` and `client_reuse.py`                                                                         |
-| Protected access                                | Actual TLS/Unix roles, transport, local bypass protection and client behavior for access maintainers and operators | Access policy, proxy, transport or permission changes                           | [Access checks](#exercise-protected-tls-and-unix-access), `transport_cases.py`, `test_protected_access.py`, `protected_client.py` and `test_access_permissions.py` |
-| HTTP benchmark                                  | Transfer, pressure and inspection costs, informing worker/I/O/admission and inspection choices                     | A relevant performance comparison or requested full Linux qualification         | [HTTP workloads](testing/measurements.md#http-workloads), `benchmark.py`                                                                                           |
+| Work                                            | Guarantee or question and consumer                                                                                           | Recurrence trigger                                                              | Observation owner                                                                                                                                                  |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Units, simulation, native and executable checks | Publication, recovery, resource ownership and progress for server changes                                                    | The change-to-check table above                                                 | [Test boundaries](#test-boundaries)                                                                                                                                |
+| Client journey                                  | Released sccache interoperability, complete worker-local outputs and real simultaneous startup for client/server maintainers | Client recipe, wire or exact-artifact changes, or requested Linux qualification | [Client qualification](testing/client-qualification.md), `client.py` and its live independent observer                                                             |
+| Protected access                                | Actual TLS/Unix roles, transport, local bypass protection and client behavior for access maintainers and operators           | Access policy, proxy, transport or permission changes                           | [Access checks](#exercise-protected-tls-and-unix-access), `transport_cases.py`, `test_protected_access.py`, `protected_client.py` and `test_access_permissions.py` |
+| HTTP benchmark                                  | Transfer, pressure and inspection costs, informing worker/I/O/admission and inspection choices                               | A relevant performance comparison or requested full Linux qualification         | [HTTP workloads](testing/measurements.md#http-workloads), `benchmark.py`                                                                                           |
 
 The first three rows are maintained correctness/component qualification. HTTP benchmarks remain
 recurring development measurements without a numerical speed threshold or new release gate.
@@ -91,10 +91,12 @@ facts. Keep old results and the producing source unchanged, including the timeou
 explains the proxy selection. Reopening Caddy would require a newly selected experiment.
 
 Retaining everything would preserve that comparative reproduction, but the protected-access change
-already required reconciling both proxies' different connection policies. Consolidating native,
-client and saved-evidence acceptance instead would remove distinct observations, not duplicate
-responsibility. Neither alternative justifies weakening those retained boundaries. A stronger
-simulator cannot establish real client interoperability, installed permissions or hardware costs.
+already required reconciling both proxies' different connection policies. Dropping native or client
+observations instead would have removed distinct evidence, not duplicate responsibility. The later
+[client narrowing](testing/client-qualification.md#one-two-worker-journey) relocates its executing
+expectations while retaining those observations. Neither cut justifies weakening the native or
+protected boundaries. A stronger simulator cannot establish real client interoperability, installed
+permissions or hardware costs.
 
 The [acceptance scope](testing/evidence.md#maintained-evidence-checks) accounts for independent
 observations and offline controls. The sccache outage limitation/pause, future artifact-workload
@@ -146,10 +148,10 @@ engine: clarify worker names
 qualify: change engine write ordering
 ```
 
-Only the second subject requests both maintained Linux lanes: client/reuse and benchmark. `qualify:`
-is an exception to component-oriented subjects, not a release declaration. Selection ignores commit
-bodies and earlier commits. Tags use the tagged commit's subject. Manual **Run workflow** dispatch
-requests full qualification for the selected ref without a special subject.
+Only the second subject requests both maintained Linux lanes: client and benchmark. `qualify:` is an
+exception to component-oriented subjects, not a release declaration. Selection ignores commit bodies
+and earlier commits. Tags use the tagged commit's subject. Manual **Run workflow** dispatch requests
+full qualification for the selected ref without a special subject.
 
 <a id="understand-selection-and-execution"></a>
 
@@ -373,19 +375,19 @@ Use a fresh owned Linux x86-64 checkout with rustup, a C linker, Python 3.10+, N
 curl, tar, unzip and SHA-256 tools. Choose a new or empty output directory:
 
 ```sh
-cargo xtask qualify client reuse --output .build/linux-results
+cargo xtask qualify client --output .build/linux-results
 ```
 
 The runner provisions tools, runs `ci` and `native` once, retains that executable, replays the same
-history twice and prepares the pinned client fixture once. It runs each complete selected suite,
-verifies evidence and reports phase timings:
+history twice and prepares the pinned client fixture once. `client` runs one eight-build two-worker
+journey with full uncached artifact controls, simultaneous startup and one fault sequence. Its live
+observer checks required work and outcomes before completion. The outer runner checks common
+identities, selected phases and client completion, not a second client result format.
 
-- `client`: trace conformance and three fresh-cache direct repetitions.
-- `reuse`: two worker roots with independent artifact controls. When selected alone, it also runs
-  one direct-client journey.
-- `client reuse` or `reuse client`: the selected suite order, with direct conformance supplied only
-  by `client`'s three repetitions. Both orders retain all worker-root observations.
-- No suites: common checks/replay only, qualifying neither a client nor an experiment.
+No suite means common checks/replay only, qualifying no client or experiment. Separate `reuse`
+selection, suite-order combinations and repeated direct journeys are retired. The
+[client reference](testing/client-qualification.md#one-two-worker-journey) states the retained
+observations and explicit measurement/repetition withdrawals.
 
 [Experiments](testing/measurements.md#run-an-experiment) are separate. There is no implicit `all`.
 
@@ -393,19 +395,12 @@ verifies evidence and reports phase timings:
 
 ### Run summaries
 
-Open `summary.json` for ordered suite selection, tested source/executable digests, phase status,
-timings and logs. Every selected workload and evidence check must pass. A killed runner may leave
-status `running`. Main completion records include:
-
-```text
-client/direct/repeat-N/client-completed.json
-reuse/reuse/completed.json
-```
-
-Schema-version-3 summaries report only executed phases. Combined client/reuse runs contain
-`client-trace`, `client-direct` and `reuse-workers` in selected suite order, without `reuse-direct`.
-Standalone reuse retains `reuse-workers` followed by `reuse-direct` and its
-`reuse/direct/client-completed.json`.
+Open `summary.json` for selected work, tested source/executable digests, phase status, timings and
+logs. Every selected workload and evidence check must pass. A killed runner may leave status
+`running`. Client completion is `client/client-completed.json`, written after live acceptance and
+owned-process retirement. Schema-version-3 summaries report the single `client-journey` phase after
+preparation. Worker logs, statistics, artifact hashes and traces remain under `client/a/` and
+`client/b/`.
 
 The output retains the executable, identities, raw observations and verification phase status in
 `summary.json`. There is no separate `verification.json` certification report or public saved-report
@@ -425,11 +420,15 @@ not verified identities.
 
 [run.py](../tests/kuna_tooling/run.py) selects work and reports phases.
 [client_fixture.py](../tests/kuna_tooling/client_fixture.py) owns client/backend sessions, with
-separate compiler-command and daemon retirement. Workloads own inputs and independent output
-controls, scenarios own fault order, and [measurement.py](../tests/kuna_tooling/measurement.py)
-records shared observations. [verify_evidence.py](../tests/kuna_tooling/verify_evidence.py) composes
-independent checks as part of execution, not a public saved-format interface. Offline tests
-challenge these owners in `ci` without a live compiler campaign.
+separate compiler-command and daemon retirement. Workloads collect compiler outputs and statistics.
+[client_evidence.py](../tests/kuna_tooling/client_evidence.py) independently judges required work,
+artifact completeness, cache outcomes and startup publication in the live client command, prepared
+reruns and protected access. Scenarios retain causal fault ordering and physical observations.
+[measurement.py](../tests/kuna_tooling/measurement.py) keeps shared identities, store observations
+and HTTP benchmark measurements, not a client resource sampler.
+[verify_evidence.py](../tests/kuna_tooling/verify_evidence.py) checks common identity/completion and
+benchmark observations during execution. Offline tests challenge these owners in `ci` without a live
+compiler campaign.
 
 ## Testing references
 
@@ -451,8 +450,8 @@ Older anchors below preserve routes to the detailed references.
 
 ### Client qualification
 
-[Client qualification](testing/client-qualification.md) covers released-client modes, worker-root
-reuse, uncached output controls and the unresolved whole-build outage limit.
+[Client qualification](testing/client-qualification.md) covers the single two-worker journey,
+uncached output controls, retained faults and the unresolved whole-build outage limit.
 
 <a id="select-an-experiment"></a>
 <a id="build-history-experiment"></a>

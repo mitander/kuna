@@ -1,7 +1,8 @@
-"""Build and independently exercise the concrete ripgrep workload.
+"""Build the pinned parallel workload and observe its complete compiler outputs.
 
-Every build has a fresh target directory. Full cacheable artifact inventories are
-optional because only worker-root reuse currently compares them.
+Every build has a fresh target directory. The executable's literal search result
+is checked here. Client evidence compares all output bytes with uncached references
+and independently specifies artifact counts, required builds and cache outcomes.
 """
 
 import hashlib
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Literal, overload
 
 from kuna_tooling.client_fixture import ClientFixture
-from kuna_tooling.client_records import BuildArtifacts, BuildResult, CachedBuildResult
+from kuna_tooling.client_records import BuildResult, CachedBuildResult
 
 BUILD_JOBS = 4
 
@@ -57,51 +58,21 @@ class RipgrepWorkload:
 
     @overload
     def build(
-        self,
-        name: str,
-        *,
-        cached: Literal[True] = True,
-        expected_hits: int | None = 0,
-        collect_artifacts: bool = False,
-        rustflags: str | None = None,
+        self, name: str, *, cached: Literal[True] = True, rustflags: str | None = None
     ) -> CachedBuildResult: ...
 
     @overload
     def build(
-        self,
-        name: str,
-        *,
-        cached: Literal[False],
-        expected_hits: int | None = 0,
-        collect_artifacts: bool = False,
-        rustflags: str | None = None,
-    ) -> BuildResult: ...
-
-    @overload
-    def build(
-        self,
-        name: str,
-        *,
-        cached: bool,
-        expected_hits: int | None = 0,
-        collect_artifacts: bool = False,
-        rustflags: str | None = None,
+        self, name: str, *, cached: Literal[False], rustflags: str | None = None
     ) -> BuildResult: ...
 
     def build(
-        self,
-        name: str,
-        *,
-        cached: bool = True,
-        expected_hits: int | None = 0,
-        collect_artifacts: bool = False,
-        rustflags: str | None = None,
+        self, name: str, *, cached: bool = True, rustflags: str | None = None
     ) -> BuildResult | CachedBuildResult:
         fixture = self.fixture
         target_root = fixture.work / "target"
         if target_root.exists():
             shutil.rmtree(target_root)
-
         settings = self.compiler_settings(rustflags)
         environment = fixture.session.environment(settings)
         if cached:
@@ -109,42 +80,23 @@ class RipgrepWorkload:
             environment["RUSTC_WRAPPER"] = fixture.session.binary
         if fixture.proxy:
             fixture.proxy.phase = name
-        build_command = fixture.session.command(
+        command = fixture.session.command(
             ["cargo", "build", "--locked", "--offline", "-j", str(BUILD_JOBS), "--bin", "rg"],
             name,
             environment=environment,
         )
-
-        build_artifacts: BuildArtifacts = {"binary_sha256": self.verify_binary(name)}
-        if collect_artifacts:
-            build_artifacts["artifact_manifest"] = artifact_manifest(target_root)
-        client_cpu_seconds = build_command["command_children_cpu_seconds"]
-        for label in ("sccache", "fixture_proxy"):
-            process_window_usage = build_command["processes"].get(label)
-            if process_window_usage is not None and "window_cpu_seconds" in process_window_usage:
-                client_cpu_seconds += process_window_usage["window_cpu_seconds"]
-                if label == "sccache":
-                    client_cpu_seconds += process_window_usage["window_reaped_children_cpu_seconds"]
         result: BuildResult = {
-            **build_command,
-            **build_artifacts,
+            **command,
+            "binary_sha256": self.verify_binary(name),
+            "artifact_manifest": artifact_manifest(target_root),
             "build_jobs": BUILD_JOBS,
             "target_state": "fresh",
             "page_cache": "uncontrolled, not flushed",
-            "client_cpu_cores_used": client_cpu_seconds / build_command["seconds"],
         }
-        conformance_failed = False
         if cached:
             result["stats"] = fixture.session.stats(name, environment, successful_compilation=True)
             fixture.session.stop(name)
-            cache_counters = result["stats"]["stats"]
-            cache_hit_count = sum(cache_counters["cache_hits"]["counts"].values())
-            conformance_failed = expected_hits is not None and (
-                cache_counters["cache_write_errors"] != 0 or cache_hit_count != expected_hits
-            )
-
-        # Failed conformance needs its observed counters just as much as a successful build.
+        # Retain failed conformance observations too. The live observer, not this
+        # workload, decides whether these statistics and artifacts are acceptable.
         fixture.save_result(name, result)
-        if conformance_failed:
-            raise RuntimeError(f"{name}: client conformance failed, inspect stats and HTTP trace")
         return result

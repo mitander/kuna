@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from kuna_tooling.client import ClientSuite
+from kuna_tooling.client_evidence import verify_reader
 from kuna_tooling.client_fixture import ClientFixture
 from kuna_tooling.measurement import measurement_identity, store_snapshot, write_json
 from kuna_tooling.protected_access import BCRYPT_COST, CONFIG, ProtectedNginx
@@ -76,14 +77,10 @@ def run(evidence: Path) -> None:
                 webdav_credentials=("writer", proxy.passwords["writer"]),
                 tls_ca=proxy.ca_certificate,
             )
-            ClientSuite(fixture).run()
+            writer_reference = ClientSuite(fixture).run()
             if fixture.daemon is None or fixture.daemon.process is None:
                 raise RuntimeError("protected reader journey requires the populated backend")
             before = store_snapshot(fixture.daemon.root)
-            # ClientSuite's first build is the uncached clean control, before population.
-            writer_reference = fixture.results[0]["binary_sha256"]
-            if not isinstance(writer_reference, str):
-                raise RuntimeError("missing independent uncached executable reference")
             reader_evidence = evidence / "reader"
             reader_evidence.mkdir()
             reader = ClientFixture(
@@ -95,31 +92,17 @@ def run(evidence: Path) -> None:
                 webdav_read_only=True,
                 tls_ca=proxy.ca_certificate,
             )
-            reader.commands.observed_pids["server"] = fixture.daemon.process.pid
             try:
                 workload = RipgrepWorkload(reader)
-                warm = workload.build("reader-warm", expected_hits=33)
-                if (
-                    warm["binary_sha256"] != writer_reference
-                    or warm["stats"]["stats"]["cache_writes"] != 0
-                ):
-                    raise RuntimeError("reader warm output or write count differs")
+                workload.build("reader-warm")
                 flags = "--cfg=access_reader_miss"
-                control = workload.build("reader-miss-control", cached=False, rustflags=flags)
-                # sccache 0.18 refuses put_raw locally in READ_ONLY mode, reporting one write
-                # error per cacheable miss. Keep the writer's zero-error conformance unchanged.
-                miss = workload.build("reader-miss", expected_hits=None, rustflags=flags)
-                counters = miss["stats"]["stats"]
-                if (
-                    miss["binary_sha256"] != control["binary_sha256"]
-                    or sum(counters["cache_hits"]["counts"].values()) != 0
-                    or sum(counters["cache_misses"]["counts"].values()) != 33
-                    or counters["cache_writes"] != 0
-                    or counters["cache_write_errors"] != 33
-                ):
-                    raise RuntimeError("reader miss output or read-only counters differ")
+                workload.build("reader-miss-control", cached=False, rustflags=flags)
+                workload.build("reader-miss", rustflags=flags)
             finally:
                 reader.close()
+            # READ_ONLY misses report local put_raw refusals, not writer success.
+            # The shared observer keeps that exception out of strict writer acceptance.
+            verify_reader(reader.results, writer_reference)
             if store_snapshot(fixture.daemon.root) != before:
                 raise RuntimeError("read-only client changed independently observed stored values")
             write_json(

@@ -22,21 +22,6 @@ class ProcessUsage(ProcessCpuUsage, total=False):
     RssFile_bytes: int
 
 
-class ProcessWindowUsage(ProcessUsage):
-    window_cpu_seconds: float
-    cpu_cores_used: float
-    window_reaped_children_cpu_seconds: float
-
-
-class UnavailableProcessUsage(TypedDict):
-    unavailable: str
-
-
-class ProcessTreeMemory(TypedDict):
-    rss_bytes: int
-    process_count: int
-
-
 class BinaryOutput(TypedDict):
     binary_sha256: str
 
@@ -73,18 +58,6 @@ def write_json(path: Path, value: object) -> None:
 def require_output(result: BinaryOutput, expected_sha256: str) -> None:
     if result["binary_sha256"] != expected_sha256:
         raise RuntimeError("compiler output differs from its uncached control")
-
-
-def require_artifacts(observed: dict[str, str], expected: dict[str, str]) -> None:
-    different = [
-        name
-        for name in sorted(observed.keys() | expected.keys())
-        if observed.get(name) != expected.get(name)
-    ]
-    if different:
-        raise RuntimeError(
-            f"cached artifacts differ from this worker's uncached control: {different}"
-        )
 
 
 def store_snapshot(root: Path) -> StoreSnapshot:
@@ -160,24 +133,6 @@ def process_usage(pid: int) -> ProcessUsage:
         elif field_name == "RssFile":
             usage["RssFile_bytes"] = int(field_value.split()[0]) * 1024
     return usage
-
-
-def process_tree_memory(root_pids: list[int]) -> ProcessTreeMemory:
-    pending_pids = list(root_pids)
-    observed_pids: set[int] = set()
-    rss_bytes = 0
-    while pending_pids:
-        pid = pending_pids.pop()
-        if pid in observed_pids:
-            continue
-        observed_pids.add(pid)
-        try:
-            rss_bytes += process_usage(pid).get("VmRSS_bytes", 0)
-            for task in Path(f"/proc/{pid}/task").iterdir():
-                pending_pids.extend(int(child) for child in (task / "children").read_text().split())
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-    return {"rss_bytes": rss_bytes, "process_count": len(observed_pids)}
 
 
 def measurement_identity(evidence: Path, configuration: object) -> MeasurementIdentity:

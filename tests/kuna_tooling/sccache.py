@@ -103,12 +103,11 @@ class SccacheSession:
         expect_success: bool = True,
         timeout_seconds: int = 600,
     ) -> CommandResult:
-        """Attribute this window to the currently owned daemon as well as the command."""
+        """Run a transient command without transferring ownership of the managed daemon."""
         return self.commands.run(
             arguments,
             name,
             environment=environment or self.environment(),
-            sccache_pid=self.pid,
             expect_success=expect_success,
             timeout_seconds=timeout_seconds,
         )

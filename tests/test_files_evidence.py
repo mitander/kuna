@@ -43,7 +43,7 @@ class EvidenceFileTests(unittest.TestCase):
                 "-c",
                 "import sys; from kuna_tooling.evidence_files import EvidenceFiles; "
                 "unexpected = {'kuna_tooling.client_evidence', "
-                "'kuna_tooling.reuse_evidence', 'kuna_tooling.benchmark_evidence', "
+                "'kuna_tooling.benchmark_evidence', "
                 "'kuna_tooling.verify_evidence'} & sys.modules.keys(); "
                 "assert not unexpected, unexpected",
             ],

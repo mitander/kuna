@@ -1,123 +1,232 @@
-"""Accept saved client conformance observations without importing the scenario or workload."""
+"""Judge live client observations independently of workloads and their execution schedule.
 
-from kuna_tooling.evidence_files import EvidenceFiles
-from kuna_tooling.evidence_identity import measurement
+Required work and artifact cardinalities are literal expectations, never derived from
+what the driver chose to execute. Callers retain raw observations for diagnosis, not
+as a second serialized acceptance interface. This module imports no producer records.
+"""
+
+from collections.abc import Mapping, Sequence
+
 from kuna_tooling.evidence_json import count, digest, object_record, require
-from kuna_tooling.sccache_evidence import client_statistics, hits
+from kuna_tooling.sccache_evidence import client_counts, client_statistics, hits
+
+_WRITER_BUILDS = ("uncached-clean", "populate", "warm", "crash-restart", "empty-restart")
 
 
-def verify_client(files: EvidenceFiles, prefix: str, mode: str) -> None:
-    marker = files.completed(prefix + "client-completed.json")
-    records = files.records(prefix + "results.json")
-    build_names = ["uncached-clean", "populate", "warm", "crash-restart", "empty-restart"]
-    expected_names = build_names + (
-        []
-        if mode == "direct"
-        else [
+def require_output(result: Mapping[str, object], reference: Mapping[str, object]) -> None:
+    expected = object_record(reference["artifact_manifest"])
+    # Equality alone accepts two empty inventories. These counts belong to the pinned
+    # workload, independently of the producer's artifact discovery and compiler counters.
+    require(
+        all(
+            sum(name.endswith(suffix) for name in expected) == expected_count
+            for suffix, expected_count in ((".rlib", 33), (".rmeta", 33), (".d", 34))
+        ),
+        "client artifact inventory differs",
+    )
+    for value in expected.values():
+        digest(value)
+    require(
+        result["exit_code"] == 0
+        and result["argv"] == ["cargo", "build", "--locked", "--offline", "-j", "4", "--bin", "rg"]
+        and digest(result["binary_sha256"]) == digest(reference["binary_sha256"])
+        and object_record(result["artifact_manifest"]) == expected,
+        "client output differs from this worker's uncached control",
+    )
+
+
+def _writer_counts(result: Mapping[str, object], expected_hits: int | None) -> None:
+    statistics = client_statistics(result)
+    hit_count = hits(result)
+    miss_count = sum(count(value) for value in client_counts(statistics, "cache_misses").values())
+    require(
+        hit_count + miss_count == 33
+        and (expected_hits is None or hit_count == expected_hits)
+        and count(statistics["cache_write_errors"]) == 0
+        and count(statistics["cache_writes"]) == miss_count,
+        "client hit/write control differs",
+    )
+
+
+def verify_writer(records: Sequence[Mapping[str, object]]) -> None:
+    require(
+        [record["name"] for record in records] == list(_WRITER_BUILDS),
+        "writer build inventory differs",
+    )
+    reference = records[0]
+    for record in records:
+        require_output(record, reference)
+    for record in records[1:]:
+        _writer_counts(record, 33 if record["name"] in ("warm", "crash-restart") else 0)
+
+
+def verify_worker(records: Sequence[Mapping[str, object]]) -> None:
+    require(
+        [record["name"] for record in records] == ["uncached-clean", "populate", "warm"],
+        "second worker build inventory differs",
+    )
+    for record in records:
+        require_output(record, records[0])
+    # Shared-store population may reuse another root's keys. No portability or hit-rate
+    # claim follows. Only its subsequent same-root warm build has a fixed hit count.
+    _writer_counts(records[1], None)
+    _writer_counts(records[2], 33)
+
+
+def verify_workers(layouts: Sequence[Mapping[str, object]]) -> None:
+    require(
+        len(layouts) == 2
+        and all(
+            len({layout[field] for layout in layouts}) == 2
+            for field in ("source_root", "target", "client_socket", "client_configuration")
+        ),
+        "client workers do not have independent paths",
+    )
+    for layout in layouts:
+        environment = object_record(layout["environment"])
+        require(
+            layout["source_commit"] == "e89fff89ac9af12e8d4ce9d5fd07beb408ca730f"
+            and layout["lockfile_sha256"]
+            == "7a7d39cda8a03930e578f1dbb724e055771901842eca239e03b01e19da946a64"
+            and environment["RUSTFLAGS"] is None
+            and environment["CARGO_ENCODED_RUSTFLAGS"] is None
+            and environment["CARGO_INCREMENTAL"] == "0"
+            and environment["RUSTUP_TOOLCHAIN"] == "1.98.0",
+            "client source or compiler environment differs",
+        )
+
+
+def verify_faults(
+    records: Sequence[Mapping[str, object]],
+    reference: Mapping[str, object],
+    trace: Sequence[Mapping[str, object]],
+    invalid_log: bytes,
+) -> None:
+    require(
+        [record["name"] for record in records]
+        == [
+            *_WRITER_BUILDS,
             "interrupted",
             "repaired",
             "probe-warm",
             "invalid-source",
             "unavailable-runtime",
             "unavailable-startup",
-        ]
+        ],
+        "client fault inventory differs",
     )
+    verify_writer(records[:5])
+    artifacts = object_record(reference["artifact_manifest"])
     require(
-        [record["name"] for record in records] == expected_names, "client build inventory differs"
-    )
-    baseline_binary_sha256 = digest(records[0]["binary_sha256"])
-    for record in records:
-        name = record["name"]
-        require(record["mode"] == mode, "client mode differs")
-        if name in ("invalid-source", "unavailable-startup"):
-            require(count(record["exit_code"]) > 0, "missing negative client control")
-        else:
-            require(count(record["exit_code"]) == 0, "client command failed")
-        if name in build_names:
-            require(
-                digest(record["binary_sha256"]) == baseline_binary_sha256,
-                "client output differs from uncached control",
-            )
-        if name in ("populate", "empty-restart", "warm", "crash-restart"):
-            expected_hit_count = 33 if name in ("warm", "crash-restart") else 0
-            require(
-                hits(record) == expected_hit_count
-                and count(client_statistics(record)["cache_write_errors"]) == 0,
-                "client hit/write control differs",
-            )
-    if mode == "direct":
-        require(marker["mode"] == "direct", "direct completion mode differs")
-        return
-
-    fault = object_record(marker["fault"])
-    require(
-        marker["builds"] == 5
-        and fault["fault"] == "interrupted_upstream_put"
-        and fault["method"] == "PUT"
-        and fault["phase"] == "interrupted"
-        and 0 < count(fault["forwarded_bytes"]) < count(fault["request_bytes"]),
-        "trace interruption completion differs",
-    )
-    probe_results = {record["name"]: record for record in records[5:]}
-    probe_reference = files.json(prefix + "probe-reference.json")
-    require(
-        probe_reference["exit_code"] == 0
-        and digest(object_record(probe_reference["artifact_manifest"])["libcache_probe.rlib"])
-        == digest(probe_reference["artifact_sha256"]),
+        reference["exit_code"] == 0
+        and set(artifacts) == {"libcache_probe.rlib", "cache_probe.d"}
+        and digest(artifacts["libcache_probe.rlib"]) == digest(reference["artifact_sha256"]),
         "missing uncached probe reference",
     )
-    probe_sha256 = digest(probe_reference["artifact_sha256"])
+    for value in artifacts.values():
+        digest(value)
+    probes = {record["name"]: record for record in records[5:]}
+    for name in ("interrupted", "repaired", "probe-warm", "unavailable-runtime"):
+        result = probes[name]
+        require(
+            result["exit_code"] == 0
+            and digest(result["artifact_sha256"]) == digest(reference["artifact_sha256"])
+            and result["artifact_manifest"] == artifacts,
+            "probe output differs from its uncached control",
+        )
+    for name, expected_hits, expected_writes, expected_errors in (
+        ("interrupted", 0, 0, 1),
+        ("repaired", 0, 1, 0),
+        ("probe-warm", 1, 0, 0),
+    ):
+        statistics = client_statistics(probes[name])
+        require(
+            hits(probes[name]) == expected_hits
+            and sum(count(value) for value in client_counts(statistics, "cache_misses").values())
+            == 1 - expected_hits
+            and count(statistics["cache_writes"]) == expected_writes
+            and count(statistics["cache_write_errors"]) == expected_errors,
+            "missing interruption/repair control",
+        )
+    invalid = probes["invalid-source"]
     require(
-        all(
-            digest(probe_results[name]["artifact_sha256"]) == probe_sha256
-            and probe_results[name]["artifact_manifest"] == probe_reference["artifact_manifest"]
-            for name in ("interrupted", "repaired", "probe-warm", "unavailable-runtime")
-        ),
-        "probe repair/fallback differs from independent output",
-    )
-    require(
-        hits(probe_results["probe-warm"]) == 1
-        and client_statistics(probe_results["interrupted"])["cache_write_errors"] == 1,
-        "missing interruption/repair control",
-    )
-    invalid_result = probe_results["invalid-source"]
-    require(
-        invalid_result["artifact_sha256"] is None
+        count(invalid["exit_code"]) > 0
+        and invalid["artifact_sha256"] is None
         and not any(
             name.endswith((".rlib", ".rmeta"))
-            for name in object_record(invalid_result["artifact_manifest"])
+            for name in object_record(invalid["artifact_manifest"])
         )
-        and hits(invalid_result) == 0
-        and b"E0425" in files.read(prefix + "invalid-source.log"),
+        and hits(invalid) == 0
+        and b"E0425" in invalid_log,
         "invalid source control differs",
     )
-
-
-def verify_trace(files: EvidenceFiles, binary_sha256: str, source_sha256: str) -> None:
-    configuration = measurement(files, "client-identity.json", binary_sha256, source_sha256)
+    require(count(probes["unavailable-startup"]["exit_code"]) > 0, "missing startup rejection")
+    faults = [record for record in trace if record.get("fault")]
     require(
-        configuration["mode"] == "trace"
-        and configuration["repetitions"] == 1
-        and configuration["build_jobs"] == 4
-        and configuration["incremental"] is False
-        and configuration["backend_quota_bytes"] == 1073741824,
-        "trace client controls differ",
+        len(faults) == 1
+        and faults[0]["fault"] == "interrupted_upstream_put"
+        and faults[0]["method"] == "PUT"
+        and faults[0]["phase"] == "interrupted"
+        and 0 < count(faults[0]["forwarded_bytes"]) < count(faults[0]["request_bytes"]),
+        "missing interrupted upload observation",
     )
-    verify_client(files, "", "trace")
 
 
-def verify_direct(
-    files: EvidenceFiles, binary_sha256: str, source_sha256: str, repetitions: int
+def verify_startup(traces: Sequence[Sequence[Mapping[str, object]]]) -> None:
+    require(len(traces) == 2, "missing simultaneous workers")
+    writes: list[tuple[int, Mapping[str, object]]] = []
+    for worker, trace in enumerate(traces):
+        probes = [
+            record
+            for record in trace
+            if record["phase"] == "simultaneous-probe-startup"
+            and record["path"] == "/rust-ci/v1/.sccache_check"
+        ]
+        for method, statuses in (("GET", {200, 404}), ("PUT", {200, 201, 204, 409})):
+            attempts = [record for record in probes if record["method"] == method]
+            require(
+                bool(attempts) and all(record.get("status") in statuses for record in attempts),
+                "missing simultaneous worker probes or unexpected response",
+            )
+            if method == "PUT":
+                writes.extend((worker, record) for record in attempts)
+    published = {
+        (worker, count(record["request_bytes"]), digest(record["request_sha256"]))
+        for worker, record in writes
+        if record["status"] in {200, 201, 204}
+    }
+    require(bool(published), "missing successful simultaneous probe write")
+    for worker, record in writes:
+        if record["status"] == 409:
+            require(
+                (1 - worker, count(record["request_bytes"]), digest(record["request_sha256"]))
+                in published,
+                "simultaneous probe conflict has no matching successful write",
+            )
+
+
+def verify_reader(
+    records: Sequence[Mapping[str, object]], writer_reference: Mapping[str, object]
 ) -> None:
-    configuration = measurement(files, "direct/client-identity.json", binary_sha256, source_sha256)
     require(
-        configuration["mode"] == "direct"
-        and configuration["repetitions"] == repetitions
-        and configuration["build_jobs"] == 4
-        and configuration["incremental"] is False
-        and configuration["backend_quota_bytes"] == 1073741824,
-        "direct client controls differ" if repetitions == 3 else "reuse direct controls differ",
+        [record["name"] for record in records]
+        == ["reader-warm", "reader-miss-control", "reader-miss"],
+        "reader build inventory differs",
     )
-    for repetition in range(repetitions):
-        prefix = f"direct/repeat-{repetition}/" if repetitions > 1 else "direct/"
-        verify_client(files, prefix, "direct")
+    warm, control, miss = records
+    require_output(warm, writer_reference)
+    require_output(control, control)
+    require_output(miss, control)
+    warm_statistics = client_statistics(warm)
+    miss_statistics = client_statistics(miss)
+    require(
+        hits(warm) == 33
+        and count(warm_statistics["cache_writes"]) == 0
+        and count(warm_statistics["cache_write_errors"]) == 0
+        and hits(miss) == 0
+        and sum(count(value) for value in client_counts(miss_statistics, "cache_misses").values())
+        == 33
+        and count(miss_statistics["cache_writes"]) == 0
+        and count(miss_statistics["cache_write_errors"]) == 33,
+        "reader output or read-only counters differ",
+    )

@@ -23,7 +23,7 @@ cargo xtask experiment bench --output .build/bench-results
 [selected qualification scope](../TESTING.md#maintained-qualification-scope). Use it to compare
 transfer/worker, admission-pressure or inspection costs. State the changed policy and comparison
 before judging timings. It has no automatic speed threshold and does not qualify a workload/release
-profile by itself. A full opt-in hosted request runs client/reuse qualification and this benchmark.
+profile by itself. A full opt-in hosted request runs the client journey and this benchmark.
 
 <a id="build-history-experiment"></a>
 <a id="measure-retention-across-build-history"></a>
@@ -52,11 +52,10 @@ current command. Do not convert old records or revive a decoder merely to keep h
 current. Source inspection of that canonical layout does not establish that a historical
 qualification command completed. Retirement does not turn missing evidence into a pass.
 
-Client/reuse and protected-route qualification retain their own output, trace and store observers
-and client/backend retirement. A future client/profile change no longer needs the multi-release pins
-and revision switching, synthetic history inputs, history serialization/acceptance fixtures or
-history hosted-lane dispatch. Server publication, recovery and physical settlement checks remain
-unchanged.
+Client and protected-route qualification retain their output, trace and store observers and
+client/backend retirement. A future client/profile change no longer needs the multi-release pins and
+revision switching, synthetic history inputs, history serialization/acceptance fixtures or history
+hosted-lane dispatch. Server publication, recovery and physical settlement checks remain unchanged.
 
 ## Matching-path Myran pilot
 
@@ -187,13 +186,14 @@ Each timing group covers different work:
 
 ### Sampled process metrics
 
-Resource records include process CPU, RSS and lifetime high-water memory. Reaped compiler-child CPU
-is separate from sccache CPU. Command/sccache process trees are sampled every 50 ms, including in
-direct mode. Adding their RSS can double-count shared pages, while sampling can miss short peaks.
-`/proc` CPU uses clock ticks that distort short windows.
+The HTTP benchmark retains process CPU, RSS and lifetime high-water observations. `/proc` CPU uses
+clock ticks that distort short windows. These measurements and worker occupancy can help explain
+load, but do not identify a server bottleneck on their own.
 
-Client CPU and worker occupancy help explain load, but neither identifies a server bottleneck on its
-own. Per-object traces are available only in trace mode.
+Client qualification no longer samples command/sccache process trees or attributes compiler-child
+CPU. Its command elapsed times and HTTP traces remain diagnostic observations, not a maintained
+client-performance comparison. A new client-performance claim needs a selected experiment with
+matched inputs and explicit observation costs.
 
 <a id="separate-allocation-counts-and-page-cache-state"></a>
 
@@ -214,8 +214,8 @@ samples don't establish production-tail latency.
 ### Measurement conditions
 
 Keep configuration and executable digests with source identity, CPU affinity/governor, mounts, cache
-conditions, build jobs and target freshness. Compare repeated, matched workloads. Time direct mode
-and use trace mode for protocol and fault checks, accounting for observation cost. Otherwise the
-apparent server limit may be the client or proxy.
+conditions, build jobs and target freshness. Compare repeated, matched measurement workloads and
+account for observation cost. Client qualification uses an instrumented route and does not establish
+uninstrumented build performance. Otherwise the apparent server limit may be the client or proxy.
 
 Loopback results apply to those recorded conditions. A remote deployment needs its own run.

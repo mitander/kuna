@@ -2,40 +2,13 @@
 
 from typing import Literal, TypedDict, TypeGuard
 
-from kuna_tooling.measurement import BinaryOutput, ProcessWindowUsage, UnavailableProcessUsage
+from kuna_tooling.measurement import BinaryOutput
 
 
-class ClientTreeObservation(TypedDict):
-    sampled_peak_rss_bytes: int
-    peak_process_count: int
-    samples: int
-    sample_interval_seconds: float
-    scope: str
-
-
-class TraceWorkload(TypedDict):
-    unique_keys: int
-    put_size_distribution: dict[str, int]
-    put_body_bytes: int
-    unique_put_keys: int
-    repeated_puts: int
-    get_misses: int
-    observer: str
-
-
-class CommandObservation(TypedDict):
+class CommandResult(TypedDict):
     argv: list[str]
     exit_code: int
     seconds: float
-    mode: str
-    processes: dict[str, ProcessWindowUsage | UnavailableProcessUsage]
-    client_tree: ClientTreeObservation
-    command_children_cpu_seconds: float
-    children_lifetime_maxrss_bytes: int
-
-
-class CommandResult(CommandObservation, total=False):
-    trace_workload: TraceWorkload
 
 
 class CompilerCounts(TypedDict):
@@ -57,7 +30,7 @@ class StatisticsSnapshot(TypedDict):
     stats: CacheStatistics
 
 
-class BuildArtifacts(BinaryOutput, total=False):
+class BuildArtifacts(BinaryOutput):
     artifact_manifest: dict[str, str]
 
 
@@ -65,7 +38,6 @@ class BuildObservation(CommandResult, BuildArtifacts):
     build_jobs: int
     target_state: Literal["fresh"]
     page_cache: str
-    client_cpu_cores_used: float
 
 
 class BuildResult(BuildObservation, total=False):
@@ -98,7 +70,7 @@ def _is_mapping(value: object) -> TypeGuard[dict[object, object]]:
 
 
 def _is_counter(value: object) -> TypeGuard[int]:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    return type(value) is int and 0 <= value < 2**63
 
 
 def _is_counter_map(value: object) -> TypeGuard[dict[str, int]]:

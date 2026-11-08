@@ -32,34 +32,48 @@ the run instead of retrying a compiler against the same outputs.
 
 <a id="choose-trace-or-direct-mode"></a>
 
-### Trace and direct modes
+### One two-worker journey
 
-Trace mode puts a buffering, hashing and logging proxy between sccache and Kuna. Direct mode removes
-that proxy and its HTTP instrumentation. Both run the same sequence: uncached clean, population,
-warm, retained restart and empty restart. Warm and retained restart require 33 eligible hits. Clean
-executables must have equal hashes and pass an independent search-output check.
+Run `cargo xtask qualify client --output .build/client-results` from a fresh owned checkout. The
+suite prepares two separate worker roots with independent targets, client sockets, configuration and
+uncached references. A buffering, hashing trace proxy observes each worker's actual HTTP traffic.
+Worker roots are retired after their processes and sockets, not retained as another workload export.
 
-Trace mode also exercises failures that direct timing leaves out:
+The campaign performs eight full four-job ripgrep builds:
 
-- Invalid compilation must report E0425, without cache hits or compiled outputs. Rustc may still
-  emit dep-info.
-- An interrupted upload must stay invisible, then permit repair and a later hit. Client write
-  failure can precede backend retirement. Before the single repair attempt, conformance observes
-  private-file cleanup within a two-second conformance bound. It does not retry a compiler against
-  existing outputs.
+- Worker A: uncached reference, population, warm reuse, retained-cache restart and empty-cache
+  restart.
+- Worker B: its own uncached reference, shared-cache population and same-root warm reuse.
+
+Every cached executable, rlib, metadata and dep-info output must match that worker's uncached
+reference. Independently expected inventories contain 33 rlibs, 33 metadata files and 34 dep-info
+files. Executables also pass a literal search-output check. Warm and retained-restart builds require
+33 hits. All writer builds require zero write errors and settled client writes. These statistics do
+not establish physical server settlement.
+
+`client_evidence.py` checks the live observations and independently specifies required work. It does
+not import the driver's schedule or producer record types. `ClientSuite` owns the ordered writer
+recipe, also used through protected access, while `RipgrepWorkload` collects outputs and statistics.
+Missing work, matching empty inventories and absent startup traffic must fail before completion.
+There is no second semantic reread of client result JSON in the outer qualification runner.
+
+The suite runs one compiler-probe fault sequence after the full builds:
+
+- Invalid compilation must report E0425 without hits or compiled outputs. Rustc may emit dep-info.
+- An interrupted upload must remain invisible. Observe physical private-file retirement within the
+  two-second conformance bound **before** one repair and later warm hit. A client write failure is
+  not backend retirement. Never retry a compiler against its previous outputs.
 - An absent backend must produce the expected runtime fallback and startup rejection.
 
-Trace, reuse and the lookup diagnostic compose `CompilerProbe` from `compiler_probe.py`. Successful
-probe outputs, including dep-info, must match a worker-local uncached reference. The probe does not
-load ripgrep or client conformance. `ClientSuite` owns trace mode's explicit fault schedule and
-arranges faults after client startup.
+Successful probe outputs, including dep-info, must match a worker-local uncached reference.
+`CompilerProbe` collects these facts without choosing faults or loading ripgrep. The scenario
+arranges faults after startup, and the independent observer judges their results.
 
-Direct runs retain the build/output checks but omit those fault schedules. The `client` suite runs
-trace mode first, then three matched direct repetitions, each with a fresh cache. Combined
-`qualify client reuse` and `qualify reuse client` runs keep that direct work once, in the requested
-suite order. Standalone `qualify reuse` supplies its own single direct journey. No prior run is a
-prerequisite. Passing these checks does not establish the whole-build outage allowance described
-below.
+Separate `reuse` selection, trace/direct campaign modes and repeated uninstrumented direct journeys
+are retired. Client CPU/RSS sampling and cross-root hit-fraction summaries are no longer maintained.
+This withdraws those recurring measurements and repetitions, not server correctness or the
+unresolved whole-build outage requirement. The actual protected TLS/Unix writer/reader route remains
+maintained.
 
 ### Rerun in a prepared checkout
 
@@ -68,27 +82,20 @@ give `KUNA_ARTIFACT_DIR` a new directory. If the original `source-sha256.txt` is
 directory or its parent, set `KUNA_SOURCE_MANIFEST` to its absolute path:
 
 ```sh
-PYTHONPATH=/path/to/kuna/tests python3 -m kuna_tooling.client --mode direct --repetitions 3
+PYTHONPATH=/path/to/kuna/tests python3 -m kuna_tooling.client
 ```
 
-The rerun must pass the same build and independent-output checks as the original direct mode.
+The rerun executes the same complete eight-build journey and live observer, with fresh owned worker
+roots. It is not an uninstrumented timing mode.
 
 <a id="client-reuse-qualification"></a>
 <a id="check-reuse-across-two-worker-roots"></a>
 
 ## Worker-root reuse
 
-To exercise two independent worker roots, choose a new artifact directory and run:
-
-```sh
-cargo xtask qualify reuse --output .build/client-reuse
-```
-
-`kuna_tooling.client_reuse` prepares `a/ripgrep` and `b/ripgrep` under `.build/client-workers`. Each
-worker composes a `ClientFixture`, `RipgrepWorkload` and `CompilerProbe` without borrowing client
-conformance. Each root has separate targets, client configuration, sockets, statistics and an
-uncached reference. A populates the shared cache before B attempts reuse. Both roots must retain 33
-same-root warm hits.
+The single client journey includes both roots. Worker A populates the shared cache before B builds.
+Each root retains its own output controls and must produce 33 same-root warm hits. A second root's
+bytes cannot serve as the uncached reference.
 
 <a id="compare-each-worker-with-its-own-reference"></a>
 
@@ -98,36 +105,35 @@ Each cached rlib, metadata and dependency-info file must match that worker's unc
 Every executable also needs an independent search-output check. Valid population and warm probe
 controls run before invalid-source rejection.
 
-Only this suite collects and compares full Cargo artifact inventories. Client conformance runs keep
-executable hashes and search-output controls without those inventories.
+Full inventories apply to all eight builds and to protected writer/reader output checks. Equality of
+two incomplete inventories is not acceptance.
 
 <a id="do-not-infer-portable-keys-from-identical-sources"></a>
 
 ### Cross-root key limits
 
-The no-remapping profile records cross-root misses without imposing a hit-rate threshold. sccache
-0.18.0 hashes the compilation working directory and relevant Cargo path inputs. Identical source at
-different absolute roots therefore proves neither reusable keys nor equal executable bytes. General
-path-normalization settings are not evidence of portable Rust keys.
+The no-remapping profile imposes no cross-root hit-rate threshold and maintains no separate
+cross-root comparison summary. sccache 0.18.0 hashes the compilation working directory and relevant
+Cargo path inputs. Identical source at different roots therefore proves neither reusable keys nor
+equal executable bytes. General path-normalization settings are not evidence of portable Rust keys.
 
 <a id="find-the-reuse-records"></a>
 
 ### Reuse records and completion
 
-Under the suite's `reuse/` directory, start with `reuse/identity.json`, derived `reuse/summary.json`
-and each worker's `results.json` and `http.jsonl`. Result records own statistics. Traces retain
-simultaneous startup probes without duplicating them elsewhere. Both workers must make actual GET
-and PUT attempts. An overlapping probe PUT may correctly receive 409 under the same-key conflict
-contract. That response is not publication: the observer requires a successful write of the same
-byte count and digest from the other worker in the same startup pair. Missing traffic, two
-conflicts, different bytes and other errors still fail qualification.
+Under `client/`, retain `client-identity.json` and each worker's `results.json`, `http.jsonl`,
+command logs and probe reference. Both workers must make actual startup GET and PUT attempts. An
+overlapping probe PUT may receive 409 under the same-key conflict contract. That response is not
+publication: the live observer requires a successful write of matching length and digest from the
+other worker in that startup pair. Missing traffic, two conflicts, different bytes and other errors
+fail.
 
-Require `reuse/completed.json`, a passed run summary, a passing retained-evidence check and actual
-command success. Standalone reuse also requires `direct/client-completed.json` under its suite root.
-Combined runs instead require all three `client/direct/repeat-N/client-completed.json` records under
-the run root. The worker suite keeps its own independent observations in either case. Offline
-`test_client.py` checks worker selection and artifact observers. Same-key conflicts and publication
-belong to native executable tests, not ripgrep builds.
+Require actual command success, a passed run summary and `client/client-completed.json`. The client
+writes completion only after its live checks and owned-process retirement. The outer checker binds
+source/executable identity and completion without interpreting client result files. Raw files remain
+diagnostics, not a supported saved-report acceptance format. Offline `test_client.py` and
+`test_client_evidence.py` challenge entry points and observers. Native/executable tests retain the
+server's same-key conflict and publication obligations.
 
 <a id="whole-build-outage-qualification-gap"></a>
 <a id="understand-the-whole-build-outage-limit"></a>
@@ -194,7 +200,7 @@ For retained results, use the instructions and tools from their recorded produci
 original compiler outputs, HTTP traces, identities, completion records and observed command outcome
 together. No current command or saved-file verifier replaces this diagnostic. Do not rewrite its
 source manifest to match current inputs. The shared compiler probe and trace transport remain with
-client/reuse qualification.
+client qualification.
 
 The old per-lookup timeout request, [sccache #2820](https://github.com/mozilla/sccache/issues/2820),
 is closed. That does not resolve Kuna's aggregate outage requirement or justify keeping a reproducer
