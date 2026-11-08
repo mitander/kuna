@@ -1,9 +1,12 @@
-"""Accept HTTP benchmark windows independently of workload dispatch and producer counters."""
+"""Judge live HTTP measurements independently of workload dispatch and producer records.
+
+The command supplies its existing observations after daemon retirement. Required
+repetitions and windows are expectations here, not a second saved-report format.
+"""
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
-from kuna_tooling.evidence_files import EvidenceFiles
 from kuna_tooling.evidence_json import count, number, object_record, require
 
 
@@ -63,7 +66,7 @@ def verify_benchmark_outcomes(window: Mapping[str, object]) -> None:
     )
     miss_count = status_counts.get("404", 0) if window["method"] == "GET" else 0
     known_rejection_count = sum(status_counts.get(status, 0) for status in ("409", "413", "503"))
-    # Saved windows omit response bodies. A 507 can be an error or a rejection.
+    # Aggregate windows omit response bodies. A 507 can be an error or a rejection.
     # Check that the recorded split is consistent, not proof of rejection.
     rejected_507_count = outcome_counts["rejection"] - known_rejection_count
     require(
@@ -94,7 +97,9 @@ def verify_benchmark_outcomes(window: Mapping[str, object]) -> None:
     )
 
 
-def verify_benchmark(files: EvidenceFiles, configuration: Mapping[str, object]) -> int:
+def verify_benchmark(
+    repetitions: Sequence[Sequence[Mapping[str, object]]], configuration: Mapping[str, object]
+) -> None:
     repetition_count = count(configuration["repetitions"])
     require(
         1 <= repetition_count <= 5
@@ -104,11 +109,10 @@ def verify_benchmark(files: EvidenceFiles, configuration: Mapping[str, object]) 
         "invalid benchmark controls",
     )
     require(
-        files.completed("benchmark-completed.json")["repetitions"] == repetition_count,
+        len(repetitions) == repetition_count,
         "benchmark repetition count differs",
     )
-    for repetition in range(repetition_count):
-        windows = files.records(f"bench-repeat-{repetition}/benchmark.json")
+    for windows in repetitions:
         require(len(windows) == 18, "incomplete benchmark windows")
         for window_index, (window, expected_window) in enumerate(
             zip(windows, benchmark_windows(), strict=True)
@@ -157,4 +161,3 @@ def verify_benchmark(files: EvidenceFiles, configuration: Mapping[str, object]) 
             and [window.get("initial_store") for window in windows[-2:]] == ["empty"] * 2,
             "missing matched inspection pair",
         )
-    return repetition_count * 18

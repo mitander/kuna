@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, call, patch
@@ -26,7 +26,12 @@ from kuna_tooling.benchmark import (
     response_outcome,
     workload,
 )
+from kuna_tooling.benchmark import (
+    main as benchmark_main,
+)
+from kuna_tooling.benchmark_evidence import verify_benchmark
 from kuna_tooling.client_fixture import ClientFixture
+from kuna_tooling.evidence_json import object_record
 from kuna_tooling.measurement import BinaryOutput, require_output, store_snapshot
 from kuna_tooling.server import Daemon
 
@@ -144,6 +149,213 @@ class BenchmarkScheduleTests(unittest.TestCase):
                         "application_allocated_bytes": 1000 + requested_bytes,
                     },
                 )
+
+
+class BenchmarkCommandTests(unittest.TestCase):
+    def setUp(self) -> None:
+        cleanup = ExitStack()
+        self.addCleanup(cleanup.close)
+        self.root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+        cleanup.enter_context(patch.dict(os.environ, {"KUNA_BENCH_REPETITIONS": "1"}))
+        self.daemon = cleanup.enter_context(patch("kuna_tooling.benchmark.Daemon"))
+        cleanup.enter_context(
+            patch(
+                "kuna_tooling.benchmark.capture",
+                return_value={"application_allocations": 0, "application_allocated_bytes": 0},
+            )
+        )
+        cleanup.enter_context(patch("kuna_tooling.benchmark.workload", side_effect=self.observed))
+        cleanup.enter_context(patch("kuna_tooling.benchmark.measurement_identity", return_value={}))
+
+    def observed(
+        self,
+        port: int,
+        pid: int,
+        size_bytes: int,
+        concurrency: int,
+        operation_count: int,
+        method: str,
+        *,
+        pressure: bool = False,
+        include_inspection: bool = False,
+        key_count: int | None = None,
+        cold_pages_root: Path | None = None,
+    ) -> dict[str, object]:
+        # Reflect one requested workload, not another campaign inventory. The real
+        # driver chooses work and the independent observer decides what was required.
+        keys = operation_count if key_count is None else key_count
+        return {
+            "method": method,
+            "size_bytes": size_bytes,
+            "concurrency": concurrency,
+            "operations": operation_count,
+            "pressure": pressure,
+            "inspection": include_inspection,
+            "offered": operation_count,
+            "successful": operation_count,
+            "rejected": 0,
+            "admitted": {"confirmed": operation_count, "unknown": 0},
+            "statuses": {"201" if method == "PUT" else "200": operation_count},
+            "latency_ms": {
+                name: {"count": operation_count if name == "success" else 0}
+                for name in ("success", "rejection", "miss", "error", "timeout")
+            },
+            "workload": {
+                "unique_keys": keys,
+                "size_distribution": [{"body_bytes": size_bytes, "objects": keys}],
+                "unique_body_bytes": size_bytes * keys,
+                "retained_payload_bytes": size_bytes * keys,
+                "expected_digest_bytes": keys * 32,
+                "reused_operations": operation_count - keys,
+                "first_offered_put_keys": keys if method == "PUT" else 0,
+                "repeated_put_attempts": operation_count - keys if method == "PUT" else 0,
+                "page_advice_files": 1 if cold_pages_root is not None else 0,
+            },
+        }
+
+    def run_command(self, name: str = "run") -> Path:
+        evidence = self.root / name
+        with patch.dict(os.environ, {"KUNA_ARTIFACT_DIR": str(evidence)}):
+            benchmark_main()
+        return evidence
+
+    def test_completion_follows_live_acceptance_and_all_daemon_retirement(self) -> None:
+        accepted: list[int] = []
+
+        def accept(
+            repetitions: Sequence[Sequence[Mapping[str, object]]],
+            configuration: Mapping[str, object],
+        ) -> None:
+            self.assertEqual(self.daemon.return_value.start.call_count, 4)
+            self.assertEqual(self.daemon.return_value.stop.call_count, 4)
+            self.assertFalse((self.root / "run/benchmark-completed.json").exists())
+            verify_benchmark(repetitions, configuration)
+            accepted.append(len(repetitions))
+
+        with patch("kuna_tooling.benchmark.verify_benchmark", side_effect=accept):
+            evidence = self.run_command()
+
+        self.assertEqual(accepted, [1])
+        self.assertEqual(
+            json.loads((evidence / "benchmark-completed.json").read_text()),
+            {"completed": True, "repetitions": 1},
+        )
+        self.assertEqual(
+            len(json.loads((evidence / "bench-repeat-0/benchmark.json").read_text())), 18
+        )
+
+    def test_default_and_explicit_repetitions_execute_the_complete_work(self) -> None:
+        for value, expected in ((None, 3), ("1", 1), ("2", 2), ("4", 4), ("5", 5)):
+            with self.subTest(value=value), patch.dict(os.environ):
+                if value is None:
+                    os.environ.pop("KUNA_BENCH_REPETITIONS", None)
+                else:
+                    os.environ["KUNA_BENCH_REPETITIONS"] = value
+                evidence = self.run_command(str(value))
+                self.assertEqual(
+                    json.loads((evidence / "benchmark-completed.json").read_text())["repetitions"],
+                    expected,
+                )
+                self.assertEqual(
+                    len(list(evidence.glob("bench-repeat-*/benchmark.json"))), expected
+                )
+
+    def test_bad_live_facts_prevent_completion(self) -> None:
+        # Internally consistent unique-key work still fails the independent hot-set
+        # requirement. Matching derived counters must not hide the wrong workload.
+        unique_only = {
+            "unique_keys": 128,
+            "size_distribution": [{"body_bytes": 65536, "objects": 128}],
+            "unique_body_bytes": 65536 * 128,
+            "retained_payload_bytes": 65536 * 128,
+            "expected_digest_bytes": 128 * 32,
+            "reused_operations": 0,
+            "repeated_put_attempts": 0,
+        }
+        cases: tuple[tuple[int, str, dict[str, object]], ...] = (
+            (0, "outcome accounting", {"admitted": {"confirmed": 0, "unknown": 0}}),
+            (
+                12,
+                "cardinality/size/reuse",
+                {"workload": {**unique_only, "first_offered_put_keys": 128}},
+            ),
+            (
+                13,
+                "cardinality/size/reuse",
+                {"workload": {**unique_only, "first_offered_put_keys": 0}},
+            ),
+            (0, "cardinality/size/reuse", {"workload": {"expected_digest_bytes": 0}}),
+            (14, "cold-page advice", {"workload": {"page_advice_files": 0}}),
+            (17, "matched inspection pair", {"initial_store": "retained"}),
+            (0, "workload differs", {"operations": 0}),
+        )
+        for case, (index, error, fields) in enumerate(cases):
+
+            def changed(
+                evidence: Path, *, index: int = index, fields: dict[str, object] = fields
+            ) -> list[dict[str, object]]:
+                # Leave saved diagnostics healthy. The executing command must reject
+                # these bad live facts without relying on a later file reread.
+                windows = [dict(window) for window in benchmark(evidence)]
+                if "workload" in fields:
+                    windows[index]["workload"] = {
+                        **object_record(windows[index]["workload"]),
+                        **object_record(fields["workload"]),
+                    }
+                else:
+                    windows[index].update(fields)
+                return windows
+
+            with (
+                self.subTest(index=index, fields=fields),
+                patch("kuna_tooling.benchmark.benchmark", side_effect=changed),
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                self.run_command(str(case))
+            self.assertFalse((self.root / str(case) / "benchmark-completed.json").exists())
+            self.assertTrue(
+                (self.root / str(case) / "bench-repeat-0/bench-capture-False.json").exists()
+            )
+        self.assertEqual(
+            self.daemon.return_value.start.call_count, self.daemon.return_value.stop.call_count
+        )
+
+    def test_empty_missing_windows_and_missing_repetitions_prevent_completion(self) -> None:
+        for count in (0, 17):
+
+            def incomplete(evidence: Path, *, count: int = count) -> Sequence[Mapping[str, object]]:
+                return benchmark(evidence)[:count]
+
+            with (
+                self.subTest(count=count),
+                patch("kuna_tooling.benchmark.benchmark", side_effect=incomplete),
+                self.assertRaisesRegex(ValueError, "incomplete benchmark windows"),
+            ):
+                self.run_command(str(count))
+            self.assertFalse((self.root / str(count) / "benchmark-completed.json").exists())
+
+        with (
+            patch.dict(os.environ, {"KUNA_BENCH_REPETITIONS": "3"}),
+            patch("kuna_tooling.benchmark.range", return_value=range(1), create=True),
+            self.assertRaisesRegex(ValueError, "repetition count differs"),
+        ):
+            self.run_command("missing-repeat")
+        self.assertFalse((self.root / "missing-repeat/benchmark-completed.json").exists())
+
+    def test_invalid_overrides_and_failed_retirement_cannot_complete(self) -> None:
+        for value in ("0", "6", "invalid"):
+            with (
+                self.subTest(value=value),
+                patch.dict(os.environ, {"KUNA_BENCH_REPETITIONS": value}),
+                self.assertRaises(ValueError),
+            ):
+                self.run_command(value)
+            self.assertFalse((self.root / value / "benchmark-completed.json").exists())
+        self.daemon.return_value.start.assert_not_called()
+        self.daemon.return_value.stop.side_effect = RuntimeError("retirement failed")
+        with self.assertRaisesRegex(RuntimeError, "retirement failed"):
+            self.run_command("retirement")
+        self.assertFalse((self.root / "retirement/benchmark-completed.json").exists())
 
 
 class DaemonLifecycleTests(unittest.TestCase):

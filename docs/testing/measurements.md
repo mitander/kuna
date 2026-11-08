@@ -96,7 +96,10 @@ capacity qualification is paused. Myran's own CI and native gates are unchanged.
 `kuna_tooling.benchmark` sends closed-loop batches, with at most one request per worker. The whole
 batch must finish before the next starts. A slow request therefore reduces the offered rate too.
 Each key has its own independently expected value. The sequence runs three times in fresh stores,
-with `KUNA_BENCH_REPETITIONS` allowing 1 through 5 repetitions.
+with `KUNA_BENCH_REPETITIONS` allowing 1 through 5 repetitions. After daemon retirement, the
+command's independent observer checks the actual repetition and window inventories, cardinalities,
+accounting and healthy progress before writing completion. `benchmark.json` remains structured
+measurement output, not a second acceptance input for the outer runner.
 
 ### Workload matrix
 

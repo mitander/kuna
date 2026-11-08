@@ -10,9 +10,6 @@ from pathlib import Path
 from kuna_tooling.evidence_json import (
     object_record,
 )
-from kuna_tooling.evidence_json import (
-    records as object_records,
-)
 
 
 def sha256(data: bytes) -> str:
@@ -115,9 +112,6 @@ class EvidenceFixture(unittest.TestCase):
 
     def read_record(self, name: str) -> dict[str, object]:
         return object_record(self.read_json(name))
-
-    def read_records(self, name: str) -> list[dict[str, object]]:
-        return object_records(self.read_json(name))
 
     def identity(self, name: str, configuration: dict[str, object]) -> None:
         self.json(

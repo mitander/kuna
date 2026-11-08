@@ -1,85 +1,47 @@
-"""Test evidence verification with independent saved files, without Linux lanes or clients."""
+"""Challenge live benchmark accounting without constructing a serialized campaign."""
 
 import unittest
-from copy import deepcopy
 
-from benchmark_evidence_fixture import write_benchmark
-from evidence_fixture import EvidenceFixture
-from kuna_tooling.benchmark_evidence import verify_benchmark
-from kuna_tooling.evidence_files import EvidenceFiles
-from kuna_tooling.evidence_identity import measurement
-from kuna_tooling.evidence_json import (
-    object_record,
-)
+from kuna_tooling.benchmark_evidence import verify_benchmark, verify_benchmark_outcomes
 
 
-class BenchmarkEvidenceTests(EvidenceFixture):
-    def fixture(self, suite: str = "bench") -> None:
-        self.assertEqual(suite, "bench")
-        write_benchmark(self)
+def healthy_window() -> dict[str, object]:
+    return {
+        "method": "PUT",
+        "pressure": False,
+        "operations": 2,
+        "offered": 2,
+        "successful": 2,
+        "rejected": 0,
+        "admitted": {"confirmed": 2, "unknown": 0},
+        "statuses": {"201": 2},
+        "latency_ms": {
+            name: {"count": 2 if name == "success" else 0}
+            for name in ("success", "rejection", "miss", "error", "timeout")
+        },
+    }
 
-    def verify(self, suite: str = "bench") -> dict[str, str]:
-        self.assertEqual(suite, "bench")
-        files = EvidenceFiles(self.artifacts)
-        verify_benchmark(
-            files,
-            measurement(files, "benchmark-identity.json", self.binary_sha256, self.source_sha256),
-        )
-        return {"evidence": "consistent"}
 
-    def test_benchmark_hot_set_cannot_become_unique_key_work(self) -> None:
-        self.fixture("bench")
-        name = "bench-repeat-0/benchmark.json"
-        original_windows = self.read_records(name)
-
-        for index in (12, 13):
-            windows = deepcopy(original_windows)
-            object_record(windows[index]["workload"]).update(
-                unique_keys=128,
-                size_distribution=[{"body_bytes": 65536, "objects": 128}],
-                unique_body_bytes=65536 * 128,
-                retained_payload_bytes=65536 * 128,
-                expected_digest_bytes=128 * 32,
-                reused_operations=0,
-                first_offered_put_keys=128 if index == 12 else 0,
-                repeated_put_attempts=0,
-            )
-            self.json(name, windows)
-
-            with (
-                self.subTest(index=index),
-                self.assertRaisesRegex(ValueError, "cardinality/size/reuse"),
-            ):
-                self.verify("bench")
-
-    def test_benchmark_accounting_must_agree_across_saved_observers(self) -> None:
-        self.fixture("bench")
-        name = "bench-repeat-0/benchmark.json"
-        original_windows = self.read_records(name)
-
+class BenchmarkOutcomeTests(unittest.TestCase):
+    def test_healthy_accounting_and_contradictions(self) -> None:
+        verify_benchmark_outcomes(healthy_window())
         for fields in (
-            {"rejected": 64},
+            {"rejected": 2},
             {"admitted": {"confirmed": 0, "unknown": 0}},
-            {"admitted": {"confirmed": 64, "unknown": 1}},
+            {"admitted": {"confirmed": 2, "unknown": 1}},
             {"statuses": {"201": 0}},
+            {"offered": True},
+            {"latency_ms": {"success": {"count": 2}}},
+            {"statuses": {"204": 2}},
+            {"pressure": True, "successful": 0},
         ):
-            windows = deepcopy(original_windows)
-            windows[0].update(fields)
-            self.json(name, windows)
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                verify_benchmark_outcomes({**healthy_window(), **fields})
 
-            with (
-                self.subTest(fields=fields),
-                self.assertRaisesRegex(ValueError, "outcome accounting"),
-            ):
-                self.verify("bench")
-
-    def test_pressure_statuses_preserve_error_and_507_ambiguity(self) -> None:
-        self.fixture("bench")
-        name = "bench-repeat-0/benchmark.json"
-        original_windows = self.read_records(name)
-
-        # Some requests must succeed under pressure, but errors are allowed. Saved 507s omit bodies.
-        for status, outcome, accepted in [
+    def test_pressure_statuses_preserve_errors_and_507_ambiguity(self) -> None:
+        # The live response observer owns the body-dependent 507 decision. This
+        # independent aggregate check must not reinterpret either split as proof.
+        for status, outcome, accepted in (
             ("500", "rejection", False),
             ("500", "error", True),
             ("503", "rejection", True),
@@ -88,42 +50,47 @@ class BenchmarkEvidenceTests(EvidenceFixture):
             ("507", "error", True),
             ("None", "timeout", True),
             ("None", "error", True),
-        ]:
-            windows = deepcopy(original_windows)
-            pressure_window = windows[15]
-            pressure_window.update(
-                successful=1,
-                rejected=383 if outcome == "rejection" else 0,
-                admitted={"confirmed": 1, "unknown": 0 if outcome == "rejection" else 383},
-                statuses={"201": 1, status: 383},
-                latency_ms={
-                    group: {"count": 1 if group == "success" else (383 if group == outcome else 0)}
-                    for group in ["success", "rejection", "miss", "error", "timeout"]
+        ):
+            window = {
+                **healthy_window(),
+                "pressure": True,
+                "successful": 1,
+                "rejected": 1 if outcome == "rejection" else 0,
+                "admitted": {"confirmed": 1, "unknown": 0 if outcome == "rejection" else 1},
+                "statuses": {"201": 1, status: 1},
+                "latency_ms": {
+                    group: {"count": 1 if group in ("success", outcome) else 0}
+                    for group in ("success", "rejection", "miss", "error", "timeout")
                 },
-            )
-            self.json(name, windows)
-
+            }
             with self.subTest(status=status, outcome=outcome):
                 if accepted:
-                    self.verify("bench")
+                    verify_benchmark_outcomes(window)
                 else:
                     with self.assertRaisesRegex(ValueError, "status/outcome classifications"):
-                        self.verify("bench")
+                        verify_benchmark_outcomes(window)
 
-    def test_benchmark_marker_cannot_hide_empty_or_corrupt_windows(self) -> None:
-        self.fixture("bench")
-        original_windows = self.read_records("bench-repeat-0/benchmark.json")
-
-        for windows in [
-            [],
-            original_windows[:-1],
-            [dict(original_windows[0], successful=0), *original_windows[1:]],
-            [dict(original_windows[0], operations=0), *original_windows[1:]],
-        ]:
-            self.json("bench-repeat-0/benchmark.json", windows)
-
-            with self.assertRaises(ValueError):
-                self.verify("bench")
+    def test_controls_do_not_accept_empty_campaigns(self) -> None:
+        configuration = {
+            "repetitions": 1,
+            "response_hashing": True,
+            "transfer_quota_bytes": 1073741824,
+            "pressure_quota_bytes": 16777216,
+        }
+        empty_campaigns: tuple[list[list[dict[str, object]]], ...] = ([], [[]])
+        for repetitions in empty_campaigns:
+            with self.subTest(repetitions=repetitions), self.assertRaises(ValueError):
+                verify_benchmark(repetitions, configuration)
+        for fields in (
+            {"repetitions": 0},
+            {"repetitions": 6},
+            {"repetitions": True},
+            {"response_hashing": False},
+            {"transfer_quota_bytes": 16777216},
+            {"pressure_quota_bytes": 1073741824},
+        ):
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "count|controls"):
+                verify_benchmark([], {**configuration, **fields})
 
 
 if __name__ == "__main__":

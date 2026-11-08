@@ -1,4 +1,4 @@
-"""Challenge common identity/completion and benchmark acceptance independently of dispatch."""
+"""Challenge common identity and post-retirement completion independently of dispatch."""
 
 import os
 import shutil
@@ -8,7 +8,6 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from benchmark_evidence_fixture import write_benchmark
 from evidence_fixture import EvidenceFixture, sha256
 from kuna_tooling.evidence_json import array, object_record
 from kuna_tooling.verify_evidence import verify_assembled_data
@@ -30,7 +29,8 @@ class AssembledEvidenceTests(EvidenceFixture):
                 self.identity("client-identity.json", {"profile": "pinned client"})
                 self.json("client-completed.json", {"completed": True})
             elif suite == "bench":
-                write_benchmark(self)
+                self.identity("benchmark-identity.json", {"repetitions": 1})
+                self.json("benchmark-completed.json", {"completed": True, "repetitions": 1})
                 phases += ["benchmark"]
             else:
                 self.fail("unknown fixture suite")
@@ -57,7 +57,7 @@ class AssembledEvidenceTests(EvidenceFixture):
             [
                 sys.executable,
                 "-c",
-                "import sys; from kuna_tooling import verify_evidence; unexpected = {'kuna_tooling.client', 'kuna_tooling.client_evidence', 'kuna_tooling.ripgrep', 'kuna_tooling.compiler_probe', 'kuna_tooling.client_fixture', 'kuna_tooling.run'} & sys.modules.keys(); assert not unexpected, unexpected",
+                "import sys; from kuna_tooling import verify_evidence; unexpected = {'kuna_tooling.client', 'kuna_tooling.client_evidence', 'kuna_tooling.ripgrep', 'kuna_tooling.compiler_probe', 'kuna_tooling.client_fixture', 'kuna_tooling.benchmark', 'kuna_tooling.benchmark_evidence', 'kuna_tooling.run'} & sys.modules.keys(); assert not unexpected, unexpected",
             ],
             env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent)},
             capture_output=True,
@@ -71,12 +71,18 @@ class AssembledEvidenceTests(EvidenceFixture):
         for suites in ([], ["client"], ["bench"]):
             self.assembled(suites)
             self.verify()
-        self.assembled(["client"])
-        self.write("client/results.json", b"diagnostic file is not a second acceptance format")
-        self.verify()
-        (self.artifacts / "client/client-completed.json").unlink()
-        with self.assertRaises(OSError):
+        for suite, diagnostic, completion in (
+            ("client", "results.json", "client-completed.json"),
+            ("bench", "bench-repeat-0/benchmark.json", "benchmark-completed.json"),
+        ):
+            self.assembled([suite])
+            self.write(
+                f"{suite}/{diagnostic}", b"diagnostic file is not a second acceptance format"
+            )
             self.verify()
+            (self.artifacts / suite / completion).unlink()
+            with self.assertRaises(OSError):
+                self.verify()
 
     def test_missing_failed_or_wrong_phase_selection_cannot_complete(self) -> None:
         self.assembled(["client"])

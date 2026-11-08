@@ -13,7 +13,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
-from kuna_tooling.evidence_json import object_record, records, require
+from kuna_tooling.evidence_json import object_record, require
 
 JSON_BYTES_MAX = 4 * 1024 * 1024
 TOTAL_BYTES_MAX = 512 * 1024 * 1024
@@ -100,9 +100,6 @@ class EvidenceFiles:
 
     def json(self, relative: str) -> dict[str, object]:
         return object_record(json.loads(self.read(relative)))
-
-    def records(self, relative: str) -> list[dict[str, object]]:
-        return records(json.loads(self.read(relative)))
 
     def completed(self, relative: str) -> dict[str, object]:
         value = self.json(relative)

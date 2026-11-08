@@ -86,9 +86,8 @@ class EvidenceFileTests(unittest.TestCase):
         malformed_arrays: list[object] = [None, {}, [None], [1], ["record"], [[]]]
         for value in malformed_arrays:
             with self.subTest(value=value):
-                self.json("shape.json", value)
                 with self.assertRaises(ValueError):
-                    files.records("shape.json")
+                    object_records(value)
 
     def test_paths_links_special_files_and_bounds(self) -> None:
         files = EvidenceFiles(self.artifacts)

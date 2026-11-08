@@ -398,9 +398,10 @@ observations and explicit measurement/repetition withdrawals.
 Open `summary.json` for selected work, tested source/executable digests, phase status, timings and
 logs. Every selected workload and evidence check must pass. A killed runner may leave status
 `running`. Client completion is `client/client-completed.json`, written after live acceptance and
-owned-process retirement. Schema-version-3 summaries report the single `client-journey` phase after
-preparation. Worker logs, statistics, artifact hashes and traces remain under `client/a/` and
-`client/b/`.
+owned-process retirement. Benchmark completion is `bench/benchmark-completed.json`, written after
+independent live acceptance of every requested repetition and daemon retirement. Schema-version-3
+summaries report the single `client-journey` phase after preparation. Worker logs, statistics,
+artifact hashes and traces remain under `client/a/` and `client/b/`.
 
 The output retains the executable, identities, raw observations and verification phase status in
 `summary.json`. There is no separate `verification.json` certification report or public saved-report
@@ -426,9 +427,11 @@ artifact completeness, cache outcomes and startup publication in the live client
 reruns and protected access. Scenarios retain causal fault ordering and physical observations.
 [measurement.py](../tests/kuna_tooling/measurement.py) keeps shared identities, store observations
 and HTTP benchmark measurements, not a client resource sampler.
-[verify_evidence.py](../tests/kuna_tooling/verify_evidence.py) checks common identity/completion and
-benchmark observations during execution. Offline tests challenge these owners in `ci` without a live
-compiler campaign.
+[benchmark_evidence.py](../tests/kuna_tooling/benchmark_evidence.py) independently judges the
+benchmark's live repetitions, windows and accounting before completion.
+[verify_evidence.py](../tests/kuna_tooling/verify_evidence.py) checks common identity/completion,
+not a second interpretation of either suite's result files. Offline tests challenge these owners in
+`ci` without a live compiler campaign.
 
 ## Testing references
 

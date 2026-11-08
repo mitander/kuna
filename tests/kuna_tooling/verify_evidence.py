@@ -7,10 +7,9 @@ The coordinator owns command outcomes and calls this before reporting success.
 from collections.abc import Mapping
 from pathlib import Path
 
-from kuna_tooling.benchmark_evidence import verify_benchmark
 from kuna_tooling.evidence_files import EvidenceFiles
 from kuna_tooling.evidence_identity import measurement, verify_run_files
-from kuna_tooling.evidence_json import array, digest, require, text
+from kuna_tooling.evidence_json import array, count, digest, require, text
 
 
 def verify_assembled_data(
@@ -49,6 +48,11 @@ def verify_assembled_data(
             measurement(files, "client-identity.json", binary_sha256, source_sha256)
             files.completed("client-completed.json")
         elif suite == "bench":
-            verify_benchmark(
-                files, measurement(files, "benchmark-identity.json", binary_sha256, source_sha256)
+            configuration = measurement(
+                files, "benchmark-identity.json", binary_sha256, source_sha256
+            )
+            completion = files.completed("benchmark-completed.json")
+            require(
+                count(completion["repetitions"]) == count(configuration["repetitions"]),
+                "benchmark repetition count differs",
             )

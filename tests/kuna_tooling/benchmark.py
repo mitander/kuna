@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Literal, NamedTuple, TypedDict, TypeGuard
 
+from kuna_tooling.benchmark_evidence import verify_benchmark
 from kuna_tooling.measurement import ProcessUsage, measurement_identity, process_usage, write_json
 from kuna_tooling.server import Daemon, object_path
 
@@ -351,7 +352,7 @@ def require_bounded_allocations(
             )
 
 
-def benchmark(evidence: Path) -> None:
+def benchmark(evidence: Path) -> list[WorkloadResult | InspectionPairResult]:
     results: list[WorkloadResult | InspectionPairResult] = []
     with tempfile.TemporaryDirectory(prefix="kuna-bench-") as directory:
         for pressure in (False, True):
@@ -457,6 +458,7 @@ def benchmark(evidence: Path) -> None:
                 write_json(evidence / "benchmark.json", results)
             finally:
                 daemon.stop()
+    return results
 
 
 def main() -> None:
@@ -466,24 +468,23 @@ def main() -> None:
     if not 1 <= repetition_count <= 5:
         raise ValueError("KUNA_BENCH_REPETITIONS must be between 1 and 5")
 
-    write_json(
-        evidence / "benchmark-identity.json",
-        measurement_identity(
-            evidence,
-            {
-                "repetitions": repetition_count,
-                "transfer_quota_bytes": TRANSFER_QUOTA_BYTES,
-                "pressure_quota_bytes": PRESSURE_QUOTA_BYTES,
-                "response_hashing": True,
-            },
-        ),
-    )
+    configuration = {
+        "repetitions": repetition_count,
+        "transfer_quota_bytes": TRANSFER_QUOTA_BYTES,
+        "pressure_quota_bytes": PRESSURE_QUOTA_BYTES,
+        "response_hashing": True,
+    }
+    write_json(evidence / "benchmark-identity.json", measurement_identity(evidence, configuration))
 
+    repetitions: list[list[WorkloadResult | InspectionPairResult]] = []
     for repetition in range(repetition_count):
         repetition_evidence = evidence / f"bench-repeat-{repetition}"
         repetition_evidence.mkdir(exist_ok=True)
-        benchmark(repetition_evidence)
+        repetitions.append(benchmark(repetition_evidence))
 
+    # Acceptance uses the actual observations, after all daemons and stores retire.
+    # Saved windows remain measurement output, not another acceptance input.
+    verify_benchmark(repetitions, configuration)
     write_json(
         evidence / "benchmark-completed.json", {"completed": True, "repetitions": repetition_count}
     )
