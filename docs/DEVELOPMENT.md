@@ -64,8 +64,10 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/offline -t tests
 
 Use `PYTHONPATH=tests python3 -m unittest offline.test_client` for one module. Shared daemon and
 measurement controls live in `test_server_fixture.py` and `test_measurement.py`, not in benchmark or
-client campaign tests. `test_sccache.py` owns the process-inventory controls. Executable, socket and
-opt-in protected tests retain their root-level entry points and separate gates.
+client campaign tests. `test_resources.py` checks shared root ownership and effective native,
+benchmark and standalone composition. `test_sccache.py` owns the process-inventory controls.
+Executable, socket and opt-in protected tests retain their root-level entry points and separate
+gates.
 
 ## Native checks
 

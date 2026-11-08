@@ -425,9 +425,15 @@ separate compiler-command and daemon retirement. The session owns cleanup before
 even if its command fails or loses its reply. Its process inventory is bounded by the fixture
 process's birth: older host services cannot own its fresh socket roots. Unreadable in-scope
 processes keep retirement unresolved. Closing a fixture attempts each independent resource's
-retirement even when another stop fails. `ClientResources` removes work, socket and trust roots only
-after all registered cleanup succeeds. Failed cleanup reports and retains those private roots, which
-can contain fixture credentials and are not copied into result artifacts. Workloads collect compiler
+retirement even when another stop fails. The shared `resources.py::FixtureResources` owns dependent
+roots for client, executable, transport, benchmark and coverage fixtures. It removes them only after
+all registered cleanup succeeds, including when the scenario failed. Failed cleanup reports and
+retains private roots without a directory finalizer. A close retry repeats the cleanup sequence,
+including final credential redaction. The trace proxy owns and joins both its serving thread and
+request handlers. Listener closure alone cannot settle a held request or its final trace write.
+Retained roots can contain fixture credentials and are not copied into result artifacts. The
+standalone permission observer keeps its no-checkout-import boundary and independently requires its
+issued children to have retired before removing its private workspace. Workloads collect compiler
 outputs and statistics. [client_evidence.py](../tests/kuna_tooling/client_evidence.py) independently
 judges required work, artifact completeness, cache outcomes and startup publication in the live
 client command, prepared reruns and protected access. Scenarios retain causal fault ordering and

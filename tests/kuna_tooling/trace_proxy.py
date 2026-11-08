@@ -12,10 +12,14 @@ import json
 import socket
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TypedDict
 
+from kuna_tooling.resources import retire_thread
 from kuna_tooling.server import UnixHTTPConnection
+
+RETIREMENT_SECONDS = 10
 
 
 class RequestEvent(TypedDict):
@@ -55,6 +59,9 @@ class TraceProxy(http.server.ThreadingHTTPServer):
         self.backend_socket = backend_socket
         if unix_socket is not None:
             self.address_family = socket.AF_UNIX
+        self._serving_thread: threading.Thread | None = None
+        self._handler_lock = threading.Lock()
+        self._handlers: list[threading.Thread] = []
         super().__init__(("127.0.0.1", 0), TraceHandler)
         self.backend_port = backend_port
         self.trace_path = trace_path
@@ -65,6 +72,74 @@ class TraceProxy(http.server.ThreadingHTTPServer):
 
         self.lock = threading.Lock()
         self.records: list[TraceEvent] = []
+
+    def start(self) -> None:
+        """Start serving after the caller has acquired cleanup ownership."""
+        if self._serving_thread is not None:
+            raise RuntimeError("trace proxy is already started")
+        if self.socket.fileno() < 0:
+            raise RuntimeError("trace proxy listener is closed")
+        thread = threading.Thread(target=self.serve_forever, daemon=True)
+        self._serving_thread = thread
+        try:
+            thread.start()
+        except BaseException:
+            self.server_close()
+            # An interrupted start can create a thread before its identity is observable.
+            # Keep the issued start owned rather than infer absence from a missing identity.
+            raise
+
+    def process_request(self, request: object, client_address: object) -> None:
+        if not isinstance(request, socket.socket):
+            raise TypeError("trace proxy requires a stream socket")
+        # Register before start, so stopping the serving loop also stops handler admission.
+        # Daemon threads still need explicit retirement before diagnostic/root release.
+        thread = threading.Thread(
+            target=self.process_request_thread, args=(request, client_address), daemon=True
+        )
+        with self._handler_lock:
+            self._handlers = [
+                item for item in self._handlers if item.ident is None or item.is_alive()
+            ]
+            self._handlers.append(thread)
+        try:
+            thread.start()
+        except BaseException:
+            self.shutdown_request(request)
+            raise
+
+    def _stop_serving(self) -> None:
+        if self._serving_thread is not None:
+            if self._serving_thread.ident is None:
+                raise RuntimeError("fixture serving thread startup is unresolved")
+            self.shutdown()
+            retire_thread(self._serving_thread, timeout_seconds=RETIREMENT_SECONDS)
+            self._serving_thread = None
+
+    def _retire_handlers(self) -> None:
+        with self._handler_lock:
+            handlers = list(self._handlers)
+        deadline = time.monotonic() + RETIREMENT_SECONDS
+
+        def retire(thread: threading.Thread) -> None:
+            retire_thread(thread, timeout_seconds=max(0, deadline - time.monotonic()))
+
+        with ExitStack() as cleanup:
+            for thread in handlers:
+                cleanup.callback(retire, thread)
+        with self._handler_lock:
+            self._handlers.clear()
+
+    def stop(self) -> None:
+        """Stop admission, then drain every owned thread without inventing request settlement.
+
+        A timed-out handler remains owned for a later retry. Closing the listener or joining the
+        serving thread cannot establish that upstream work settled or the final trace was written.
+        """
+        with ExitStack() as cleanup:
+            cleanup.callback(self._retire_handlers)
+            cleanup.callback(self.server_close)
+            cleanup.callback(self._stop_serving)
 
     def server_bind(self) -> None:
         if self.unix_socket is None:

@@ -9,14 +9,13 @@ import http.client
 import json
 import os
 import socket
-import tempfile
-import threading
 import time
 import unittest
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Protocol
 
+from kuna_tooling.resources import FixtureResources
 from kuna_tooling.server import Daemon, binary_path, object_path, unused_port
 from kuna_tooling.trace_proxy import TraceProxy
 from transport_backend_fixture import Upstream
@@ -37,9 +36,9 @@ class TransportCases(unittest.TestCase, ABC):
     proxy_binary_environment: str
 
     def setUp(self) -> None:
-        self.directory = tempfile.TemporaryDirectory(prefix="kuna-transport-", dir="/tmp")
-        self.addCleanup(self.directory.cleanup)
-        self.root = Path(self.directory.name)
+        self.resources = FixtureResources()
+        self.addCleanup(self.resources.close)
+        self.root = self.resources.directory(prefix="kuna-transport-", parent=Path("/tmp"))
         self.observations: list[dict[str, object]] = []
         self.addCleanup(self.save_observations)
 
@@ -349,11 +348,8 @@ class TransportCases(unittest.TestCase, ABC):
     def test_interrupted_upload_and_lost_publication_reply_preserve_physical_truth(self) -> None:
         daemon = self.daemon()
         trace = self.trace(daemon)
-        self.addCleanup(trace.server_close)
-        thread = threading.Thread(target=trace.serve_forever)
-        thread.start()
-        self.addCleanup(thread.join, 5)
-        self.addCleanup(trace.shutdown)
+        self.resources.callback(trace.stop)
+        trace.start()
         proxy = self.proxy(trace)
         path = object_path("e" * 64)
         trace.should_interrupt_next_put = True

@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Literal
 
+from kuna_tooling.resources import retire_thread
+
 Mode = Literal["stall_headers", "lost_reply", "short_get", "cancel", "echo", "write_stall"]
 
 
@@ -19,9 +21,6 @@ class Upstream:
         self.mode = mode
         self.unix_socket = unix_socket
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.listener.bind(str(unix_socket))
-        self.listener.listen()
-        self.listener.settimeout(0.1)
         self.stop = threading.Event()
         self.started = threading.Event()
         self.cancelled = threading.Event()
@@ -33,6 +32,20 @@ class Upstream:
         self.close_seconds: float | None = None
         self.error: BaseException | None = None
         self.thread = threading.Thread(target=self.serve)
+        self._start_issued = False
+        try:
+            self.listener.bind(str(unix_socket))
+            self.listener.listen()
+            self.listener.settimeout(0.1)
+        except BaseException:
+            self.listener.close()
+            raise
+
+    def start(self) -> None:
+        """Issue serving only after the caller owns close, including an interrupted start."""
+        if self._start_issued:
+            raise RuntimeError("upstream serving start is already owned")
+        self._start_issued = True
         self.thread.start()
 
     def serve(self) -> None:
@@ -109,9 +122,10 @@ class Upstream:
 
     def close(self) -> None:
         self.stop.set()
-        self.thread.join(timeout=5)
-        if self.thread.is_alive():
-            raise RuntimeError("transport upstream observer did not retire")
-        self.listener.close()
+        try:
+            if self._start_issued:
+                retire_thread(self.thread, timeout_seconds=5)
+        finally:
+            self.listener.close()
         if self.error is not None:
             raise RuntimeError("transport upstream observer failed") from self.error

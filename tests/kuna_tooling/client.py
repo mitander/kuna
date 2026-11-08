@@ -22,11 +22,12 @@ from kuna_tooling.client_evidence import (
     verify_workers,
     verify_writer,
 )
-from kuna_tooling.client_fixture import BACKEND_CAPACITY_BYTES, ClientFixture, ClientResources
+from kuna_tooling.client_fixture import BACKEND_CAPACITY_BYTES, ClientFixture
 from kuna_tooling.client_records import BuildResult, ProbeResult
 from kuna_tooling.compiler_probe import CompilerProbe
 from kuna_tooling.evidence_files import EvidenceFiles
 from kuna_tooling.measurement import measurement_identity, write_json
+from kuna_tooling.resources import FixtureResources
 from kuna_tooling.ripgrep import BUILD_JOBS, RipgrepWorkload
 
 
@@ -110,7 +111,9 @@ class ClientSuite:
         return reference
 
 
-def prepare_workers(fixture: Path, evidence: Path, cleanup: ClientResources) -> list[ClientFixture]:
+def prepare_workers(
+    fixture: Path, evidence: Path, cleanup: FixtureResources
+) -> list[ClientFixture]:
     worker_workspace = cleanup.directory(prefix="client-workers-", parent=fixture.parent)
     workers: list[ClientFixture] = []
     backend_port: int | None = None
@@ -134,6 +137,7 @@ def prepare_workers(fixture: Path, evidence: Path, cleanup: ClientResources) -> 
             backend_port=backend_port,
         )
         cleanup.callback(worker.close)
+        worker.start()
         backend_port = worker.backend_port
         workers.append(worker)
     return workers
@@ -157,7 +161,7 @@ def simultaneous_probes(a: ClientFixture, b: ClientFixture) -> None:
 
 
 def run(evidence: Path) -> None:
-    with ClientResources() as cleanup:
+    with FixtureResources() as cleanup:
         a, b = prepare_workers(Path.cwd().resolve(), evidence, cleanup)
         layouts: list[dict[str, object]] = []
         for worker in (a, b):

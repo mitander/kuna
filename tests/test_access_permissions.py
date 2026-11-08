@@ -16,6 +16,7 @@ import os
 import platform
 import pwd
 import secrets
+import shutil
 import socket
 import ssl
 import stat
@@ -23,6 +24,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TypeGuard
 
@@ -112,6 +115,32 @@ def retire(process: subprocess.Popen[bytes] | None) -> None:
         process.wait(timeout=5)
 
 
+@contextmanager
+def permission_workspace(processes: list[subprocess.Popen[bytes]]) -> Generator[Path, None, None]:
+    """Keep standalone private paths until every issued child is independently observed retired.
+
+    This observer is transferred without a checkout. Keep this small physical-retirement check
+    local instead of importing caller-writable fixture helpers into the privileged guest.
+    """
+    root = Path(tempfile.mkdtemp(prefix="kuna-permissions-", dir="/var/tmp"))
+    try:
+        yield root
+    finally:
+        try:
+            require(
+                all(process.poll() is not None for process in processes),
+                "fixture processes did not retire",
+            )
+        except BaseException:
+            print(
+                "retained permission fixture root after unresolved retirement:",
+                root,
+                file=sys.stderr,
+            )
+            raise
+        shutil.rmtree(root)
+
+
 def _issue_certificate(
     *,
     certificate: Path,
@@ -184,8 +213,8 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
     gateway: subprocess.Popen[bytes] | None = None
     secret_values: list[bytes] = []
     observations: dict[str, object] = {}
-    with tempfile.TemporaryDirectory(prefix="kuna-permissions-", dir="/var/tmp") as directory:
-        root = Path(directory)
+    processes: list[subprocess.Popen[bytes]] = []
+    with permission_workspace(processes) as root:
         root.chmod(0o711)
         store, runtime, instance = root / "store", root / "run", root / "proxy"
         for path, uid, gid, mode in (
@@ -305,6 +334,7 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                     stdout=backend_log,
                     stderr=subprocess.STDOUT,
                 )
+                processes.append(backend)
                 deadline = time.monotonic() + 5
                 while (
                     not (endpoint.exists() and operator_endpoint.exists())
@@ -334,6 +364,7 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                     stdout=proxy_log,
                     stderr=subprocess.STDOUT,
                 )
+                processes.append(gateway)
                 context = ssl.create_default_context(cafile=str(ca_certificate))
 
                 def request(

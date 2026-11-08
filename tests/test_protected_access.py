@@ -16,6 +16,7 @@ from pathlib import Path
 
 import transport_cases
 from kuna_tooling.protected_access import BCRYPT_COST, CONFIG, ProtectedNginx
+from kuna_tooling.resources import retire_thread
 from kuna_tooling.server import Daemon, object_path
 from kuna_tooling.trace_proxy import TraceProxy
 from transport_backend_fixture import Upstream
@@ -34,7 +35,7 @@ class ProtectedAccessTests(transport_cases.TransportCases):
             unix_socket=self.root / "daemon.sock",
             operator_socket=self.root / "operator.sock",
         )
-        self.addCleanup(daemon.stop)
+        self.resources.callback(daemon.stop)
         daemon.start()
         return daemon
 
@@ -50,7 +51,8 @@ class ProtectedAccessTests(transport_cases.TransportCases):
             raise ValueError("unknown upstream mode")
         endpoint = self.root / f"upstream-{len(list(self.root.glob('upstream-*.sock')))}.sock"
         upstream = Upstream(mode, unix_socket=endpoint)
-        self.addCleanup(upstream.close)
+        self.resources.callback(upstream.close)
+        upstream.start()
         return upstream
 
     def proxy(self, upstream: Daemon | Upstream | TraceProxy | int) -> ProtectedNginx:
@@ -66,7 +68,7 @@ class ProtectedAccessTests(transport_cases.TransportCases):
             endpoint,
             operator_socket=upstream.operator_socket if isinstance(upstream, Daemon) else None,
         )
-        self.addCleanup(proxy.stop)
+        self.resources.callback(proxy.stop)
         proxy.start()
         self.observations.append(
             {"bcrypt_cost": BCRYPT_COST, "hash_generation_seconds": proxy.hash_seconds}
@@ -300,7 +302,7 @@ class ProtectedAccessTests(transport_cases.TransportCases):
                 connection.close()
 
         client = threading.Thread(target=upload)
-        self.addCleanup(client.join, 8)
+        self.resources.callback(lambda: retire_thread(client, timeout_seconds=8))
         client.start()
         self.assertTrue(upstream.started.wait(3))
         self.assertTrue(
@@ -340,7 +342,7 @@ class ProtectedAccessTests(transport_cases.TransportCases):
             operator_socket=proxy.operator_socket,
         )
         replacement.port, replacement.operator_port = ports
-        self.addCleanup(replacement.stop)
+        self.resources.callback(replacement.stop)
         replacement.start()
         self.assertEqual(self.request(replacement, "GET", "/")[0], 405)
         self.assertEqual(

@@ -15,6 +15,7 @@ import unittest
 import xml.etree.ElementTree as xml
 from pathlib import Path
 
+from kuna_tooling.resources import FixtureResources
 from kuna_tooling.server import CoreSnapshot, Daemon, binary_path, object_path, unused_port
 
 
@@ -71,11 +72,11 @@ class ReplayEvidenceTests(unittest.TestCase):
 
 class NativeServerTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.directory = tempfile.TemporaryDirectory(prefix="kuna-native-")
-        self.addCleanup(self.directory.cleanup)
-        self.root = Path(self.directory.name)
+        self.resources = FixtureResources()
+        self.addCleanup(self.resources.close)
+        self.root = self.resources.directory(prefix="kuna-native-")
         self.daemon = Daemon(self.root)
-        self.addCleanup(lambda: self.daemon.stop())
+        self.resources.callback(lambda: self.daemon.stop())
         self.daemon.start()
 
         self.key = hashlib.sha256(b"compiler inputs, not payload").hexdigest()
@@ -606,16 +607,16 @@ class NativeServerTests(unittest.TestCase):
 class UnixServingTests(unittest.TestCase):
     def setUp(self) -> None:
         # Keep paths short enough for sockaddr_un on both supported native platforms.
-        directory = tempfile.TemporaryDirectory(prefix="kuna-unix-", dir="/tmp")
-        self.addCleanup(directory.cleanup)
-        self.work = Path(directory.name)
+        self.resources = FixtureResources()
+        self.addCleanup(self.resources.close)
+        self.work = self.resources.directory(prefix="kuna-unix-", parent=Path("/tmp"))
         self.store = self.work / "store"
         self.store.mkdir(mode=0o700)
         self.runtime = self.work / "run"
         self.runtime.mkdir(mode=0o700)
         self.endpoint = self.runtime / "http.sock"
         self.daemon = Daemon(self.store, unix_socket=self.endpoint)
-        self.addCleanup(self.daemon.stop)
+        self.resources.callback(self.daemon.stop)
 
     def rejected_start(self, store: Path, endpoint: Path) -> None:
         result = subprocess.run(

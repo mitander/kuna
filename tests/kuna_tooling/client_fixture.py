@@ -5,15 +5,9 @@ Cargo build or compiler probe. Close it before removing its work and socket root
 """
 
 import json
-import shutil
-import sys
-import tempfile
-import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from contextlib import ExitStack
 from pathlib import Path
-from types import TracebackType
-from typing import Literal
 
 from kuna_tooling.client_command import ClientCommands
 from kuna_tooling.client_records import CommandResult
@@ -23,49 +17,6 @@ from kuna_tooling.server import Daemon, unused_port
 from kuna_tooling.trace_proxy import TraceProxy
 
 BACKEND_CAPACITY_BYTES = 1024 * 1048576
-
-
-class ClientResources:
-    """Retire clients before removing their dependent private roots. Single-use context.
-
-    All registered retirements are attempted. If one remains unresolved, every root is retained
-    without a garbage-collection finalizer that could silently remove a daemon's shutdown path.
-    """
-
-    def __init__(self) -> None:
-        self._retirements = ExitStack()
-        self._directories = ExitStack()
-        self._roots: list[Path] = []
-        self._entered = False
-
-    def __enter__(self) -> "ClientResources":
-        if self._entered:
-            raise RuntimeError("client resource scopes cannot be reused")
-        self._entered = True
-        return self
-
-    def __exit__(
-        self,
-        error_type: type[BaseException] | None,
-        error: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> Literal[False]:
-        try:
-            self._retirements.__exit__(error_type, error, traceback)
-        except BaseException:
-            print("retained client roots after cleanup failure:", *self._roots, file=sys.stderr)
-            raise
-        self._directories.__exit__(error_type, error, traceback)
-        return False
-
-    def directory(self, *, prefix: str, parent: Path | None = None) -> Path:
-        root = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
-        self._roots.append(root)
-        self._directories.callback(shutil.rmtree, root)
-        return root
-
-    def callback(self, retire: Callable[[], None]) -> None:
-        self._retirements.callback(retire)
 
 
 class ClientFixture:
@@ -106,16 +57,15 @@ class ClientFixture:
         self._backend_port = backend_port if backend_port is not None else unused_port()
         self.daemon: Daemon | None = None
         self.proxy: TraceProxy | None = None
-        self.proxy_thread: threading.Thread | None = None
-        if mode == "trace":
-            self.proxy = TraceProxy(self.backend_port, evidence / "http.jsonl")
-            self.proxy_thread = threading.Thread(target=self.proxy.serve_forever, daemon=True)
-            try:
-                self.proxy_thread.start()
-            except BaseException:
-                self.proxy.server_close()
-                raise
         self.results: list[dict[str, object]] = []
+
+    def start(self) -> None:
+        """Start the observed route only after the caller owns close, including partial startup."""
+        if self.mode == "trace":
+            if self.proxy is not None:
+                raise RuntimeError("client trace route is already acquired")
+            self.proxy = TraceProxy(self.backend_port, self.evidence / "http.jsonl")
+            self.proxy.start()
 
     @property
     def backend_port(self) -> int:
@@ -145,6 +95,8 @@ class ClientFixture:
 
     def cache_endpoint(self) -> str:
         """Selected gateway, or the existing direct/trace destination. Fixed for this session."""
+        if self.mode == "trace" and self.proxy is None:
+            raise RuntimeError("start the trace fixture before selecting its endpoint")
         return self._cache_endpoint or (
             f"http://127.0.0.1:{self.proxy.server_port if self.proxy else self.backend_port}"
         )
@@ -168,18 +120,10 @@ class ClientFixture:
         write_json(self.evidence / "results.json", self.results)
         print(name, json.dumps(result), flush=True)
 
-    def _join_proxy(self) -> None:
-        if self.proxy_thread is not None:
-            self.proxy_thread.join(timeout=10)
-            if self.proxy_thread.is_alive():
-                raise RuntimeError("fixture proxy thread did not retire")
-
     def close(self) -> None:
         """Attempt every owned retirement even if another resource fails to stop."""
         with ExitStack() as cleanup:
             if self.proxy:
-                cleanup.callback(self._join_proxy)
-                cleanup.callback(self.proxy.server_close)
-                cleanup.callback(self.proxy.shutdown)
+                cleanup.callback(self.proxy.stop)
             cleanup.callback(self.stop_backend)
             cleanup.callback(self.session.stop, "cleanup")

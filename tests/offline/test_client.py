@@ -19,9 +19,10 @@ from unittest.mock import Mock, patch
 from kuna_tooling.client import ClientSuite, main, prepare_workers
 from kuna_tooling.client_command import ClientCommands
 from kuna_tooling.client_evidence import verify_reader
-from kuna_tooling.client_fixture import ClientFixture, ClientResources
+from kuna_tooling.client_fixture import ClientFixture
 from kuna_tooling.compiler_probe import CompilerProbe
 from kuna_tooling.protected_client import run as protected_run
+from kuna_tooling.resources import FixtureResources
 from kuna_tooling.ripgrep import RipgrepWorkload
 from kuna_tooling.sccache import SccacheSession, client_processes
 
@@ -123,7 +124,7 @@ class ClientTests(unittest.TestCase):
                 def prepare(
                     _source: Path,
                     _evidence: Path,
-                    cleanup: ClientResources,
+                    cleanup: FixtureResources,
                     *,
                     workers: list[Mock] = workers,
                     evidence: Path = evidence,
@@ -411,7 +412,7 @@ class ClientTests(unittest.TestCase):
                 patch("kuna_tooling.client.ClientFixture", side_effect=construct),
                 patch("kuna_tooling.client.subprocess.run", side_effect=clone),
                 expected,
-                ClientResources() as cleanup,
+                FixtureResources() as cleanup,
             ):
                 prepare_workers(self.root / "fixture", evidence, cleanup)
             self.assertEqual(ports, [12345, 12345])
@@ -579,24 +580,11 @@ class ClientTests(unittest.TestCase):
                     process.kill()
                 process.wait(timeout=5)
 
-    def test_fixture_rejects_a_proxy_thread_that_did_not_retire(self) -> None:
-        proxy, thread = Mock(), Mock()
-        thread.is_alive.return_value = True
-        self.fixture.proxy, self.fixture.proxy_thread = proxy, thread
-        try:
-            with self.assertRaisesRegex(RuntimeError, "proxy thread did not retire"):
-                self.fixture.close()
-            proxy.shutdown.assert_called_once()
-            proxy.server_close.assert_called_once()
-        finally:
-            self.fixture.proxy, self.fixture.proxy_thread = None, None
-
     def test_fixture_attempts_every_cleanup_after_an_independent_failure(self) -> None:
         events: list[str] = []
-        for failing in ("session", "backend", "shutdown", "close"):
-            proxy, thread = Mock(), Mock()
-            thread.is_alive.return_value = False
-            self.fixture.proxy, self.fixture.proxy_thread = proxy, thread
+        for failing in ("session", "backend", "proxy"):
+            proxy = Mock()
+            self.fixture.proxy = proxy
 
             def retire(
                 name: str, *_arguments: object, failing: str = failing, **_options: object
@@ -613,15 +601,13 @@ class ClientTests(unittest.TestCase):
                     patch.object(
                         self.fixture, "stop_backend", side_effect=partial(retire, "backend")
                     ),
-                    patch.object(proxy, "shutdown", side_effect=partial(retire, "shutdown")),
-                    patch.object(proxy, "server_close", side_effect=partial(retire, "close")),
-                    patch.object(thread, "join", side_effect=partial(retire, "join")),
+                    patch.object(proxy, "stop", side_effect=partial(retire, "proxy")),
                     self.assertRaisesRegex(RuntimeError, failing + " failed"),
                 ):
                     self.fixture.close()
-                self.assertEqual(events, ["session", "backend", "shutdown", "close", "join"])
+                self.assertEqual(events, ["session", "backend", "proxy"])
             finally:
-                self.fixture.proxy, self.fixture.proxy_thread = None, None
+                self.fixture.proxy = None
 
     def test_statistics_validate_external_fields_and_wait_for_successful_writes(self) -> None:
         statistics = {
