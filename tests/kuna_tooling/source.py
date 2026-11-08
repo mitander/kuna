@@ -1,5 +1,6 @@
 """Workspace-relative qualification input inventory, independent of Git HEAD."""
 
+import hashlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,3 +35,11 @@ def source_paths(root: Path) -> list[str]:
             if path.is_file() and "__pycache__" not in path.parts
         )
     return sorted(input_paths)
+
+
+def source_manifest(root: Path) -> str:
+    """Hash the maintained input inventory in its workspace-relative manifest format."""
+    return "".join(
+        f"{hashlib.sha256((root / path).read_bytes()).hexdigest()}  {path}\n"
+        for path in source_paths(root)
+    )

@@ -12,7 +12,7 @@ import unittest
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 from kuna_tooling.benchmark import (
     AllocationCapture,
@@ -30,14 +30,7 @@ from kuna_tooling.benchmark import (
     main as benchmark_main,
 )
 from kuna_tooling.benchmark_evidence import verify_benchmark
-from kuna_tooling.client_fixture import ClientFixture
 from kuna_tooling.evidence_json import object_record
-from kuna_tooling.measurement import BinaryOutput, require_output, store_snapshot
-from kuna_tooling.server import Daemon
-
-
-class OutputWithHitCount(BinaryOutput):
-    cache_hits: int
 
 
 class BenchmarkScheduleTests(unittest.TestCase):
@@ -51,41 +44,10 @@ class BenchmarkScheduleTests(unittest.TestCase):
                 "'kuna_tooling.trace_proxy'} & sys.modules.keys(); "
                 "raise SystemExit(str(unexpected) if unexpected else 0)",
             ],
-            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent)},
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
             capture_output=True,
             check=True,
         )
-
-    def test_schedule_retains_observations_under_the_existing_filename(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            evidence = Path(directory)
-            allocation_capture = {"application_allocations": 0, "application_allocated_bytes": 0}
-
-            def observed(
-                port: int,
-                pid: int,
-                size_bytes: int,
-                concurrency: int,
-                operations: int,
-                method: str,
-                **options: object,
-            ) -> dict[str, int]:
-                return {"successful": operations}
-
-            with (
-                patch("kuna_tooling.benchmark.Daemon") as daemon,
-                patch("kuna_tooling.benchmark.capture", return_value=allocation_capture),
-                patch("kuna_tooling.benchmark.workload", side_effect=observed),
-            ):
-                benchmark(evidence)
-
-            workload_records = json.loads((evidence / "benchmark.json").read_text())
-
-            self.assertEqual(len(workload_records), 18)
-            self.assertEqual(daemon.return_value.start.call_count, 4)
-            self.assertEqual(daemon.return_value.stop.call_count, 4)
-            self.assertEqual(workload_records[-1]["comparison"], "inspection_pair")
-            self.assertTrue((evidence / "inspection-True-capture.json").exists())
 
     def test_allocation_failure_retains_captures_and_retires_the_daemon(self) -> None:
         initial: AllocationCapture = {
@@ -240,9 +202,11 @@ class BenchmarkCommandTests(unittest.TestCase):
             json.loads((evidence / "benchmark-completed.json").read_text()),
             {"completed": True, "repetitions": 1},
         )
-        self.assertEqual(
-            len(json.loads((evidence / "bench-repeat-0/benchmark.json").read_text())), 18
-        )
+        repetition = evidence / "bench-repeat-0"
+        windows = json.loads((repetition / "benchmark.json").read_text())
+        self.assertEqual(len(windows), 18)
+        self.assertEqual(windows[-1]["comparison"], "inspection_pair")
+        self.assertTrue((repetition / "inspection-True-capture.json").exists())
 
     def test_default_and_explicit_repetitions_execute_the_complete_work(self) -> None:
         for value, expected in ((None, 3), ("1", 1), ("2", 2), ("4", 4), ("5", 5)):
@@ -358,188 +322,7 @@ class BenchmarkCommandTests(unittest.TestCase):
         self.assertFalse((self.root / "retirement/benchmark-completed.json").exists())
 
 
-class DaemonLifecycleTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.process = Mock()
-        self.process.poll.return_value = None
-        self.log = io.BytesIO(b"startup failed\n")
-        self.addCleanup(self.log.close)
-
-        cleanup = ExitStack()
-        self.addCleanup(cleanup.close)
-        cleanup.enter_context(patch("kuna_tooling.server.unused_port", return_value=12345))
-        cleanup.enter_context(
-            patch("kuna_tooling.server.binary_path", return_value=Path("/fixture/kuna"))
-        )
-        cleanup.enter_context(
-            patch("kuna_tooling.server.tempfile.TemporaryFile", return_value=self.log)
-        )
-        self.spawn = cleanup.enter_context(
-            patch("kuna_tooling.server.subprocess.Popen", return_value=self.process)
-        )
-        self.sleep = cleanup.enter_context(patch("kuna_tooling.server.time.sleep"))
-
-        self.daemon = Daemon(Path("unused"), startup_attempts=2)
-        self.addCleanup(self.daemon.stop, crash=True)
-
-    def test_readiness_poll_budget_is_observer_only(self) -> None:
-        self.assertEqual(Daemon(Path("unused")).startup_attempts, 100)
-        self.daemon.request = Mock(side_effect=ConnectionRefusedError)
-
-        with self.assertRaisesRegex(RuntimeError, "Kuna did not listen"):
-            self.daemon.start()
-
-        self.assertEqual(self.daemon.request.call_count, 2)
-        self.assertEqual(self.sleep.call_count, 2)
-        self.spawn.assert_called_once_with(
-            ["/fixture/kuna", "unused", "12345", "1073741824"],
-            stdout=self.log,
-            stderr=subprocess.STDOUT,
-        )
-        self.assertIs(self.daemon.process, self.process)
-        self.assertIs(self.daemon.log, self.log)
-        self.assertFalse(self.log.closed)
-
-        self.daemon.stop(crash=True)
-
-        self.process.kill.assert_called_once()
-        self.process.wait.assert_called_once_with(timeout=10)
-        self.assertTrue(self.log.closed)
-        self.assertIsNone(self.daemon.process)
-        self.assertIsNone(self.daemon.log)
-
-    def test_startup_exit_keeps_diagnostics_until_caller_cleanup(self) -> None:
-        self.process.poll.return_value = 17
-        self.daemon.request = Mock()
-
-        with self.assertRaisesRegex(RuntimeError, "startup failed"):
-            self.daemon.start()
-
-        self.daemon.request.assert_not_called()
-        self.assertIs(self.daemon.process, self.process)
-        self.assertIs(self.daemon.log, self.log)
-        self.assertFalse(self.log.closed)
-
-    def test_spawn_failure_keeps_log_until_caller_cleanup(self) -> None:
-        self.spawn.side_effect = OSError("spawn failed")
-
-        with self.assertRaisesRegex(OSError, "spawn failed"):
-            self.daemon.start()
-
-        self.assertIsNone(self.daemon.process)
-        self.assertIs(self.daemon.log, self.log)
-        self.assertFalse(self.log.closed)
-
-        self.daemon.stop()
-
-        self.assertTrue(self.log.closed)
-        self.assertIsNone(self.daemon.log)
-
-    def test_stop_reaps_before_releasing_process_and_log(self) -> None:
-        self.daemon.process = self.process
-        self.daemon.log = self.log
-
-        def reap(*, timeout: int) -> int:
-            self.assertEqual(timeout, 10)
-            self.assertIs(self.daemon.process, self.process)
-            self.assertIs(self.daemon.log, self.log)
-            self.assertFalse(self.log.closed)
-            return 0
-
-        self.process.wait.side_effect = reap
-
-        self.daemon.stop()
-
-        self.assertEqual(self.process.method_calls, [call.terminate(), call.wait(timeout=10)])
-        self.assertTrue(self.log.closed)
-        self.assertIsNone(self.daemon.process)
-        self.assertIsNone(self.daemon.log)
-
-    def test_failed_reap_keeps_resources_for_explicit_retry(self) -> None:
-        self.daemon.process = self.process
-        self.daemon.log = self.log
-        self.process.wait.side_effect = [subprocess.TimeoutExpired("kuna", 10), 0]
-
-        with self.assertRaises(subprocess.TimeoutExpired):
-            self.daemon.stop()
-
-        self.assertIs(self.daemon.process, self.process)
-        self.assertIs(self.daemon.log, self.log)
-        self.assertFalse(self.log.closed)
-
-        self.daemon.stop(crash=True)
-
-        self.assertEqual(
-            self.process.method_calls,
-            [call.terminate(), call.wait(timeout=10), call.kill(), call.wait(timeout=10)],
-        )
-        self.assertTrue(self.log.closed)
-        self.assertIsNone(self.daemon.process)
-        self.assertIsNone(self.daemon.log)
-
-
 class InspectionValidationTests(unittest.TestCase):
-    def setUp(self) -> None:
-        unused_port_patch = patch("kuna_tooling.server.unused_port", return_value=0)
-        unused_port_patch.start()
-        self.addCleanup(unused_port_patch.stop)
-
-    def test_core_snapshot_preserves_unconsumed_observations(self) -> None:
-        core = {
-            "reserved_bytes": 0,
-            "stored_bytes": 51,
-            "disk_bytes_max": 1024,
-            "entries": [{"slot": 0}],
-        }
-        daemon = Daemon(Path("unused"))
-        daemon.request = Mock(return_value=(200, json.dumps({"core": core}).encode()))
-
-        self.assertEqual(daemon.snapshot(), core)
-
-    def test_core_snapshot_rejects_invalid_byte_counters(self) -> None:
-        core = {"reserved_bytes": 0, "stored_bytes": 51, "disk_bytes_max": 1024}
-        invalid_cores: list[object] = [None, {}]
-        invalid_values: tuple[object, ...] = (None, True, False, 1.5, "51", [], {})
-        for field in core:
-            invalid_cores.append({name: value for name, value in core.items() if name != field})
-            for invalid_value in invalid_values:
-                invalid_cores.append({**core, field: invalid_value})
-
-        for invalid_core in invalid_cores:
-            with self.subTest(core=invalid_core):
-                daemon = Daemon(Path("unused"))
-                daemon.request = Mock(
-                    return_value=(200, json.dumps({"core": invalid_core}).encode())
-                )
-                with self.assertRaisesRegex(RuntimeError, "invalid byte counters"):
-                    daemon.snapshot()
-
-    def test_core_snapshot_rejects_missing_or_nonobject_inspection(self) -> None:
-        inspections: tuple[object, ...] = (None, [], {}, {"other": {}})
-        for inspection in inspections:
-            with self.subTest(inspection=inspection):
-                daemon = Daemon(Path("unused"))
-                daemon.request = Mock(return_value=(200, json.dumps(inspection).encode()))
-
-                with self.assertRaisesRegex(RuntimeError, "missing its core snapshot"):
-                    daemon.snapshot()
-
-    def test_core_snapshot_preserves_malformed_json_failure(self) -> None:
-        daemon = Daemon(Path("unused"))
-        daemon.request = Mock(return_value=(200, b'{"core":'))
-
-        with self.assertRaises(json.JSONDecodeError):
-            daemon.snapshot()
-
-    def test_core_snapshot_rejects_http_failure_before_decoding(self) -> None:
-        for status in (404, 503):
-            with self.subTest(status=status):
-                daemon = Daemon(Path("unused"))
-                daemon.request = Mock(return_value=(status, b"not JSON"))
-
-                with self.assertRaisesRegex(RuntimeError, f"inspection returned {status}"):
-                    daemon.snapshot()
-
     def test_allocation_capture_preserves_the_full_serialized_record(self) -> None:
         observation = {
             "application_allocations": 2,
@@ -801,62 +584,10 @@ class BenchmarkObserverTests(unittest.TestCase):
         self.assertEqual(result["workload"]["retained_payload_bytes"], 128)
         self.assertEqual(len(self.values), 2)
 
-    def test_direct_client_endpoint_bypasses_proxy(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            with (
-                patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}),
-                patch(
-                    "kuna_tooling.client_fixture.unused_port",
-                    side_effect=AssertionError("unexpected destination allocation"),
-                ),
-            ):
-                fixture = ClientFixture(
-                    Path(directory), Path(directory), mode="direct", backend_port=12345
-                )
-            try:
-                self.assertEqual(
-                    fixture.cache_environment()["SCCACHE_WEBDAV_ENDPOINT"], "http://127.0.0.1:12345"
-                )
-            finally:
-                fixture.close()
-
     def test_inspection_uses_the_same_request_contract(self) -> None:
         result = self.run_workload("PUT", pressure=True, include_inspection=True)
         self.assertEqual(result["statuses"], {"201": 2})
         self.assertIsNotNone(result["inspection_p99_ms"])
-
-
-class StoreObserverTests(unittest.TestCase):
-    def test_store_observer_checks_literal_envelopes_and_body_corruption(self) -> None:
-        digest = bytes.fromhex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-        envelope = b"KUNA0001" + (3).to_bytes(8, "little") + digest
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / ".kuna").write_bytes(b"not an object")
-            path = root / ("a" * 64)
-            path.write_bytes(envelope + b"abc")
-
-            snapshot = store_snapshot(root)
-
-            self.assertEqual(snapshot["metadata_records"], 1)
-            self.assertEqual(snapshot["charged_bytes"], 51)
-            self.assertEqual(
-                snapshot["objects"][path.name], {"body_bytes": 3, "sha256": digest.hex()}
-            )
-
-            for broken in (
-                envelope + b"abd",
-                envelope + b"ab",
-                b"wrong!!!" + envelope[8:] + b"abc",
-            ):
-                path.write_bytes(broken)
-                with self.assertRaisesRegex(RuntimeError, "invalid envelope or body"):
-                    store_snapshot(root)
-
-    def test_output_control_cannot_be_overridden_by_hit_counters(self) -> None:
-        result: OutputWithHitCount = {"binary_sha256": "wrong", "cache_hits": 999999}
-        with self.assertRaisesRegex(RuntimeError, "uncached control"):
-            require_output(result, "independent-expected")
 
 
 if __name__ == "__main__":

@@ -9,13 +9,12 @@ import argparse
 import hashlib
 import json
 import os
-import tempfile
 import time
 from pathlib import Path
 
 from kuna_tooling.client import ClientSuite
 from kuna_tooling.client_evidence import verify_reader
-from kuna_tooling.client_fixture import ClientFixture
+from kuna_tooling.client_fixture import ClientFixture, ClientResources
 from kuna_tooling.measurement import measurement_identity, store_snapshot, write_json
 from kuna_tooling.protected_access import BCRYPT_COST, CONFIG, ProtectedNginx
 from kuna_tooling.ripgrep import RipgrepWorkload
@@ -39,117 +38,114 @@ def reject_retained_credentials(evidence: Path, values: list[str]) -> None:
 
 
 def run(evidence: Path) -> None:
-    with tempfile.TemporaryDirectory(prefix="kuna-access-client-", dir="/tmp") as directory:
-        work = Path(directory)
+    with ClientResources() as resources:
+        work = resources.directory(prefix="kuna-access-client-", parent=Path("/tmp"))
         proxy = ProtectedNginx(
             Path(os.environ["NGINX_BINARY"]),
             work / "http.sock",
             operator_socket=work / "operator.sock",
+            workspace=resources.directory(prefix="kuna-access-", parent=Path("/tmp")),
         )
-        fixture: ClientFixture | None = None
-        try:
-            proxy.start()
-            if proxy.ca_certificate is None:
-                raise RuntimeError("protected client requires its fixture trust root")
-            write_json(
-                evidence / "identity.json",
-                measurement_identity(
-                    evidence,
-                    {
-                        "transport": "nginx-tls-unix",
-                        "nginx_sha256": hashlib.sha256(proxy.executable.read_bytes()).hexdigest(),
-                        "config_sha256": hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
-                        "bcrypt_cost": BCRYPT_COST,
-                        "hash_generation_seconds": proxy.hash_seconds,
-                        "sccache_sha256": hashlib.sha256(
-                            Path(os.environ["SCCACHE_BINARY"]).read_bytes()
-                        ).hexdigest(),
-                    },
-                ),
-            )
-            fixture = ClientFixture(
-                work,
+        # Redaction follows every retirement, including cleanup logs written after a failure.
+        resources.callback(lambda: reject_retained_credentials(evidence, proxy.sensitive_values()))
+        resources.callback(proxy.stop)
+        proxy.start()
+        if proxy.ca_certificate is None:
+            raise RuntimeError("protected client requires its fixture trust root")
+        write_json(
+            evidence / "identity.json",
+            measurement_identity(
                 evidence,
-                mode="direct",
-                backend_socket=proxy.upstream_socket,
-                backend_operator_socket=proxy.operator_socket,
-                cache_endpoint=f"https://127.0.0.1:{proxy.port}",
-                webdav_credentials=("writer", proxy.passwords["writer"]),
-                tls_ca=proxy.ca_certificate,
-            )
-            writer_reference = ClientSuite(fixture).run()
-            if fixture.daemon is None or fixture.daemon.process is None:
-                raise RuntimeError("protected reader journey requires the populated backend")
-            before = store_snapshot(fixture.daemon.root)
-            reader_evidence = evidence / "reader"
-            reader_evidence.mkdir()
-            reader = ClientFixture(
-                work,
-                reader_evidence,
-                mode="direct",
-                cache_endpoint=f"https://127.0.0.1:{proxy.port}",
-                webdav_credentials=("reader", proxy.passwords["reader"]),
-                webdav_read_only=True,
-                tls_ca=proxy.ca_certificate,
-            )
-            try:
-                workload = RipgrepWorkload(reader)
-                workload.build("reader-warm")
-                flags = "--cfg=access_reader_miss"
-                workload.build("reader-miss-control", cached=False, rustflags=flags)
-                workload.build("reader-miss", rustflags=flags)
-            finally:
-                reader.close()
-            # READ_ONLY misses report local put_raw refusals, not writer success.
-            # The shared observer keeps that exception out of strict writer acceptance.
-            verify_reader(reader.results, writer_reference)
-            if store_snapshot(fixture.daemon.root) != before:
-                raise RuntimeError("read-only client changed independently observed stored values")
-            write_json(
-                evidence / "reader-store-observation.json",
                 {
-                    "unchanged": True,
-                    "warm_hits": 33,
-                    "miss_hits": 0,
-                    "misses": 33,
-                    "cache_writes": 0,
-                    "cache_write_errors": 33,
-                    "write_error_scope": "sccache 0.18 local READ_ONLY refusals before network writes",
+                    "transport": "nginx-tls-unix",
+                    "nginx_sha256": hashlib.sha256(proxy.executable.read_bytes()).hexdigest(),
+                    "config_sha256": hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
+                    "bcrypt_cost": BCRYPT_COST,
+                    "hash_generation_seconds": proxy.hash_seconds,
+                    "sccache_sha256": hashlib.sha256(
+                        Path(os.environ["SCCACHE_BINARY"]).read_bytes()
+                    ).hexdigest(),
                 },
-            )
-
-            started = time.monotonic()
-            connection = proxy.connection(operator=True)
-            try:
-                connection.request(
-                    "GET",
-                    "/_inspect?slot=0",
-                    headers={"Authorization": proxy.authorization("operator")},
-                )
-                response = connection.getresponse()
-                capture = response.read()
-                if response.status != 200:
-                    raise RuntimeError("protected operator capture failed")
-            finally:
-                connection.close()
-            write_json(
-                evidence / "operator-observation.json",
-                {
-                    "seconds": time.monotonic() - started,
-                    "capture_bytes": len(capture),
-                    "scope": "one end-to-end authenticated TLS observation, including authentication, not metadata-only or saturation cost",
-                },
-            )
-            write_json(evidence / "operator-capture.json", json.loads(capture))
+            ),
+        )
+        fixture = ClientFixture(
+            work,
+            evidence,
+            mode="direct",
+            backend_socket=proxy.upstream_socket,
+            backend_operator_socket=proxy.operator_socket,
+            cache_endpoint=f"https://127.0.0.1:{proxy.port}",
+            webdav_credentials=("writer", proxy.passwords["writer"]),
+            tls_ca=proxy.ca_certificate,
+        )
+        resources.callback(fixture.close)
+        writer_reference = ClientSuite(fixture).run()
+        if fixture.daemon is None or fixture.daemon.process is None:
+            raise RuntimeError("protected reader journey requires the populated backend")
+        before = store_snapshot(fixture.daemon.root)
+        reader_evidence = evidence / "reader"
+        reader_evidence.mkdir()
+        reader = ClientFixture(
+            work,
+            reader_evidence,
+            mode="direct",
+            cache_endpoint=f"https://127.0.0.1:{proxy.port}",
+            webdav_credentials=("reader", proxy.passwords["reader"]),
+            webdav_read_only=True,
+            tls_ca=proxy.ca_certificate,
+        )
+        # The explicit close is the observation barrier. Keep an idempotent fallback
+        # registered so failed reader retirement cannot lose its work or trust roots.
+        resources.callback(reader.close)
+        try:
+            workload = RipgrepWorkload(reader)
+            workload.build("reader-warm")
+            flags = "--cfg=access_reader_miss"
+            workload.build("reader-miss-control", cached=False, rustflags=flags)
+            workload.build("reader-miss", rustflags=flags)
         finally:
-            try:
-                if fixture is not None:
-                    fixture.close()
-            finally:
-                try:
-                    proxy.stop()
-                finally:
-                    reject_retained_credentials(evidence, proxy.sensitive_values())
+            reader.close()
+        # READ_ONLY misses report local put_raw refusals, not writer success.
+        # The shared observer keeps that exception out of strict writer acceptance.
+        verify_reader(reader.results, writer_reference)
+        if store_snapshot(fixture.daemon.root) != before:
+            raise RuntimeError("read-only client changed independently observed stored values")
+        write_json(
+            evidence / "reader-store-observation.json",
+            {
+                "unchanged": True,
+                "warm_hits": 33,
+                "miss_hits": 0,
+                "misses": 33,
+                "cache_writes": 0,
+                "cache_write_errors": 33,
+                "write_error_scope": "sccache 0.18 local READ_ONLY refusals before network writes",
+            },
+        )
+
+        started = time.monotonic()
+        connection = proxy.connection(operator=True)
+        try:
+            connection.request(
+                "GET",
+                "/_inspect?slot=0",
+                headers={"Authorization": proxy.authorization("operator")},
+            )
+            response = connection.getresponse()
+            capture = response.read()
+            if response.status != 200:
+                raise RuntimeError("protected operator capture failed")
+        finally:
+            connection.close()
+        write_json(
+            evidence / "operator-observation.json",
+            {
+                "seconds": time.monotonic() - started,
+                "capture_bytes": len(capture),
+                "scope": "one end-to-end authenticated TLS observation, including authentication, not metadata-only or saturation cost",
+            },
+        )
+        write_json(evidence / "operator-capture.json", json.loads(capture))
     write_json(
         evidence / "completed.json",
         {"completed": True, "transport": "nginx-tls-unix", "roles": ["writer", "reader"]},

@@ -200,9 +200,7 @@ class QualificationRunTests(unittest.TestCase):
             selected.assert_not_called()
 
     def test_hosted_request_keeps_one_client_journey_and_full_benchmark(self) -> None:
-        workflow = (
-            Path(__file__).resolve().parent.parent / ".github/workflows/check.yml"
-        ).read_text()
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/check.yml").read_text()
         self.assertEqual(
             re.findall(r"^          - suite: (.+)$", workflow, re.MULTILINE), ["client", "bench"]
         )
@@ -213,7 +211,7 @@ class QualificationRunTests(unittest.TestCase):
         self.assertNotIn("cargo xtask verify", workflow)
 
     def test_source_manifest_contains_retained_owners_and_excludes_retired_files(self) -> None:
-        root = Path(__file__).resolve().parent.parent
+        root = Path(__file__).resolve().parents[2]
         run = QualificationRun(root, self.artifacts, [])
         run.identify_source()
         manifest = (self.artifacts / "source-sha256.txt").read_text()
@@ -230,6 +228,7 @@ class QualificationRunTests(unittest.TestCase):
                 "tests/kuna_tooling/client_command.py",
                 "tests/kuna_tooling/protected_client.py",
                 "tests/kuna_tooling/verify_evidence.py",
+                "tests/offline/test_linux.py",
             }.issubset(paths)
         )
         for retired in (

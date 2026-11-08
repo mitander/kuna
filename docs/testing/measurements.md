@@ -132,8 +132,8 @@ proves rejection. Other responses can leave admission unknown. A 507 may also re
 failure. Only the exact `upload rejected` body establishes pre-admission rejection. Use responses,
 not server counters, to classify the outcome.
 
-Offline `tests/test_benchmark.py` checks the status inventory, lengths, same-length wrong bodies,
-swapped keys, streaming, hashing and outcome accounting as part of `ci`.
+Offline `tests/offline/test_benchmark.py` checks the status inventory, lengths, same-length wrong
+bodies, swapped keys, streaming, hashing and outcome accounting as part of `ci`.
 
 <a id="backend-comparison"></a>
 <a id="early-competitive-comparison"></a>

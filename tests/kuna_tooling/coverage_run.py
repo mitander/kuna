@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 from kuna_tooling.evidence_json import array, integer, object_record, records, text
-from kuna_tooling.source import ROOT, source_paths
+from kuna_tooling.source import ROOT, source_manifest
 
 
 class CoveragePhase(TypedDict):
@@ -95,13 +95,6 @@ def check_python_report(report: object) -> None:
         lines = array(object_record(files[path])["executed_lines"])
         if not lines or any(integer(line) <= 0 for line in lines):
             raise ValueError(f"no executed Python lines in {path}")
-
-
-def source_manifest(root: Path) -> str:
-    return "".join(
-        f"{hashlib.sha256((root / path).read_bytes()).hexdigest()}  {path}\n"
-        for path in source_paths(root)
-    )
 
 
 class CoverageRun:
@@ -262,6 +255,9 @@ class CoverageRun:
                 "native_",
                 "--",
                 "--ignored",
+                # Match the ordinary native gate. TLS diagnosis is explicitly opt-in.
+                "--skip",
+                "protected_operator_diagnosis",
             ],
             environment=self.profile_environment("native"),
         )

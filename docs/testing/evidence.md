@@ -9,6 +9,9 @@ Use the [testing guide](../TESTING.md#required-checks-for-a-change) to select ch
 
 ## Maintained evidence checks
 
+Offline controls live under `tests/offline/` and are discovered together by `ci`. Native and
+protected observations retain their separate executable entry points.
+
 The client command checks its observations live with `client_evidence.py`. Required build
 inventories, artifact cardinalities, worker-local output, strict writer counters and simultaneous
 startup publication have independent expectations there, not in the driver's schedule or producer
@@ -40,7 +43,7 @@ public input format or promise compatibility with historical layouts.
 | Source, executable, configuration and replay identities                                          | `evidence_identity.py` binds the full source inventory and exact executable. Equal replay captures and bookmark parameters bind execution, not simulation semantics.                                   | `test_evidence.py`, client profile controls                              |
 | Required client work, complete worker-local output, hits, faults and actual simultaneous startup | `client_evidence.py` judges live facts. `client.py` owns fault ordering, invisibility and cleanup before repair. A conflict needs another worker's matching successful write in the same startup pair. | `test_client.py`, `test_client_evidence.py`, native trace tests          |
 | Protected writer/reader behavior and nonmutation                                                 | The shared client observer checks full parallel builds and read-only counters. `protected_client.py` independently observes stored bytes and owns route/process retirement.                            | `test_client.py`, access configuration tests, required live access lanes |
-| Benchmark inventories, outcome accounting and progress                                           | `benchmark_evidence.py` judges live repetition/window observations before completion. Live byte/resource observers stay in the workload. Unknown publication outcomes are not failed or settled work.  | `test_benchmark_evidence.py`, `test_benchmark.py`                        |
+| Benchmark inventories, outcome accounting and progress                                           | `benchmark_evidence.py` judges live repetition/window observations before completion. Live byte/resource observers stay in the workload. Unknown publication outcomes are not failed or settled work.  | `test_benchmark_evidence.py`, `test_benchmark.py`, `test_measurement.py` |
 | Bounded stationary regular-file reads and external counters                                      | `evidence_files.py` still reads source and subprocess output. sccache validates consumed external statistics before live acceptance. `evidence_json.py` also serves coverage.                          | `test_files_evidence.py`, `test_client.py`, `test_coverage.py`           |
 
 Client workloads collect outputs and statistics without implementing a second hit/output oracle. The

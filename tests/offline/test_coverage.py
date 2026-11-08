@@ -176,6 +176,42 @@ class CoverageTests(unittest.TestCase):
         with patch.object(run, "command"), self.assertRaisesRegex(ValueError, "missing coverage"):
             run.reports()
 
+    def test_coverage_keeps_the_ordinary_native_selection_without_opt_in_proxy_work(self) -> None:
+        run = CoverageRun(self.root, self.output)
+        binary = self.root / "instrumented-kuna"
+        binary.write_bytes(b"instrumented executable")
+        messages = self.output / "build-messages.jsonl"
+        messages.write_text(
+            json.dumps(
+                {
+                    "reason": "compiler-artifact",
+                    "target": {"name": "kuna"},
+                    "executable": str(binary),
+                }
+            )
+            + "\n"
+        )
+        with patch.object(run, "command", return_value=messages) as command:
+            self.assertEqual(run.build_and_test(), binary)
+        native = next(call for call in command.call_args_list if call.args[0] == "native-tests")
+        self.assertEqual(
+            native.args[1],
+            [
+                "cargo",
+                "test",
+                "--offline",
+                "--locked",
+                "--release",
+                "--package",
+                "kuna-server",
+                "native_",
+                "--",
+                "--ignored",
+                "--skip",
+                "protected_operator_diagnosis",
+            ],
+        )
+
     def test_command_failure_keeps_log_and_failed_phase(self) -> None:
         run = CoverageRun(self.root, self.output)
         with redirect_stdout(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):

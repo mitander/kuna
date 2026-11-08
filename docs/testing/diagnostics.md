@@ -29,7 +29,8 @@ The runner uses the pinned tools and compiler's LLVM components. It runs offline
 test-owned loopback sockets and doesn't run released clients or benchmarks. Instrumented builds live
 in `.build/coverage-target`, regardless of `CARGO_TARGET_DIR`. The command doesn't overwrite
 `.build/binary-path` or supply an executable for qualification. It locks out another coverage run
-and rejects source changes during collection. Ordinary `ci` and `native` still apply to
+and rejects source changes during collection. Its native selection excludes the explicitly opt-in
+nginx diagnosis, matching `cargo xtask native`. Ordinary `ci` and `native` still apply to
 uninstrumented inputs.
 
 ### Read the reports
@@ -39,16 +40,16 @@ There is one HTML report per language:
 - **Rust runtime** (`rust/html/index.html`): Core, Engine and serving, exercised by workspace units,
   simulation, ignored native adapter tests and Python executable tests. The report excludes xtask,
   simulation/replay sources and dedicated test files. Their execution of runtime code still counts.
-- **Python tooling** (`python/html/index.html`): statement and branch coverage from every
-  `tests/test_*.py` suite, including offline evidence observers and executable/proxy tests. Python
-  subprocesses aren't separately traced, so code exercised only in a child can still appear
-  unexecuted.
+- **Python tooling** (`python/html/index.html`): statement and branch coverage from every discovered
+  suite in `tests/offline/` and the root-level executable/proxy tests. Python subprocesses aren't
+  separately traced, so code exercised only in a child can still appear unexecuted.
 
 Rust reports include line and region execution, not nightly-only branch or doctest coverage. Totals
 still include inline test bodies and shared runtime/command dispatch files. Test-only adapter faults
-are excluded. Python reports exclude `test_*.py` bodies but include unexecuted maintained tooling
-modules. The runner retains Python JSON and parser-counter exports for collection checks, not
-additional presentation formats. There is no combined percentage or minimum score.
+are excluded. Python reports exclude the offline test package and root-level `test_*.py` bodies but
+include unexecuted maintained tooling modules. The runner retains Python JSON and parser-counter
+exports for collection checks, not additional presentation formats. There is no combined percentage
+or minimum score.
 
 `summary.json` records status, commands/logs/timings and source-manifest/instrumented-binary
 digests. `source-sha256.txt` binds the report to its inputs. Missing data, a failed test or changed

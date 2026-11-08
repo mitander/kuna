@@ -77,8 +77,17 @@ def _issue_certificate(
 
 class ProtectedNginx:
     def __init__(
-        self, executable: Path, upstream_socket: Path, *, operator_socket: Path | None = None
+        self,
+        executable: Path,
+        upstream_socket: Path,
+        *,
+        operator_socket: Path | None = None,
+        workspace: Path | None = None,
     ) -> None:
+        """Use a caller-owned private workspace, or create and own one during start."""
+        if workspace is not None and any(workspace.iterdir()):
+            raise ValueError("protected fixture workspace must be empty")
+        self._owns_directory = workspace is None
         self.executable = executable.resolve()
         self.upstream_socket = upstream_socket
         self.operator_socket = operator_socket or upstream_socket
@@ -94,7 +103,7 @@ class ProtectedNginx:
         self.ca_certificate: Path | None = None
         self.process: subprocess.Popen[bytes] | None = None
         self.log: BinaryIO | None = None
-        self.directory: tempfile.TemporaryDirectory[str] | None = None
+        self.directory = workspace
 
     def authorization(self, role: str) -> str:
         credential = base64.b64encode(f"{role}:{self.passwords[role]}".encode()).decode()
@@ -137,8 +146,11 @@ class ProtectedNginx:
         htpasswd = os.environ.get("HTPASSWD_BINARY") or shutil.which("htpasswd")
         if htpasswd is None:
             raise RuntimeError("supply HTPASSWD_BINARY or put Apache htpasswd on PATH")
-        self.directory = tempfile.TemporaryDirectory(prefix="kuna-access-", dir="/tmp")
-        root = Path(self.directory.name)
+        if self._owns_directory:
+            self.directory = Path(tempfile.mkdtemp(prefix="kuna-access-", dir="/tmp"))
+        root = self.directory
+        if root is None:
+            raise RuntimeError("protected fixture has no private workspace")
         self.log = tempfile.TemporaryFile()
         openssl = os.environ.get("OPENSSL_BINARY", "openssl")
         ca_certificate, ca_key = root / "ca.pem", root / "ca-key.pem"
@@ -261,13 +273,13 @@ class ProtectedNginx:
             ):
                 destination = Path(output) / "proxy-logs"
                 destination.mkdir(parents=True, exist_ok=True)
-                path = destination / (Path(self.directory.name).name + ".log")
+                path = destination / (self.directory.name + ".log")
                 path.write_bytes(content)
                 path.chmod(0o600)
             self.log.close()
             self.log = None
-        if self.directory is not None:
-            self.directory.cleanup()
+        if self._owns_directory and self.directory is not None:
+            shutil.rmtree(self.directory)
             self.directory = None
         if leaked:
             raise RuntimeError("nginx diagnostics leaked a fixture credential or key")

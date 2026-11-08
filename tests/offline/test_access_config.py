@@ -1,10 +1,12 @@
 """Offline rendering checks. Actual access enforcement belongs to the opt-in nginx suite."""
 
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
-from kuna_tooling.protected_access import render_config
+from kuna_tooling.protected_access import ProtectedNginx, render_config
 from kuna_tooling.protected_client import reject_retained_credentials
 
 
@@ -57,6 +59,46 @@ class ProfileRenderingTests(unittest.TestCase):
         ):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "unsafe"):
                 render_config({**self.values, "CERTIFICATE": value})
+
+
+class ProtectedWorkspaceTests(unittest.TestCase):
+    def test_proxy_does_not_remove_its_callers_dependent_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch("kuna_tooling.protected_access.unused_port", return_value=12345):
+                proxy = ProtectedNginx(Path("/fixture/nginx"), root / "http.sock", workspace=root)
+            marker = root / "ca.pem"
+            marker.write_bytes(b"fixture trust root")
+            proxy.stop()
+            self.assertEqual(marker.read_bytes(), b"fixture trust root")
+
+    def test_proxy_retains_its_own_workspace_until_process_reaping_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "proxy"
+            root.mkdir()
+            with patch("kuna_tooling.protected_access.unused_port", return_value=12345):
+                proxy = ProtectedNginx(Path("/fixture/nginx"), root / "http.sock")
+            proxy.directory = root
+            process = Mock()
+            proxy.process = process
+            process.wait.side_effect = subprocess.TimeoutExpired("nginx", 5)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                proxy.stop()
+            self.assertTrue(root.is_dir())
+            self.assertIs(proxy.process, process)
+            process.wait.side_effect = None
+            proxy.stop()
+            self.assertFalse(root.exists())
+            self.assertIsNone(proxy.process)
+
+    def test_existing_proxy_workspace_is_not_overwritten(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / "keep"
+            marker.write_bytes(b"retained")
+            with self.assertRaisesRegex(ValueError, "workspace must be empty"):
+                ProtectedNginx(Path("/fixture/nginx"), root / "http.sock", workspace=root)
+            self.assertEqual(marker.read_bytes(), b"retained")
 
 
 class CredentialEvidenceTests(unittest.TestCase):

@@ -8,9 +8,10 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from evidence_fixture import EvidenceFixture, sha256
 from kuna_tooling.evidence_json import array, object_record
 from kuna_tooling.verify_evidence import verify_assembled_data
+
+from .evidence_fixture import EvidenceFixture, sha256
 
 
 class AssembledEvidenceTests(EvidenceFixture):
@@ -59,7 +60,7 @@ class AssembledEvidenceTests(EvidenceFixture):
                 "-c",
                 "import sys; from kuna_tooling import verify_evidence; unexpected = {'kuna_tooling.client', 'kuna_tooling.client_evidence', 'kuna_tooling.ripgrep', 'kuna_tooling.compiler_probe', 'kuna_tooling.client_fixture', 'kuna_tooling.benchmark', 'kuna_tooling.benchmark_evidence', 'kuna_tooling.run'} & sys.modules.keys(); assert not unexpected, unexpected",
             ],
-            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent)},
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
             capture_output=True,
             text=True,
             timeout=20,

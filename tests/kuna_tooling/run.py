@@ -18,7 +18,7 @@ from typing import Literal, TypedDict
 
 from kuna_tooling.ripgrep_profile import PreparedRipgrep
 from kuna_tooling.ripgrep_profile import prepare as prepare_ripgrep
-from kuna_tooling.source import source_paths
+from kuna_tooling.source import source_manifest
 
 
 class ObservationStatus(TypedDict):
@@ -137,10 +137,7 @@ class QualificationRun:
             )
 
     def identify_source(self) -> None:
-        manifest = "".join(
-            f"{hashlib.sha256((self.root / path).read_bytes()).hexdigest()}  {path}\n"
-            for path in source_paths(self.root)
-        )
+        manifest = source_manifest(self.root)
         (self.artifacts / "source-sha256.txt").write_text(manifest)
         self.summary["source_manifest_sha256"] = hashlib.sha256(manifest.encode()).hexdigest()
         self.save()

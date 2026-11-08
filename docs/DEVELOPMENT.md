@@ -34,8 +34,10 @@ cargo xtask ci
 `ci` checks canonical formatting, selected Python lints, strict Python types, strict all-target
 workspace Clippy, explicit `pub` declaration documentation and warning-denying private-item rustdoc.
 It runs units, offline fixture-observer regressions, bounded simulation and release compilation. It
-opens no sockets and runs no clients or benchmarks. `docs-check` checks Rust declarations and
-rustdoc links, not whether prose agrees with the code.
+opens no sockets and runs no clients or benchmarks. Python regressions under `tests/offline/` use
+standard `unittest` discovery, so adding an offline test does not require updating a filename list
+in xtask. `docs-check` checks Rust declarations and rustdoc links, not whether prose agrees with the
+code.
 
 ### Focused checks
 
@@ -53,6 +55,17 @@ These already run in `ci`. Use them while editing rather than repeating the enti
 
 `cargo test --workspace` runs units, simulation and tooling. The ignored native adapter tests run
 through `native`.
+
+Run only the offline Python regressions with:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/offline -t tests
+```
+
+Use `PYTHONPATH=tests python3 -m unittest offline.test_client` for one module. Shared daemon and
+measurement controls live in `test_server_fixture.py` and `test_measurement.py`, not in benchmark or
+client campaign tests. `test_sccache.py` owns the process-inventory controls. Executable, socket and
+opt-in protected tests retain their root-level entry points and separate gates.
 
 ## Native checks
 

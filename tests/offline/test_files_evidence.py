@@ -47,7 +47,7 @@ class EvidenceFileTests(unittest.TestCase):
                 "'kuna_tooling.verify_evidence'} & sys.modules.keys(); "
                 "assert not unexpected, unexpected",
             ],
-            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent)},
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
             capture_output=True,
             text=True,
             timeout=20,

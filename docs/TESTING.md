@@ -198,10 +198,10 @@ that could fail, not just the response. Use the smallest owner that can establis
 | Released client             | [client.py](../tests/kuna_tooling/client.py)                                                                                           | Compiler reuse, fallback observations and independently correct output                                  |
 | Measurements                | [benchmark.py](../tests/kuna_tooling/benchmark.py)                                                                                     | Matched workload outcomes and costs, not production scalability                                         |
 
-Units, simulation and offline tooling observers run in `ci`. Ignored native Rust tests and
-executable/socket checks run through `native`. Adapter-phase fixtures queue the same executor events
-and use production completion routing. Integrated tests use real threads. Neither duplicates the
-coordinator or requires wider internal visibility.
+Units, simulation and the offline tooling observers in `tests/offline/` run in `ci`. Ignored native
+Rust tests and executable/socket checks run through `native`. Adapter-phase fixtures queue the same
+executor events and use production completion routing. Integrated tests use real threads. Neither
+duplicates the coordinator or requires wider internal visibility.
 
 Retain raw observations once and derive summaries. Expected values and ownership must be specified
 independently of production answers. [Style](../STYLE.md#shared-facts-and-independent-expectations)
@@ -421,12 +421,18 @@ not verified identities.
 
 [run.py](../tests/kuna_tooling/run.py) selects work and reports phases.
 [client_fixture.py](../tests/kuna_tooling/client_fixture.py) owns client/backend sessions, with
-separate compiler-command and daemon retirement. Workloads collect compiler outputs and statistics.
-[client_evidence.py](../tests/kuna_tooling/client_evidence.py) independently judges required work,
-artifact completeness, cache outcomes and startup publication in the live client command, prepared
-reruns and protected access. Scenarios retain causal fault ordering and physical observations.
-[measurement.py](../tests/kuna_tooling/measurement.py) keeps shared identities, store observations
-and HTTP benchmark measurements, not a client resource sampler.
+separate compiler-command and daemon retirement. The session owns cleanup before issuing startup,
+even if its command fails or loses its reply. Its process inventory is bounded by the fixture
+process's birth: older host services cannot own its fresh socket roots. Unreadable in-scope
+processes keep retirement unresolved. Closing a fixture attempts each independent resource's
+retirement even when another stop fails. `ClientResources` removes work, socket and trust roots only
+after all registered cleanup succeeds. Failed cleanup reports and retains those private roots, which
+can contain fixture credentials and are not copied into result artifacts. Workloads collect compiler
+outputs and statistics. [client_evidence.py](../tests/kuna_tooling/client_evidence.py) independently
+judges required work, artifact completeness, cache outcomes and startup publication in the live
+client command, prepared reruns and protected access. Scenarios retain causal fault ordering and
+physical observations. [measurement.py](../tests/kuna_tooling/measurement.py) keeps shared
+identities, store observations and HTTP benchmark measurements, not a client resource sampler.
 [benchmark_evidence.py](../tests/kuna_tooling/benchmark_evidence.py) independently judges the
 benchmark's live repetitions, windows and accounting before completion.
 [verify_evidence.py](../tests/kuna_tooling/verify_evidence.py) checks common identity/completion,

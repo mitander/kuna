@@ -4,7 +4,9 @@ relative_files = True
 source = tests
 
 [report]
-omit = tests/test_*.py
+omit =
+    tests/test_*.py
+    tests/offline/*
 
 [html]
 title = Kuna Python tooling coverage

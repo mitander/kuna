@@ -10,11 +10,9 @@ import hashlib
 import json
 import os
 import subprocess
-import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
 from pathlib import Path
 
 from kuna_tooling.client_evidence import (
@@ -24,7 +22,7 @@ from kuna_tooling.client_evidence import (
     verify_workers,
     verify_writer,
 )
-from kuna_tooling.client_fixture import BACKEND_CAPACITY_BYTES, ClientFixture
+from kuna_tooling.client_fixture import BACKEND_CAPACITY_BYTES, ClientFixture, ClientResources
 from kuna_tooling.client_records import BuildResult, ProbeResult
 from kuna_tooling.compiler_probe import CompilerProbe
 from kuna_tooling.evidence_files import EvidenceFiles
@@ -102,24 +100,18 @@ class ClientSuite:
         )
         fixture.stop_backend()
         self.probe.run("unavailable-runtime", environment=environment)
-        startup = fixture.session.command(
-            [fixture.session.binary, "--start-server"],
+        startup = fixture.session.start(
             "unavailable-startup",
-            environment=fixture.cache_environment(self.probe.compiler_settings()),
+            fixture.cache_endpoint(),
+            overrides=self.probe.compiler_settings(),
             expect_success=False,
         )
-        if startup["exit_code"] == 0:
-            fixture.session.is_active = True
         fixture.save_result("unavailable-startup", startup)
         return reference
 
 
-def prepare_workers(fixture: Path, evidence: Path, cleanup: ExitStack) -> list[ClientFixture]:
-    worker_workspace = Path(
-        cleanup.enter_context(
-            tempfile.TemporaryDirectory(prefix="client-workers-", dir=fixture.parent)
-        )
-    )
+def prepare_workers(fixture: Path, evidence: Path, cleanup: ClientResources) -> list[ClientFixture]:
+    worker_workspace = cleanup.directory(prefix="client-workers-", parent=fixture.parent)
     workers: list[ClientFixture] = []
     backend_port: int | None = None
     for worker_name in ("a", "b"):
@@ -133,14 +125,12 @@ def prepare_workers(fixture: Path, evidence: Path, cleanup: ExitStack) -> list[C
         runtime_root.mkdir()
         worker_evidence = evidence / worker_name
         worker_evidence.mkdir()
-        socket_root = cleanup.enter_context(
-            tempfile.TemporaryDirectory(prefix=f"kuna-{worker_name}-")
-        )
+        socket_root = cleanup.directory(prefix=f"kuna-{worker_name}-")
         worker = ClientFixture(
             runtime_root,
             worker_evidence,
             source_root=source_root,
-            socket_path=Path(socket_root) / "sccache.sock",
+            socket_path=socket_root / "sccache.sock",
             backend_port=backend_port,
         )
         cleanup.callback(worker.close)
@@ -167,7 +157,7 @@ def simultaneous_probes(a: ClientFixture, b: ClientFixture) -> None:
 
 
 def run(evidence: Path) -> None:
-    with ExitStack() as cleanup:
+    with ClientResources() as cleanup:
         a, b = prepare_workers(Path.cwd().resolve(), evidence, cleanup)
         layouts: list[dict[str, object]] = []
         for worker in (a, b):

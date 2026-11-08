@@ -78,19 +78,9 @@ fn execute() -> Result<(), String> {
                 "warnings",
             ])?;
             check_documentation()?;
-            for pattern in [
-                "test_linux.py",
-                "test_benchmark.py",
-                "test_evidence.py",
-                "test_*_evidence.py",
-                "test_client.py",
-                "test_access_config.py",
-                "test_coverage.py",
-            ] {
-                run(Command::new("python3")
-                    .args(["-m", "unittest", "discover", "-s", "tests", "-p", pattern])
-                    .env("PYTHONDONTWRITEBYTECODE", "1"))?;
-            }
+            run(Command::new("python3")
+                .args(["-m", "unittest", "discover", "-s", "tests/offline", "-t", "tests"])
+                .env("PYTHONDONTWRITEBYTECODE", "1"))?;
             cargo(&["test", "--offline", "--locked", "--workspace"])?;
             build_binary().map(|_| ())
         }

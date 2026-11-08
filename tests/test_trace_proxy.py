@@ -33,6 +33,48 @@ class ProxyFaultScheduleTests(unittest.TestCase):
         self.assertEqual(len(opened_sockets), 1)
         self.assertEqual(opened_sockets[0].fileno(), -1)
 
+    def test_client_constructor_retires_listener_if_serving_thread_cannot_start(self) -> None:
+        opened: list[TraceProxy] = []
+
+        def construct(port: int, trace_path: Path) -> TraceProxy:
+            proxy = TraceProxy(port, trace_path)
+            opened.append(proxy)
+            return proxy
+
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}),
+                patch("kuna_tooling.client_fixture.TraceProxy", side_effect=construct),
+                patch(
+                    "kuna_tooling.client_fixture.threading.Thread.start",
+                    side_effect=RuntimeError("thread start failed"),
+                ),
+                self.assertRaisesRegex(RuntimeError, "thread start failed"),
+            ):
+                ClientFixture(Path(directory), Path(directory), backend_port=12345)
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(opened[0].socket.fileno(), -1)
+
+    def test_backend_retirement_failure_still_closes_proxy_listener_and_thread(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}):
+                fixture = ClientFixture(Path(directory), Path(directory), backend_port=12345)
+            try:
+                proxy, thread = fixture.proxy, fixture.proxy_thread
+                if proxy is None or thread is None:
+                    self.fail("trace fixture did not start its owned route")
+                with (
+                    patch.object(
+                        fixture, "stop_backend", side_effect=RuntimeError("backend stop failed")
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "backend stop failed"),
+                ):
+                    fixture.close()
+                self.assertEqual(proxy.socket.fileno(), -1)
+                self.assertFalse(thread.is_alive())
+            finally:
+                fixture.close()
+
 
 class TraceProxyTests(unittest.TestCase):
     def setUp(self) -> None:

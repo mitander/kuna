@@ -1,6 +1,7 @@
 """Own a concrete fixture-local sccache session, independent of workloads.
 
-The Unix socket identifies this session's processes. Stop waits for physical
+The Unix socket identifies this session's processes. Work and socket roots must be created during
+the current fixture process's lifetime, never adopted with a pre-existing daemon. Stop waits for physical
 retirement before clearing ownership. Statistics wait for asynchronous cache writes,
 not merely for compiler output. Socket identity and client options are selected at
 construction. Compiler operations receive copies with local overrides, not a mutable
@@ -22,15 +23,57 @@ from kuna_tooling.client_records import (
 )
 
 
+def _process_start_ticks(process: Path) -> int:
+    """Read boot-relative start ticks without decoding the opaque command name."""
+    try:
+        # stat field 22 follows the parenthesized comm and nineteen preceding fields.
+        fields = (process / "stat").read_bytes().rsplit(b")", 1)[1].split()
+        start_ticks = int(fields[19])
+        if start_ticks < 0:
+            raise ValueError("negative process start")
+        return start_ticks
+    except (IndexError, ValueError) as error:
+        raise RuntimeError("process observation has invalid start identity") from error
+
+
 def client_processes(socket_path: str) -> list[int]:
-    """Observe live client processes by their fixture-owned Unix-socket environment."""
+    """Observe current-user clients by their socket marker, failing on unavailable observation.
+
+    Fresh fixture roots cannot belong to processes older than this observer. Unreadable
+    candidates born during its lifetime are unknown, not absent. Other users' environments
+    are not read.
+    """
+    proc = Path("/proc")
+    (proc / "self/environ").read_bytes()
+    observer_start_ticks = _process_start_ticks(proc / "self")
     marker = f"SCCACHE_SERVER_UDS={socket_path}".encode()
     observed_pids: list[int] = []
-    for path in Path("/proc").glob("[0-9]*/environ"):
+    for process in proc.iterdir():
+        if not process.name.isdecimal():
+            continue
         try:
-            if marker in path.read_bytes().split(b"\0"):
-                observed_pids.append(int(path.parent.name))
-        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            # Keep same-tick births in scope: the kernel's clock ticks are coarse.
+            # Earlier protected host services cannot own this process's fresh socket roots.
+            if _process_start_ticks(process) < observer_start_ticks:
+                continue
+            # Nondumpable processes can have root-owned proc entries. The status record's
+            # real UID, not directory ownership, identifies this user's possible daemons.
+            # Only the ASCII UID record is interpreted. Names can contain non-UTF-8 bytes.
+            uid_fields = next(
+                (
+                    line.split()[1:]
+                    for line in (process / "status").read_bytes().splitlines()
+                    if line.startswith(b"Uid:")
+                ),
+                None,
+            )
+            if uid_fields is None or len(uid_fields) != 4:
+                raise RuntimeError("process observation is missing its UID inventory")
+            if int(uid_fields[0]) != os.getuid():
+                continue
+            if marker in (process / "environ").read_bytes().split(b"\0"):
+                observed_pids.append(int(process.name))
+        except (FileNotFoundError, ProcessLookupError):
             continue
     return sorted(observed_pids)
 
@@ -47,8 +90,7 @@ class SccacheSession:
         tls_ca: Path | None = None,
     ) -> None:
         self.commands = commands
-        self.pid: int | None = None
-        self.is_active = False
+        self._needs_stop = False
         self.binary = os.environ["SCCACHE_BINARY"]
         if Path(self.binary).stem.lower() != "sccache":
             raise ValueError(
@@ -123,28 +165,47 @@ class SccacheSession:
         return environment
 
     def start(
-        self, phase: str, endpoint: str, *, overrides: Mapping[str, str] | None = None
-    ) -> dict[str, str]:
-        """Start the fixture-owned WebDAV session at the selected endpoint."""
+        self,
+        name: str,
+        endpoint: str,
+        *,
+        overrides: Mapping[str, str] | None = None,
+        expect_success: bool = True,
+    ) -> CommandResult:
+        """Own cleanup before issuing startup, including failed or interrupted commands.
+
+        A command failure does not prove that its separately managed daemon failed to start.
+        The caller must stop this session before removing its roots, even when startup raises.
+        """
         environment = self.cache_environment(endpoint, overrides)
-        self.command([self.binary, "--start-server"], phase + "-start", environment=environment)
-        self.is_active = True
-        observed_pids = client_processes(self._socket_path)
-        self.pid = observed_pids[0] if observed_pids else None
-        if self.pid is None:
+        self._needs_stop = True
+        result = self.command(
+            [self.binary, "--start-server"],
+            name,
+            environment=environment,
+            expect_success=expect_success,
+        )
+        if result["exit_code"] == 0 and not client_processes(self._socket_path):
             raise RuntimeError("cannot observe this fixture's sccache process")
-        return environment
+        return result
 
     def stop(self, phase: str) -> None:
-        if self.is_active:
-            self.command([self.binary, "--stop-server"], phase + "-stop", timeout_seconds=60)
+        """Prove physical absence before clearing ownership, retaining it after failures."""
+        if self._needs_stop:
+            # Attempt shutdown even when startup could not be observed. A nonzero command
+            # can mean no server, but only the independent inventory can settle ownership.
+            self.command(
+                [self.binary, "--stop-server"],
+                phase + "-stop",
+                timeout_seconds=60,
+                expect_success=False,
+            )
             retirement_deadline_seconds = time.monotonic() + 60
             while client_processes(self._socket_path):
                 if time.monotonic() >= retirement_deadline_seconds:
                     raise RuntimeError(f"{phase}: fixture-owned client processes did not retire")
                 time.sleep(0.01)
-            self.is_active = False
-            self.pid = None
+            self._needs_stop = False
 
     def stats(
         self, name: str, environment: dict[str, str], *, successful_compilation: bool = False
