@@ -238,18 +238,35 @@ class NativeServerTests(unittest.TestCase):
             self.assertNotEqual(startup_rejection.returncode, 0)
             self.assertEqual(unknown_upload_path.read_bytes(), b"unrecognized user data")
 
+    def _settled_inspection(self, headers: dict[str, str] | None = None) -> bytes:
+        # Receiving the HTTP body does not settle the read's asynchronous descriptor close.
+        deadline = time.monotonic() + 2
+        while True:
+            status, body = self.daemon.request("GET", "/_inspect", headers=headers)
+            self.assertEqual(status, 200)
+            inspection = json.loads(body)
+            self.assertFalse(inspection["core"]["transfers_truncated"])
+            if (
+                all(operation is None for operation in inspection["engine"]["operations"])
+                and inspection["close_debt"] == 0
+                and all(reader is None for reader in inspection["core"]["readers"])
+            ):
+                return body
+            if time.monotonic() >= deadline:
+                self.fail(f"server did not settle: {body.decode()}")
+            time.sleep(0.01)
+
     def test_bounded_buffers_and_redacted_steady_inspection(self) -> None:
-        initial_inspection = json.loads(self.daemon.request("GET", "/_inspect")[1])
+        initial_inspection = json.loads(self._settled_inspection())
         payload = b"opaque payload marker" * 8192
 
         for _ in range(8):
             self.assertEqual(self.daemon.request("PUT", self.path, payload)[0], 201)
             self.assertEqual(self.daemon.request("GET", self.path), (200, payload))
 
-        status, body = self.daemon.request(
-            "GET", "/_inspect", headers={"Authorization": "Basic private-credential-marker"}
+        body = self._settled_inspection(
+            headers={"Authorization": "Basic private-credential-marker"}
         )
-        self.assertEqual(status, 200)
         final_inspection = json.loads(body)
         # std's pinned bounded channel lazily creates one thread-local wait context per worker.
         # These are bounded runtime allocations, not per-operation buffers. The native thread lane
