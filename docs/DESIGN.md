@@ -531,6 +531,36 @@ Whole-state ownership audits belong in tests, not every serving turn. Invalid in
 stale notifications and known I/O failures remain handled operating conditions. Internal ownership
 contradictions follow the [process-fatal policy](#observable-results-and-failure-domains).
 
+#### Invariant enforcement boundaries
+
+The current enforcement is local to the transition that owns the fact. A handled rejection leaves
+ownership intact. An internal contradiction follows the process-fatal policy, not a capacity error.
+
+| Boundary                            | Current production enforcement                                                                                                                                                                                                      | Independent evidence and limit                                                                                                                                                          |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Charge transfer                     | Core validates upload/entry phase and identity before publication, cancellation or reap. Release overflow checks catch arithmetic failure. Engine excludes pending entry work before cleanup.                                       | The model derives reservation, live, retired and garbage charges independently. Balanced totals do not prove the right owner, and Core cannot prove unlink.                             |
+| Slot reuse                          | Private generation-bearing identities are revalidated. Exhausted generations retire rather than wrap. `Core::end_read` also asserts the active reader still names its entry incarnation.                                            | Stale/reuse units and histories compare the replacement's value and progress, not just rejection counts.                                                                                |
+| Operation phase and resource return | Noncloneable jobs/completions carry resources. `finished` validates identity, phase, kind and progress. Rollback/application validate Preparing or the exact awaiting outcome before restoring buffers and releasing the operation. | Held-result histories check exact owners. Types do not prevent an internal caller from releasing a credit early.                                                                        |
+| Namespace fences                    | Pending open, publication, eviction and private-close records retain their entry. Same-key preparation checks those records. Rollback or applied known outcomes release them.                                                       | Model expectations distinguish physical namespace from applied visibility. Literal values and native descriptors check what was actually opened.                                        |
+| Reader pins                         | Read payloads retain the reader identity. Close preparation excludes pending read/close work. `apply_close` validates the completion, ends the pin, then releases its credit.                                                       | Native close histories observe the descriptor closed while the pin and retired charge still remain. A delivered HTTP body proves neither.                                               |
+| Physical cleanup                    | Cleanup preparation validates garbage identity and no pending entry work. Only applied successful unlink/confirmed absence calls `reaped`. Server close debt prevents cleanup before descriptor retirement.                         | Failed-unlink and passive-cleanup tests observe real files. Known failure returns the credit but retains the charge. Unknown outcomes retain both applicable obligations and exclusion. |
+| Fatal containment                   | The owner aborts on contradictory state or Unknown without unwinding file-bearing locals. Worker panic is contained only to report Unknown and retire that worker. Jobs/results retain the store lease.                             | Isolated fatal-process, lock-retention and drain tests establish these paths. A caught panic in a unit test does not establish process containment.                                     |
+
+Private `prepare_operation` currently trusts the slot selected by `available_operation` under the
+exclusive Engine borrow. `release_operation` trusts operation-specific rollback/application callers.
+The write/read return paths similarly trust that their saved buffer slot is empty. The inspected
+callers satisfy these preconditions. This is not evidence of a current stale release or double
+return defect.
+
+The selected next lifecycle extension will add constant-work, release-active guards at those private
+mutation boundaries: a claimed slot must be Free and nonexhausted, a released identity must match
+its generation and be Preparing or AwaitingApplication, and a returned buffer slot must be empty.
+These guards are not implemented yet. They catch a future caller violating the existing contract
+before it silently overwrites another owner. They do not establish that a valid-phase release was
+semantically timely. Independent pin, fence, value and settlement observations still own that proof.
+Keep ordinary validation and known I/O failures as results. Do not add whole-pool serving audits or
+an assertion count target.
+
 [Test boundaries](TESTING.md#test-boundaries) and the
 [simulation contract](testing/simulation.md#simulation-contract) define independent expectations,
 fault assumptions and healthy settlement after faults stop. Balanced totals alone cannot establish

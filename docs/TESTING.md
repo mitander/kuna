@@ -10,15 +10,19 @@ Run commands from the repository root after [setup](DEVELOPMENT.md#setup).
 
 ## Required checks for a change
 
-| Change                                                            | Required checks                                                                                                                                                                         |
-| ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Ordinary code or documentation                                    | `cargo xtask ci`                                                                                                                                                                        |
-| Mutation selection or command                                     | `ci` and `cargo xtask mutants`                                                                                                                                                          |
-| File/socket work or cross-cutting runtime behavior                | `ci` and `cargo xtask native`                                                                                                                                                           |
-| Client procedures, benchmark workloads or exact-artifact behavior | `ci`, `native` and the applicable Linux qualification or experiment run                                                                                                                 |
-| Qualification acceptance                                          | `ci`, `native`, applicable finished-source Linux runs and independent read-only oracle/evidence/input-boundary review. See [acceptance changes](testing/evidence.md#change-acceptance). |
-| Recovery, publication, access control or hostile-input handling   | The applicable checks above, plus independent read-only review                                                                                                                          |
-| An existing binary or installed package                           | [Test that artifact](#exact-artifact-checks) without rebuilding it. Run the applicable Linux checks and use an authorized disposable environment for installation.                      |
+| Change                                                          | Required checks                                                                                                                                                                         |
+| --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ordinary code or documentation                                  | `cargo xtask ci`                                                                                                                                                                        |
+| Mutation selection or command                                   | `ci` and `cargo xtask mutants`                                                                                                                                                          |
+| File/socket work or cross-cutting runtime behavior              | `ci` and `cargo xtask native`                                                                                                                                                           |
+| Client recipe, journey, output collection or acceptance         | `ci`, `native` and the complete Linux client journey                                                                                                                                    |
+| Benchmark workload, measurement or acceptance                   | `ci`, `native` and the applicable complete Linux benchmark run                                                                                                                          |
+| Protected proxy, transport or roles                             | `ci`, `native`, independent review and the applicable [protected transport and writer/reader checks](#exercise-protected-tls-and-unix-access)                                           |
+| Shared fixture execution or cleanup                             | `ci`, `native` and the affected maintained client, benchmark or protected runs                                                                                                          |
+| Exact-artifact behavior                                         | `ci`, `native` and applicable finished-artifact Linux runs                                                                                                                              |
+| Qualification acceptance                                        | `ci`, `native`, applicable finished-source Linux runs and independent read-only oracle/evidence/input-boundary review. See [acceptance changes](testing/evidence.md#change-acceptance). |
+| Recovery, publication, access control or hostile-input handling | The applicable checks above, plus independent read-only review                                                                                                                          |
+| An existing binary or installed package                         | [Test that artifact](#exact-artifact-checks) without rebuilding it. Run the applicable Linux checks and use an authorized disposable environment for installation.                      |
 
 Use focused checks while editing, then finish with the required checks on the finished inputs. Check
 that test filters actually ran tests. Missing required checks or review leaves work incomplete.
@@ -141,6 +145,16 @@ service and is not an ordinary-check prerequisite.
 
 ### Request Linux qualification
 
+The workflow currently selects long lanes only by the explicit requests below. The selected next
+routing change will also map changed client, benchmark, protected and shared fixture owners to their
+required unprivileged runs. It is not implemented yet. Ordinary unrelated documentation will retain
+the ordinary route. Semantic procedure/contract changes still need human classification, and
+unavailable comparison bases must not imply ordinary-only work. Protected transport and
+writer/reader checks need their own execution, not merely selection of the ordinary client/benchmark
+pair. Privileged guest, installed-service and release work will remain separately authorized and
+visibly outside ordinary green. Until routing is implemented and observed on hosted runs,
+contributors must select and verify the applicable checks themselves.
+
 Start the tip commit's subject with the case-sensitive reserved prefix `qualify:`:
 
 ```text
@@ -206,6 +220,70 @@ duplicates the coordinator or requires wider internal visibility.
 Retain raw observations once and derive summaries. Expected values and ownership must be specified
 independently of production answers. [Style](../STYLE.md#shared-facts-and-independent-expectations)
 owns that separation. Detailed schedules and assertions live in the tests.
+
+### Extend an existing boundary
+
+Keep one production coordinator and several observation boundaries, not one harness per feature.
+Generated histories discover ordering combinations through Engine. Fixed regressions specify the
+important schedules and literal bytes/digests. Native tests establish filesystem and worker facts.
+The released-client journey establishes interoperability and independently correct outputs. Add an
+observation where a guarantee crosses a boundary, not a copy of the scenario at every layer.
+
+| Change                           | Extension path                                                                                                                                                                                                                                                                      | Completion evidence                                                                                                                                                                                                           |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Lifecycle or settlement          | Extend `simulation/seeded.rs` scheduling, modeled execution and independent intents together. Split an interval when other work can observe different ownership before and after it. Keep a fixed schedule for a discovered failure or an interval too rare for bounded generation. | Per-event values and exact pin/credit/buffer/fence owners, reached overlap counters and a fair per-history settlement tail with fresh useful work. Add native file/descriptor or worker observations when those facts change. |
+| Wire or literal storage encoding | Extend protocol/encoder units with literal fixtures and `tests/test_server.py` through its existing daemon. Add controlled adapter faults or integrated worker tests only for hidden physical intervals.                                                                            | Exact statuses, framing and bytes, corruption/truncation rejection, unchanged protected data and eventual physical settlement as applicable. Run affected client/access consumers when compatibility changes.                 |
+| Client recipe or journey         | Change the existing scenario in `client.py`, collection in the affected workload/proxy, and independent expectations in `client_evidence.py`. Extend offline omission/wrong-output controls. Reuse `ClientFixture` and `FixtureResources`.                                          | The complete live journey, worker-local uncached output inventories, actual startup traffic, fault observations and process retirement before completion. No new saved-report checker or suite format.                        |
+
+Changing both driver and oracle is deliberate: the driver supplies events, not the required-work
+inventory or expected result. Share input configuration, transport and cleanup mechanisms. Do not
+derive expected artifact counts, charge constants, values or owner lifetimes from candidate output.
+Observer controls must detect plausible wrong behavior even when production assertions do not fire.
+A separate implementation mutation can establish path reachability. An unexercised control is not a
+pass, and a production guard firing is not independent semantic detection.
+
+#### Why these boundaries remain
+
+Delayed publication exposed a real gap in generated exploration. `simulation/seeded.rs` now retains
+the production publication job and completion across execution, notification and application. Its
+modeled executor changes the physical semantic version at rename. Its independent intent changes
+expected visibility only at application and retains the fence/credit meanwhile. Cleanup failure
+returns a credit without erasing garbage. The recovery tail owns draining each history and then
+publishing/reading fresh work. Extending the scheduler, execution storage, oracle, coverage counters
+and tail was necessary to expose and judge that interval. New commands or a second coordinator were
+not. Fixed literal-byte/digest and lost-outcome histories still cover facts that semantic versions
+and a successful recovery tail cannot establish.
+
+Read closure exposes the remaining mismatch. Serving uses `prepare_close`, worker descriptor drop
+and `apply_close`. The native worker close history observes old literal bytes, a closed descriptor,
+and the retained pin/credit/retired charge before application. The executable's steady-inspection
+check waits for operations, readers and close debt to settle because body delivery is earlier. The
+generated driver still uses synchronous `close_read`. The selected next extension replaces that
+shortcut with held production close jobs/results, independent closing-reader intents and revised
+settlement budgets. It must explore replacement and credit pressure while closure is held, without
+removing the native descriptor observation. This extension is not implemented yet. Other setup,
+write-return, read-open, eviction and cleanup intervals remain fixed-history obligations until a
+concrete change needs generated overlap there.
+
+The released-client journey has a different owner. `client.py` arranges simultaneous startup and
+interruption before one repair. The trace supplies actual GET/PUT attempts, lengths and hashes.
+`client_evidence.py` independently requires both workers' traffic and a matching successful peer PUT
+for a 409, plus literal artifact cardinalities and worker-local output hashes. The scenario checks
+404 and physical private-file disappearance before repair. Client statistics cannot replace that
+file observation. `ClientFixture` retires commands, daemons and proxy handlers before
+`FixtureResources` removes their roots. Changing the scenario, collected facts, independent
+expectations and their offline controls is necessary coupling. Reinterpreting the same client JSON
+in the outer runner was duplicate responsibility and remains retired.
+
+A unified native/executable/client driver is the important alternative. It could share process and
+HTTP mechanics, but would still need literal native descriptor tests, production worker routing,
+client-required work and independent output expectations. These examples do not demonstrate a
+complete remaining responsibility it could retire. Keep the existing shared fixtures rather than add
+a driver protocol or port a verifier. A whole-server simulator would likewise add HTTP, worker and
+process models without establishing their physical facts. Prefer the small generated-close
+extension. Retained costs are explicit fixed physical schedules, separate client expectations and
+occasional multi-boundary edits. Revisit consolidation when it can remove a named owner without
+withdrawing its evidence, not merely reduce files or unify implementation language.
 
 <a id="guarantee-map"></a>
 
