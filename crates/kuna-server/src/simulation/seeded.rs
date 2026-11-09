@@ -10,24 +10,27 @@
 //! Semantic version digests do not claim body-integrity coverage. Fixed read histories use literal
 //! bytes and published digest vectors instead.
 
-use kuna_core::{
-    Digest, EntryId, Failure, Key, ReaderId, RequestId, UploadId, inspection::CoreSnapshot,
-};
+mod oracle;
+mod scheduler;
+
+use kuna_core::{Digest, EntryId, Failure, Key, ReaderId, RequestId, UploadId};
 use kuna_engine::{
     AppliedWrite, CloseCompletion, CloseJob, Closing, Engine, LifecycleCompletion, LifecycleJob,
     OpenResult, OperationError, OperationId, PinnedRead, PrivateFile, WriteJob,
-    inspection::{EngineSnapshot, NamespaceOwner, OperationKind, OperationPhase},
+    inspection::OperationPhase,
 };
 
 use super::{
     EVENT_COUNT_MAX, EXPECTED_ENVELOPE_BYTES, Error, MODEL_CONFIG, ModelFile, PENDING_UPLOADS_MAX,
     RunResult, SEEDED_ENGINE_LIMITS, SemanticCoverage,
     operations::{
-        audit_core_records, check_credits_with_lifecycles, cleanup_outcome,
-        complete_write_with_lifecycles, issue_write_with_lifecycles, key_for, setup, submit_job,
+        audit_core_records, cleanup_outcome, complete_write_with_lifecycles,
+        issue_write_with_lifecycles, key_for, setup, submit_job,
     },
     reproduction, require,
 };
+
+use self::scheduler::{Operation, Random, Selection};
 
 const KEY_COUNT: usize = 8;
 const PINNED_READS_MAX: usize = MODEL_CONFIG.readers_max;
@@ -35,9 +38,6 @@ const PINNED_READS_MAX: usize = MODEL_CONFIG.readers_max;
 // These workload settings and the RNG draw order define scheduler version 6.
 const INITIAL_VALUE_COUNT: usize = 2;
 const INITIAL_BODY_BYTES: u64 = 32;
-const HOT_KEY_COUNT: usize = 2;
-const WORKLOAD_WINDOW_EVENTS: u32 = 512;
-const FAULT_WINDOW_EVENTS: u32 = 128;
 const WRITE_CHUNK_BYTES_MAX: u64 = 17;
 const UPLOAD_BODY_BYTES_MAX: u64 = 64;
 
@@ -133,57 +133,6 @@ struct PendingUpload {
     pending_io: Option<PendingIo>,
 }
 
-// This order fixes both scheduler choices and coverage bits. Renaming an operation must not
-// change the RNG draw count or the histories selected by scheduler version 6.
-#[derive(Clone, Copy)]
-enum Operation {
-    BeginUpload,
-    IssueWrite,
-    CompleteIo,
-    NotifyPublication,
-    ApplyPublication,
-    FailIo,
-    SealUpload,
-    StartPublication,
-    CancelUpload,
-    BeginRead,
-    EndRead,
-    ExecuteClose,
-    NotifyClose,
-    ApplyClose,
-    Evict,
-    Restart,
-    ReapGarbage,
-    Inspect,
-}
-
-impl Operation {
-    const ALL: [Self; 18] = [
-        Self::BeginUpload,
-        Self::IssueWrite,
-        Self::CompleteIo,
-        Self::NotifyPublication,
-        Self::ApplyPublication,
-        Self::FailIo,
-        Self::SealUpload,
-        Self::StartPublication,
-        Self::CancelUpload,
-        Self::BeginRead,
-        Self::EndRead,
-        Self::ExecuteClose,
-        Self::NotifyClose,
-        Self::ApplyClose,
-        Self::Evict,
-        Self::Restart,
-        Self::ReapGarbage,
-        Self::Inspect,
-    ];
-
-    fn coverage_bit(self) -> u32 {
-        1 << self as u8
-    }
-}
-
 #[derive(Clone, Copy)]
 enum CloseIntent {
     Waiting,
@@ -212,47 +161,6 @@ struct PinnedValue {
     value: Value,
     close: Option<CloseIntent>,
     was_pressure_rejected: bool,
-}
-
-// Indices select fixture records, not Core pool slots. Operation-specific random inputs are not
-// sampled here: an ineligible upload or a different operation must not consume those draws.
-struct Selection {
-    event_index: u32,
-    key_index: usize,
-    upload_index: usize,
-    read_index: usize,
-    operation: Operation,
-    is_healthy_window: bool,
-}
-
-impl Selection {
-    fn choose(random: &mut Random, event_index: u32) -> Self {
-        let mut key_index = random.below(KEY_COUNT as u64);
-        if random.below(2) == 1 {
-            key_index %= HOT_KEY_COUNT;
-        }
-        let upload_index = random.below(PENDING_UPLOADS_MAX as u64);
-        let read_index = random.below(PINNED_READS_MAX as u64);
-        let mut operation = Operation::ALL[random.below(Operation::ALL.len() as u64)];
-
-        let is_healthy_window = event_index % WORKLOAD_WINDOW_EVENTS >= FAULT_WINDOW_EVENTS;
-        if is_healthy_window
-            && matches!(
-                operation,
-                Operation::FailIo | Operation::CancelUpload | Operation::Restart
-            )
-        {
-            operation = Operation::CompleteIo;
-        }
-        Self {
-            event_index,
-            key_index,
-            upload_index,
-            read_index,
-            operation,
-            is_healthy_window,
-        }
-    }
 }
 
 // These are actual owned resources, kept apart from Model's expected upload/pin records. The
@@ -325,328 +233,6 @@ impl Model {
             pending: [None; PENDING_UPLOADS_MAX],
             pinned: [None; PINNED_READS_MAX],
         }
-    }
-
-    fn check(&self, state: &Engine, signature: &mut u64) -> Result<(), Error> {
-        let mut reserved_bytes = 0;
-        let mut stored_bytes = 0;
-
-        require(
-            state.uploads().count()
-                == self
-                    .pending
-                    .iter()
-                    .flatten()
-                    .filter(|request| request.phase != Phase::Cancelled)
-                    .count(),
-            "upload/model bijection",
-        )?;
-        for private in self.pending.iter().flatten() {
-            let entry = state
-                .entry(private.entry)
-                .ok_or(Error::Check("missing owned entry"))?;
-            let expected_state = if private.phase == Phase::Cancelled {
-                kuna_core::EntryState::Garbage
-            } else {
-                kuna_core::EntryState::Private
-            };
-            require(
-                entry.state() == expected_state
-                    && entry.value().key() == key_for(private.key_index)
-                    && entry.value().body_bytes() == private.value.body_bytes,
-                "owned entry identity",
-            )?;
-            if private.phase == Phase::Cancelled {
-                require(
-                    state.upload(private.upload).is_none(),
-                    "cancelled request retains upload slot",
-                )?;
-                stored_bytes += private.value.body_bytes + EXPECTED_ENVELOPE_BYTES;
-            } else {
-                let upload = state
-                    .upload(private.upload)
-                    .ok_or(Error::Check("missing upload owner"))?;
-                let value = state
-                    .entry(private.entry)
-                    .ok_or(Error::Check("missing private entry"))?
-                    .value();
-                let expected_phase = match private.phase {
-                    Phase::Writing => kuna_core::UploadState::Receiving,
-                    Phase::Sealed => kuna_core::UploadState::Ready,
-                    Phase::Publishing => kuna_core::UploadState::Publishing,
-                    Phase::Cancelled => unreachable!("cancelled requests have no upload"),
-                };
-                require(
-                    upload.entry() == private.entry
-                        && upload.written_bytes() == private.written_bytes
-                        && upload.state() == expected_phase,
-                    "private operation correspondence",
-                )?;
-                require(
-                    value.body_bytes() == private.value.body_bytes
-                        && value.key() == key_for(private.key_index),
-                    "private value correspondence",
-                )?;
-                reserved_bytes += private.value.body_bytes + EXPECTED_ENVELOPE_BYTES;
-            }
-        }
-
-        self.check_pins(&state.inspect(0))?;
-
-        for (index, expected) in self.live.iter().enumerate() {
-            let found = state.lookup(key_for(index as u8));
-            require(expected.is_some() == found.is_some(), "lookup presence")?;
-            let mut observed_digest = [0; 32];
-            if let Some(value) = expected {
-                let observed = state
-                    .entry(found.ok_or(Error::Check("missing live entry"))?)
-                    .ok_or(Error::Check("stale live entry"))?
-                    .value();
-                require(
-                    observed.digest() == value_digest(*value)
-                        && observed.body_bytes() == value.body_bytes,
-                    "lookup value",
-                )?;
-                stored_bytes += value.body_bytes + EXPECTED_ENVELOPE_BYTES;
-                observed_digest = value_digest(*value);
-            }
-            for byte in observed_digest {
-                *signature = (*signature ^ u64::from(byte)).wrapping_mul(SIGNATURE_PRIME);
-            }
-        }
-
-        for (index, reader) in self.pinned.iter().enumerate() {
-            let Some(pin) = reader else {
-                continue;
-            };
-            let actual = state
-                .reader(pin.reader)
-                .ok_or(Error::Check("missing pinned reader"))?;
-            require(actual.entry() == pin.entry, "pinned read identity")?;
-            let value = state
-                .entry(actual.entry())
-                .ok_or(Error::Check("missing pinned entry"))?
-                .value();
-            require(
-                value.key() == key_for(pin.key_index)
-                    && value.digest() == value_digest(pin.value)
-                    && value.body_bytes() == pin.value.body_bytes,
-                "pinned value",
-            )?;
-
-            let is_still_linked = self.live[pin.key_index as usize]
-                .is_some_and(|value| value.version == pin.value.version);
-            let is_already_counted = self.pinned[..index]
-                .iter()
-                .flatten()
-                .any(|other| other.value.version == pin.value.version);
-            if !is_still_linked && !is_already_counted {
-                stored_bytes += pin.value.body_bytes + EXPECTED_ENVELOPE_BYTES;
-            }
-        }
-
-        let capture = state.inspect(0);
-        require(
-            reserved_bytes == capture.reserved_bytes,
-            "model reservation sum",
-        )?;
-        require(stored_bytes == capture.stored_bytes, "model storage sum")
-    }
-
-    fn check_pins(&self, capture: &CoreSnapshot) -> Result<(), Error> {
-        require(
-            !capture.transfers_truncated && capture.next_slot.is_none(),
-            "incomplete pin observation",
-        )?;
-        require(
-            capture.readers.iter().flatten().count() == self.pinned.iter().flatten().count(),
-            "reader/model bijection",
-        )?;
-        for pin in self.pinned.iter().flatten() {
-            let reader = capture
-                .readers
-                .iter()
-                .flatten()
-                .find(|reader| reader.request_id == pin.request)
-                .ok_or(Error::Check("missing pinned reader"))?;
-            require(
-                reader.active && reader.entry == pin.entry,
-                "pinned read identity",
-            )?;
-            let entry =
-                capture.entries[pin.entry.slot()].ok_or(Error::Check("missing pinned entry"))?;
-            let linked = self.live[pin.key_index as usize] == Some(pin.value);
-            let expected_state = if linked {
-                kuna_core::EntryState::Live
-            } else {
-                kuna_core::EntryState::Retired
-            };
-            let expected_pins = self
-                .pinned
-                .iter()
-                .flatten()
-                .filter(|other| other.entry == pin.entry)
-                .count();
-            require(
-                entry.generation == pin.entry.generation()
-                    && entry.body_bytes == pin.value.body_bytes
-                    && entry.state == expected_state
-                    && entry.reader_count as usize == expected_pins,
-                "pinned entry ownership",
-            )?;
-        }
-        Ok(())
-    }
-
-    fn queued_writes(&self) -> usize {
-        self.pending
-            .iter()
-            .flatten()
-            .filter(|request| matches!(request.pending_io, Some(PendingIo::Write { .. })))
-            .count()
-    }
-
-    fn publication_phases(&self) -> [usize; 4] {
-        let mut phases = [0; 4];
-        for request in self.pending.iter().flatten() {
-            if let Some(PendingIo::Publish { stage, .. }) = request.pending_io {
-                let index = match stage {
-                    PublicationStage::Queued => 1,
-                    PublicationStage::Executed { .. } => 2,
-                    PublicationStage::Notified { .. } => 3,
-                };
-                phases[index] += 1;
-            }
-        }
-        phases
-    }
-
-    fn lifecycle_phases(&self) -> [usize; 4] {
-        let mut phases = self.publication_phases();
-        for pin in self.pinned.iter().flatten() {
-            if let Some((_, phase)) = pin.close.and_then(CloseIntent::operation) {
-                phases[match phase {
-                    OperationPhase::Preparing => 0,
-                    OperationPhase::Queued => 1,
-                    OperationPhase::Executing => 2,
-                    OperationPhase::AwaitingApplication => 3,
-                }] += 1;
-            }
-        }
-        phases
-    }
-
-    fn has_credit(&self) -> bool {
-        self.queued_writes() + self.lifecycle_phases().iter().sum::<usize>()
-            < SEEDED_ENGINE_LIMITS.operations_max
-    }
-
-    fn is_fenced(&self, key_index: usize) -> bool {
-        self.pending.iter().flatten().any(|request| {
-            request.key_index as usize == key_index
-                && matches!(request.pending_io, Some(PendingIo::Publish { .. }))
-        })
-    }
-
-    fn check_credits(&self, capture: &EngineSnapshot) -> Result<(), Error> {
-        // Intent and the scheduler's actions supply expectations, never execution inventory or
-        // inspection counts. Physical completion still owns an Executing credit until notified.
-        check_credits_with_lifecycles(
-            capture,
-            [0, self.queued_writes(), 0, 0],
-            self.lifecycle_phases(),
-            SEEDED_ENGINE_LIMITS,
-        )?;
-        require(
-            capture.retired == 0 && capture.pressure_admission.is_none(),
-            "unexpected credit owner",
-        )?;
-        Ok(())
-    }
-
-    fn check_namespace(&self, capture: &EngineSnapshot) -> Result<(), Error> {
-        let mut expected = 0;
-        for request in self.pending.iter().flatten() {
-            if let Some(PendingIo::Publish { operation, .. }) = request.pending_io {
-                expected += 1;
-                require(
-                    capture
-                        .namespace_owners
-                        .contains(&Some(NamespaceOwner::Publication(operation))),
-                    "publication namespace owners",
-                )?;
-            }
-        }
-        require(
-            capture.namespace_owners.iter().flatten().count() == expected,
-            "publication namespace owners",
-        )
-    }
-
-    fn check_operations(&self, capture: &EngineSnapshot) -> Result<(), Error> {
-        self.check_credits(capture)?;
-        self.check_namespace(capture)?;
-        let mut count = 0;
-        for request in self.pending.iter().flatten() {
-            let Some(io) = request.pending_io else {
-                continue;
-            };
-            count += 1;
-            let (id, phase, kind, offset, bytes) = match io {
-                PendingIo::Write { operation, count_bytes } => (
-                    operation,
-                    OperationPhase::Queued,
-                    None,
-                    request.written_bytes,
-                    count_bytes as usize,
-                ),
-                PendingIo::Publish { operation, stage } => {
-                    (operation, stage.phase(), Some(OperationKind::Publish), 0, 0)
-                }
-            };
-            let view = capture
-                .operations
-                .iter()
-                .flatten()
-                .find(|view| view.operation == id)
-                .ok_or(Error::Check("missing operation identity"))?;
-            require(
-                view.entry == request.entry
-                    && view.upload == Some(request.upload)
-                    && view.phase == phase
-                    && view.kind == kind
-                    && view.offset_bytes == offset
-                    && view.count_bytes == bytes,
-                "pending operation identity",
-            )?;
-        }
-        for pin in self.pinned.iter().flatten() {
-            let Some((operation, phase)) = pin.close.and_then(CloseIntent::operation) else {
-                continue;
-            };
-            count += 1;
-            let view = capture
-                .operations
-                .iter()
-                .flatten()
-                .find(|view| view.operation == operation)
-                .ok_or(Error::Check("missing close operation"))?;
-            require(
-                view.entry == pin.entry
-                    && view.reader == Some(pin.reader)
-                    && view.upload.is_none()
-                    && view.request.is_none()
-                    && view.kind == Some(OperationKind::Close)
-                    && view.phase == phase
-                    && view.offset_bytes == 0
-                    && view.count_bytes == 0,
-                "close operation identity",
-            )?;
-        }
-        require(
-            capture.operations.iter().flatten().count() == count,
-            "extra operation identity",
-        )
     }
 }
 
@@ -1769,24 +1355,6 @@ fn value_digest(value: Value) -> Digest {
     digest
 }
 
-// SplitMix64 fixes the scheduler stream independently of a library's changing default RNG.
-// It is not used for keys, credentials or cryptographic decisions.
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
-        let mut value = self.0;
-        value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
-        value ^ (value >> 31)
-    }
-
-    fn below(&mut self, upper: u64) -> usize {
-        (self.next() % upper) as usize
-    }
-}
-
 /// Runs a bounded event prefix from two specified complete values, checking independent value and
 /// resource observations against production Engine and Core after each event. Flushes a
 /// reproduction record to stderr before execution, including in tests. Requires a bounded fair
@@ -1817,8 +1385,10 @@ fn run_events(seed: u64, event_count: u32) -> Result<RunResult, Error> {
     reason = "Test setup and assertions fail by panicking"
 )]
 mod tests {
+    use super::scheduler::{FAULT_WINDOW_EVENTS, WORKLOAD_WINDOW_EVENTS};
     use super::*;
     use crate::simulation::operations::{open_model_read, publish};
+    use kuna_engine::inspection::NamespaceOwner;
 
     #[test]
     fn sim_oracle_rejects_wrong_values_and_unowned_pins() {
