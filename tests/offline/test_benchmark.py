@@ -16,20 +16,22 @@ from unittest.mock import Mock, patch
 
 from kuna_tooling.benchmark import (
     AllocationCapture,
-    ExpectedValue,
-    ResponseObservation,
-    WorkloadResult,
     benchmark,
     capture,
-    request,
     require_bounded_allocations,
-    response_outcome,
-    workload,
 )
 from kuna_tooling.benchmark import (
     main as benchmark_main,
 )
 from kuna_tooling.benchmark_evidence import verify_benchmark
+from kuna_tooling.benchmark_workload import (
+    ExpectedValue,
+    ResponseObservation,
+    WorkloadResult,
+    request,
+    response_outcome,
+    workload,
+)
 from kuna_tooling.evidence_json import object_record
 
 
@@ -423,19 +425,19 @@ class BenchmarkObserverTests(unittest.TestCase):
         self.addCleanup(cleanup.close)
         cleanup.enter_context(
             patch(
-                "kuna_tooling.benchmark.http.client.HTTPConnection",
+                "kuna_tooling.benchmark_workload.http.client.HTTPConnection",
                 side_effect=self.make_connection,
             )
         )
         cleanup.enter_context(
             patch(
-                "kuna_tooling.benchmark.process_usage",
+                "kuna_tooling.benchmark_workload.process_usage",
                 return_value={"cpu_seconds": 0.0, "reaped_children_cpu_seconds": 0.0},
             )
         )
         clock = itertools.count()
         cleanup.enter_context(
-            patch("kuna_tooling.benchmark.time.monotonic", side_effect=lambda: next(clock))
+            patch("kuna_tooling.benchmark_workload.time.monotonic", side_effect=lambda: next(clock))
         )
 
     def make_connection(self, *_args: object, **_options: object) -> Mock:
@@ -563,7 +565,7 @@ class BenchmarkObserverTests(unittest.TestCase):
         result = self.run_workload("GET")
         self.assertEqual(result["latency_ms"]["miss"]["count"], 2)
 
-        with patch("kuna_tooling.benchmark.request", side_effect=TimeoutError):
+        with patch("kuna_tooling.benchmark_workload.request", side_effect=TimeoutError):
             result = self.run_workload("PUT")
         self.assertEqual(result["latency_ms"]["timeout"]["count"], 2)
         self.assertEqual(result["successful_mib_per_second"], 0)
