@@ -256,7 +256,11 @@ fn native_worker_rejected_pressure_victim_rolls_back_without_discarding_a_value(
     poller
         .fixture
         .server
-        .continue_admission(connection.request.as_mut().unwrap(), &mut connection.buffer)
+        .step_connection(
+            &mut connection,
+            PollFlags::empty(),
+            &[None; CONNECTION_COUNT],
+        )
         .unwrap();
     assert_eq!(poller.fixture.server.engine.operations().preparing, 1);
     assert_eq!(poller.fixture.server.engine.operations().queued, 1);

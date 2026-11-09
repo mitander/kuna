@@ -23,7 +23,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use kuna_core::{Config, EntryId, UploadId};
+use kuna_core::{Config, EntryId, Key, UploadId};
 use kuna_engine::{
     AppliedLifecycle, AppliedWrite, Completion, Job, PrivateFile, SetupResult, Submission,
 };
@@ -31,8 +31,12 @@ use kuna_engine::{
 use super::*;
 use crate::{
     executor::Executor,
-    files::faults::{self, Faults},
+    files::{
+        TRANSFER_BYTES,
+        faults::{self, Faults},
+    },
     inspection::ConnectionPhase,
+    protocol,
 };
 
 static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
