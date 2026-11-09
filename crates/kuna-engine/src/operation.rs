@@ -6,9 +6,31 @@
 use kuna_core::{EntryId, Key};
 
 use crate::{
-    Engine, OperationError, OperationId, Rejected, Write, WriteOutcome,
+    Engine, OperationError, OperationId, WriteOutcome,
     lifecycle::{Lifecycle, UploadKind},
+    write::Write,
 };
+
+/// Resources returned when preparation, submission, rollback or application is rejected.
+/// The caller retains the value and must not infer that a pending operation was settled.
+pub struct Rejected<T> {
+    pub(crate) error: OperationError,
+    pub(crate) owned: T,
+}
+
+impl<T> std::fmt::Debug for Rejected<T> {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Errors may be logged. Owned files, buffers and payloads must stay out of diagnostics.
+        std::fmt::Debug::fmt(&self.error, output)
+    }
+}
+
+impl<T> Rejected<T> {
+    /// Returns the rejection and the unchanged owned input for explicit retry or retirement.
+    pub fn into_parts(self) -> (OperationError, T) {
+        (self.error, self.owned)
+    }
+}
 
 /// An operation identity and its exclusively owned execution payload. Jobs cannot be cloned.
 /// Submit, notify, roll back and apply only through the Engine that prepared this job. Dropping it

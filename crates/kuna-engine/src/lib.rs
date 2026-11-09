@@ -52,10 +52,10 @@ mod operation;
 mod read;
 mod write;
 
-use kuna_core::{Config, Core, EntryId, Failure, RequestId, UploadId, UploadState};
+use kuna_core::{Config, Core, EntryId, Failure};
 use serde::Serialize;
 
-use self::operation::{Outcome, Phase, Work};
+use self::operation::Phase;
 pub use self::{
     admission::{AdmissionId, AdmissionProgress},
     close::{CloseCompletion, CloseJob, Closing},
@@ -63,13 +63,13 @@ pub use self::{
     lifecycle::{
         AppliedLifecycle, LifecycleCompletion, LifecycleJob, SetupResult, UploadLifecycle,
     },
-    operation::{Completion, Job, Receipt, Submission},
+    operation::{Completion, Job, Receipt, Rejected, Submission},
     read::{
         AppliedRead, OpenResult, PinnedRead, ReadCompletion, ReadFailure, ReadJob, ReadOperation,
         ReadOutcome,
     },
     write::{
-        AppliedWrite, PrivateFile, PrivateWrite, Rejected, WriteCompletion, WriteFailure, WriteJob,
+        AppliedWrite, PrivateFile, PrivateWrite, WriteCompletion, WriteFailure, WriteJob,
         WriteOutcome,
     },
 };
@@ -126,17 +126,6 @@ impl std::fmt::Display for OperationError {
 }
 impl std::error::Error for OperationError {}
 
-/// Private-write facts needed to apply physical progress, without borrowing executor resources.
-#[derive(Clone, Copy)]
-pub(crate) struct Write {
-    upload: UploadId,
-    request: RequestId,
-    entry: EntryId,
-    offset_bytes: u64,
-    count_bytes: usize,
-    buffer_slot: usize,
-}
-
 #[derive(Default)]
 struct Operation {
     generation: u64,
@@ -191,143 +180,6 @@ impl Engine {
             limits,
             admission: None,
             admission_generation: 0,
-        })
-    }
-
-    /// Copies offered bytes into a fixed buffer and returns a job owning that buffer and a credit.
-    /// Supply this upload's initialized private file and no more than [`TRANSFER_BYTES`] or its
-    /// remaining body length. Overlapping work, wrong phases, excessive lengths and pool exhaustion
-    /// reject the offer without changing metadata. Rejection returns the private file unchanged.
-    /// Even an empty body holds a credit until rollback or completion application.
-    pub fn prepare_write<F>(
-        &mut self,
-        upload: UploadId,
-        private: PrivateFile<F>,
-        bytes: &[u8],
-    ) -> Result<WriteJob<F>, Rejected<PrivateFile<F>>> {
-        match self.prepare_write_resources(upload, bytes) {
-            Ok((id, buffer)) => Ok(Job {
-                id,
-                payload: PrivateWrite {
-                    private,
-                    buffer,
-                    count_bytes: bytes.len(),
-                },
-            }),
-            Err(error) => Err(Rejected { error, owned: private }),
-        }
-    }
-
-    fn prepare_write_resources(
-        &mut self,
-        upload: UploadId,
-        bytes: &[u8],
-    ) -> Result<(OperationId, Box<[u8]>), OperationError> {
-        let description = self
-            .core
-            .upload(upload)
-            .ok_or(OperationError::Core(Failure::Stale))?;
-        if description.state() != UploadState::Receiving {
-            return Err(OperationError::Core(Failure::State));
-        }
-        if self.has_pending_entry(description.entry()) {
-            return Err(OperationError::State);
-        }
-        let value = self
-            .core
-            .entry(description.entry())
-            .ok_or(OperationError::State)?
-            .value();
-        if bytes.len() > TRANSFER_BYTES {
-            return Err(OperationError::Length);
-        }
-        let remaining_body_bytes = value.body_bytes() - description.written_bytes();
-        if bytes.len() as u64 > remaining_body_bytes {
-            return Err(OperationError::Length);
-        }
-
-        let slot = self.available_operation()?;
-        let buffer_slot = self
-            .buffers
-            .iter()
-            .position(Option::is_some)
-            .ok_or(OperationError::BuffersFull)?;
-        let mut buffer = self.buffers[buffer_slot]
-            .take()
-            .expect("selected an available buffer");
-        buffer[..bytes.len()].copy_from_slice(bytes);
-        let id = self.prepare_operation(
-            slot,
-            Work::Write(Write {
-                upload,
-                request: description.request_id(),
-                entry: description.entry(),
-                offset_bytes: description.written_bytes(),
-                count_bytes: bytes.len(),
-                buffer_slot,
-            }),
-        );
-        Ok((id, buffer))
-    }
-
-    /// Retires an unsubmitted/rejected write, returning its file and digest without applying bytes.
-    /// Only a Preparing job from this Engine can roll back. Rejection returns the job unchanged.
-    #[expect(
-        clippy::result_large_err,
-        reason = "Rollback returns inline resources without allocation"
-    )]
-    pub fn rollback<F>(
-        &mut self,
-        job: WriteJob<F>,
-    ) -> Result<PrivateFile<F>, Rejected<WriteJob<F>>> {
-        let Ok(Work::Write(write)) = self.preparing(job.id) else {
-            return Err(Rejected { error: OperationError::State, owned: job });
-        };
-
-        self.return_buffer(write.buffer_slot, job.payload.buffer);
-        self.release_operation(job.id);
-        Ok(job.payload.private)
-    }
-
-    /// Applies matching physical results exactly once, including prefixes completed before failure.
-    /// Cancellation suppresses delivery, not settlement. Invalid outcomes retain owned resources.
-    #[expect(
-        clippy::result_large_err,
-        reason = "Rejected outcomes retain resources without allocation"
-    )]
-    pub fn apply<F>(
-        &mut self,
-        completion: WriteCompletion<F>,
-    ) -> Result<AppliedWrite<F>, Rejected<WriteCompletion<F>>> {
-        let (Ok(Work::Write(write)), Outcome::Write(outcome)) =
-            (self.awaiting(&completion), completion.outcome)
-        else {
-            return Err(Rejected {
-                error: OperationError::State,
-                owned: completion,
-            });
-        };
-
-        let delivered = match self.core.wrote(
-            write.upload,
-            write.offset_bytes,
-            outcome.written_bytes as u64,
-        ) {
-            Ok(delivered) => delivered,
-            Err(error) => {
-                return Err(Rejected {
-                    error: OperationError::Core(error),
-                    owned: completion,
-                });
-            }
-        };
-
-        self.return_buffer(write.buffer_slot, completion.job.payload.buffer);
-        self.release_operation(completion.job.id);
-        Ok(AppliedWrite {
-            private: completion.job.payload.private,
-            outcome,
-            delivered,
         })
     }
 

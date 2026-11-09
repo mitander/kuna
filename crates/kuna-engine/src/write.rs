@@ -1,14 +1,28 @@
-//! Owned private-write payloads. Executors return resources on success and ordinary failure.
+//! Private-write preparation, execution and settlement on Engine's shared operation lifecycle.
 //!
-//! The adapter supplies a single write syscall. This module owns retry, actual prefix accounting
-//! and hashing. No job borrows a request, connection buffer or metadata record.
+//! The adapter supplies a single write syscall. This module owns buffer claims, retry, actual prefix
+//! accounting and hashing. No job borrows a request, connection buffer or metadata record.
 
 use std::io;
 
-use kuna_core::Digest;
+use kuna_core::{Digest, EntryId, Failure, RequestId, UploadId, UploadState};
 use sha2::{Digest as _, Sha256};
 
-use crate::operation::{Completion, Job, Outcome};
+use crate::{
+    Engine, OperationError, OperationId, Rejected, TRANSFER_BYTES,
+    operation::{Completion, Job, Outcome, Work},
+};
+
+/// Private-write facts needed to apply physical progress, without borrowing executor resources.
+#[derive(Clone, Copy)]
+pub(crate) struct Write {
+    pub(crate) upload: UploadId,
+    pub(crate) request: RequestId,
+    pub(crate) entry: EntryId,
+    pub(crate) offset_bytes: u64,
+    pub(crate) count_bytes: usize,
+    buffer_slot: usize,
+}
 
 /// An exclusively owned private descriptor tracking the digest of physically completed body writes.
 /// The adapter initializes its envelope before body work and publishes only after settlement.
@@ -135,27 +149,6 @@ impl<F> Job<PrivateWrite<F>> {
     }
 }
 
-/// Resources returned when preparation, submission, rollback or application is rejected.
-/// The caller retains the value and must not infer that a pending operation was settled.
-pub struct Rejected<T> {
-    pub(crate) error: crate::OperationError,
-    pub(crate) owned: T,
-}
-
-impl<T> std::fmt::Debug for Rejected<T> {
-    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Errors may be logged. Owned files, buffers and payloads must stay out of diagnostics.
-        std::fmt::Debug::fmt(&self.error, output)
-    }
-}
-
-impl<T> Rejected<T> {
-    /// Returns the rejection and the unchanged owned input for explicit retry or retirement.
-    pub fn into_parts(self) -> (crate::OperationError, T) {
-        (self.error, self.owned)
-    }
-}
-
 /// A fully applied completion. The descriptor and digest may now return to an active request.
 pub struct AppliedWrite<F> {
     /// Returned descriptor and digest, no longer owned by a pending operation.
@@ -164,4 +157,143 @@ pub struct AppliedWrite<F> {
     pub outcome: WriteOutcome,
     /// Whether the original upload accepted progress. False skips delivery, not settlement.
     pub delivered: bool,
+}
+
+impl Engine {
+    /// Copies offered bytes into a fixed buffer and returns a job owning that buffer and a credit.
+    /// Supply this upload's initialized private file and no more than [`TRANSFER_BYTES`] or its
+    /// remaining body length. Overlapping work, wrong phases, excessive lengths and pool exhaustion
+    /// reject the offer without changing metadata. Rejection returns the private file unchanged.
+    /// Even an empty body holds a credit until rollback or completion application.
+    pub fn prepare_write<F>(
+        &mut self,
+        upload: UploadId,
+        private: PrivateFile<F>,
+        bytes: &[u8],
+    ) -> Result<WriteJob<F>, Rejected<PrivateFile<F>>> {
+        match self.prepare_write_resources(upload, bytes) {
+            Ok((id, buffer)) => Ok(Job {
+                id,
+                payload: PrivateWrite {
+                    private,
+                    buffer,
+                    count_bytes: bytes.len(),
+                },
+            }),
+            Err(error) => Err(Rejected { error, owned: private }),
+        }
+    }
+
+    fn prepare_write_resources(
+        &mut self,
+        upload: UploadId,
+        bytes: &[u8],
+    ) -> Result<(OperationId, Box<[u8]>), OperationError> {
+        let description = self
+            .core
+            .upload(upload)
+            .ok_or(OperationError::Core(Failure::Stale))?;
+        if description.state() != UploadState::Receiving {
+            return Err(OperationError::Core(Failure::State));
+        }
+        if self.has_pending_entry(description.entry()) {
+            return Err(OperationError::State);
+        }
+        let value = self
+            .core
+            .entry(description.entry())
+            .ok_or(OperationError::State)?
+            .value();
+        if bytes.len() > TRANSFER_BYTES {
+            return Err(OperationError::Length);
+        }
+        let remaining_body_bytes = value.body_bytes() - description.written_bytes();
+        if bytes.len() as u64 > remaining_body_bytes {
+            return Err(OperationError::Length);
+        }
+
+        let slot = self.available_operation()?;
+        let buffer_slot = self
+            .buffers
+            .iter()
+            .position(Option::is_some)
+            .ok_or(OperationError::BuffersFull)?;
+        let mut buffer = self.buffers[buffer_slot]
+            .take()
+            .expect("selected an available buffer");
+        buffer[..bytes.len()].copy_from_slice(bytes);
+        let id = self.prepare_operation(
+            slot,
+            Work::Write(Write {
+                upload,
+                request: description.request_id(),
+                entry: description.entry(),
+                offset_bytes: description.written_bytes(),
+                count_bytes: bytes.len(),
+                buffer_slot,
+            }),
+        );
+        Ok((id, buffer))
+    }
+
+    /// Retires an unsubmitted/rejected write, returning its file and digest without applying bytes.
+    /// Only a Preparing job from this Engine can roll back. Rejection returns the job unchanged.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Rollback returns inline resources without allocation"
+    )]
+    pub fn rollback<F>(
+        &mut self,
+        job: WriteJob<F>,
+    ) -> Result<PrivateFile<F>, Rejected<WriteJob<F>>> {
+        let Ok(Work::Write(write)) = self.preparing(job.id) else {
+            return Err(Rejected { error: OperationError::State, owned: job });
+        };
+
+        self.return_buffer(write.buffer_slot, job.payload.buffer);
+        self.release_operation(job.id);
+        Ok(job.payload.private)
+    }
+
+    /// Applies matching physical results exactly once, including prefixes completed before failure.
+    /// Cancellation suppresses delivery, not settlement. Invalid outcomes retain owned resources.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Rejected outcomes retain resources without allocation"
+    )]
+    pub fn apply<F>(
+        &mut self,
+        completion: WriteCompletion<F>,
+    ) -> Result<AppliedWrite<F>, Rejected<WriteCompletion<F>>> {
+        let (Ok(Work::Write(write)), Outcome::Write(outcome)) =
+            (self.awaiting(&completion), completion.outcome)
+        else {
+            return Err(Rejected {
+                error: OperationError::State,
+                owned: completion,
+            });
+        };
+
+        let delivered = match self.core.wrote(
+            write.upload,
+            write.offset_bytes,
+            outcome.written_bytes as u64,
+        ) {
+            Ok(delivered) => delivered,
+            Err(error) => {
+                return Err(Rejected {
+                    error: OperationError::Core(error),
+                    owned: completion,
+                });
+            }
+        };
+
+        self.return_buffer(write.buffer_slot, completion.job.payload.buffer);
+        self.release_operation(completion.job.id);
+        Ok(AppliedWrite {
+            private: completion.job.payload.private,
+            outcome,
+            delivered,
+        })
+    }
 }
