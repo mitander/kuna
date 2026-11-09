@@ -54,3 +54,5 @@ printf '%s\n' \
   "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" > tools.env
 sha256sum "$NGINX_BINARY" "$HTPASSWD_BINARY" "$OPENSSL_BINARY" > tools-sha256.txt
 "$OPENSSL_BINARY" version > openssl-version.txt
+
+# Incremental required protected failure control.
