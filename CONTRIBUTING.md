@@ -57,10 +57,12 @@ runtime evidence. Missing required tests or review means the work is incomplete.
 [Style](STYLE.md#documentation-and-checks) defines the caller-facing documentation contract. Review
 the explanation as well as its presence.
 
-Full Linux qualification is opt-in. [Hosted CI](docs/TESTING.md#hosted-ci) defines the `qualify:`
-subject exception, manual selection and result requirements. An authorized local commit may precede
-the long checks, but required qualification must complete against the source you will merge.
-Ordinary green CI cannot substitute for it.
+Changed qualification owners automatically select their complete unprivileged Linux lanes.
+[Hosted CI](docs/TESTING.md#hosted-ci) defines the finite routing, `qualify:` subject exception,
+manual selection and result requirements. Review still classifies semantic changes that paths cannot
+identify. An authorized local commit may precede the long checks, but required qualification must
+complete against the source you will merge. Ordinary green CI cannot substitute for it. Privileged
+guest and installed-service qualification remain separately authorized.
 
 ## Permissions
 

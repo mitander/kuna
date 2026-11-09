@@ -202,6 +202,24 @@ class QualificationRun:
                 evidence=suite_evidence_root,
                 environment=environment,
             )
+        elif name == "protected":
+            self.phase(
+                "protected-transport",
+                [sys.executable, str(self.root / "tests/test_protected_access.py"), "-v"],
+                environment={"KUNA_ACCESS_RESULTS": str(suite_evidence_root / "transport")},
+            )
+            self.phase(
+                "protected-client",
+                [
+                    sys.executable,
+                    "-m",
+                    "kuna_tooling.protected_client",
+                    "--output",
+                    str(suite_evidence_root / "client"),
+                ],
+                cwd=source_root,
+                environment=environment,
+            )
         elif name == "bench":
             self.phase(
                 "benchmark",

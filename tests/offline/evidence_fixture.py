@@ -43,6 +43,7 @@ class EvidenceFixture(unittest.TestCase):
                 "crates/kuna-server/src/main.rs",
                 "crates/kuna-server/src/main/extra.rs",
                 "tests/fixture.py",
+                ".github/workflows/check.yml",
             ]
         }
         self.inputs["pyrightconfig.json"] = b'{"typeCheckingMode":"strict"}\n'

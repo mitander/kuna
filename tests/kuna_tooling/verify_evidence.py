@@ -27,6 +27,7 @@ def verify_assembled_data(
     suite_phases = {
         "client": ["client-journey"],
         "bench": ["benchmark"],
+        "protected": ["protected-transport", "protected-client"],
     }
     require(all(suite in suite_phases for suite in suite_names), "unknown suite")
     expected_phases = ["bootstrap", "setup", "ci", "native", "replay", "replay-again", "versions"]
@@ -47,6 +48,12 @@ def verify_assembled_data(
             # not a second interpretation of the client's diagnostic result files.
             measurement(files, "client-identity.json", binary_sha256, source_sha256)
             files.completed("client-completed.json")
+        elif suite == "protected":
+            client = EvidenceFiles(artifacts / "protected/client")
+            measurement(client, "identity.json", binary_sha256, source_sha256)
+            measurement(client, "client-identity.json", binary_sha256, source_sha256)
+            client.completed("client-completed.json")
+            client.completed("completed.json")
         elif suite == "bench":
             configuration = measurement(
                 files, "benchmark-identity.json", binary_sha256, source_sha256

@@ -65,7 +65,10 @@ def main(arguments: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="operation", required=True)
     qualify = commands.add_parser("qualify", help="common checks and selected conformance suites")
     qualify.add_argument(
-        "suites", nargs="*", metavar="SUITE", help="client (omit for common checks only)"
+        "suites",
+        nargs="*",
+        metavar="SUITE",
+        help="client or protected (omit for common checks only)",
     )
     qualify.add_argument("--output", required=True, type=Path)
     experiment = commands.add_parser("experiment", help="common checks and one complete experiment")
@@ -75,7 +78,10 @@ def main(arguments: list[str] | None = None) -> int:
 
     args = parser.parse_args(arguments)
     selected_suites: list[str] = args.suites if args.operation == "qualify" else [args.suite]
-    if args.operation == "qualify" and any(suite != "client" for suite in selected_suites):
-        parser.error("qualification suite is client. Use experiment for measurements")
+    if args.operation == "qualify" and (
+        len(selected_suites) > 1
+        or any(suite not in ("client", "protected") for suite in selected_suites)
+    ):
+        parser.error("select client or protected. Use experiment for measurements")
 
     return run_selected(parser, selected_suites, args.output)

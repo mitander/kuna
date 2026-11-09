@@ -145,15 +145,26 @@ service and is not an ordinary-check prerequisite.
 
 ### Request Linux qualification
 
-The workflow currently selects long lanes only by the explicit requests below. The selected next
-routing change will also map changed client, benchmark, protected and shared fixture owners to their
-required unprivileged runs. It is not implemented yet. Ordinary unrelated documentation will retain
-the ordinary route. Semantic procedure/contract changes still need human classification, and
-unavailable comparison bases must not imply ordinary-only work. Protected transport and
-writer/reader checks need their own execution, not merely selection of the ordinary client/benchmark
-pair. Privileged guest, installed-service and release work will remain separately authorized and
-visibly outside ordinary green. Until routing is implemented and observed on hosted runs,
-contributors must select and verify the applicable checks themselves.
+Changed qualification owners select their unprivileged Linux lanes automatically. The finite path
+mapping lives in `tests/kuna_tooling/qualification_selection.py`, following the change-to-check
+table above:
+
+| Changed owner                                                                              | Selected lanes                                        |
+| ------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
+| Client recipe, journey, output observer or pinned setup                                    | Client and protected, which consumes the same journey |
+| Benchmark workload or observer                                                             | Benchmark                                             |
+| Protected profile, rendering, transport cases or tools                                     | Protected transport and writer/reader journey         |
+| Shared execution, measurement/identity, evidence, cleanup, workflow or xtask orchestration | Client, benchmark and protected                       |
+
+Controls follow their owning consumer. Deletions and both sides of renames participate. Ordinary
+unrelated Markdown, private guards, model-only changes and optional coverage retain ordinary checks.
+Paths cannot classify every semantic change. Review still selects applicable qualification for
+procedure, invariant, production wire and exact-artifact changes. Benchmark numbers remain decision
+measurements, not numerical release-performance thresholds.
+
+Privileged separate-identity guest checks, installed-service qualification and release work remain
+separately authorized and outside these lanes. A protected lane passes only the same-user TLS/Unix
+transport and writer/reader checks. It cannot establish local bypass protection.
 
 Start the tip commit's subject with the case-sensitive reserved prefix `qualify:`:
 
@@ -162,28 +173,49 @@ engine: clarify worker names
 qualify: change engine write ordering
 ```
 
-Only the second subject requests both maintained Linux lanes: client and benchmark. `qualify:` is an
-exception to component-oriented subjects, not a release declaration. Selection ignores commit bodies
-and earlier commits. Tags use the tagged commit's subject. Manual **Run workflow** dispatch requests
-full qualification for the selected ref without a special subject.
+Only the second subject explicitly requests both complete client and benchmark workloads. Changed
+protected owners add the protected lane. `qualify:` is an exception to component-oriented subjects,
+not a release declaration. Subject selection ignores commit bodies and earlier subjects, but changed
+paths cover the full comparison range.
+
+Manual **Run workflow** dispatch, new branch refs and tags conservatively request all three
+unprivileged lanes because they have no useful incremental comparison base. This does not request
+privileged guest or installed-service work.
 
 <a id="understand-selection-and-execution"></a>
 
 ### Selection and checked source
 
-Pull requests select from the PR head subject but execute GitHub's normal merge checkout, covering
-the proposed combined source. After both ordinary jobs pass, requested Linux lanes run in parallel
-from fresh checkouts. Each prepares and checks its own executable, runs its complete maintained
-workloads and checks independent observations before reporting success. No cached pass or another
-job's binary substitutes for that work. There is no separate post-run saved-report verifier.
+Pull requests select from the PR head subject and compare the event's base commit with GitHub's
+normal merge checkout. The selector verifies that checkout's base/head parents, so selection and
+execution cover the proposed combined source. Pushes compare the event's before commit with the
+checked tip, including multi-commit and force-push ranges. Selection fetches full history. Missing
+comparison objects, mismatched identities and unsupported events fail selection rather than select
+ordinary-only work. No API file-list truncation or rename heuristic determines ownership.
+
+These identities follow GitHub's
+[event contracts](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows)
+and the pinned [checkout action](https://github.com/actions/checkout/tree/v4.2.2). After both
+ordinary jobs pass, selected Linux lanes run in parallel from fresh normal checkouts. Each prepares
+and checks its own executable, runs complete maintained workloads and checks live independent
+observations before reporting success. The protected lane explicitly provisions checksum-pinned
+nginx and distribution-verified htpasswd into an owned directory, without sudo, service installation
+or system trust changes. Missing tools, empty suites and skipped transport tests fail qualification.
+Source manifests include workflow inputs. No cached pass or another job's binary substitutes for
+execution. There is no separate post-run saved-report verifier.
 
 <a id="interpret-required-checks-and-artifacts"></a>
 
 ### Required checks and artifacts
 
-`Required checks` fails on ordinary-check or selection failure, or missing/unsuccessful requested
-qualification. It accepts a qualification skip when none was requested and has no coverage
-dependency. Branch rules may require this check, but it does not force opt-in.
+`Required checks` always evaluates ordinary checks, selection and each of the three qualification
+jobs. A selected job must succeed. An unselected job must be skipped. Missing selection outputs,
+missing jobs, failures, cancellations and unexpected skips cannot pass. Coverage remains optional.
+
+Branch rules must separately require this aggregate before it can enforce merge policy. The workflow
+does not configure those rules. Offline controls and a workflow definition do not establish hosted
+selection, job dependencies or aggregation. Observe selected and unselected runs and a controlled
+required-lane failure before claiming that wiring works.
 
 Required Linux evidence must cover the source to merge and complete before merge or a qualification
 claim. An authorized local commit may precede it. Later source changes need another request. Hosted
@@ -191,7 +223,8 @@ lanes are source-built loopback checks, not installed-service qualification.
 
 Linux jobs retain results and failure logs for seven days as `linux-qualification-SUITE-ATTEMPT`.
 Early failures may leave only workflow logs. A new run on the same ref cancels superseded pipelines.
-Opt-in selects full workloads, not smaller versions. The retired backend comparison is not selected.
+Automatic and explicit selection use full workloads, not smaller versions. The retired backend
+comparison is not selected.
 
 <a id="what-the-tests-observe"></a>
 <a id="choose-the-right-test-boundary"></a>
@@ -630,15 +663,33 @@ Access-boundary changes require `ci`, `native`, independent review and the three
 transport/roles, the released-client journey and separate local identities. The optional diagnosis
 exercise is separate. These are maintained procedures, not a declaration that a run passed.
 
-Use explicitly provisioned and verified nginx 1.26.3, `htpasswd` and OpenSSL 3. The Linux reference
-is Debian's signed `nginx 1.26.3-3+deb13u10` package, with bcrypt cost 12. `ci` checks rendering and
-redaction offline. Neither ordinary gate installs a proxy or treats skipped tests as qualification.
+Use explicitly provisioned and verified nginx 1.26.3, `htpasswd` and OpenSSL 3, with bcrypt cost 12.
+The separate-identity Linux reference uses Debian's signed `nginx 1.26.3-3+deb13u10` package. The
+unprivileged hosted lane builds checksum-pinned upstream nginx and extracts authenticated Ubuntu
+packages for htpasswd without installing them. `ci` checks rendering and redaction offline. Neither
+ordinary gate installs a proxy or treats skipped tests as qualification.
+
+On a fresh Ubuntu 24.04 checkout with its compiler, OpenSSL 3 and development libraries, prepare a
+new owned tool directory and run the complete same-user transport/client composition:
+
+```sh
+mkdir -p .build
+bash tests/setup-protected.sh "$PWD/.build/protected-tools"
+set -a
+. .build/protected-tools/tools.env
+set +a
+cargo xtask qualify protected --output .build/protected-results
+```
+
+The command keeps the existing source/binary identity checks, live client expectations and physical
+transport observers. It does not run the separately authorized local-identity guest checks.
 
 ### Transport and roles
 
 ```sh
 export NGINX_BINARY=/absolute/path/to/verified/nginx
 export HTPASSWD_BINARY=/absolute/path/to/verified/htpasswd
+export OPENSSL_BINARY=/absolute/path/to/verified/openssl
 KUNA_ACCESS_RESULTS=.build/protected-access python3 tests/test_protected_access.py -v
 ```
 

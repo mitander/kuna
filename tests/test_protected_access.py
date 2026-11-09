@@ -9,6 +9,7 @@ import json
 import os
 import socket
 import ssl
+import subprocess
 import threading
 import time
 import unittest
@@ -353,7 +354,23 @@ class ProtectedAccessTests(transport_cases.TransportCases):
         )
 
 
+def main() -> int:
+    for name in ("NGINX_BINARY", "HTPASSWD_BINARY", "OPENSSL_BINARY"):
+        value = os.environ.get(name)
+        if not value or not Path(value).is_absolute() or not os.access(value, os.X_OK):
+            raise RuntimeError(f"set {name} to an explicitly provisioned executable")
+    version = subprocess.run(
+        [os.environ["OPENSSL_BINARY"], "version"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    ).stdout
+    if not version.startswith("OpenSSL 3."):
+        raise RuntimeError("protected qualification requires OpenSSL 3")
+    result = unittest.main(exit=False).result
+    return 0 if result.wasSuccessful() and result.testsRun > 0 and not result.skipped else 1
+
+
 if __name__ == "__main__":
-    if not os.environ.get("NGINX_BINARY"):
-        raise SystemExit("set NGINX_BINARY to the selected nginx executable")
-    unittest.main()
+    raise SystemExit(main())

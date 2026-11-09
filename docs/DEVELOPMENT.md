@@ -104,11 +104,12 @@ lint policy and caller-documentation requirements.
 ## Qualification commands
 
 [Testing](TESTING.md#run-linux-qualification) covers Linux prerequisites, suite selection and run
-summaries. [Hosted CI](TESTING.md#hosted-ci) explains ordinary jobs and opt-in qualification.
-Detailed procedures live in the [client](testing/client-qualification.md),
-[measurement](testing/measurements.md) and [qualification-observation](testing/evidence.md)
-references. The [artifact-client requirements](TESTING.md#qualify-a-selected-artifact-client) cover
-a future second client. There isn't a separate artifact-client SDK or suite to install.
+summaries. [Hosted CI](TESTING.md#hosted-ci) explains ordinary jobs, changed-owner routing and
+explicit full qualification. Detailed procedures live in the
+[client](testing/client-qualification.md), [measurement](testing/measurements.md) and
+[qualification-observation](testing/evidence.md) references. The
+[artifact-client requirements](TESTING.md#qualify-a-selected-artifact-client) cover a future second
+client. There isn't a separate artifact-client SDK or suite to install.
 
 ## Contributor tooling
 

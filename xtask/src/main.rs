@@ -216,9 +216,11 @@ fn format_commands(mode: FormatMode, tools: &tools::Tools) -> Vec<Command> {
     commands.push(tools.dprint_command(operation));
 
     if matches!(mode, FormatMode::Check) {
-        let mut syntax = Command::new("bash");
-        syntax.args(["-n", "tests/setup-client.sh"]);
-        commands.push(syntax);
+        for script in ["tests/setup-client.sh", "tests/setup-protected.sh"] {
+            let mut syntax = Command::new("bash");
+            syntax.args(["-n", script]);
+            commands.push(syntax);
+        }
     }
     commands
 }
@@ -370,6 +372,7 @@ mod tests {
                     vec!["ruff", "format", "--no-cache", "--check", "tests"],
                     vec!["dprint", "check", "--config", "dprint.json"],
                     vec!["bash", "-n", "tests/setup-client.sh"],
+                    vec!["bash", "-n", "tests/setup-protected.sh"],
                 ],
             ),
         ] {

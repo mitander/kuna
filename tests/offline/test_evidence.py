@@ -17,7 +17,7 @@ from .evidence_fixture import EvidenceFixture, sha256
 class AssembledEvidenceTests(EvidenceFixture):
     def assembled(self, suites: list[str]) -> None:
         self.artifacts = self.run_root
-        for suite in ("client", "bench"):
+        for suite in ("client", "bench", "protected"):
             if (self.run_root / suite).exists():
                 shutil.rmtree(self.run_root / suite)
         phases = ["bootstrap", "setup", "ci", "native", "replay", "replay-again", "versions"]
@@ -29,6 +29,18 @@ class AssembledEvidenceTests(EvidenceFixture):
                 # No replica of client semantics. Its live entry point owns those checks.
                 self.identity("client-identity.json", {"profile": "pinned client"})
                 self.json("client-completed.json", {"completed": True})
+            elif suite == "protected":
+                phases += [
+                    "client-clone",
+                    "client-identity",
+                    "client-prepare",
+                    "protected-transport",
+                    "protected-client",
+                ]
+                self.identity("client/identity.json", {"transport": "nginx-tls-unix"})
+                self.identity("client/client-identity.json", {"profile": "pinned client"})
+                self.json("client/client-completed.json", {"completed": True})
+                self.json("client/completed.json", {"completed": True})
             elif suite == "bench":
                 self.identity("benchmark-identity.json", {"repetitions": 1})
                 self.json("benchmark-completed.json", {"completed": True, "repetitions": 1})
@@ -69,12 +81,14 @@ class AssembledEvidenceTests(EvidenceFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_selected_work_accepts_complete_identity_and_post_retirement_completion(self) -> None:
-        for suites in ([], ["client"], ["bench"]):
+        for suites in ([], ["client"], ["bench"], ["protected"]):
             self.assembled(suites)
             self.verify()
         for suite, diagnostic, completion in (
             ("client", "results.json", "client-completed.json"),
             ("bench", "bench-repeat-0/benchmark.json", "benchmark-completed.json"),
+            ("protected", "client/results.json", "client/completed.json"),
+            ("protected", "client/results.json", "client/client-completed.json"),
         ):
             self.assembled([suite])
             self.write(

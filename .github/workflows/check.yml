@@ -18,22 +18,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      requested: ${{ steps.select.outputs.requested }}
+      client: ${{ steps.select.outputs.client }}
+      bench: ${{ steps.select.outputs.bench }}
+      protected: ${{ steps.select.outputs.protected }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Read the tip commit subject
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select changed qualification owners
         id: select
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          commit_subject=$(git log -1 --format=%s)
-          if [[ "$EVENT_NAME" == workflow_dispatch || "$commit_subject" == qualify:* ]]; then
-            echo "requested=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "requested=false" >> "$GITHUB_OUTPUT"
-          fi
+        run: PYTHONPATH=tests python3 -m kuna_tooling.qualification_selection select
 
   check:
     timeout-minutes: 30
@@ -83,58 +78,107 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-  qualification:
-    name: Linux qualification (${{ matrix.suite }})
-    if: needs.selection.outputs.requested == 'true'
+  client:
+    name: Linux qualification (client)
+    if: needs.selection.outputs.client == 'true'
     needs: [check, selection]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - suite: client
-            command: qualify client
-          - suite: bench
-            command: experiment bench
     env:
-      KUNA_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}
+      KUNA_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-client
       KUNA_SOURCE_ID: ${{ github.sha }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
       - run: cargo fetch --locked
-      - name: Run the complete lane
-        run: cargo xtask ${{ matrix.command }} --output "$RUNNER_TEMP/qualification"
+      - name: Run the complete client journey
+        run: cargo xtask qualify client --output "$RUNNER_TEMP/qualification"
       - name: Retain results and failure logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: linux-qualification-${{ matrix.suite }}-${{ github.run_attempt }}
+          name: linux-qualification-client-${{ github.run_attempt }}
           path: ${{ runner.temp }}/qualification
+          if-no-files-found: warn
+          retention-days: 7
+
+  bench:
+    name: Linux qualification (bench)
+    if: needs.selection.outputs.bench == 'true'
+    needs: [check, selection]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      KUNA_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-bench
+      KUNA_SOURCE_ID: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - run: cargo fetch --locked
+      - name: Run the complete benchmark
+        run: cargo xtask experiment bench --output "$RUNNER_TEMP/qualification"
+      - name: Retain results and failure logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-qualification-bench-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qualification
+          if-no-files-found: warn
+          retention-days: 7
+
+  protected:
+    name: Linux qualification (protected)
+    if: needs.selection.outputs.protected == 'true'
+    needs: [check, selection]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      KUNA_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-protected
+      KUNA_SOURCE_ID: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Provision verified unprivileged transport tools
+        run: |
+          bash tests/setup-protected.sh "$RUNNER_TEMP/protected-tools"
+          cat "$RUNNER_TEMP/protected-tools/tools.env" >> "$GITHUB_ENV"
+      - run: cargo fetch --locked
+      - name: Run transport and writer/reader qualification
+        run: cargo xtask qualify protected --output "$RUNNER_TEMP/qualification"
+      - name: Retain results and failure logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-qualification-protected-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qualification
+            ${{ runner.temp }}/protected-tools/tools-sha256.txt
+            ${{ runner.temp }}/protected-tools/openssl-version.txt
           if-no-files-found: warn
           retention-days: 7
 
   required:
     name: Required checks
     if: always()
-    needs: [check, selection, qualification]
+    needs: [check, selection, client, bench, protected]
     runs-on: ubuntu-24.04
     steps:
-      - name: Require checks and any requested qualification to pass
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Require every selected lane and ordinary check to pass
         env:
-          CHECK_RESULT: ${{ needs.check.result }}
-          SELECTION_RESULT: ${{ needs.selection.result }}
-          QUALIFICATION_REQUESTED: ${{ needs.selection.outputs.requested }}
-          QUALIFICATION_RESULT: ${{ needs.qualification.result }}
-        run: |
-          test "$CHECK_RESULT" = success
-          test "$SELECTION_RESULT" = success
-          if [[ "$QUALIFICATION_REQUESTED" == true ]]; then
-            test "$QUALIFICATION_RESULT" = success
-          else
-            test "$QUALIFICATION_REQUESTED" = false
-            test "$QUALIFICATION_RESULT" = skipped
-          fi
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: PYTHONPATH=tests python3 -m kuna_tooling.qualification_selection require
