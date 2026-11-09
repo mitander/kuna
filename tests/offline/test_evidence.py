@@ -38,8 +38,6 @@ class AssembledEvidenceTests(EvidenceFixture):
                     "protected-client",
                 ]
                 self.identity("client/identity.json", {"transport": "nginx-tls-unix"})
-                self.identity("client/client-identity.json", {"profile": "pinned client"})
-                self.json("client/client-completed.json", {"completed": True})
                 self.json("client/completed.json", {"completed": True})
             elif suite == "bench":
                 self.identity("benchmark-identity.json", {"repetitions": 1})
@@ -88,7 +86,6 @@ class AssembledEvidenceTests(EvidenceFixture):
             ("client", "results.json", "client-completed.json"),
             ("bench", "bench-repeat-0/benchmark.json", "benchmark-completed.json"),
             ("protected", "client/results.json", "client/completed.json"),
-            ("protected", "client/results.json", "client/client-completed.json"),
         ):
             self.assembled([suite])
             self.write(
@@ -98,6 +95,25 @@ class AssembledEvidenceTests(EvidenceFixture):
             (self.artifacts / suite / completion).unlink()
             with self.assertRaises(OSError):
                 self.verify()
+
+    def test_protected_entrypoint_binds_its_own_identity_without_client_cli_files(self) -> None:
+        self.assembled(["protected"])
+        client = self.run_root / "protected/client"
+        self.assertFalse((client / "client-identity.json").exists())
+        self.assertFalse((client / "client-completed.json").exists())
+        self.verify()
+        identity = self.read_record("protected/client/identity.json")
+        for field in ("binary_sha256", "source_manifest_sha256"):
+            self.json("protected/client/identity.json", {**identity, field: "0" * 64})
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(ValueError, "source/binary identity"),
+            ):
+                self.verify()
+        self.json("protected/client/identity.json", identity)
+        (client / "identity.json").unlink()
+        with self.assertRaises(OSError):
+            self.verify()
 
     def test_missing_failed_or_wrong_phase_selection_cannot_complete(self) -> None:
         self.assembled(["client"])

@@ -49,10 +49,10 @@ def verify_assembled_data(
             measurement(files, "client-identity.json", binary_sha256, source_sha256)
             files.completed("client-completed.json")
         elif suite == "protected":
+            # This entry point calls ClientSuite directly and owns completion after both
+            # writer/reader observation and retirement. It does not run the client CLI.
             client = EvidenceFiles(artifacts / "protected/client")
             measurement(client, "identity.json", binary_sha256, source_sha256)
-            measurement(client, "client-identity.json", binary_sha256, source_sha256)
-            client.completed("client-completed.json")
             client.completed("completed.json")
         elif suite == "bench":
             configuration = measurement(
