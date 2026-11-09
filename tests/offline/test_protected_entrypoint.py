@@ -3,11 +3,59 @@
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_protected_access import main
+
+
+class ProtectedSetupTests(unittest.TestCase):
+    def test_index_refresh_is_private_and_failures_stop_provisioning(self) -> None:
+        script = Path(__file__).resolve().parents[2] / "tests/setup-protected.sh"
+        for failure, expected in (("update", ["update"]), ("download", ["update", "download"])):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                commands = root / "commands"
+                commands.mkdir()
+                apt = commands / "apt-get"
+                apt.write_text(
+                    "#!/bin/sh\n"
+                    'printf "%s\\n" "$1" >> "$CONTROL_LOG"\n'
+                    'test "$1" != "$FAIL_APT" || exit 17\n'
+                )
+                apt.chmod(0o755)
+                tools = root / "tools"
+                log = root / "apt-calls"
+                result = subprocess.run(
+                    ["bash", str(script), str(tools)],
+                    env={
+                        **os.environ,
+                        "PATH": str(commands) + os.pathsep + os.environ["PATH"],
+                        "CONTROL_LOG": str(log),
+                        "FAIL_APT": failure,
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 17, result.stderr)
+                self.assertEqual(log.read_text().splitlines(), expected)
+                self.assertEqual(
+                    (tools / "apt.conf").read_text().splitlines(),
+                    [
+                        f'Dir::Etc::Parts "{tools}/apt/empty";',
+                        'Dir::Etc::main "/dev/null";',
+                        'Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";',
+                        f'Dir::Etc::sourceparts "{tools}/apt/empty";',
+                        f'Dir::State::lists "{tools}/apt/lists";',
+                        f'Dir::Cache "{tools}/apt/cache";',
+                        'APT::Update::Error-Mode "any";',
+                    ],
+                )
 
 
 class ProtectedEntrypointTests(unittest.TestCase):

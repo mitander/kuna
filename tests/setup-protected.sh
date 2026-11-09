@@ -10,8 +10,22 @@ mkdir "$1"
 cd "$1"
 tools=$PWD
 
-# apt authenticates downloads against the runner's signed distribution package indexes.
-# Extract packages without installing them or running maintainer/service scripts.
+# Refresh signed Ubuntu indexes in this owned root. Runner-image indexes can name
+# superseded packages. APT_CONFIG loads first, excluding host update hooks before parsing.
+# Keep distribution source/key declarations, but never alter host lists, caches or packages.
+mkdir -p apt/lists/partial apt/cache/archives/partial apt/empty
+printf '%s\n' \
+  "Dir::Etc::Parts \"$tools/apt/empty\";" \
+  'Dir::Etc::main "/dev/null";' \
+  'Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";' \
+  "Dir::Etc::sourceparts \"$tools/apt/empty\";" \
+  "Dir::State::lists \"$tools/apt/lists\";" \
+  "Dir::Cache \"$tools/apt/cache\";" \
+  'APT::Update::Error-Mode "any";' > apt.conf
+export APT_CONFIG="$tools/apt.conf"
+apt-get update
+
+# Extract authenticated packages without installing them or running maintainer/service scripts.
 mkdir packages root
 cd packages
 apt-get download apache2-utils libapr1t64 libaprutil1t64 libcrypt1 \
