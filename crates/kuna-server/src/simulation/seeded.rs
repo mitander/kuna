@@ -4,25 +4,27 @@
 //! selected operation through production Engine jobs. Model retains expected values and owners
 //! separately from those jobs, then checks them after every event. Conditional RNG draws stay in
 //! selected operation branches. Publication execution, notification and application are separate
-//! choices in scheduler version 5. Every explored prefix also has a bounded fair settlement tail.
+//! choices, as are read-close preparation, execution, notification and application in version 6.
+//! Every explored prefix also has a bounded fair settlement tail.
 //!
 //! Semantic version digests do not claim body-integrity coverage. Fixed read histories use literal
 //! bytes and published digest vectors instead.
 
-use kuna_core::{Digest, EntryId, Failure, Key, ReaderId, UploadId};
+use kuna_core::{
+    Digest, EntryId, Failure, Key, ReaderId, RequestId, UploadId, inspection::CoreSnapshot,
+};
 use kuna_engine::{
-    AppliedWrite, Engine, LifecycleCompletion, LifecycleJob, OpenResult, OperationError,
-    OperationId, PinnedRead, PrivateFile, WriteJob,
+    AppliedWrite, CloseCompletion, CloseJob, Closing, Engine, LifecycleCompletion, LifecycleJob,
+    OpenResult, OperationError, OperationId, PinnedRead, PrivateFile, WriteJob,
     inspection::{EngineSnapshot, NamespaceOwner, OperationKind, OperationPhase},
 };
 
 use super::{
-    EVENT_COUNT_MAX, EXPECTED_ENVELOPE_BYTES, Error, MODEL_CONFIG, MODEL_ENGINE_LIMITS, ModelFile,
-    PENDING_UPLOADS_MAX, RunResult, SemanticCoverage,
+    EVENT_COUNT_MAX, EXPECTED_ENVELOPE_BYTES, Error, MODEL_CONFIG, ModelFile, PENDING_UPLOADS_MAX,
+    RunResult, SEEDED_ENGINE_LIMITS, SemanticCoverage,
     operations::{
-        audit_core_records, check_credits_with_publications, cleanup_outcome,
-        complete_write_with_publications, issue_write_with_publications, key_for, setup,
-        submit_job,
+        audit_core_records, check_credits_with_lifecycles, cleanup_outcome,
+        complete_write_with_lifecycles, issue_write_with_lifecycles, key_for, setup, submit_job,
     },
     reproduction, require,
 };
@@ -30,7 +32,7 @@ use super::{
 const KEY_COUNT: usize = 8;
 const PINNED_READS_MAX: usize = MODEL_CONFIG.readers_max;
 
-// These workload settings and the RNG draw order define scheduler version 5.
+// These workload settings and the RNG draw order define scheduler version 6.
 const INITIAL_VALUE_COUNT: usize = 2;
 const INITIAL_BODY_BYTES: u64 = 32;
 const HOT_KEY_COUNT: usize = 2;
@@ -50,21 +52,26 @@ const SETTLEMENT_EVENT_ALLOWANCE: u32 = {
     let cleanup_events = 1;
     let upload_events_max = write_events_max + publication_events + cleanup_events;
 
-    let release_readers = PINNED_READS_MAX as u32;
+    // Each reader needs prepare, execute, notify and apply. A sweep visits each upload and
+    // reader once. With returning successful I/O, at least one obligation advances per sweep:
+    // a full pool has issued work to return, and a held close always advances without a new credit.
+    // Count every unsuccessful pressure/fence retry too, using the full sweep width as the bound.
+    let close_readers = 4 * PINNED_READS_MAX as u32;
     let drain_uploads = PENDING_UPLOADS_MAX as u32 * upload_events_max;
+    let settle_sweeps =
+        (PENDING_UPLOADS_MAX + PINNED_READS_MAX) as u32 * (drain_uploads + close_readers);
     // Allow an admission attempt and a victim scan for each entry, plus the successful retry.
     let admit_fresh_upload = 2 * (MODEL_CONFIG.entries_max as u32 + 1);
     let publish_fresh_upload = upload_events_max;
-    let read_and_close_fresh_value = 2;
+    let read_and_close_fresh_value = 5;
 
-    release_readers
-        + drain_uploads
-        + admit_fresh_upload
-        + publish_fresh_upload
-        + read_and_close_fresh_value
+    settle_sweeps + admit_fresh_upload + publish_fresh_upload + read_and_close_fresh_value
 };
 
 const READ_RELEASE_INTERVAL_EVENTS: u32 = 16;
+// Keep notified closes long enough for multi-event replacement, without blocking every credit.
+// The recovery tail uses event position zero so this prefix-only spacing cannot delay settlement.
+const CLOSE_APPLICATION_INTERVAL_EVENTS: u32 = 4;
 const RESTART_INTERVAL_EVENTS: u32 = 127;
 const EVICTION_SCAN_MAX: usize = 3;
 const SIGNATURE_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
@@ -127,7 +134,7 @@ struct PendingUpload {
 }
 
 // This order fixes both scheduler choices and coverage bits. Renaming an operation must not
-// change the RNG draw count or the histories selected by scheduler version 5.
+// change the RNG draw count or the histories selected by scheduler version 6.
 #[derive(Clone, Copy)]
 enum Operation {
     BeginUpload,
@@ -141,6 +148,9 @@ enum Operation {
     CancelUpload,
     BeginRead,
     EndRead,
+    ExecuteClose,
+    NotifyClose,
+    ApplyClose,
     Evict,
     Restart,
     ReapGarbage,
@@ -148,7 +158,7 @@ enum Operation {
 }
 
 impl Operation {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 18] = [
         Self::BeginUpload,
         Self::IssueWrite,
         Self::CompleteIo,
@@ -160,23 +170,48 @@ impl Operation {
         Self::CancelUpload,
         Self::BeginRead,
         Self::EndRead,
+        Self::ExecuteClose,
+        Self::NotifyClose,
+        Self::ApplyClose,
         Self::Evict,
         Self::Restart,
         Self::ReapGarbage,
         Self::Inspect,
     ];
 
-    fn coverage_bit(self) -> u16 {
+    fn coverage_bit(self) -> u32 {
         1 << self as u8
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CloseIntent {
+    Waiting,
+    Prepared(OperationId),
+    Executed(OperationId),
+    Notified(OperationId),
+}
+
+impl CloseIntent {
+    fn operation(self) -> Option<(OperationId, OperationPhase)> {
+        match self {
+            Self::Waiting => None,
+            Self::Prepared(id) => Some((id, OperationPhase::Preparing)),
+            Self::Executed(id) => Some((id, OperationPhase::Executing)),
+            Self::Notified(id) => Some((id, OperationPhase::AwaitingApplication)),
+        }
     }
 }
 
 #[derive(Clone, Copy)]
 struct PinnedValue {
     reader: ReaderId,
+    request: RequestId,
     entry: EntryId,
     key_index: u8,
     value: Value,
+    close: Option<CloseIntent>,
+    was_pressure_rejected: bool,
 }
 
 // Indices select fixture records, not Core pool slots. Operation-specific random inputs are not
@@ -230,20 +265,27 @@ struct UploadExecution {
     completion: Option<LifecycleCompletion<ModelFile>>,
 }
 
+#[derive(Default)]
+struct ReadExecution {
+    read: Option<PinnedRead<ModelFile>>,
+    close: Option<CloseJob<ModelFile>>,
+    completion: Option<CloseCompletion>,
+}
+
 struct Execution {
     state: Engine,
     namespace: [Option<Value>; KEY_COUNT],
     uploads: [UploadExecution; PENDING_UPLOADS_MAX],
-    reads: [Option<PinnedRead<ModelFile>>; PINNED_READS_MAX],
+    reads: [ReadExecution; PINNED_READS_MAX],
 }
 
 impl Execution {
     fn new() -> Result<Self, Error> {
         Ok(Self {
-            state: Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS)?,
+            state: Engine::new(MODEL_CONFIG, SEEDED_ENGINE_LIMITS)?,
             namespace: [None; KEY_COUNT],
             uploads: std::array::from_fn(|_| UploadExecution::default()),
-            reads: std::array::from_fn(|_| None),
+            reads: std::array::from_fn(|_| ReadExecution::default()),
         })
     }
 
@@ -349,15 +391,7 @@ impl Model {
             }
         }
 
-        for reader in state.readers() {
-            let owner_count = self
-                .pinned
-                .iter()
-                .flatten()
-                .filter(|owner| owner.reader == reader.id())
-                .count();
-            require(owner_count == 1, "reader/model bijection")?;
-        }
+        self.check_pins(&state.inspect(0))?;
 
         for (index, expected) in self.live.iter().enumerate() {
             let found = state.lookup(key_for(index as u8));
@@ -419,6 +453,51 @@ impl Model {
         require(stored_bytes == capture.stored_bytes, "model storage sum")
     }
 
+    fn check_pins(&self, capture: &CoreSnapshot) -> Result<(), Error> {
+        require(
+            !capture.transfers_truncated && capture.next_slot.is_none(),
+            "incomplete pin observation",
+        )?;
+        require(
+            capture.readers.iter().flatten().count() == self.pinned.iter().flatten().count(),
+            "reader/model bijection",
+        )?;
+        for pin in self.pinned.iter().flatten() {
+            let reader = capture
+                .readers
+                .iter()
+                .flatten()
+                .find(|reader| reader.request_id == pin.request)
+                .ok_or(Error::Check("missing pinned reader"))?;
+            require(
+                reader.active && reader.entry == pin.entry,
+                "pinned read identity",
+            )?;
+            let entry =
+                capture.entries[pin.entry.slot()].ok_or(Error::Check("missing pinned entry"))?;
+            let linked = self.live[pin.key_index as usize] == Some(pin.value);
+            let expected_state = if linked {
+                kuna_core::EntryState::Live
+            } else {
+                kuna_core::EntryState::Retired
+            };
+            let expected_pins = self
+                .pinned
+                .iter()
+                .flatten()
+                .filter(|other| other.entry == pin.entry)
+                .count();
+            require(
+                entry.generation == pin.entry.generation()
+                    && entry.body_bytes == pin.value.body_bytes
+                    && entry.state == expected_state
+                    && entry.reader_count as usize == expected_pins,
+                "pinned entry ownership",
+            )?;
+        }
+        Ok(())
+    }
+
     fn queued_writes(&self) -> usize {
         self.pending
             .iter()
@@ -442,6 +521,26 @@ impl Model {
         phases
     }
 
+    fn lifecycle_phases(&self) -> [usize; 4] {
+        let mut phases = self.publication_phases();
+        for pin in self.pinned.iter().flatten() {
+            if let Some((_, phase)) = pin.close.and_then(CloseIntent::operation) {
+                phases[match phase {
+                    OperationPhase::Preparing => 0,
+                    OperationPhase::Queued => 1,
+                    OperationPhase::Executing => 2,
+                    OperationPhase::AwaitingApplication => 3,
+                }] += 1;
+            }
+        }
+        phases
+    }
+
+    fn has_credit(&self) -> bool {
+        self.queued_writes() + self.lifecycle_phases().iter().sum::<usize>()
+            < SEEDED_ENGINE_LIMITS.operations_max
+    }
+
     fn is_fenced(&self, key_index: usize) -> bool {
         self.pending.iter().flatten().any(|request| {
             request.key_index as usize == key_index
@@ -452,10 +551,11 @@ impl Model {
     fn check_credits(&self, capture: &EngineSnapshot) -> Result<(), Error> {
         // Intent and the scheduler's actions supply expectations, never execution inventory or
         // inspection counts. Physical completion still owns an Executing credit until notified.
-        check_credits_with_publications(
+        check_credits_with_lifecycles(
             capture,
             [0, self.queued_writes(), 0, 0],
-            self.publication_phases(),
+            self.lifecycle_phases(),
+            SEEDED_ENGINE_LIMITS,
         )?;
         require(
             capture.retired == 0 && capture.pressure_admission.is_none(),
@@ -520,6 +620,29 @@ impl Model {
                 "pending operation identity",
             )?;
         }
+        for pin in self.pinned.iter().flatten() {
+            let Some((operation, phase)) = pin.close.and_then(CloseIntent::operation) else {
+                continue;
+            };
+            count += 1;
+            let view = capture
+                .operations
+                .iter()
+                .flatten()
+                .find(|view| view.operation == operation)
+                .ok_or(Error::Check("missing close operation"))?;
+            require(
+                view.entry == pin.entry
+                    && view.reader == Some(pin.reader)
+                    && view.upload.is_none()
+                    && view.request.is_none()
+                    && view.kind == Some(OperationKind::Close)
+                    && view.phase == phase
+                    && view.offset_bytes == 0
+                    && view.count_bytes == 0,
+                "close operation identity",
+            )?;
+        }
         require(
             capture.operations.iter().flatten().count() == count,
             "extra operation identity",
@@ -535,6 +658,10 @@ struct History {
     suppress_cleanup: bool,
     #[cfg(test)]
     suppressed_cleanup_attempts: u32,
+    #[cfg(test)]
+    suppress_close_application: bool,
+    #[cfg(test)]
+    suppressed_close_attempts: u32,
 }
 
 impl History {
@@ -571,6 +698,10 @@ impl History {
             suppress_cleanup: false,
             #[cfg(test)]
             suppressed_cleanup_attempts: 0,
+            #[cfg(test)]
+            suppress_close_application: false,
+            #[cfg(test)]
+            suppressed_close_attempts: 0,
         })
     }
 
@@ -596,6 +727,12 @@ impl History {
             )
             .then_some(request.key_index)
         });
+        let closing_key = self.model.pinned.iter().flatten().find_map(|pin| {
+            pin.close
+                .and_then(CloseIntent::operation)
+                .map(|_| pin.key_index)
+        });
+        let had_spare_credit = self.model.has_credit();
         let selected_key = match selection.operation {
             Operation::BeginUpload | Operation::BeginRead => Some(selection.key_index as u8),
             Operation::IssueWrite
@@ -621,6 +758,9 @@ impl History {
             Operation::CancelUpload => self.cancel_upload(selection.upload_index)?,
             Operation::BeginRead => self.begin_read(selection)?,
             Operation::EndRead => self.end_read(selection)?,
+            Operation::ExecuteClose => self.execute_close(selection.read_index)?,
+            Operation::NotifyClose => self.notify_close(selection.read_index)?,
+            Operation::ApplyClose => self.apply_close(selection)?,
             Operation::Evict => self.evict()?,
             Operation::Restart => self.restart(selection.event_index)?,
             Operation::ReapGarbage => self.reap_garbage(
@@ -638,6 +778,15 @@ impl History {
             }
         };
         if was_exercised {
+            if had_spare_credit
+                && closing_key
+                    .zip(selected_key)
+                    .is_some_and(|(held, selected)| held != selected)
+            {
+                self.result
+                    .semantic_coverage
+                    .unrelated_work_while_close_held += 1;
+            }
             self.result.coverage |= selection.operation.coverage_bit();
             if held_key
                 .zip(selected_key)
@@ -653,7 +802,7 @@ impl History {
 
     fn begin_upload(&mut self, selection: &Selection, random: &mut Random) -> Result<bool, Error> {
         let index = selection.upload_index;
-        if self.model.pending[index].is_some() {
+        if self.model.pending[index].is_some() || !self.model.has_credit() {
             return Ok(false);
         }
         let value = Value {
@@ -710,24 +859,26 @@ impl History {
         if request.phase != Phase::Writing
             || request.pending_io.is_some()
             || request.written_bytes >= request.value.body_bytes
+            || !self.model.has_credit()
         {
             return Ok(false);
         }
         let remaining_bytes = request.value.body_bytes - request.written_bytes;
         let count_bytes = WRITE_CHUNK_BYTES_MAX.min(remaining_bytes);
         let other_queued = self.model.queued_writes();
-        let publications = self.model.publication_phases();
+        let lifecycles = self.model.lifecycle_phases();
         let private = self.execution.uploads[index]
             .private
             .take()
             .ok_or(Error::Check("missing private resource"))?;
-        let job = issue_write_with_publications(
+        let job = issue_write_with_lifecycles(
             &mut self.execution.state,
             request.upload,
             private,
             &[0; WRITE_CHUNK_BYTES_MAX as usize][..count_bytes as usize],
             other_queued,
-            publications,
+            lifecycles,
+            SEEDED_ENGINE_LIMITS,
         )?;
         request.pending_io = Some(PendingIo::Write { operation: job.id(), count_bytes });
         self.execution.uploads[index].write = Some(job);
@@ -891,6 +1042,12 @@ impl History {
                     .semantic_coverage
                     .publication_applied_while_other_held += 1;
             }
+            if self.model.pinned.iter().flatten().any(|pin| {
+                pin.key_index == request.key_index
+                    && pin.close.and_then(CloseIntent::operation).is_some()
+            }) {
+                self.result.semantic_coverage.replacement_while_closing += 1;
+            }
             self.model.live[request.key_index as usize] = Some(request.value);
             self.model.pending[index] = None;
             self.result.published_count += 1;
@@ -926,17 +1083,18 @@ impl History {
             .take()
             .ok_or(Error::Check("missing issued job"))?;
         let other_queued = self.model.queued_writes() - 1;
-        let publications = self.model.publication_phases();
+        let lifecycles = self.model.lifecycle_phases();
         let AppliedWrite {
             private: returned,
             delivered: was_write_accepted,
             ..
-        } = complete_write_with_publications(
+        } = complete_write_with_lifecycles(
             &mut self.execution.state,
             job,
             false,
             other_queued,
-            publications,
+            lifecycles,
+            SEEDED_ENGINE_LIMITS,
         )?;
         request.physical_bytes += count_bytes;
         require(
@@ -982,15 +1140,15 @@ impl History {
                 .take()
                 .ok_or(Error::Check("missing failed job"))?;
             let other_queued = self.model.queued_writes() - 1;
-            let publications = self.model.publication_phases();
-            let AppliedWrite { private: returned, delivered, .. } =
-                complete_write_with_publications(
-                    &mut self.execution.state,
-                    job,
-                    true,
-                    other_queued,
-                    publications,
-                )?;
+            let lifecycles = self.model.lifecycle_phases();
+            let AppliedWrite { private: returned, delivered, .. } = complete_write_with_lifecycles(
+                &mut self.execution.state,
+                job,
+                true,
+                other_queued,
+                lifecycles,
+                SEEDED_ENGINE_LIMITS,
+            )?;
             require(delivered, "failed prefix belongs to active upload")?;
             self.execution.uploads[index].private = Some(returned);
             self.execution.state.cancel_upload(request.upload)?;
@@ -1047,7 +1205,10 @@ impl History {
             Err(rejected) => {
                 let (error, file) = rejected.into_parts();
                 self.execution.uploads[index].private = file;
-                if error != OperationError::Core(Failure::Busy) {
+                if !matches!(
+                    error,
+                    OperationError::Core(Failure::Busy) | OperationError::OperationsFull
+                ) {
                     return Err(error.into());
                 }
             }
@@ -1128,9 +1289,15 @@ impl History {
             .read
             .ok_or(Error::Check("open lost read owner"))?;
         let reader = read.reader();
-        self.execution.reads[index] = Some(read);
+        self.execution.reads[index].read = Some(read);
         self.model.pinned[index] = Some(PinnedValue {
             reader,
+            request: self
+                .execution
+                .state
+                .reader(reader)
+                .ok_or(Error::Check("missing admitted reader"))?
+                .request_id(),
             entry: self
                 .execution
                 .state
@@ -1140,29 +1307,145 @@ impl History {
             key_index: selection.key_index as u8,
             value: self.model.live[selection.key_index]
                 .ok_or(Error::Check("read missing model value"))?,
+            close: None,
+            was_pressure_rejected: false,
         });
         Ok(true)
     }
 
     fn end_read(&mut self, selection: &Selection) -> Result<bool, Error> {
         let index = selection.read_index;
-        let Some(reader) = self.model.pinned[index] else {
+        let Some(mut pin) = self.model.pinned[index] else {
             return Ok(false);
         };
-        if !selection
-            .event_index
-            .is_multiple_of(READ_RELEASE_INTERVAL_EVENTS)
-        {
+        if pin.close.is_none() {
+            if self.model.has_credit()
+                && !selection
+                    .event_index
+                    .is_multiple_of(READ_RELEASE_INTERVAL_EVENTS)
+            {
+                return Ok(false);
+            }
+            pin.close = Some(CloseIntent::Waiting);
+            self.model.pinned[index] = Some(pin);
+        }
+        if !matches!(pin.close, Some(CloseIntent::Waiting)) {
             return Ok(false);
         }
         let read = self.execution.reads[index]
+            .read
             .take()
             .ok_or(Error::Check("missing read owner"))?;
-        require(read.reader() == reader.reader, "read identity owner")?;
+        require(read.reader() == pin.reader, "read identity owner")?;
+        let had_credit = self.model.has_credit();
+        match self.execution.state.prepare_close(Closing::Read(read)) {
+            Ok(job) => {
+                require(had_credit, "close claimed unavailable credit")?;
+                pin.close = Some(CloseIntent::Prepared(job.id()));
+                self.execution.reads[index].close = Some(job);
+                self.model.pinned[index] = Some(pin);
+                self.result.semantic_coverage.close_prepared += 1;
+                if pin.was_pressure_rejected {
+                    self.result.semantic_coverage.close_after_pressure += 1;
+                }
+                Ok(true)
+            }
+            Err(rejected) => {
+                let (error, owner) = rejected.into_parts();
+                let Closing::Read(read) = owner else {
+                    return Err(Error::Check("close rejection changed owner kind"));
+                };
+                self.execution.reads[index].read = Some(read);
+                require(
+                    !had_credit && error == OperationError::OperationsFull,
+                    "close pressure rejection",
+                )?;
+                pin.was_pressure_rejected = true;
+                self.model.pinned[index] = Some(pin);
+                self.result.semantic_coverage.close_credit_pressure += 1;
+                Ok(false)
+            }
+        }
+    }
+
+    fn execute_close(&mut self, index: usize) -> Result<bool, Error> {
+        let Some(mut pin) = self.model.pinned[index] else {
+            return Ok(false);
+        };
+        let Some(CloseIntent::Prepared(operation)) = pin.close else {
+            return Ok(false);
+        };
+        let job = self.execution.reads[index]
+            .close
+            .take()
+            .ok_or(Error::Check("missing close job"))?;
+        require(job.id() == operation, "close job owner")?;
+        let job = submit_job(&mut self.execution.state, job)?;
+        self.execution.state.executing(job.id())?;
+        self.execution.reads[index].completion = Some(job.close());
+        pin.close = Some(CloseIntent::Executed(operation));
+        self.model.pinned[index] = Some(pin);
+        self.result.semantic_coverage.close_executed += 1;
+        Ok(true)
+    }
+
+    fn notify_close(&mut self, index: usize) -> Result<bool, Error> {
+        let Some(mut pin) = self.model.pinned[index] else {
+            return Ok(false);
+        };
+        let Some(CloseIntent::Executed(operation)) = pin.close else {
+            return Ok(false);
+        };
+        let receipt = self.execution.reads[index]
+            .completion
+            .as_ref()
+            .ok_or(Error::Check("missing close result"))?
+            .receipt();
+        require(
+            self.execution.state.finished(receipt)?,
+            "close notification",
+        )?;
+        require(
+            !self.execution.state.finished(receipt)?,
+            "duplicate close notification",
+        )?;
+        pin.close = Some(CloseIntent::Notified(operation));
+        self.model.pinned[index] = Some(pin);
+        self.result.semantic_coverage.close_notified += 1;
+        Ok(true)
+    }
+
+    fn apply_close(&mut self, selection: &Selection) -> Result<bool, Error> {
+        let index = selection.read_index;
+        if !selection
+            .event_index
+            .is_multiple_of(CLOSE_APPLICATION_INTERVAL_EVENTS)
+        {
+            return Ok(false);
+        }
+        if !self.model.pinned[index]
+            .is_some_and(|pin| matches!(pin.close, Some(CloseIntent::Notified(_))))
+        {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        if self.suppress_close_application {
+            self.suppressed_close_attempts += 1;
+            return Ok(false);
+        }
+        let completion = self.execution.reads[index]
+            .completion
+            .take()
+            .ok_or(Error::Check("missing notified close"))?;
+        let receipt = completion.receipt();
         self.execution
             .state
-            .close_read(read)
+            .apply_close(completion)
             .map_err(|rejected| rejected.into_parts().0)?;
+        require(
+            !self.execution.state.finished(receipt)?,
+            "obsolete close notification",
+        )?;
         self.model.pinned[index] = None;
         Ok(true)
     }
@@ -1236,7 +1519,10 @@ impl History {
         let Some(mut request) = self.model.pending[index] else {
             return Ok(false);
         };
-        if request.phase != Phase::Cancelled || request.pending_io.is_some() {
+        if request.phase != Phase::Cancelled
+            || request.pending_io.is_some()
+            || !self.model.has_credit()
+        {
             return Ok(false);
         }
         #[cfg(test)]
@@ -1270,7 +1556,9 @@ impl History {
         // Round-robin over semantic obligations, not Engine's inspection or job inventory. Every
         // outstanding request gets a turn before another receives one. No arrival or restart can
         // erase a stuck obligation, and each attempted turn consumes the finite allowance.
-        while self.model.pending.iter().any(Option::is_some) {
+        while self.model.pending.iter().any(Option::is_some)
+            || self.model.pinned.iter().any(Option::is_some)
+        {
             for index in 0..PENDING_UPLOADS_MAX {
                 let Some(request) = self.model.pending[index] else {
                     continue;
@@ -1304,6 +1592,28 @@ impl History {
                         key_index: request.key_index as usize,
                         upload_index: index,
                         read_index: 0,
+                        operation,
+                        is_healthy_window: true,
+                    },
+                    events,
+                )?;
+            }
+            for index in 0..PINNED_READS_MAX {
+                let Some(pin) = self.model.pinned[index] else {
+                    continue;
+                };
+                let operation = match pin.close {
+                    None | Some(CloseIntent::Waiting) => Operation::EndRead,
+                    Some(CloseIntent::Prepared(_)) => Operation::ExecuteClose,
+                    Some(CloseIntent::Executed(_)) => Operation::NotifyClose,
+                    Some(CloseIntent::Notified(_)) => Operation::ApplyClose,
+                };
+                self.settlement_event(
+                    &Selection {
+                        event_index: 0,
+                        key_index: pin.key_index as usize,
+                        upload_index: 0,
+                        read_index: index,
                         operation,
                         is_healthy_window: true,
                     },
@@ -1348,18 +1658,6 @@ impl History {
             operation: Operation::EndRead,
             is_healthy_window: true,
         };
-        for index in 0..PINNED_READS_MAX {
-            if self.model.pinned[index].is_some() {
-                self.settlement_event(
-                    &Selection {
-                        event_index: 0,
-                        read_index: index,
-                        ..selection
-                    },
-                    &mut events,
-                )?;
-            }
-        }
         self.settle_pending(&mut events)?;
         self.check_settled()?;
 
@@ -1388,25 +1686,36 @@ impl History {
             self.model.pinned[0].is_some(),
             "fresh published value unreadable",
         )?;
-        selection.event_index = 0;
-        selection.operation = Operation::EndRead;
-        self.settlement_event(&selection, &mut events)?;
+        self.settle_pending(&mut events)?;
         self.check_settled()?;
         Ok(events)
     }
 
     fn check(&mut self) -> Result<(), Error> {
         require(
-            self.execution.reads.iter().flatten().count()
-                == self.model.pinned.iter().flatten().count(),
-            "read resource owners",
-        )?;
-        require(
             self.execution.namespace == self.model.disk,
             "physical namespace values",
         )?;
-        for (pin, read) in self.model.pinned.iter().zip(&self.execution.reads) {
-            if let (Some(pin), Some(read)) = (pin, read) {
+        for (pin, resources) in self.model.pinned.iter().zip(&self.execution.reads) {
+            let expected = match pin {
+                None => [false; 3],
+                Some(pin) => match pin.close {
+                    None | Some(CloseIntent::Waiting) => [true, false, false],
+                    Some(CloseIntent::Prepared(_)) => [false, true, false],
+                    Some(CloseIntent::Executed(_) | CloseIntent::Notified(_)) => {
+                        [false, false, true]
+                    }
+                },
+            };
+            require(
+                [
+                    resources.read.is_some(),
+                    resources.close.is_some(),
+                    resources.completion.is_some(),
+                ] == expected,
+                "read resource owners",
+            )?;
+            if let (Some(pin), Some(read)) = (pin, &resources.read) {
                 require(
                     read.reader() == pin.reader
                         && read
@@ -1513,7 +1822,7 @@ mod tests {
 
     #[test]
     fn sim_oracle_rejects_wrong_values_and_unowned_pins() {
-        let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
+        let mut state = Engine::new(MODEL_CONFIG, super::super::MODEL_ENGINE_LIMITS).unwrap();
         let expected = Value { version: 1, body_bytes: 3 };
         let wrong = Value { version: 2, body_bytes: 3 };
         let mut model = Model::empty();
@@ -1572,12 +1881,12 @@ mod tests {
         };
         assert!(history.begin_read(&read).unwrap());
         history.check().unwrap();
-        let file = history.execution.reads[0].take();
+        let file = history.execution.reads[0].read.take();
         assert!(matches!(
             history.check(),
             Err(Error::Check("read resource owners"))
         ));
-        history.execution.reads[0] = file;
+        history.execution.reads[0].read = file;
         history.check().unwrap();
     }
 
@@ -1858,6 +2167,230 @@ mod tests {
     }
 
     #[test]
+    fn sim_generated_close_observers_reject_early_release_and_wrong_incarnations() {
+        // Rows are prepared, physically closed, and notified. Columns are early pin, early credit,
+        // wrong owner, stale incarnation and spurious buffer. Counts exclude the recovery tail.
+        let mut reached = [[0; 5]; 3];
+        let mut rejected = [[0; 5]; 3];
+        for seed in 0..32 {
+            reproduction::before(seed, 1000, || -> Result<(), Error> {
+                let mut history = History::new(seed, 1000)?;
+                let mut random = Random(seed);
+                let mut earlier_readers = Vec::new();
+                for event in 0..1000 {
+                    history.advance(&mut random, event)?;
+                    for pin in history.model.pinned.iter().flatten() {
+                        let Some((operation, phase)) = pin.close.and_then(CloseIntent::operation)
+                        else {
+                            continue;
+                        };
+                        let stage = match phase {
+                            OperationPhase::Preparing => 0,
+                            OperationPhase::Executing => 1,
+                            OperationPhase::AwaitingApplication => 2,
+                            OperationPhase::Queued => unreachable!(),
+                        };
+                        let core = history.execution.state.inspect(0);
+                        let capture = history.execution.state.operations();
+                        let mut released_pin = core;
+                        let reader = released_pin
+                            .readers
+                            .iter_mut()
+                            .find(|reader| {
+                                reader.is_some_and(|reader| reader.request_id == pin.request)
+                            })
+                            .unwrap();
+                        *reader = None;
+                        reached[stage][0] += 1;
+                        assert!(
+                            history.model.check_pins(&released_pin).is_err(),
+                            "seed {seed}, event {event}, phase {phase:?}: early pin release accepted"
+                        );
+                        rejected[stage][0] += 1;
+
+                        let mut released_credit = capture;
+                        released_credit.available += 1;
+                        match phase {
+                            OperationPhase::Preparing => released_credit.preparing -= 1,
+                            OperationPhase::Executing => released_credit.executing -= 1,
+                            OperationPhase::AwaitingApplication => {
+                                released_credit.awaiting_application -= 1
+                            }
+                            OperationPhase::Queued => unreachable!(),
+                        }
+                        reached[stage][1] += 1;
+                        assert!(
+                            matches!(
+                                history.model.check_credits(&released_credit),
+                                Err(Error::Check("operation credit owners"))
+                            ),
+                            "seed {seed}, event {event}, phase {phase:?}: early credit release accepted"
+                        );
+                        rejected[stage][1] += 1;
+
+                        let mut wrong_owner = capture;
+                        let view = wrong_owner
+                            .operations
+                            .iter_mut()
+                            .flatten()
+                            .find(|view| view.operation == operation)
+                            .unwrap();
+                        view.reader = None;
+                        reached[stage][2] += 1;
+                        assert!(
+                            matches!(
+                                history.model.check_operations(&wrong_owner),
+                                Err(Error::Check("close operation identity"))
+                            ),
+                            "seed {seed}, event {event}, phase {phase:?}: wrong close owner accepted"
+                        );
+                        rejected[stage][2] += 1;
+
+                        if let Some(&stale) = earlier_readers
+                            .iter()
+                            .find(|&&reader| history.execution.state.reader(reader).is_none())
+                        {
+                            let mut wrong_incarnation = capture;
+                            let view = wrong_incarnation
+                                .operations
+                                .iter_mut()
+                                .flatten()
+                                .find(|view| view.operation == operation)
+                                .unwrap();
+                            view.reader = Some(stale);
+                            reached[stage][3] += 1;
+                            assert!(
+                                matches!(
+                                    history.model.check_operations(&wrong_incarnation),
+                                    Err(Error::Check("close operation identity"))
+                                ),
+                                "seed {seed}, event {event}, phase {phase:?}: stale close incarnation accepted"
+                            );
+                            rejected[stage][3] += 1;
+                        }
+                        let mut buffered = capture;
+                        if buffered.buffers_available > 0 {
+                            buffered.buffers_available -= 1;
+                            reached[stage][4] += 1;
+                            assert!(
+                                matches!(
+                                    history.model.check_credits(&buffered),
+                                    Err(Error::Check("transfer buffer owners"))
+                                ),
+                                "seed {seed}, event {event}, phase {phase:?}: spurious close buffer accepted"
+                            );
+                            rejected[stage][4] += 1;
+                        }
+                    }
+                    for pin in history.model.pinned.iter().flatten() {
+                        if !earlier_readers.contains(&pin.reader) {
+                            earlier_readers.push(pin.reader);
+                        }
+                    }
+                }
+                history.settle()?;
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        }
+        assert!(
+            reached.iter().flatten().all(|&count| count > 0),
+            "unexercised close control: {reached:?}"
+        );
+        assert_eq!(
+            reached, rejected,
+            "exercised close mistake accepted by oracle"
+        );
+        eprintln!("generated close controls: reached={reached:?}, rejected={rejected:?}");
+    }
+
+    #[test]
+    fn sim_generated_credit_pressure_retains_idle_owner_for_interleaved_recovery() {
+        let mut reached = 0;
+        for seed in 0..32 {
+            reproduction::before(seed, 1000, || -> Result<(), Error> {
+                let mut history = History::new(seed, 1000)?;
+                let mut random = Random(seed);
+                for event in 0..1000 {
+                    history.advance(&mut random, event)?;
+                    if history.result.semantic_coverage.close_credit_pressure > 0 {
+                        reached += 1;
+                        assert!(
+                            history
+                                .model
+                                .pinned
+                                .iter()
+                                .flatten()
+                                .any(|pin| pin.was_pressure_rejected
+                                    && matches!(pin.close, Some(CloseIntent::Waiting)))
+                        );
+                        assert!(!history.model.has_credit());
+                        assert!(history.model.pending.iter().any(Option::is_some));
+                        let closed_after_pressure =
+                            history.result.semantic_coverage.close_after_pressure;
+                        history.settle()?;
+                        assert!(
+                            history.result.semantic_coverage.close_after_pressure
+                                > closed_after_pressure
+                        );
+                        history.check_settled()?;
+                        break;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        }
+        assert!(reached > 0, "unexercised close pressure recovery");
+        eprintln!("generated close pressure recovery: reached={reached}, settled={reached}");
+    }
+
+    #[test]
+    fn sim_generated_settlement_rejects_missing_close_application() {
+        let mut reached = 0;
+        let mut rejected = 0;
+        let event_count = WORKLOAD_WINDOW_EVENTS + FAULT_WINDOW_EVENTS;
+        for seed in 0..32 {
+            reproduction::before(seed, event_count, || -> Result<(), Error> {
+                let mut history = History::new(seed, event_count)?;
+                let mut random = Random(seed);
+                for event in 0..event_count {
+                    history.advance(&mut random, event)?;
+                }
+                if history.model.pinned.iter().any(Option::is_some) {
+                    reached += 1;
+                    history.suppress_close_application = true;
+                    assert!(
+                        matches!(
+                            history.settle(),
+                            Err(Error::Check("settlement event allowance exhausted"))
+                        ),
+                        "seed {seed}"
+                    );
+                    assert!(
+                        history.suppressed_close_attempts > 0,
+                        "unexercised close suppression"
+                    );
+                    assert!(history.execution.state.readers().count() > 0);
+                    assert!(history.execution.state.operations().awaiting_application > 0);
+                    history.check()?;
+                    rejected += 1;
+                    history.suppress_close_application = false;
+                }
+                history.settle()?;
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        }
+        assert!(reached > 0, "unexercised close settlement control");
+        assert_eq!(reached, rejected, "exercised missing closure accepted");
+        eprintln!("generated close settlement control: reached={reached}, rejected={rejected}");
+    }
+
+    #[test]
     fn sim_generated_settlement_rejects_suppressed_cleanup_after_credits_return() {
         let mut reached = 0;
         let mut rejected = 0;
@@ -1887,8 +2420,8 @@ mod tests {
                         "unexercised suppression"
                     );
                     let credits = history.execution.state.operations();
-                    assert_eq!(credits.available, 4, "seed {seed}: I/O did not return");
-                    assert_eq!(credits.buffers_available, 4);
+                    assert_eq!(credits.available, 3, "seed {seed}: I/O did not return");
+                    assert_eq!(credits.buffers_available, 3);
                     assert!(
                         history
                             .model
@@ -1924,14 +2457,14 @@ mod tests {
         let mut coverage = 0;
         let mut healthy_published_count = 0;
         let mut fault_window_published_count = 0;
-        let mut semantic = [0; 13];
+        let mut semantic = [0; 20];
         for seed in 0..32 {
             let initial = run(seed, 0).unwrap();
             assert_eq!(initial.healthy_published_count, 0);
             let first = run(seed, 1000).unwrap_or_else(|error| panic!("seed {seed}: {error}"));
             assert_eq!(first, run(seed, 1000).unwrap());
             assert!(
-                (1..=84).contains(&first.settlement_events),
+                (1..=413).contains(&first.settlement_events),
                 "seed {seed}: settlement budget"
             );
             coverage |= first.coverage;
@@ -1963,6 +2496,13 @@ mod tests {
                 counters.unrelated_work_while_result_held,
                 counters.publication_applied_while_other_held,
                 counters.failed_cleanup,
+                counters.close_prepared,
+                counters.close_executed,
+                counters.close_notified,
+                counters.close_credit_pressure,
+                counters.close_after_pressure,
+                counters.replacement_while_closing,
+                counters.unrelated_work_while_close_held,
             ]) {
                 *sum += count;
             }
@@ -1972,7 +2512,8 @@ mod tests {
             "missing semantic coverage: {semantic:?}"
         );
         // Keep the expected coverage independent of the operation list under test.
-        assert_eq!(coverage, 0x7fff);
+        assert_eq!(coverage, 0x3ffff);
+        eprintln!("generated semantic coverage: {semantic:?}");
         assert!(
             healthy_published_count > 0,
             "healthy windows must publish new values"

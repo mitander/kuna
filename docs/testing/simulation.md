@@ -27,13 +27,18 @@ The random scheduler can stop at an event prefix. Asking for N+1 reruns the hist
 beginning and executes one more event. A bookmark binds source SHA-256, compiler, target,
 configuration, the two-value initial store, scheduler version, seed and prefix.
 
-Version 5 uses source-owned SplitMix64 with an FNV semantic signature. Publication execution, result
-notification and metadata application are separate scheduler choices. Physical namespace values can
-therefore differ from applied visibility while an owned completion is held. Reader release
-opportunities are spaced 16 events apart to retain pinned-replacement overlap across these longer
-publications. Refactors must preserve operation choice order, coverage bits and RNG draw order
-unless deliberately changing the scheduler version. Historical captures stay bound to their
-producing source and scheduler, not regenerated for version 5.
+Version 6 uses source-owned SplitMix64 with an FNV semantic signature. Publication execution, result
+notification and metadata application remain separate choices. Read-close preparation, physical
+execution, notification and application are now separate too. The seeded model has three credits and
+three buffers so idle closure competes with uploads. Fixed histories retain four-credit limits.
+Reader release opportunities are spaced 16 events apart except when credits are full. Rejected
+owners retry without that spacing. Close application opportunities are spaced four events apart to
+retain replacement overlap while other credits remain usable. The fair tail has no such delay.
+
+The operation set and these workload choices intentionally change version 5's histories. Refactors
+must preserve operation choice order, coverage bits and RNG draw order unless deliberately changing
+the scheduler version. Historical captures stay bound to their producing source and scheduler, not
+regenerated for version 6.
 
 Before seeded execution, the CLI and seeded tests flush a `simulation-reproduction` JSON record to
 stderr. It includes source SHA-256, executable-file digest, compiler, target, profile, optimization,
@@ -114,10 +119,10 @@ every event it checks:
 - The values lookup and pinned reads are expected to return.
 
 [seeded.rs](../../crates/kuna-server/src/simulation/seeded.rs) derives resource kinds and credits
-from semantic pending intents, not the execution inventory. Writes hold buffers, publications do
-not, and cancellation retains the resource kind implied by still-pending I/O. Negative controls swap
-resource kinds or release/assign credits and buffers while totals remain balanced. The independent
-oracle must reject them without relying on a production assertion.
+from semantic pending intents, not the execution inventory. Writes hold buffers, publications and
+read closes do not, and cancellation retains the resource kind implied by still-pending I/O.
+Negative controls swap resource kinds or release/assign credits and buffers while totals remain
+balanced. The independent oracle must reject them without relying on a production assertion.
 
 The generator retains actual publication jobs, then completions, across separate execution,
 notification and application events. Its independent intent records specify the operation identity,
@@ -126,6 +131,12 @@ successful execution, while expected lookup visibility changes only at applicati
 read/admission attempts must remain fenced, and eviction must skip the pending key. Unrelated keys
 can progress with spare resources. A modeled read-open compares the physical semantic version with
 metadata, and an existing descriptor retains its pinned version through replacement.
+
+Closing-reader intents retain the exact reader incarnation, entry, version and close-operation
+identity through physical closure and notification. Close preparation under credit pressure retains
+the idle descriptor and pin for retry. A read close claims no namespace fence. Replacement can
+retire the pinned version, but cannot change its value or release its charge until close
+application. The modeled descriptor disappears at physical execution, not at pin release.
 
 Cleanup can fail and return its operation credit without releasing the garbage charge. Successful
 retry must remove that obligation. These checks remain semantic value and resource observations, not
@@ -138,15 +149,17 @@ pool layout.
 The scheduler issues writes separately from completion delivery. It can duplicate notifications,
 cancel pending writes, deliver stale outcomes after reuse, fail writes, renames or cleanup, hold
 readers through replacement/eviction and restart from the modeled complete namespace. Publication
-results can wait before notification and again before application. Setup, body-write returns,
-read-open, eviction and cleanup still execute and apply within one selected event.
+results can wait before notification and again before application. Read-close jobs wait before
+execution and their results wait before notification and application. Submission and physical
+execution of a close share one event. Setup, body-write returns, read-open, eviction and cleanup
+still execute and apply within one selected event.
 
 Histories start with two specified complete values, so reads and eviction don't depend on a new
 upload succeeding. Two hot keys, long-held readers and a four-entry pool create overlap and metadata
 pressure. Separate byte properties exercise reservation pressure. Fault-heavy intervals alternate
 with healthy ones.
 
-The fixed run repeats 32 seeds of 1,000 events exactly. All 15 operation classes and 13 semantic
+The fixed run repeats 32 seeds of 1,000 events exactly. All 18 operation classes and 20 semantic
 counters must execute. The original overlap requirements remain:
 
 - Cancellation with pending I/O.
@@ -158,7 +171,10 @@ counters must execute. The original overlap requirements remain:
 
 The additional counters require publication execution and notification, fenced reads and admissions,
 unrelated-key work while a result is held, one publication applying while another result is held,
-and failed cleanup. Coverage comes only from the random prefix, not settlement.
+and failed cleanup. Close counters additionally require preparation, execution, notification,
+replacement while closing, credit-pressure rejection followed by a later successful preparation, and
+unrelated-key progress with a spare credit while a close is held. Coverage comes only from the
+random prefix, not settlement.
 
 This fixed set runs in routine CI. Longer campaigns are opt-in or separately budgeted. Release-guard
 or overflow changes also need a short declared seed set in the optimized executable, for example
@@ -175,15 +191,21 @@ checks.
 ### Per-history settlement
 
 Every generated prefix, including an empty prefix, must settle under supplied recovery conditions.
-The tail stops arrivals and restarts, releases all readers, supplies returning successful I/O and
-cleanup retries, and serves pending intents round-robin. Already executed failures remain failures
-and must take their cleanup path. No timeout changes an unknown outcome into success.
+The tail stops arrivals and restarts, supplies returning successful I/O and cleanup retries, and
+serves pending upload and closing-reader intents round-robin. Idle readers request closure, but a
+credit rejection retains their owners while other issued work returns. Readers do not all close
+before uploads get a turn. Already executed failures remain failures and must take their cleanup
+path. No timeout changes an unknown outcome into success.
 
-The allowance is 84 attempted events for the current small model. Each of four pending uploads can
-need four issue/return pairs, five sealing/publication steps and one cleanup attempt. Add two reader
-releases, bounded eviction/admission attempts, and one fresh upload followed by read/close. The
-named budgets live beside `SETTLEMENT_EVENT_ALLOWANCE` in `seeded.rs`. Failed attempts consume the
-allowance too, so suppressed cleanup cannot spin indefinitely or borrow another history's progress.
+The allowance is 413 attempted events for the current small model. Each of four pending uploads can
+need four issue/return pairs, five sealing/publication steps and one cleanup attempt, at most 56
+productive events. Two readers each need four close steps, adding eight. Every fair sweep attempts
+at most six obligations and advances at least one: occupied credits have returning work, held close
+results need no new credit, and successful application removes any blocking fence. Thus 64 sweeps
+cost at most 384 attempts, including rejected preparations. Add ten bounded admission/eviction
+attempts, fourteen events for a fresh upload and five for its read/close. The named budgets live
+beside `SETTLEMENT_EVENT_ALLOWANCE` in `seeded.rs`. Suppressed settlement exhausts this allowance
+rather than spinning indefinitely or borrowing another history's progress.
 
 At settlement the independent model and Engine must agree on remaining live values and charges, with
 no uploads, pins, private/retired/garbage entries, held jobs/completions, credits, buffers or
@@ -209,6 +231,15 @@ application. Removing a fence or returning a credit in an otherwise balanced obs
 the independent oracle. At the existing 640-event fault-window boundary, a second control suppresses
 cleanup for naturally reached garbage. The history must exhaust its allowance even after every
 credit and buffer returns. Restoring cleanup must then settle it.
+
+Close controls challenge held preparation, physical results and notified results separately. They
+forge early pin/credit release, missing or stale close owners and an incorrectly assigned transfer
+buffer. A separate control suppresses close application, requiring the finite tail to fail with its
+pin and credit still retained. A naturally reached pressure prefix must retain its idle owner and
+then settle through interleaved recovery. Fixed cancelled-read histories cover retained closure for
+open, verification and streaming cancellation in every pending phase. Lost close outcomes retain
+their pins and retired charges outside the fair-tail promise. Native descriptor and fatal-process
+checks remain at their physical owners.
 
 Each control reports reached and rejected counts. An unexercised fault fails separately from an
 exercised mistake accepted by the oracle. Forged observations validate the observer, not production

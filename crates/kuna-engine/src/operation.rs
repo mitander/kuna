@@ -264,6 +264,14 @@ impl Engine {
     /// The free slot must have a generation below u64::MAX. Transfers its credit to the new job.
     pub(super) fn prepare_operation(&mut self, slot: usize, work: Work) -> OperationId {
         let operation = &mut self.operations[slot];
+        assert!(
+            matches!(operation.phase, Phase::Free),
+            "claimed operation slot is not free"
+        );
+        assert!(
+            operation.generation < u64::MAX,
+            "claimed operation generation is exhausted"
+        );
         operation.generation += 1;
         operation.phase = Phase::Preparing(work);
         OperationId { slot, generation: operation.generation }
@@ -298,6 +306,18 @@ impl Engine {
     /// This does not close descriptors or release read pins. The caller must finish that settlement
     /// before returning control to the adapter. A physical result alone is not enough to call this.
     pub(super) fn release_operation(&mut self, id: OperationId) {
-        self.operations[id.slot].phase = Phase::Free;
+        let operation = &mut self.operations[id.slot];
+        assert_eq!(
+            operation.generation, id.generation,
+            "released operation generation differs"
+        );
+        assert!(
+            matches!(
+                operation.phase,
+                Phase::Preparing(_) | Phase::AwaitingApplication(_, _)
+            ),
+            "released operation is not rolled back or applied"
+        );
+        operation.phase = Phase::Free;
     }
 }

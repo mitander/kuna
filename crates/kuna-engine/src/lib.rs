@@ -284,7 +284,7 @@ impl Engine {
             return Err(Rejected { error: OperationError::State, owned: job });
         };
 
-        self.buffers[write.buffer_slot] = Some(job.payload.buffer);
+        self.return_buffer(write.buffer_slot, job.payload.buffer);
         self.release_operation(job.id);
         Ok(job.payload.private)
     }
@@ -322,13 +322,22 @@ impl Engine {
             }
         };
 
-        self.buffers[write.buffer_slot] = Some(completion.job.payload.buffer);
+        self.return_buffer(write.buffer_slot, completion.job.payload.buffer);
         self.release_operation(completion.job.id);
         Ok(AppliedWrite {
             private: completion.job.payload.private,
             outcome,
             delivered,
         })
+    }
+
+    // The job owns the only buffer assigned to this destination until rollback/application.
+    fn return_buffer(&mut self, slot: usize, buffer: Box<[u8]>) {
+        assert!(
+            self.buffers[slot].is_none(),
+            "returned buffer destination is occupied"
+        );
+        self.buffers[slot] = Some(buffer);
     }
 
     fn operation_mut(&mut self, id: OperationId) -> Option<&mut Operation> {
@@ -354,6 +363,132 @@ impl Engine {
 )]
 mod tests {
     use super::*;
+
+    fn queue_job<P>(engine: &mut Engine, job: Job<P>) -> Job<P> {
+        let mut queued = None;
+        engine
+            .submit(job, |job| {
+                queued = Some(job);
+                Submission::Accepted
+            })
+            .unwrap();
+        queued.unwrap()
+    }
+
+    #[test]
+    fn unit_guard_operation_claim_and_release_preconditions() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let mut engine = Engine::new(Config::standard(1024), Limits::default()).unwrap();
+        let upload = engine.begin_upload(kuna_core::Key::Probe, 1).unwrap();
+        let job = engine
+            .prepare_write(upload, PrivateFile::new(()), b"x")
+            .unwrap();
+        let id = job.id();
+        let work = engine.operations[id.slot].phase.work().unwrap();
+        let before = engine.operations();
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| engine.prepare_operation(id.slot, work))).is_err()
+        );
+        assert_eq!(engine.operations(), before);
+
+        engine.rollback(job).unwrap();
+        let before = engine.operations();
+        assert!(catch_unwind(AssertUnwindSafe(|| engine.release_operation(id))).is_err());
+        assert_eq!(engine.operations(), before);
+        let job = engine
+            .prepare_write(upload, PrivateFile::new(()), b"x")
+            .unwrap();
+        assert_eq!(job.id().slot, id.slot);
+        assert_ne!(job.id(), id);
+        let before = engine.operations();
+        assert!(catch_unwind(AssertUnwindSafe(|| engine.release_operation(id))).is_err());
+        assert_eq!(engine.operations(), before);
+
+        let current = job.id();
+        let _queued = queue_job(&mut engine, job);
+        for executing in [false, true] {
+            if executing {
+                engine.executing(current).unwrap();
+            }
+            let before = engine.operations();
+            assert!(catch_unwind(AssertUnwindSafe(|| engine.release_operation(current))).is_err());
+            assert_eq!(engine.operations(), before);
+        }
+
+        // Exhausted free slots must fail at claim, not wrap or overwrite their next owner.
+        engine.operations[1].generation = u64::MAX;
+        let before = engine.operations();
+        assert!(catch_unwind(AssertUnwindSafe(|| engine.prepare_operation(1, work))).is_err());
+        assert_eq!(engine.operations(), before);
+    }
+
+    #[test]
+    fn unit_guard_buffer_double_return_on_write_and_read_paths() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        for apply in [false, true] {
+            let mut engine = Engine::new(Config::standard(1024), Limits::default()).unwrap();
+            let upload = engine.begin_upload(kuna_core::Key::Probe, 1).unwrap();
+            let job = engine
+                .prepare_write(upload, PrivateFile::new(()), b"x")
+                .unwrap();
+            // Inject the broken return destination, not a duplicate owned job.
+            engine.buffers[0] = Some(vec![0; TRANSFER_BYTES].into_boxed_slice());
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                if apply {
+                    let id = job.id();
+                    let job = queue_job(&mut engine, job);
+                    engine.executing(id).unwrap();
+                    let completion = job.execute(|_, bytes| Ok(bytes.len()));
+                    engine.finished(completion.receipt()).unwrap();
+                    engine.apply(completion).unwrap();
+                } else {
+                    engine.rollback(job).unwrap();
+                }
+            }));
+            assert!(result.is_err(), "write apply={apply}");
+            assert!(!matches!(engine.operations[0].phase, Phase::Free));
+
+            let mut engine = Engine::new(Config::standard(1024), Limits::default()).unwrap();
+            engine
+                .recover_value(kuna_core::Key::Probe, 1, [0; 32])
+                .unwrap();
+            let job = engine
+                .prepare_read::<()>(kuna_core::Key::Probe)
+                .unwrap()
+                .unwrap();
+            let id = job.id();
+            let job = queue_job(&mut engine, job);
+            engine.executing(id).unwrap();
+            let completion = job.open(|_| OpenResult::Opened(()));
+            engine.finished(completion.receipt()).unwrap();
+            let read = engine
+                .apply_read(completion, &mut [])
+                .unwrap()
+                .read
+                .unwrap();
+            let job = engine.prepare_verification(read).unwrap();
+            engine.buffers[0] = Some(vec![0; TRANSFER_BYTES].into_boxed_slice());
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                if apply {
+                    let id = job.id();
+                    let job = queue_job(&mut engine, job);
+                    engine.executing(id).unwrap();
+                    let completion = job.read(|_, bytes, _| {
+                        bytes.fill(0);
+                        Ok(bytes.len())
+                    });
+                    engine.finished(completion.receipt()).unwrap();
+                    engine.apply_read(completion, &mut []).unwrap();
+                } else {
+                    engine.rollback_read(job).unwrap();
+                }
+            }));
+            assert!(result.is_err(), "read apply={apply}");
+            assert!(!matches!(engine.operations[0].phase, Phase::Free));
+        }
+    }
 
     #[test]
     fn unit_retired_operations_reject_reads_and_eviction_without_claiming_pins_or_fences() {

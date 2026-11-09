@@ -7,14 +7,14 @@ use std::io::{self, Write as _};
 
 use kuna_core::{Digest, EntryId, EntryState, Key, UploadId};
 use kuna_engine::{
-    AppliedLifecycle, AppliedWrite, Engine, Job, LifecycleCompletion, PrivateFile, SetupResult,
-    Submission, WriteJob, inspection::EngineSnapshot,
+    AppliedLifecycle, AppliedWrite, Engine, Job, LifecycleCompletion, Limits, PrivateFile,
+    SetupResult, Submission, WriteJob, inspection::EngineSnapshot,
 };
 
 #[cfg(test)]
 use kuna_engine::{OpenResult, PinnedRead};
 
-use super::{EXPECTED_ENVELOPE_BYTES, Error, ModelFile, PENDING_UPLOADS_MAX, require};
+use super::{EXPECTED_ENVELOPE_BYTES, Error, MODEL_ENGINE_LIMITS, ModelFile, require};
 
 pub(super) fn key_for(index: u8) -> Key {
     Key::object(&[b'0' + index; 64]).expect("model key indices are decimal digits")
@@ -90,36 +90,40 @@ pub(super) fn audit_core_records(state: &Engine) -> Result<(), Error> {
 // Expected owners come from the driver's pending jobs/completions, never Engine's counters.
 #[cfg(test)]
 fn check_credits(capture: &EngineSnapshot, expected: [usize; 4]) -> Result<(), Error> {
-    check_credits_with_publications(capture, expected, [0; 4])
+    check_credits_with_lifecycles(capture, expected, [0; 4], MODEL_ENGINE_LIMITS)
 }
 
-pub(super) fn check_credits_with_publications(
-    capture: &EngineSnapshot,
-    writes: [usize; 4],
-    publications: [usize; 4],
-) -> Result<(), Error> {
-    check_owned_credits(capture, writes, publications)
-}
-
+#[cfg(test)]
 fn check_owned_credits(
     capture: &EngineSnapshot,
     writes: [usize; 4],
     lifecycle: [usize; 4],
+) -> Result<(), Error> {
+    check_credits_with_lifecycles(capture, writes, lifecycle, MODEL_ENGINE_LIMITS)
+}
+
+pub(super) fn check_credits_with_lifecycles(
+    capture: &EngineSnapshot,
+    writes: [usize; 4],
+    lifecycle: [usize; 4],
+    limits: Limits,
 ) -> Result<(), Error> {
     let buffers_held = writes.iter().sum::<usize>();
     let held = buffers_held + lifecycle.iter().sum::<usize>();
     let expected = std::array::from_fn::<_, 4, _>(|index| writes[index] + lifecycle[index]);
     require(
         capture.schema_version == 4
-            && capture.operations_max == PENDING_UPLOADS_MAX
+            && capture.operations_max == limits.operations_max
             && [capture.preparing, capture.queued, capture.executing, capture.awaiting_application]
                 == expected
-            && capture.available == PENDING_UPLOADS_MAX - held,
+            && held <= limits.operations_max
+            && capture.available == limits.operations_max - held,
         "operation credit owners",
     )?;
     require(
-        capture.buffers_max == PENDING_UPLOADS_MAX
-            && capture.buffers_available == PENDING_UPLOADS_MAX - buffers_held,
+        capture.buffers_max == limits.buffers_max
+            && buffers_held <= limits.buffers_max
+            && capture.buffers_available == limits.buffers_max - buffers_held,
         "transfer buffer owners",
     )
 }
@@ -131,26 +135,41 @@ pub(super) fn issue_write(
     bytes: &[u8],
     other_queued: usize,
 ) -> Result<WriteJob<ModelFile>, Error> {
-    issue_write_with_publications(state, upload, private, bytes, other_queued, [0; 4])
+    issue_write_with_lifecycles(
+        state,
+        upload,
+        private,
+        bytes,
+        other_queued,
+        [0; 4],
+        MODEL_ENGINE_LIMITS,
+    )
 }
 
-pub(super) fn issue_write_with_publications(
+pub(super) fn issue_write_with_lifecycles(
     state: &mut Engine,
     upload: UploadId,
     private: PrivateFile<ModelFile>,
     bytes: &[u8],
     other_queued: usize,
-    publications: [usize; 4],
+    lifecycle: [usize; 4],
+    limits: Limits,
 ) -> Result<WriteJob<ModelFile>, Error> {
     let job = state
         .prepare_write(upload, private, bytes)
         .map_err(|rejected| rejected.into_parts().0)?;
-    check_credits_with_publications(&state.operations(), [1, other_queued, 0, 0], publications)?;
+    check_credits_with_lifecycles(
+        &state.operations(),
+        [1, other_queued, 0, 0],
+        lifecycle,
+        limits,
+    )?;
     let queued = submit_job(state, job)?;
-    check_credits_with_publications(
+    check_credits_with_lifecycles(
         &state.operations(),
         [0, other_queued + 1, 0, 0],
-        publications,
+        lifecycle,
+        limits,
     )?;
     Ok(queued)
 }
@@ -161,18 +180,31 @@ pub(super) fn complete_write(
     should_fail: bool,
     other_queued: usize,
 ) -> Result<AppliedWrite<ModelFile>, Error> {
-    complete_write_with_publications(state, job, should_fail, other_queued, [0; 4])
+    complete_write_with_lifecycles(
+        state,
+        job,
+        should_fail,
+        other_queued,
+        [0; 4],
+        MODEL_ENGINE_LIMITS,
+    )
 }
 
-pub(super) fn complete_write_with_publications(
+pub(super) fn complete_write_with_lifecycles(
     state: &mut Engine,
     job: WriteJob<ModelFile>,
     should_fail: bool,
     other_queued: usize,
-    publications: [usize; 4],
+    lifecycle: [usize; 4],
+    limits: Limits,
 ) -> Result<AppliedWrite<ModelFile>, Error> {
     state.executing(job.id())?;
-    check_credits_with_publications(&state.operations(), [0, other_queued, 1, 0], publications)?;
+    check_credits_with_lifecycles(
+        &state.operations(),
+        [0, other_queued, 1, 0],
+        lifecycle,
+        limits,
+    )?;
     let completion = job.execute(|file, bytes| {
         if should_fail {
             Err(io::ErrorKind::StorageFull.into())
@@ -182,7 +214,12 @@ pub(super) fn complete_write_with_publications(
     });
     let receipt = completion.receipt();
     require(state.finished(receipt)?, "completion notification accepted")?;
-    check_credits_with_publications(&state.operations(), [0, other_queued, 0, 1], publications)?;
+    check_credits_with_lifecycles(
+        &state.operations(),
+        [0, other_queued, 0, 1],
+        lifecycle,
+        limits,
+    )?;
     let applied = state
         .apply(completion)
         .map_err(|rejected| rejected.into_parts().0)?;
@@ -191,7 +228,12 @@ pub(super) fn complete_write_with_publications(
         "physical failure observation",
     )?;
     require(!state.finished(receipt)?, "duplicate completion accepted")?;
-    check_credits_with_publications(&state.operations(), [0, other_queued, 0, 0], publications)?;
+    check_credits_with_lifecycles(
+        &state.operations(),
+        [0, other_queued, 0, 0],
+        lifecycle,
+        limits,
+    )?;
     Ok(applied)
 }
 

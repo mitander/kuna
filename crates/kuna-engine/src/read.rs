@@ -435,7 +435,7 @@ impl Engine {
 
         if let ReadExecution::Chunk { buffer, .. } = job.payload.execution {
             let slot = work.buffer_slot.expect("prepared chunk owns a buffer slot");
-            self.buffers[slot] = Some(buffer);
+            self.return_buffer(slot, buffer);
         }
         self.release_operation(job.id);
         if work.is_cancelled || matches!(work.kind, ReadKind::Open) {
@@ -515,7 +515,7 @@ impl Engine {
             let slot = work
                 .buffer_slot
                 .expect("completed chunk retains its buffer slot");
-            self.buffers[slot] = Some(buffer);
+            self.return_buffer(slot, buffer);
         }
         self.release_operation(completion.job.id);
         let read = if work.is_cancelled && !retain_cancelled {

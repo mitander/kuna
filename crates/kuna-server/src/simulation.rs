@@ -41,6 +41,10 @@ const MODEL_ENGINE_LIMITS: Limits = Limits {
     buffers_max: PENDING_UPLOADS_MAX,
 };
 
+// Three credits let pending uploads pressure idle close debt without increasing the entry pool.
+// Fixed histories retain their four-credit schedules and physical observations.
+const SEEDED_ENGINE_LIMITS: Limits = Limits { operations_max: 3, buffers_max: 3 };
+
 // Keep this expected charge independent of Core's accounting helpers and constants.
 const EXPECTED_ENVELOPE_BYTES: u64 = 48;
 
@@ -56,7 +60,7 @@ pub(super) const MODEL_CONFIG: Config = Config {
 pub(super) const INITIAL_STATE_ID: &str = "two_complete_values_v1";
 
 /// Version of operation selection and RNG draw order, recorded with the source and seed.
-pub(super) const SCHEDULER_VERSION: u32 = 5;
+pub(super) const SCHEDULER_VERSION: u32 = 6;
 
 /// Largest event prefix accepted by both exploration and its CLI adapter.
 pub(super) const EVENT_COUNT_MAX: u32 = 1_000_000;
@@ -156,6 +160,13 @@ pub(super) struct SemanticCoverage {
     unrelated_work_while_result_held: u32,
     publication_applied_while_other_held: u32,
     failed_cleanup: u32,
+    close_prepared: u32,
+    close_executed: u32,
+    close_notified: u32,
+    close_credit_pressure: u32,
+    close_after_pressure: u32,
+    replacement_while_closing: u32,
+    unrelated_work_while_close_held: u32,
 }
 
 /// Semantic signature and coverage for one seeded prefix, plus its required settlement event count.
@@ -165,7 +176,7 @@ pub(super) struct SemanticCoverage {
 pub(super) struct RunResult {
     signature: u64,
     events: u32,
-    coverage: u16,
+    coverage: u32,
     published_count: u32,
     semantic_coverage: SemanticCoverage,
     settlement_events: u32,

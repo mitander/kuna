@@ -254,16 +254,19 @@ and tail was necessary to expose and judge that interval. New commands or a seco
 not. Fixed literal-byte/digest and lost-outcome histories still cover facts that semantic versions
 and a successful recovery tail cannot establish.
 
-Read closure exposes the remaining mismatch. Serving uses `prepare_close`, worker descriptor drop
-and `apply_close`. The native worker close history observes old literal bytes, a closed descriptor,
-and the retained pin/credit/retired charge before application. The executable's steady-inspection
-check waits for operations, readers and close debt to settle because body delivery is earlier. The
-generated driver still uses synchronous `close_read`. The selected next extension replaces that
-shortcut with held production close jobs/results, independent closing-reader intents and revised
-settlement budgets. It must explore replacement and credit pressure while closure is held, without
-removing the native descriptor observation. This extension is not implemented yet. Other setup,
-write-return, read-open, eviction and cleanup intervals remain fixed-history obligations until a
-concrete change needs generated overlap there.
+Read closure uses `prepare_close`, worker descriptor drop and `apply_close` in both serving and the
+generated driver. The generator retains production close jobs/results separately from its expected
+reader incarnation, version and close-credit owner. Preparation, physical closure, notification and
+application are separate choices. Replacement retains the old pin and charge through application,
+and credit pressure must return the unchanged idle owner for retry. The fair tail interleaves close
+debt and uploads instead of assuming all readers can claim credits first.
+
+The native worker close history still observes old literal bytes, a closed descriptor and the
+retained pin/credit/retired charge before application. The executable's steady-inspection check
+waits for operations, readers and close debt because body delivery is earlier. Generated semantic
+values cannot replace either physical observation. Setup, write-return, read-open, eviction and
+cleanup intervals remain fixed-history obligations until a concrete change needs generated overlap
+there.
 
 The released-client journey has a different owner. `client.py` arranges simultaneous startup and
 interruption before one repair. The trace supplies actual GET/PUT attempts, lengths and hashes.
@@ -366,12 +369,13 @@ progress, generations, pins, credits, buffers, fences and charges through cancel
 rejection and lost outcomes. Native adapter histories add real descriptor/inode and byte
 observations, failed cleanup and healthy retry.
 
-The seeded scheduler also holds publication completions before notification and application,
-interleaving competing and unrelated-key work. Every recoverable prefix must settle its temporary
-obligations within a declared fair tail and admit/read a fresh value. Generated negative controls
-challenge early fence/credit release and suppressed cleanup. These semantic value/owner checks do
-not replace fixed literal-byte/digest or unknown-outcome histories, native descriptors or actual
-filesystem recovery. See the [simulation contract](testing/simulation.md#simulation-contract).
+The seeded scheduler also holds publication and read-close completions before notification and
+application, interleaving competing and unrelated-key work. Every recoverable prefix must settle its
+temporary obligations within a declared fair tail and admit/read/close a fresh value. Generated
+negative controls challenge early pin/fence/credit release, wrong close incarnations and missing
+close/cleanup settlement. These semantic value/owner checks do not replace fixed literal-byte/digest
+or unknown-outcome histories, native descriptors or actual filesystem recovery. See the
+[simulation contract](testing/simulation.md#simulation-contract).
 
 ### Native executor protocol
 

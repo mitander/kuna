@@ -14,7 +14,7 @@ use std::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{INITIAL_STATE_ID, MODEL_CONFIG, MODEL_ENGINE_LIMITS, SCHEDULER_VERSION};
+use super::{INITIAL_STATE_ID, MODEL_CONFIG, SCHEDULER_VERSION, SEEDED_ENGINE_LIMITS};
 
 #[derive(Serialize)]
 struct Reproduction {
@@ -60,8 +60,8 @@ pub(super) fn before<T>(
         rustflags: env!("KUNA_RUSTFLAGS"),
         debug_assertions: cfg!(debug_assertions),
         config: MODEL_CONFIG,
-        operations_max: MODEL_ENGINE_LIMITS.operations_max,
-        buffers_max: MODEL_ENGINE_LIMITS.buffers_max,
+        operations_max: SEEDED_ENGINE_LIMITS.operations_max,
+        buffers_max: SEEDED_ENGINE_LIMITS.buffers_max,
         initial_state: INITIAL_STATE_ID,
         scheduler_version: SCHEDULER_VERSION,
         seed,

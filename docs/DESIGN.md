@@ -546,20 +546,17 @@ ownership intact. An internal contradiction follows the process-fatal policy, no
 | Physical cleanup                    | Cleanup preparation validates garbage identity and no pending entry work. Only applied successful unlink/confirmed absence calls `reaped`. Server close debt prevents cleanup before descriptor retirement.                         | Failed-unlink and passive-cleanup tests observe real files. Known failure returns the credit but retains the charge. Unknown outcomes retain both applicable obligations and exclusion. |
 | Fatal containment                   | The owner aborts on contradictory state or Unknown without unwinding file-bearing locals. Worker panic is contained only to report Unknown and retire that worker. Jobs/results retain the store lease.                             | Isolated fatal-process, lock-retention and drain tests establish these paths. A caught panic in a unit test does not establish process containment.                                     |
 
-Private `prepare_operation` currently trusts the slot selected by `available_operation` under the
-exclusive Engine borrow. `release_operation` trusts operation-specific rollback/application callers.
-The write/read return paths similarly trust that their saved buffer slot is empty. The inspected
-callers satisfy these preconditions. This is not evidence of a current stale release or double
-return defect.
+Private `prepare_operation` asserts that the selected slot is Free and its generation is not
+exhausted before claiming it. `release_operation` asserts the exact generation and a Preparing or
+AwaitingApplication phase before release. Write/read rollback and application restore their buffers
+through one guarded return owner, which asserts that the saved destination is empty. These
+constant-work guards stay active in optimized builds. They protect existing caller preconditions,
+not a demonstrated defect in those callers.
 
-The selected next lifecycle extension will add constant-work, release-active guards at those private
-mutation boundaries: a claimed slot must be Free and nonexhausted, a released identity must match
-its generation and be Preparing or AwaitingApplication, and a returned buffer slot must be empty.
-These guards are not implemented yet. They catch a future caller violating the existing contract
-before it silently overwrites another owner. They do not establish that a valid-phase release was
-semantically timely. Independent pin, fence, value and settlement observations still own that proof.
-Keep ordinary validation and known I/O failures as results. Do not add whole-pool serving audits or
-an assertion count target.
+The guards catch a caller violating that contract before it silently overwrites another owner. They
+cannot establish that a valid-phase release was semantically timely. Independent pin, fence, value
+and settlement observations still own that proof. Ordinary validation and known I/O failures remain
+results. Whole-pool serving audits are not required.
 
 [Test boundaries](TESTING.md#test-boundaries) and the
 [simulation contract](testing/simulation.md#simulation-contract) define independent expectations,

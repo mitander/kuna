@@ -53,12 +53,12 @@ class ReplayEvidenceTests(unittest.TestCase):
                 "readers_max": 2,
             },
         )
-        self.assertEqual((record["operations_max"], record["buffers_max"]), (4, 4))
+        self.assertEqual((record["operations_max"], record["buffers_max"]), (3, 3))
         self.assertEqual(record["initial_state"], "two_complete_values_v1")
-        self.assertEqual(record["scheduler_version"], 5)
-        self.assertEqual(bookmark["scheduler_version"], 5)
+        self.assertEqual(record["scheduler_version"], 6)
+        self.assertEqual(bookmark["scheduler_version"], 6)
         self.assertGreater(capture["simulation"]["settlement_events"], 0)
-        self.assertLessEqual(capture["simulation"]["settlement_events"], 84)
+        self.assertLessEqual(capture["simulation"]["settlement_events"], 413)
         for field in ("source_sha256", "compiler_version", "target", "seed", "event_prefix"):
             self.assertEqual(record[field], bookmark[field])
         self.assertRegex(record["source_sha256"], r"^[0-9a-f]{64}$")
