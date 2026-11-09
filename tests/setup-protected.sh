@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Provision only into a new owned directory. No sudo, service, system trust or guest setup.
 set -euo pipefail
+# Intentional hosted required-lane failure control.
+exit 17
 
 if (($# != 1)); then
   printf 'usage: setup-protected.sh NEW_TOOL_DIRECTORY\n' >&2
