@@ -1,5 +1,5 @@
 # Mutate only charge transfer, last-reader release, credit retirement and fence release.
-examine_globs = ["crates/kuna-core/src/lib.rs", "crates/kuna-engine/src/operation.rs"]
+examine_globs = ["crates/kuna-core/src/transitions.rs", "crates/kuna-engine/src/operation.rs"]
 examine_re = [
   '\bCore::(discard_upload|end_read)\b',
   '\bEngine::(available_operation|release_operation)\b',
