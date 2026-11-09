@@ -8,6 +8,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
+import test_server
 from kuna_tooling.server import Daemon
 
 
@@ -136,6 +137,98 @@ class InspectionValidationTests(unittest.TestCase):
         unused_port_patch = patch("kuna_tooling.server.unused_port", return_value=0)
         unused_port_patch.start()
         self.addCleanup(unused_port_patch.stop)
+
+    def test_discovery_baseline_waits_for_each_read_close_owner_without_hiding_mutation(
+        self,
+    ) -> None:
+        properties = b"""\
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/rust-ci/v1/</D:href>
+    <D:propstat>
+      <D:status>HTTP/1.1 200 OK</D:status>
+      <D:prop>
+        <D:getlastmodified>Thu, 01 Jan 1970 00:00:00 GMT</D:getlastmodified>
+        <D:resourcetype><D:collection/></D:resourcetype>
+      </D:prop>
+    </D:propstat>
+  </D:response>
+</D:multistatus>
+"""
+
+        def exercise(owner: str, *, mutate: bool) -> None:
+            operations: list[object] = [None]
+            readers: list[object] = [None]
+            close_debt = 0
+            if owner == "operation":
+                operations = [{"phase": "awaiting_application"}]
+            elif owner == "close_debt":
+                close_debt = 1
+            else:
+                readers = [{"slot": 0}]
+            core = {
+                "reserved_bytes": 0,
+                "stored_bytes": 61,
+                "disk_bytes_max": 1024,
+                "revision": 8,
+                "readers": [None],
+                "transfers_truncated": False,
+            }
+            inspection_count = 0
+            discovery_started = False
+
+            def request(
+                method: str,
+                path: str,
+                body: bytes | None = None,
+                headers: dict[str, str] | None = None,
+            ) -> tuple[int, bytes]:
+                nonlocal inspection_count, discovery_started
+                if (method, path) == ("GET", "/_inspect"):
+                    inspection_count += 1
+                    pending = inspection_count == 1
+                    revision = 8
+                    if pending:
+                        revision = 7
+                    elif discovery_started and mutate:
+                        revision = 9
+                    observation = {
+                        "engine": {"operations": operations if pending else [None]},
+                        "close_debt": close_debt if pending else 0,
+                        "core": {
+                            **core,
+                            "revision": revision,
+                            "readers": readers if pending else [None],
+                        },
+                    }
+                    return 200, json.dumps(observation).encode()
+                if path == "/rust-ci/v1/.sccache_check":
+                    if method == "PUT":
+                        return 201, b""
+                    if method == "GET":
+                        return 200, b"Hello, World!"
+                if (method, path) == ("PROPFIND", "/rust-ci/v1/"):
+                    self.assertGreaterEqual(inspection_count, 2)
+                    discovery_started = True
+                    return 207, properties
+                if (method, path) == ("MKCOL", "/rust-ci/v1/"):
+                    return 405, b""
+                self.fail(f"unexpected request: {method} {path}")
+
+            # Exercise the native assertion's observation order without a live daemon.
+            scenario = test_server.NativeServerTests(
+                "test_probe_round_trip_and_read_only_discovery"
+            )
+            scenario.daemon = Daemon(Path("unused"))
+            scenario.daemon.request = Mock(side_effect=request)
+            with patch("test_server.time.sleep"):
+                scenario.test_probe_round_trip_and_read_only_discovery()
+
+        for owner in ("operation", "close_debt", "reader"):
+            with self.subTest(owner=owner):
+                exercise(owner, mutate=False)
+                with self.assertRaises(AssertionError):
+                    exercise(owner, mutate=True)
 
     def test_core_snapshot_preserves_unconsumed_observations(self) -> None:
         core = {

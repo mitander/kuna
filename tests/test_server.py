@@ -348,7 +348,7 @@ class NativeServerTests(unittest.TestCase):
         probe = "/rust-ci/v1/.sccache_check"
         self.assertEqual(self.daemon.request("PUT", probe, b"Hello, World!")[0], 201)
         self.assertEqual(self.daemon.request("GET", probe), (200, b"Hello, World!"))
-        before_discovery = self.daemon.snapshot()
+        before_discovery = json.loads(self._settled_inspection())["core"]
 
         status, body = self.daemon.request(
             "PROPFIND", "/rust-ci/v1/", b"<allprop/>", {"Depth": "0"}
