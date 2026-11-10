@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 serde_json.workspace = true
+sha2.workspace = true
 # Parse explicit Rust visibility instead of guessing shared interfaces from source text.
 syn = { version = "=3.0.6", default-features = false, features = ["full", "parsing", "visit"] }
 

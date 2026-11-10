@@ -1,0 +1,26 @@
+# Preparation template. Provision the verified nginx executable separately.
+[Unit]
+Description=Kuna protected nginx gateway
+Requires=kuna.service
+After=kuna.service
+
+[Service]
+Type=exec
+User=kunaproxy
+Group=kuna-edge
+UMask=0077
+WorkingDirectory=/etc/kuna/proxy
+ExecStartPre=/usr/sbin/nginx -p /etc/kuna/proxy/ -c nginx.conf -t
+ExecStart=/usr/sbin/nginx -p /etc/kuna/proxy/ -c nginx.conf
+Restart=no
+KillMode=control-group
+TimeoutStopSec=infinity
+SendSIGKILL=no
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/kuna/proxy
+
+[Install]
+WantedBy=multi-user.target

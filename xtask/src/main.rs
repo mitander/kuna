@@ -6,6 +6,7 @@
 //! Client qualification and measurement commands forward to the maintained Python tooling.
 
 mod documentation;
+mod package;
 mod tools;
 
 use std::{
@@ -41,7 +42,7 @@ fn execute() -> Result<(), String> {
     if !lane_arguments.is_empty()
         && !matches!(
             lane.as_str(),
-            "explore" | "qualify" | "experiment" | "coverage" | "setup" | "mutants"
+            "explore" | "qualify" | "experiment" | "coverage" | "setup" | "mutants" | "package"
         )
     {
         return Err(format!("{lane} does not accept arguments"));
@@ -55,6 +56,7 @@ fn execute() -> Result<(), String> {
             cargo(&["fetch", "--locked"])
         }
         "setup" => Err("setup accepts only the optional 'coverage' or 'mutants' selection".into()),
+        "package" => package::prepare(&lane_arguments),
         "fmt" => format(FormatMode::Write),
         "fmt-check" => format(FormatMode::Check),
         "docs-check" => check_documentation(),
@@ -155,7 +157,7 @@ fn execute() -> Result<(), String> {
             .env("PYTHONDONTWRITEBYTECODE", "1")),
         "help" => {
             eprintln!(
-                "cargo xtask <setup [coverage|mutants]|fmt|fmt-check|python-check|docs-check|ci|unit|sim|native|mutants [--list]|coverage [--output DIR]|explore [OPTIONS]|qualify [client] --output DIR|experiment SUITE --output DIR>"
+                "cargo xtask <setup [coverage|mutants]|fmt|fmt-check|python-check|docs-check|ci|unit|sim|native|package --output NEW_DIR|mutants [--list]|coverage [--output DIR]|explore [OPTIONS]|qualify [client] --output DIR|experiment SUITE --output DIR>"
             );
             Ok(())
         }
@@ -246,7 +248,10 @@ fn cargo(arguments: &[&str]) -> Result<(), String> {
 /// Use Cargo's artifact message, not a guessed target directory. A custom Cargo configuration
 /// must not make the native lane test a stale binary from another build directory.
 fn build_binary() -> Result<PathBuf, String> {
-    let mut command = Command::new("cargo");
+    build_binary_with(Command::new("cargo"), None)
+}
+
+fn build_binary_with(mut command: Command, log: Option<&Path>) -> Result<PathBuf, String> {
     command.args([
         "build",
         "--offline",
@@ -259,8 +264,18 @@ fn build_binary() -> Result<PathBuf, String> {
         "--message-format=json-render-diagnostics",
     ]);
     eprintln!("+ {command:?}");
-    let messages = capture_stdout(&mut command)?;
-    let binary = parse_kuna_executable(&messages)?;
+    let output = command.output().map_err(|error| error.to_string())?;
+    if let Some(path) = log {
+        std::fs::write(path, &output.stderr).map_err(|error| error.to_string())?;
+    }
+    if !output.status.success() {
+        return Err(format!(
+            "{command:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let messages = std::str::from_utf8(&output.stdout).map_err(|error| error.to_string())?;
+    let binary = parse_kuna_executable(messages)?;
 
     std::fs::create_dir_all(".build").map_err(|error| error.to_string())?;
     std::fs::write(".build/binary-path", format!("{}\n", binary.display()))

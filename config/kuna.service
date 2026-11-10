@@ -1,0 +1,26 @@
+# Preparation template, not installed-service qualification.
+[Unit]
+Description=Kuna artifact cache
+RequiresMountsFor=/var/lib/kuna
+
+[Service]
+Type=exec
+User=kuna
+Group=kuna-edge
+UMask=0077
+EnvironmentFile=/etc/kuna/capacity.env
+ExecStart=/opt/kuna/current/bin/kuna /var/lib/kuna --unix-socket /run/kuna/data.sock --operator-socket /run/kuna/operator.sock --entries-max ${KUNA_ENTRIES_MAX} --disk-bytes-max ${KUNA_DISK_BYTES_MAX} --core-pool-bytes-max ${KUNA_CORE_POOL_BYTES_MAX}
+# RuntimeDirectory= can recursively change existing ownership.
+# Keep runtime provisioning explicit so conflicting ownership fails untouched.
+Restart=no
+KillMode=control-group
+TimeoutStopSec=infinity
+SendSIGKILL=no
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/kuna /run/kuna
+
+[Install]
+WantedBy=multi-user.target

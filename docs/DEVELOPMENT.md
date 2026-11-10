@@ -84,6 +84,35 @@ Cargo artifact messages locate the `kuna` executable from `kuna-server`, even wi
 directory. The path is saved in `.build/binary-path`. Python launchers use `KUNA_BINARY` or that
 file rather than assuming the executable is `target/release/kuna`.
 
+## Prepare a Linux archive
+
+On native Linux x86-64, after the normal dependency setup:
+
+```sh
+mkdir -p .build
+cargo xtask package --output .build/package
+```
+
+The output must be a new directory with an existing parent, either outside the checkout or in an
+ignored location. The command never installs a service or downloads tools. It needs the pinned
+compiler, a C linker, GNU `readelf`, Git and tar. It builds `kuna-server`'s `kuna` target through
+the same Cargo artifact-message discovery as `native`, preserving `CARGO_TARGET_DIR`. It explicitly
+selects `x86_64-unknown-linux-gnu`, the pinned compiler and `-Ctarget-cpu=x86-64 -Clinker=cc`
+instead of inheriting ambient Rust flags or wrappers. Release overflow checks stay enabled.
+
+The directory contains `kuna-linux-x86_64.tar.gz`, its outer `SHA256SUMS` and the unpacked staging
+tree. The archive includes source, per-file identities, the source delta, compiler/linker/libc and
+ELF runtime requirements, binary hash, existing protected configuration, service templates and
+operator documentation. Inspect nonignored new files before packaging: they are source inputs and
+will be included. Source changes during assembly fail without a completed outer checksum file. A
+failed assembly leaves its partial output for inspection. Retry in a new directory, not by reusing a
+possibly foreign destination. The archive is attributable, not byte-reproducible or signed.
+
+Follow [the operator guide](protected-access.md#use-a-prepared-linux-archive) to verify the archive
+and understand its outside-checkout layout. It has no qualified capacity or client/service profile.
+[Testing](TESTING.md#test-an-existing-binary) keeps exact-artifact execution separate from assembly
+and separately authorized installation.
+
 ## Formatting
 
 `cargo xtask fmt` formats the workspace with separate native tools:

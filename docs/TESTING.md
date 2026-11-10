@@ -641,8 +641,67 @@ python3 tests/test_server.py --binary /absolute/path/to/kuna
 ```
 
 Record SHA-256, source identity, compiler, OS and result. A Linux run keeps one executable for
-native, client and benchmark checks. Installation needs a separately authorized disposable
-environment and the actual package being qualified, not a fresh build.
+native, client and benchmark checks. For the
+[prepared archive](DEVELOPMENT.md#prepare-a-linux-archive), verify its outer checksum, extract into
+a new owned staging directory, verify the inner checksums and pass that exact `bin/kuna` to this
+command. Compare its digest with `build.json` and independently compare the archived
+configuration/source inventory with the submitted inputs. Exercise a custom `CARGO_TARGET_DIR`,
+explicit CPU flags and refusal to reuse an existing output directory when the assembly route
+changes. Packaging units cover command selection and path rules. These observations prove assembly
+and executable behavior, not systemd or installed permissions.
+
+Installation needs a separately authorized disposable environment and the actual package being
+qualified, not a fresh build. Use the maintained check below for the service templates and manual
+endpoint retirement procedure. Selected-client and useful-capacity requirements remain unchanged.
+
+### Check an installed archive
+
+Use a **fresh**, separately authorized Debian 13 x86-64 KVM guest with owned ext4 storage. Verify
+its image, actual acceleration and SSH host key as for
+[separate local identities](#check-separate-local-identities). Install distribution-verified nginx
+1.26.3, apache2-utils and OpenSSL 3 before the check. Prevent the vendor nginx service from starting
+during package installation and mask it before any subsequent boot. No default or public listener is
+part of this trial.
+
+Provision `kuna`, `kunaproxy` and `kunaoutside` as distinct non-root identities and `kuna-edge` as a
+dedicated group. Only `kunaproxy` joins the group. Do not provision the install layout, units or
+storage: the observer refuses any pre-existing installation. Transfer the trusted archive and both
+standalone observers, `tests/test_installed_package.py` and `tests/test_access_permissions.py`, into
+`/opt/kuna-package-check/`. That directory, both scripts and their ancestors must be root-owned,
+nonwritable by other identities and safely traversable/readable for the unprivileged permission
+probes (directories 0755, scripts 0644). No checkout, Cargo, client or private helper is needed.
+
+The administrator writes the trusted outer archive SHA-256 alone into the root-owned 0600 file
+`/etc/kuna-package-qualification`. This marks purpose, not authority to alter a live machine. Run:
+
+```sh
+sudo env KUNA_ISOLATED_PACKAGE_TEST=1 python3 /opt/kuna-package-check/test_installed_package.py \
+  --archive /opt/kuna-package-check/kuna-linux-x86_64.tar.gz \
+  --archive-sha256 ARCHIVE_SHA256 \
+  --output /var/tmp/new-kuna-package-results
+```
+
+Retain exit success, `completed.json` and `service-journal.log`. The observer verifies outer and
+inner checksums, records the exact binary, observer/configuration hashes and runtime versions, then
+installs that archive without rebuilding. Trial-only capacity is 32 entries, 16 MiB logical bytes
+and an 8 MiB Core-pool ceiling, not defaults or process-RAM limits. It reuses the standalone
+permission observer's certificate issuer and kernel probes.
+
+Live observations cover authenticated PUT/GET and independently read physical bytes, all three
+operator credential refusals, separate cross-listener route rejection, filesystem/socket bypass
+negatives, process identities and listener bounds. The real service-manager sequence checks
+readiness, inspection under occupied data slots, stop/restart, process interruption/recovery,
+invalid settings and ownership, a foreign endpoint, unavailable storage, failed replacement EXEC,
+same-artifact replacement and storage-preserving removal. Systemd static verification alone is not
+lifecycle evidence.
+
+Success follows retirement of the owned services. Failure retains the installation for diagnosis,
+never repairs an unknown installation or deletes storage. A stop timeout leaves retirement
+unresolved. The guest supervisor must independently establish final VM retirement and retain its
+state/evidence. Never rerun this fresh-install check on its failed layout. This does not establish
+older-version upgrade/downgrade, boot enablement, useful capacity, selected-client reuse, power-loss
+durability or cancellation of a permanently blocked syscall. Signals interrupt Kuna, not initiate a
+graceful drain.
 
 <a id="first-verified-reuse"></a>
 <a id="time-the-first-verified-compiler-reuse"></a>

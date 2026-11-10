@@ -1,0 +1,784 @@
+"""Exact-archive systemd trial in a separately authorized fresh Debian 13 KVM guest.
+
+Requires pre-provisioned service/proxy/outsider identities, distribution tools and a root-owned
+/etc/kuna-package-qualification containing the archive SHA-256. Refuses existing installations.
+Creates only the fixed trial layout from docs/protected-access.md. On failure, stops owned units
+and retains the installation for diagnosis. Never deletes the store or its owner identity.
+"""
+
+import argparse
+import base64
+import errno
+import grp
+import hashlib
+import http.client
+import json
+import os
+import platform
+import pwd
+import secrets
+import shutil
+import socket
+import ssl
+import stat
+import subprocess
+import tarfile
+import time
+from pathlib import Path, PurePosixPath
+
+import test_access_permissions as access
+
+UNITS = ("kuna-proxy.service", "kuna.service")
+STORE = Path("/var/lib/kuna")
+RUNTIME = Path("/run/kuna")
+INSTANCE = Path("/etc/kuna/proxy")
+CURRENT = Path("/opt/kuna/current")
+CAPACITY = Path("/etc/kuna/capacity.env")
+DATA_PORT = 18443
+OPERATOR_PORT = 19443
+PAYLOAD = b"installed-archive-retained-body\x00\xff"
+TARGET = "/rust-ci/v1/a/a/a/" + "a" * 64
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def command(arguments: list[str], *, data: bytes | None = None, check: bool = True) -> bytes:
+    result = subprocess.run(arguments, input=data, capture_output=True, timeout=30)
+    # Do not echo subprocess output: authentication tools and diagnostics can contain secrets.
+    access.require(not check or result.returncode == 0, f"command failed: {arguments!r}")
+    return result.stdout + result.stderr
+
+
+def unit_state(name: str) -> dict[str, str]:
+    text = command(
+        ["systemctl", "show", name, "--property=ActiveState,MainPID,ControlGroup,ExecMainStatus"]
+    ).decode()
+    return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+
+
+def retired(name: str) -> dict[str, str]:
+    state = unit_state(name)
+    access.require(state["MainPID"] == "0", f"{name} still has a main process")
+    access.require(state["ActiveState"] in ("inactive", "failed"), f"{name} did not retire")
+    group = state["ControlGroup"]
+    if group:
+        root = Path("/sys/fs/cgroup") / group.lstrip("/")
+        if root.exists():
+            for processes in root.rglob("cgroup.procs"):
+                access.require(not processes.read_text().strip(), f"live descendants in {name}")
+    return state
+
+
+def stop() -> None:
+    for name in UNITS:
+        command(["systemctl", "stop", name], check=False)
+        retired(name)
+
+
+def clear_endpoints() -> None:
+    for name in UNITS:
+        retired(name)
+    for name in ("data.sock", "operator.sock"):
+        path = RUNTIME / name
+        if os.path.lexists(path):
+            access.require(stat.S_ISSOCK(path.lstat().st_mode), "foreign endpoint retained")
+            path.unlink()
+
+
+def inventory() -> dict[str, str]:
+    return {path.name: digest(path) for path in STORE.iterdir() if path.is_file()}
+
+
+def check_archive(archive: Path, expected: str) -> None:
+    access.require(
+        len(expected) == 64 and all(c in "0123456789abcdef" for c in expected), "bad SHA-256"
+    )
+    access.require(digest(archive) == expected, "outer archive digest differs")
+    # The input is an explicitly trusted package, not an installer for arbitrary tar contents.
+    # Still reject links and paths that could escape this newly owned release directory.
+    with tarfile.open(archive, "r:gz") as source:
+        members = source.getmembers()
+        access.require(bool(members), "empty package")
+        for member in members:
+            path = PurePosixPath(member.name)
+            access.require(
+                not path.is_absolute()
+                and ".." not in path.parts
+                and path.parts[0] == "kuna-linux-x86_64"
+                and (member.isdir() or member.isfile()),
+                "unsupported archive member",
+            )
+
+
+def preflight(archive: Path, expected: str) -> None:
+    access.require(os.geteuid() == 0, "authorized guest root required")
+    access.require(
+        os.environ.get("KUNA_ISOLATED_PACKAGE_TEST") == "1", "explicit guest opt-in required"
+    )
+    access.require(
+        platform.machine() == "x86_64" and platform.system() == "Linux",
+        "native Linux x86-64 required",
+    )
+    system = platform.freedesktop_os_release()
+    access.require(
+        system.get("ID") == "debian" and system.get("VERSION_ID") == "13", "Debian 13 required"
+    )
+    marker = Path("/etc/kuna-package-qualification")
+    access.require(
+        marker.is_file()
+        and not marker.is_symlink()
+        and marker.stat().st_uid == 0
+        and stat.S_IMODE(marker.stat().st_mode) == 0o600
+        and marker.read_text().strip() == expected,
+        "root-owned private marker must name this archive",
+    )
+    check_archive(archive, expected)
+    users = [pwd.getpwnam(name) for name in ("kuna", "kunaproxy", "kunaoutside")]
+    access.require(
+        len({0, *(user.pw_uid for user in users)}) == 4, "distinct non-root identities required"
+    )
+    edge = grp.getgrnam("kuna-edge").gr_gid
+    for user, allowed in ((users[1], True), (users[2], False)):
+        access.require(
+            (edge in os.getgrouplist(user.pw_name, user.pw_gid)) == allowed, "socket group differs"
+        )
+    for path in (Path("/opt/kuna"), Path("/etc/kuna"), STORE, RUNTIME):
+        access.require(not os.path.lexists(path), f"pre-existing path: {path}")
+    for name in UNITS:
+        access.require(
+            not command(
+                ["systemctl", "show", name, "--property=FragmentPath", "--value"], check=False
+            ).strip(),
+            f"pre-existing unit: {name}",
+        )
+        access.require(
+            not os.path.lexists(Path("/etc/systemd/system") / name), "pre-existing unit path"
+        )
+    access.require(
+        not command(["pgrep", "-x", "nginx"], check=False).strip(), "another nginx is running"
+    )
+    for port in (DATA_PORT, OPERATOR_PORT):
+        with socket.socket() as connection:
+            connection.bind(("127.0.0.1", port))
+    filesystem = command(["findmnt", "-n", "-o", "FSTYPE", "--target", "/var/lib"]).decode().strip()
+    access.require(filesystem == "ext4", "owned ext4 storage required")
+    for source in (Path(__file__).resolve(), Path(access.__file__).resolve()):
+        for path in (source, *source.parents):
+            meta = path.stat()
+            access.require(
+                meta.st_uid == 0 and not meta.st_mode & 0o022,
+                "observer code and ancestors must be root-owned and nonwritable by others",
+            )
+            access.require(
+                bool(meta.st_mode & 0o004) and (not path.is_dir() or bool(meta.st_mode & 0o001)),
+                "permission probes need safe observer traversal",
+            )
+
+
+class InstalledTrial:
+    def __init__(self, archive: Path, archive_sha256: str, output: Path) -> None:
+        self.archive = archive
+        self.archive_sha256 = archive_sha256
+        self.output = output
+        self.release = Path("/opt/kuna/releases") / archive_sha256
+        self.credentials: dict[str, str] = {}
+        self.secret_values: list[bytes] = []
+        self.context = ssl.create_default_context()
+        self.observations: dict[str, object] = {}
+        self.owned_units: list[str] = []
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        role: str | None = None,
+        operator: bool = False,
+        body: bytes | None = None,
+    ) -> tuple[int, bytes]:
+        connection = http.client.HTTPSConnection(
+            "127.0.0.1",
+            OPERATOR_PORT if operator else DATA_PORT,
+            timeout=3,
+            context=self.context,
+        )
+        headers = {"Authorization": self.credentials[role]} if role else {}
+        try:
+            connection.request(method, path, body=body, headers=headers)
+            response = connection.getresponse()
+            return response.status, response.read()
+        finally:
+            connection.close()
+
+    def ready(self) -> None:
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            try:
+                status, body = self.request("GET", "/_inspect", role="operator", operator=True)
+                if status == 200:
+                    value: object = json.loads(body)
+                    if (
+                        access.is_record(value)
+                        and value.get("readiness") == "ready"
+                        and value.get("data_admission_open") is True
+                    ):
+                        return
+            except (OSError, http.client.HTTPException):
+                pass
+            time.sleep(0.05)
+        raise RuntimeError("protected readiness unavailable")
+
+    def start(self) -> None:
+        command(["systemctl", "reset-failed", *UNITS], check=False)
+        for name in reversed(UNITS):
+            command(["systemctl", "start", name])
+        self.ready()
+
+    def provision(self) -> None:
+        self.release.parent.mkdir(parents=True)
+        for path in (self.release.parent, self.release.parent.parent):
+            path.chmod(0o755)
+        command(
+            [
+                "tar",
+                "--extract",
+                "--gzip",
+                "--file",
+                str(self.archive),
+                "--directory",
+                str(self.release.parent),
+                "--no-same-owner",
+                "--no-same-permissions",
+            ]
+        )
+        (self.release.parent / "kuna-linux-x86_64").rename(self.release)
+        for path in (self.release, *self.release.rglob("*")):
+            os.chown(path, 0, 0)
+            path.chmod(0o755 if path.is_dir() or path == self.release / "bin/kuna" else 0o644)
+        self.verify_release(self.release)
+        build: object = json.loads((self.release / "build.json").read_text())
+        access.require(access.is_record(build), "build metadata is not a record")
+        if not access.is_record(build):
+            raise RuntimeError("invalid build metadata")
+        access.require(
+            build.get("binary_sha256") == digest(self.release / "bin/kuna"),
+            "binary differs from metadata",
+        )
+        CURRENT.symlink_to(self.release)
+        service, proxy = (pwd.getpwnam(name) for name in ("kuna", "kunaproxy"))
+        edge = grp.getgrnam("kuna-edge").gr_gid
+        for path, uid, gid, mode in (
+            (STORE, service.pw_uid, service.pw_gid, 0o700),
+            (RUNTIME, service.pw_uid, edge, 0o2750),
+            (INSTANCE, proxy.pw_uid, edge, 0o700),
+        ):
+            path.mkdir(parents=True)
+            os.chown(path, uid, gid)
+            path.chmod(mode)
+        INSTANCE.parent.chmod(0o755)
+        CAPACITY.write_text(
+            "KUNA_ENTRIES_MAX=32\nKUNA_DISK_BYTES_MAX=16777216\nKUNA_CORE_POOL_BYTES_MAX=8388608\n"
+        )
+        CAPACITY.chmod(0o644)
+        self.configure_proxy()
+        for name in reversed(UNITS):
+            path = Path("/etc/systemd/system") / name
+            with path.open("xb") as destination:
+                destination.write((self.release / "source/config" / name).read_bytes())
+            self.owned_units.append(name)
+            path.chmod(0o644)
+        command(
+            [
+                "systemd-analyze",
+                "verify",
+                *(str(Path("/etc/systemd/system") / name) for name in UNITS),
+            ]
+        )
+        command(["systemctl", "daemon-reload"])
+        self.observations.update(
+            {
+                "archive_sha256": self.archive_sha256,
+                "binary_sha256": digest(CURRENT / "bin/kuna"),
+                "observer_sha256": {
+                    path.name: digest(path) for path in (Path(__file__), Path(access.__file__))
+                },
+                "trial_capacity": {
+                    "entries_max": 32,
+                    "disk_bytes_max": 16777216,
+                    "core_pool_bytes_max": 8388608,
+                    "qualified_profile": False,
+                },
+                "configuration_sha256": {
+                    str(path): digest(path)
+                    for path in (
+                        CAPACITY,
+                        INSTANCE / "nginx.conf",
+                        *(Path("/etc/systemd/system") / name for name in UNITS),
+                    )
+                },
+                "runtime": {
+                    "os": platform.freedesktop_os_release(),
+                    "kernel": platform.release(),
+                    "systemd": command(["systemctl", "--version"]).decode(),
+                    "packages": command(
+                        [
+                            "dpkg-query",
+                            "-W",
+                            "nginx",
+                            "nginx-common",
+                            "apache2-utils",
+                            "openssl",
+                            "libc6",
+                        ]
+                    ).decode(),
+                    "nginx_sha256": digest(Path("/usr/sbin/nginx")),
+                    "tls": ssl.OPENSSL_VERSION,
+                },
+            }
+        )
+
+    @staticmethod
+    def verify_release(release: Path) -> None:
+        result = subprocess.run(
+            ["sha256sum", "--check", "SHA256SUMS"], cwd=release, capture_output=True, timeout=30
+        )
+        access.require(result.returncode == 0, "inner package checksums differ")
+
+    def configure_proxy(self) -> None:
+        ca, ca_key, certificate, key = (
+            INSTANCE / name for name in ("ca.pem", "ca.key", "tls.pem", "tls.key")
+        )
+        access.issue_certificate(
+            certificate=ca,
+            key=ca_key,
+            subject="/CN=Kuna trial CA",
+            extensions=(
+                "basicConstraints=critical,CA:TRUE",
+                "keyUsage=critical,keyCertSign,cRLSign",
+            ),
+        )
+        access.issue_certificate(
+            certificate=certificate,
+            key=key,
+            subject="/CN=127.0.0.1",
+            extensions=(
+                "basicConstraints=critical,CA:FALSE",
+                "keyUsage=critical,digitalSignature,keyEncipherment",
+                "extendedKeyUsage=serverAuth",
+                "subjectAltName=IP:127.0.0.1",
+            ),
+            issuer=(ca, ca_key),
+        )
+        self.secret_values.extend(path.read_bytes() for path in (ca_key, key))
+        accounts: dict[str, str] = {}
+        for role in ("reader", "writer", "operator"):
+            password = secrets.token_urlsafe(24)
+            hashed = (
+                command(["htpasswd", "-niB", "-C", "12", role], data=(password + "\n").encode())
+                .decode()
+                .strip()
+            )
+            access.require(
+                hashed.startswith((role + ":$2y$12$", role + ":$2b$12$")), "bcrypt cost differs"
+            )
+            accounts[role] = hashed + "\n"
+            credential = "Basic " + base64.b64encode(f"{role}:{password}".encode()).decode()
+            self.credentials[role] = credential
+            self.secret_values.extend(
+                (password.encode(), credential.encode(), hashed.split(":", 1)[1].encode())
+            )
+        for name, content in {
+            "cache.htpasswd": accounts["reader"] + accounts["writer"],
+            "writers.htpasswd": accounts["writer"],
+            "operators.htpasswd": accounts["operator"],
+        }.items():
+            (INSTANCE / name).write_text(content)
+        values = {
+            "CERTIFICATE": str(certificate),
+            "PRIVATE_KEY": str(key),
+            "CACHE_BIND": "127.0.0.1",
+            "CACHE_PORT": str(DATA_PORT),
+            "OPERATOR_BIND": "127.0.0.1",
+            "OPERATOR_PORT": str(OPERATOR_PORT),
+            "UPSTREAM_SOCKET": str(RUNTIME / "data.sock"),
+            "OPERATOR_SOCKET": str(RUNTIME / "operator.sock"),
+            "CACHE_ACCOUNTS": str(INSTANCE / "cache.htpasswd"),
+            "WRITER_ACCOUNTS": str(INSTANCE / "writers.htpasswd"),
+            "OPERATOR_ACCOUNTS": str(INSTANCE / "operators.htpasswd"),
+        }
+        profile = (self.release / "source/config/protected.nginx.conf").read_text()
+        for name, value in values.items():
+            profile = profile.replace("@@" + name + "@@", value)
+        access.require("@@" not in profile, "unresolved proxy placeholder")
+        (INSTANCE / "nginx.conf").write_text(profile)
+        proxy = pwd.getpwnam("kunaproxy")
+        for path in INSTANCE.iterdir():
+            os.chown(path, proxy.pw_uid, grp.getgrnam("kuna-edge").gr_gid)
+            path.chmod(0o600)
+        self.context = ssl.create_default_context(cafile=str(ca))
+
+    def check_access(self) -> None:
+        self.start()
+        roles: list[dict[str, object]] = []
+        for method, path, role, operator, expected in (
+            ("GET", TARGET, None, False, 401),
+            ("PUT", TARGET, "reader", False, 401),
+            ("GET", "/_inspect", None, True, 401),
+            ("GET", "/_inspect", "reader", True, 401),
+            ("GET", "/_inspect", "writer", True, 401),
+            ("GET", "/_inspect", "operator", True, 200),
+            ("GET", "/_inspect", "writer", False, 404),
+            ("GET", TARGET, "operator", True, 404),
+        ):
+            status, _ = self.request(
+                method,
+                path,
+                role=role,
+                operator=operator,
+                body=PAYLOAD if method == "PUT" else None,
+            )
+            access.require(
+                status == expected,
+                f"role/route differs: {method} {path} {role} operator={operator}",
+            )
+            roles.append(
+                {
+                    "method": method,
+                    "path": path,
+                    "role": role,
+                    "operator": operator,
+                    "status": status,
+                }
+            )
+        self.observations["roles"] = roles
+        access.require(
+            self.request("PUT", TARGET, role="writer", body=PAYLOAD)[0] == 201, "publication failed"
+        )
+        self.check_value()
+        checks: list[dict[str, object]] = []
+        for user in ("kunaoutside", "kunaproxy"):
+            for kind, path in (("store", STORE), ("object", STORE / ("a" * 64))):
+                observed = access.permissions(user, kind, path)
+                access.require(
+                    observed["allowed"] is False and observed["errno"] == errno.EACCES,
+                    "local storage bypass",
+                )
+                checks.append(observed)
+        for name in ("data.sock", "operator.sock"):
+            path = RUNTIME / name
+            for user, allowed in (("kunaoutside", False), ("kunaproxy", True)):
+                observed = access.permissions(user, "socket", path)
+                access.require(
+                    observed["allowed"] is allowed
+                    and (allowed or observed["errno"] == errno.EACCES),
+                    "socket access differs",
+                )
+                checks.append({**observed, "target": name})
+            meta = path.stat()
+            access.require(
+                meta.st_uid == pwd.getpwnam("kuna").pw_uid
+                and meta.st_gid == grp.getgrnam("kuna-edge").gr_gid
+                and stat.S_IMODE(meta.st_mode) == 0o660,
+                "socket metadata differs",
+            )
+        backend, proxy = (int(unit_state(name)["MainPID"]) for name in reversed(UNITS))
+        access.require(
+            access.effective_uid(backend) == pwd.getpwnam("kuna").pw_uid
+            and access.effective_uid(proxy) == pwd.getpwnam("kunaproxy").pw_uid,
+            "service identities differ",
+        )
+        access.require(not access.tcp_listeners(backend), "backend exposed TCP")
+        listeners = access.tcp_listeners(proxy)
+        access.require(
+            listeners == sorted(f"0100007F:{port:04X}" for port in (DATA_PORT, OPERATOR_PORT)),
+            "proxy listeners differ",
+        )
+        self.observations.update({"permissions": checks, "proxy_listeners": listeners})
+
+    def check_value(self) -> None:
+        access.require(
+            self.request("GET", TARGET, role="reader") == (200, PAYLOAD), "retrieved bytes differ"
+        )
+        stored = (STORE / ("a" * 64)).read_bytes()
+        access.require(
+            stored[:8] == b"KUNA0001"
+            and int.from_bytes(stored[8:16], "little") == len(PAYLOAD)
+            and stored[16:48] == hashlib.sha256(PAYLOAD).digest()
+            and stored[48:] == PAYLOAD,
+            "physical envelope/body differs",
+        )
+
+    def check_saturation(self) -> None:
+        held: list[socket.socket] = []
+        try:
+            # Fixture inputs, not supported capacity: 16 partial 64-KiB reservations fit the
+            # explicit logical budget, including envelopes, while occupying every data slot.
+            for number in range(16):
+                connection = socket.socket(socket.AF_UNIX)
+                held.append(connection)
+                connection.settimeout(1)
+                connection.connect(str(RUNTIME / "data.sock"))
+                connection.sendall(
+                    (
+                        f"PUT /rust-ci/v1/b/b/b/{'b' * 60}{number:04x} HTTP/1.1\r\n"
+                        "Host: local\r\nContent-Length: 65536\r\n\r\nx"
+                    ).encode()
+                )
+            deadline = time.monotonic() + 3
+            while len(list(STORE.glob(".upload-*"))) != 16 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            before = {path.name: path.read_bytes() for path in STORE.glob(".upload-*")}
+            access.require(len(before) == 16, "fixture did not hold all data slots")
+            started = time.monotonic()
+            status, body = self.request("GET", "/_inspect", role="operator", operator=True)
+            elapsed = time.monotonic() - started
+            value: object = json.loads(body)
+            access.require(
+                status == 200
+                and elapsed < 2
+                and access.is_record(value)
+                and value.get("readiness") == "saturated",
+                "protected inspection unavailable under saturation",
+            )
+            access.require(
+                before == {path.name: path.read_bytes() for path in STORE.glob(".upload-*")},
+                "inspection changed private bytes",
+            )
+            self.observations["saturation"] = {
+                "private_files": len(before),
+                "elapsed_seconds": elapsed,
+            }
+        finally:
+            for connection in held:
+                connection.close()
+        self.ready()
+        self.check_value()
+
+    def check_lifecycle(self) -> None:
+        stop()
+        clear_endpoints()
+        self.start()
+        self.check_value()
+        stop()
+        clear_endpoints()
+        before = inventory()
+        capacity = CAPACITY.read_bytes()
+        try:
+            CAPACITY.write_bytes((self.release / "source/config/capacity.env.example").read_bytes())
+            self.failed_start("invalid_capacity", before)
+        finally:
+            retired("kuna.service")
+            CAPACITY.write_bytes(capacity)
+        service = pwd.getpwnam("kuna")
+        try:
+            os.chown(STORE, 0, 0)
+            self.failed_start("wrong_store_owner", before)
+        finally:
+            retired("kuna.service")
+            os.chown(STORE, service.pw_uid, service.pw_gid)
+        try:
+            STORE.chmod(0o750)
+            self.failed_start("wrong_store_mode", before)
+        finally:
+            retired("kuna.service")
+            STORE.chmod(0o700)
+        try:
+            os.chown(RUNTIME, 0, grp.getgrnam("kuna-edge").gr_gid)
+            self.failed_start("wrong_runtime_owner", before)
+        finally:
+            retired("kuna.service")
+            os.chown(RUNTIME, service.pw_uid, grp.getgrnam("kuna-edge").gr_gid)
+        sentinel = RUNTIME / "data.sock"
+        sentinel.write_bytes(b"foreign endpoint must survive")
+        inode = sentinel.stat().st_ino
+        self.failed_start("foreign_endpoint", before)
+        access.require(
+            sentinel.read_bytes() == b"foreign endpoint must survive"
+            and sentinel.stat().st_ino == inode,
+            "foreign endpoint replaced",
+        )
+        sentinel.unlink()
+        retained_store = STORE.with_name("kuna-trial-preserved")
+        access.require(not os.path.lexists(retained_store), "pre-existing retained-store path")
+        STORE.rename(retained_store)
+        try:
+            command(["systemctl", "reset-failed", "kuna.service"], check=False)
+            command(["systemctl", "start", "kuna.service"], check=False)
+            state = retired("kuna.service")
+            access.require(
+                state["ActiveState"] == "failed" and not STORE.exists(),
+                "missing store was created or accepted",
+            )
+        finally:
+            retired("kuna.service")
+            retained_store.rename(STORE)
+        access.require(inventory() == before, "unavailable storage changed")
+        self.observations["unavailable_storage"] = True
+        self.start()
+        with socket.socket(socket.AF_UNIX) as upload:
+            upload.settimeout(3)
+            upload.connect(str(RUNTIME / "data.sock"))
+            upload.sendall(
+                b"PUT /rust-ci/v1/c/c/c/"
+                + b"c" * 64
+                + b" HTTP/1.1\r\nHost: local\r\nContent-Length: 65536\r\n\r\npartial"
+            )
+            deadline = time.monotonic() + 3
+            while not list(STORE.glob(".upload-*")) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            access.require(bool(list(STORE.glob(".upload-*"))), "no interrupted private upload")
+            command(["systemctl", "kill", "--kill-whom=main", "--signal=KILL", "kuna.service"])
+        stop()
+        clear_endpoints()
+        self.start()
+        self.check_value()
+        access.require(not list(STORE.glob(".upload-*")), "recovery retained private upload")
+        stop()
+        clear_endpoints()
+        self.observations["stop_restart_and_interruption_recovery"] = True
+
+    def failed_start(self, label: str, before: dict[str, str]) -> None:
+        command(["systemctl", "reset-failed", "kuna.service"], check=False)
+        command(["systemctl", "start", "kuna.service"], check=False)
+        deadline = time.monotonic() + 4
+        while (
+            unit_state("kuna.service")["ActiveState"] not in ("inactive", "failed")
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+        state = retired("kuna.service")
+        access.require(
+            state["ActiveState"] == "failed" and state["ExecMainStatus"] != "0",
+            f"{label} did not fail",
+        )
+        access.require(inventory() == before, f"{label} changed storage")
+        if label != "foreign_endpoint":
+            access.require(not (RUNTIME / "data.sock").exists(), f"{label} exposed socket")
+        self.observations[label] = state
+
+    def replace_and_remove(self) -> None:
+        replacement = self.release.with_name(self.archive_sha256 + "-replacement-trial")
+        shutil.copytree(self.release, replacement)
+        self.verify_release(replacement)
+        before = inventory()
+        temporary = CURRENT.with_name("current.trial-next")
+        (replacement / "bin/kuna").chmod(0)
+        temporary.symlink_to(replacement)
+        temporary.replace(CURRENT)
+        self.failed_start("failed_replacement_exec", before)
+        temporary.symlink_to(self.release)
+        temporary.replace(CURRENT)
+        (replacement / "bin/kuna").chmod(0o755)
+        self.verify_release(replacement)
+        temporary.symlink_to(replacement)
+        temporary.replace(CURRENT)
+        self.start()
+        self.check_value()
+        stop()
+        clear_endpoints()
+        before = inventory()
+        foreign = INSTANCE.parent / "unrelated.keep"
+        foreign.write_bytes(b"not owned by removal")
+        for name in UNITS:
+            path = Path("/etc/systemd/system") / name
+            access.require(
+                path.read_bytes() == (self.release / "source/config" / name).read_bytes(),
+                "unit changed before removal",
+            )
+            path.unlink()
+            self.owned_units.remove(name)
+        command(["systemctl", "daemon-reload"])
+        CURRENT.unlink()
+        for release in (self.release, replacement):
+            self.verify_release(release)
+            shutil.rmtree(release)
+        for name in (
+            "ca.pem",
+            "ca.key",
+            "tls.pem",
+            "tls.key",
+            "cache.htpasswd",
+            "writers.htpasswd",
+            "operators.htpasswd",
+            "nginx.conf",
+            "nginx.pid",
+        ):
+            path = INSTANCE / name
+            if os.path.lexists(path):
+                access.require(
+                    path.is_file() and not path.is_symlink(), "unexpected proxy entry retained"
+                )
+                path.unlink()
+        for name in ("client_body", "proxy_temp", "fastcgi_temp", "uwsgi_temp", "scgi_temp"):
+            path = INSTANCE / name
+            if path.exists():
+                path.rmdir()
+        INSTANCE.rmdir()
+        CAPACITY.unlink()
+        RUNTIME.rmdir()
+        access.require(
+            inventory() == before and STORE.stat().st_uid == pwd.getpwnam("kuna").pw_uid,
+            "removal changed storage or owner",
+        )
+        access.require(
+            foreign.read_bytes() == b"not owned by removal", "foreign configuration lost"
+        )
+        self.observations["same_artifact_replacement_and_storage_preserving_removal"] = True
+
+    def run(self) -> None:
+        try:
+            self.provision()
+            self.check_access()
+            self.check_saturation()
+            self.check_lifecycle()
+            self.replace_and_remove()
+        finally:
+            # Never clear endpoints or remove files after an uncertain stop. The guest supervisor
+            # owns the final retirement observation if the system manager cannot finish stopping.
+            for name in reversed(self.owned_units):
+                command(["systemctl", "stop", name], check=False)
+                retired(name)
+            logs = command(["journalctl", "--no-pager", "-u", UNITS[0], "-u", UNITS[1]])
+            redacted = logs
+            for value in self.secret_values:
+                redacted = redacted.replace(value, b"[REDACTED FIXTURE SECRET]")
+            (self.output / "service-journal.log").write_bytes(redacted)
+            (self.output / "observations.json").write_text(
+                json.dumps(self.observations, indent=2) + "\n"
+            )
+            access.require(logs == redacted, "credential leak detected and redacted")
+        self.observations.update(
+            {
+                "completed": True,
+                "processes_retired": True,
+                "limits": "Explicit byte-storage trial only. No supported client, useful capacity, prior-version upgrade, power-loss or blocked-syscall proof. Signals interrupt, not graceful drain.",
+            }
+        )
+        (self.output / "completed.json").write_text(json.dumps(self.observations, indent=2) + "\n")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument("--archive-sha256", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    arguments = parser.parse_args()
+    archive, output = arguments.archive.resolve(), arguments.output.resolve()
+    preflight(archive, arguments.archive_sha256)
+    output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    output.chmod(0o700)
+    # Freeze the input before validating/extracting it. The caller's transferred pathname can
+    # change, but it cannot alter this root-private copy between checksum and tar reads.
+    snapshot = output / "input.tar.gz"
+    with archive.open("rb") as source, snapshot.open("xb") as destination:
+        shutil.copyfileobj(source, destination)
+    snapshot.chmod(0o600)
+    check_archive(snapshot, arguments.archive_sha256)
+    InstalledTrial(snapshot, arguments.archive_sha256, output).run()
+    print("Installed archive trial passed. Storage and its owner retained.")
+
+
+if __name__ == "__main__":
+    main()

@@ -141,7 +141,7 @@ def permission_workspace(processes: list[subprocess.Popen[bytes]]) -> Generator[
         shutil.rmtree(root)
 
 
-def _issue_certificate(
+def issue_certificate(
     *,
     certificate: Path,
     key: Path,
@@ -233,7 +233,7 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
         operator_endpoint = runtime / "operator.sock"
         ca_certificate, ca_key = instance / "ca.crt", instance / "ca.key"
         certificate, key = instance / "tls.crt", instance / "tls.key"
-        _issue_certificate(
+        issue_certificate(
             certificate=ca_certificate,
             key=ca_key,
             subject="/CN=Kuna permission fixture CA",
@@ -242,7 +242,7 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                 "keyUsage=critical,keyCertSign,cRLSign",
             ),
         )
-        _issue_certificate(
+        issue_certificate(
             certificate=certificate,
             key=key,
             subject="/CN=127.0.0.1",
@@ -415,6 +415,8 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                     ("PROPFIND", "/rust-ci/v1/", "reader", False, 207),
                     ("GET", "/_inspect", "writer", False, 404),
                     ("GET", "/_inspect?slot=0", "operator", True, 200),
+                    ("GET", "/_inspect", None, True, 401),
+                    ("GET", "/_inspect", "reader", True, 401),
                     ("GET", "/_inspect", "writer", True, 401),
                     ("GET", target, "operator", True, 404),
                 ]
@@ -440,7 +442,13 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                             "capture leaked a private value",
                         )
                     observed_roles.append(
-                        {"method": method, "operator": operator, "role": role, "status": status}
+                        {
+                            "method": method,
+                            "path": path,
+                            "operator": operator,
+                            "role": role,
+                            "status": status,
+                        }
                     )
                 stored = (store / ("a" * 64)).read_bytes()
                 require(

@@ -125,8 +125,11 @@ port. Operator inspection has its own bounded admission even when data slots or 
 full. The [protected-access guide](docs/protected-access.md) covers startup, account files,
 storage/socket permissions, credential rotation and pressure diagnosis.
 
-This is an experimental access boundary, not an installed service. Keep the standalone loopback
-quick start for local trials. Never expose its unauthenticated TCP listener as a substitute.
+A [prepared Linux archive](docs/protected-access.md#use-a-prepared-linux-archive) includes the
+executable, attributable source/build inputs and service templates for use outside a checkout.
+Capacity settings remain explicit and unselected. Preparation does not qualify an installed service.
+Keep the standalone loopback quick start for local trials. Never expose its unauthenticated TCP
+listener as a substitute.
 
 ## Current support and limitations
 
