@@ -37,10 +37,11 @@ Keep the [client boundary](docs/DESIGN.md#artifact-and-client-contract) in view.
 identity, applicability and fallback. Kuna publishes complete bytes and settles the work that owns
 them. A new artifact type doesn't need server-owned recipes or workflow semantics.
 
-Metadata changes go through the [coordination owner](docs/DESIGN.md#selected-coordinator-boundary),
-shared by serving and modeled execution. Tests exercise that owner rather than a second coordinator
-or a wider testing API. The [guarantee map](docs/TESTING.md#artifact-contract-evidence) shows where
-to observe each promise.
+Metadata changes go through the
+[coordination owner](docs/DESIGN.md#production-coordination-and-simulation), shared by serving and
+modeled execution. Tests exercise that owner rather than a second coordinator or a wider testing
+API. The [guarantee map](docs/TESTING.md#artifact-contract-evidence) shows where to observe each
+promise.
 
 Inspect the finished diff, including its explanation. If a design changes intentionally, document
 why, what it costs and which checks cover it. [Style](STYLE.md#documentation-responsibilities)
@@ -54,8 +55,8 @@ read-only review. Client, benchmark and exact-artifact changes follow the
 runtime evidence. Missing required tests or review means the work is incomplete.
 
 `cargo xtask docs-check` checks explicit `pub` Rust declarations and rustdoc links.
-[Style](STYLE.md#documentation-and-checks) defines the caller-facing documentation contract. Review
-the explanation as well as its presence.
+[Style](STYLE.md#caller-facing-documentation) defines the caller-facing documentation contract.
+Review the explanation as well as its presence.
 
 Changed qualification owners automatically select their complete unprivileged Linux lanes.
 [Hosted CI](docs/TESTING.md#hosted-ci) defines the finite routing, `qualify:` subject exception,

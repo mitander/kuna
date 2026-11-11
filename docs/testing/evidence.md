@@ -25,6 +25,8 @@ independently expects the requested repetitions and complete window inventory, c
 outcome accounting and progress. It consumes the existing in-memory measurements after daemon
 retirement, without importing the driver's schedule or producer records. Live response and
 allocation observers remain at the boundaries that see those facts.
+[measurement.py](../../tests/kuna_tooling/measurement.py) owns shared identities, store observations
+and HTTP benchmark measurements. It does not sample client resources.
 
 After child commands finish, `QualificationRun.verify()` calls `verify_evidence.py` before setting
 `passed`. That outer checker independently expects selected phases, checks source/executable/replay
@@ -32,10 +34,8 @@ identities and requires post-retirement completion. Benchmark completion must ag
 configuration's repetition count. The outer checker does not reinterpret client or benchmark result
 JSON.
 
-The public `cargo xtask verify` command and the hosted post-run verification step are retired. There
-is no replacement certification command or `verification.json` report. The summary still records
-whether executing verification passed, but current tooling does not accept saved summaries as a
-public input format or promise compatibility with historical layouts.
+The summary records whether executing verification passed. Current tooling does not accept saved
+summaries as a public input format or promise compatibility with historical layouts.
 
 | Observations                                                                                     | Responsibility and owner                                                                                                                                                                               | Offline controls                                                         |
 | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------ |
@@ -52,26 +52,31 @@ whatever the driver happened to run. The executable's literal search result and 
 observations still execute at their direct owners. Replay byte equality retains its existing
 boundary. Identity consistency does not establish later handoff integrity.
 
-Protected access keeps its executing TLS/Unix transport, parallel strict-writer, reader nonmutation
-and separate-identity observers. It never depended on the removed public command. The relevant
-[access checks](../TESTING.md#exercise-protected-tls-and-unix-access) still own those guarantees.
+The [access checks](service-qualification.md#exercise-protected-tls-and-unix-access) own TLS/Unix
+transport, parallel strict-writer, reader nonmutation and separate-identity guarantees. When a
+workload changes, update its scenario, owning observations and negative controls together. Keep live
+required-work expectations independent of producer records.
 
-The narrower client campaign also retires client/reuse saved-record decoders and their complete
-synthetic report families, along with repeated direct runs, cross-root comparison summaries and
-client CPU/RSS collection. The benchmark likewise retires its saved-window decoder and complete
-synthetic report family, while retaining all measurement windows, repetitions, output records and
-resource observations. Focused facts and command-entry controls challenge both live observers. These
-are deliberate withdrawals of the outer runner's second semantic reread, not claims that simulation
-supplies equivalent evidence. A later selected workload change needs its scenario, owning
-observations and negative controls, not another completion payload or full synthetic campaign. No
-generic event ledger or replacement receipt-certification framework is maintained.
+## Fixture retirement
 
-<a id="verify-retained-evidence"></a>
-<a id="check-saved-results"></a>
-<a id="choose-which-suites-to-check"></a>
-<a id="expected-suites"></a>
-<a id="understand-what-a-pass-means"></a>
-<a id="what-verification-establishes"></a>
+[client_fixture.py](../../tests/kuna_tooling/client_fixture.py) owns client/backend sessions, with
+separate compiler-command and daemon retirement. A session owns cleanup before issuing startup, even
+if its command fails or loses its reply. Its process inventory is bounded by the fixture process's
+birth: older host services cannot own its fresh socket roots. Unreadable in-scope processes keep
+retirement unresolved.
+
+Closing a fixture attempts each independent resource's retirement even when another stop fails.
+[FixtureResources](../../tests/kuna_tooling/resources.py) owns dependent roots for client,
+executable, transport, benchmark and coverage fixtures. It removes them only after all registered
+cleanup succeeds, including when the scenario failed. Failed cleanup reports and retains private
+roots without a directory finalizer. A close retry repeats the cleanup sequence, including final
+credential redaction.
+
+The trace proxy owns and joins both its serving thread and request handlers. Listener closure alone
+cannot settle a held request or its final trace write. Retained roots can contain fixture
+credentials and are not copied into result artifacts. The standalone permission observer keeps its
+no-checkout-import boundary and independently requires its issued children to have retired before
+removing its private workspace.
 
 ## Read completed results
 
@@ -85,14 +90,9 @@ diagnostic files between the live observer and outer completion. A saved `passed
 completion marker alone does not prove execution. Actual command success and the executing observers
 remain necessary.
 
-Retain historical reports unchanged with their producing source and original command outcomes. If
-that revision had a public verifier, its original command can check its own saved format. Do not
-rewrite records or manifests to fit today's checker. Retired build-history, backend-comparison,
-Caddy, lookup/outage and Myran investigations remain historical. Their acceptance formats and
-reproduction procedures are not reinstated here.
-
-<a id="match-the-tested-source-inputs"></a>
-<a id="source-identity-and-older-formats"></a>
+Keep historical reports unchanged with their producing source and original command outcomes. A
+historical checker only checks its own format. Do not rewrite records or manifests to fit current
+code.
 
 ## Source identity
 
@@ -109,9 +109,6 @@ Paths are workspace-relative, independent of checkout and Cargo target directori
 identity or prove execution. A different Git HEAD with identical inputs does not change those
 inputs, but historical results never automatically qualify changed source.
 
-<a id="know-what-the-saved-records-cannot-prove"></a>
-<a id="limits-of-saved-observations"></a>
-
 ## Observation limits
 
 Rust's simulation tests own semantic expectations, including fixed cancellation snapshots. The
@@ -122,9 +119,6 @@ Benchmark windows omit response bodies. The live aggregate observer can validate
 error/rejection split, not independently prove rejection before admission. The response observer
 checks the rejection body while receiving the response. Consistent records cannot establish an
 honest producer, replay historical responses or reconstruct work that never ran.
-
-<a id="read-limits-and-safety"></a>
-<a id="verifier-inputs-and-read-limits"></a>
 
 ## Input safety
 
@@ -143,10 +137,6 @@ support hostile concurrent writers.
 Filesystem calls have no hard wall-clock deadline. Invalid or incomplete observations fail the run.
 Reader and malformed-input controls remain in `ci`. Coverage collection still requires execution of
 `verify_evidence.py`, because it remains the qualification oracle.
-
-<a id="verifier-only-completion"></a>
-<a id="validate-a-verifier-only-change"></a>
-<a id="verifier-only-changes"></a>
 
 ## Change acceptance
 

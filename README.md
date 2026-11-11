@@ -2,40 +2,22 @@
 
 Kuna is a standalone, single-node disk cache for recomputable opaque artifacts, written in Rust.
 Clients decide what can be reused. Kuna stores whole values, bounds resource use and makes failures
-understandable. The existing object route also works with
-[sccache](https://github.com/mozilla/sccache)'s WebDAV backend as an experimental integration.
+understandable.
+
+The first intended use is self-hosted, disk-backed cache sharing among trusted builders already
+using [sccache](https://github.com/mozilla/sccache). Its WebDAV backend works with Kuna's existing
+object route as an experimental integration.
 
 The goal is useful service from a full cache on modest hardware, without a separate database.
-Ordinary files hold the bytes. One metadata owner tracks visibility and resource lifetimes. The
-simulator runs the production coordinator, interrupting work and delaying outcomes to check what
-survives without building a second cache.
-
-## Principles
-
-- Publish whole values, never a half-written replacement.
-- Give files, buffers, reservations and readers explicit owners. Disconnect is not cleanup.
-- Bound resource use and work before admitting a request.
-- Keep code direct, name the domain facts, and challenge guarantees with independent tests.
-
-Bounded disk workers, multi-victim admission and a protected operator lane keep unrelated work
-moving while resources remain available. Useful sustained capacity and an installed service still
-need qualification. Other artifact clients can use the same lifecycle without putting their recipes
-or source semantics in the server. [Design](docs/DESIGN.md) explains the mechanisms and tradeoffs.
-[Style](STYLE.md) carries these principles into the code.
 
 > [!WARNING]
 > Experimental. The standalone TCP listener has no authentication. Keep it on localhost. Other local
 > TCP clients can read or replace cached results, and cached data may disappear. Use an empty
 > directory you own, with nothing valuable inside.
 
-<a id="use-it"></a>
-<a id="run-kuna-with-sccache"></a>
-
 ## Quick start
 
-<a name="start-kuna"></a>
-
-### Start the server
+### Start Kuna
 
 Install [rustup](https://rustup.rs/), then build with the Rust 1.98.0 compiler pinned in
 [rust-toolchain.toml](rust-toolchain.toml):
@@ -82,18 +64,11 @@ A PUT stays private until complete. Replacement doesn't take away an old reader'
 values need space until that reader finishes, as the
 [replacement example](docs/DESIGN.md#replacement-with-an-active-reader) shows.
 
-<a id="check-compiler-reuse"></a>
-<a id="try-a-clean-rebuild"></a>
-<a id="check-a-clean-rebuild"></a>
-
 ### Connect sccache
 
 The [sccache guide](docs/sccache.md) covers client configuration and a clean rebuild that
 demonstrates compiler reuse. It uses the existing client directly, without a build wrapper or
 companion.
-
-<a name="inspect-the-cache"></a>
-<a id="inspect-and-tune"></a>
 
 ### Inspect cache state
 
@@ -102,21 +77,26 @@ curl --fail --silent --show-error http://127.0.0.1:8080/_inspect
 ```
 
 The response reports reservations, storage charges and resource owners, without keys, paths,
-credentials or payloads. The [inspection reference](docs/DESIGN.md#inspection-and-test-control)
-explains paging and counters.
-
-<a id="set-cache-limits"></a>
+credentials or payloads. The [inspection reference](docs/DESIGN.md#inspection-and-replay) explains
+paging and counters.
 
 ## Configuration
 
-Startup accepts `--entries-max`, `--disk-bytes-max` and `--core-pool-bytes-max`. Their defaults are
-256 entries, 1 GiB of logical storage and 64 MiB for Core pool payloads. The current server allows
-16 connections, bodies up to 64 MiB and a ten-second absolute request lifetime.
+Capacity options take effect at startup:
+
+| Option                  | Default | What it bounds                                         |
+| ----------------------- | ------: | ------------------------------------------------------ |
+| `--entries-max`         |     256 | Entry slots                                            |
+| `--disk-bytes-max`      |   1 GiB | Logical storage charges, not physical filesystem usage |
+| `--core-pool-bytes-max` |  64 MiB | Core pool payloads, not total process RAM              |
+
+Other limits are fixed: 16 data connections, bodies up to 64 MiB and a ten-second absolute request
+lifetime.
 
 Logical storage includes full upload reservations, envelopes, pinned old versions and cleanup
-obligations. It isn't a physical filesystem quota. The Core pool ceiling isn't a process-RAM limit.
-The [configuration reference](docs/DESIGN.md#protocol-and-resource-budget) covers startup syntax,
-resource bounds and the cache-loss risks of shrinking a store.
+obligations. These defaults aren't a validated working-set size or a measured host minimum. The
+[configuration reference](docs/DESIGN.md#http-protocol-and-resource-limits) covers full startup
+syntax, resource bounds and the cache-loss risks of shrinking a store.
 
 ### Protected access
 
@@ -151,21 +131,30 @@ built-in authentication, remote-service installer or power-loss durability promi
 nginx boundary owns TLS and authorization. Use local storage without external writers. Backend
 outages can delay or fail builds.
 
-Another artifact producer starts with the existing object route and its own loopback instance/store.
-Shared-store interference is outside that first profile. The
-[client contract](docs/DESIGN.md#artifact-and-client-contract) explains identity, applicability and
-fallback. General WebDAV and a new neutral route aren't part of the API.
+For another artifact-client trial, use the existing object route and a dedicated loopback
+instance/store. Shared-store interference is outside that first profile. The
+[client contract](docs/DESIGN.md#artifact-and-client-contract) keeps identity, applicability and
+fallback with the client. General WebDAV and a new neutral route aren't part of the API.
 
-The standalone artifact API can qualify with a reproducible byte-storage consumer, without waiting
-for an application producer or sccache. This establishes storage behavior, not application reuse.
-Each claimed application integration still needs its own applicability, fallback and installed-route
-evidence. The
-[release requirements](docs/DESIGN.md#qualify-the-assembled-service-before-claiming-support) keep
-that distinction explicit.
+The standalone API can qualify with a reproducible byte-storage consumer, independently of sccache
+or another application. This establishes storage behavior, not application reuse. The
+[release requirements](docs/DESIGN.md#installed-service-qualification) require each claimed
+integration to qualify its applicability, fallback and installed route separately.
 
-<a id="hack-on-it"></a>
-<a id="hack-on-kuna"></a>
-<a id="development"></a>
+## Design priorities
+
+- Publish whole values, never a half-written replacement.
+- Give files, buffers, reservations and readers explicit owners. Disconnect is not cleanup.
+- Bound resource use and work before admitting a request.
+
+Ordinary files hold the bytes. One metadata owner tracks visibility and resource lifetimes. The
+simulator runs the production coordinator, interrupting work and delaying outcomes to check what
+survives without building a second cache.
+
+Bounded disk workers, multi-victim admission and a protected operator lane keep unrelated work
+moving while resources remain available. Useful sustained capacity and an installed service still
+need qualification. Other artifact clients can use the same lifecycle without putting their recipes
+or source semantics in the server. [Design](docs/DESIGN.md) explains the mechanisms and tradeoffs.
 
 ## Hacking on Kuna
 
@@ -180,7 +169,7 @@ cargo xtask explore -- --seed 7 --events 1000 --debug-stage stale_rejected
 ```
 
 Check `stale_accepted: false` and a written position of zero on the replacement upload. The
-[walkthrough](docs/TESTING.md#a-cancellation-history-you-can-stop) follows the old write through
+[walkthrough](docs/TESTING.md#inspect-an-upload-after-cancellation) follows the old write through
 settlement, even after cancellation.
 
 ## Documentation

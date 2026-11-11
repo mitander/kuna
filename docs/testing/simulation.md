@@ -1,6 +1,6 @@
 # Simulation and replay
 
-The [cancellation walkthrough](../TESTING.md#a-cancellation-history-you-can-stop) follows one
+The [cancellation walkthrough](../TESTING.md#inspect-an-upload-after-cancellation) follows one
 request whose work outlives it. This reference covers checkpoints, replay identity and the
 independent model behind the histories. Run commands from the repository root after
 [setup](../DEVELOPMENT.md#setup).
@@ -185,8 +185,6 @@ Every semantic counter must be nonzero across the fixed seeds. A separate health
 counter must not advance during fault-only intervals, even if they publish. See
 [observer controls](../TESTING.md#negative-controls-for-the-observers) for wrong-value and owner
 checks.
-
-<a id="progress-assumptions"></a>
 
 ### Per-history settlement
 

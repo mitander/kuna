@@ -9,9 +9,6 @@ Choose checks with the [testing guide](../TESTING.md#required-checks-for-a-chang
 Run xtask commands from the Kuna repository root. The prepared-fixture rerun below uses the ripgrep
 checkout.
 
-<a id="released-client-modes"></a>
-<a id="exercise-the-released-client"></a>
-
 ## Released client and fixture
 
 The fixture builds
@@ -29,8 +26,6 @@ Transient commands run in separate process sessions. A timeout or interrupted ob
 command's process group and allows up to ten seconds to reap the direct child. The separately
 managed sccache daemon still has explicit shutdown and retirement checks. A failed command aborts
 the run instead of retrying a compiler against the same outputs.
-
-<a id="choose-trace-or-direct-mode"></a>
 
 ### One two-worker journey
 
@@ -69,11 +64,8 @@ Successful probe outputs, including dep-info, must match a worker-local uncached
 `CompilerProbe` collects these facts without choosing faults or loading ripgrep. The scenario
 arranges faults after startup, and the independent observer judges their results.
 
-Separate `reuse` selection, trace/direct campaign modes and repeated uninstrumented direct journeys
-are retired. Client CPU/RSS sampling and cross-root hit-fraction summaries are no longer maintained.
-This withdraws those recurring measurements and repetitions, not server correctness or the
-unresolved whole-build outage requirement. The actual protected TLS/Unix writer/reader route remains
-maintained.
+This instrumented journey establishes correctness and same-root reuse, not uninstrumented
+performance or a cross-root hit rate.
 
 ### Rerun in a prepared checkout
 
@@ -88,16 +80,11 @@ PYTHONPATH=/path/to/kuna/tests python3 -m kuna_tooling.client
 The rerun executes the same complete eight-build journey and live observer, with fresh owned worker
 roots. It is not an uninstrumented timing mode.
 
-<a id="client-reuse-qualification"></a>
-<a id="check-reuse-across-two-worker-roots"></a>
-
 ## Worker-root reuse
 
 The single client journey includes both roots. Worker A populates the shared cache before B builds.
 Each root retains its own output controls and must produce 33 same-root warm hits. A second root's
 bytes cannot serve as the uncached reference.
-
-<a id="compare-each-worker-with-its-own-reference"></a>
 
 ### Worker-local artifact controls
 
@@ -108,16 +95,12 @@ controls run before invalid-source rejection.
 Full inventories apply to all eight builds and to protected writer/reader output checks. Equality of
 two incomplete inventories is not acceptance.
 
-<a id="do-not-infer-portable-keys-from-identical-sources"></a>
-
 ### Cross-root key limits
 
-The no-remapping profile imposes no cross-root hit-rate threshold and maintains no separate
-cross-root comparison summary. sccache 0.18.0 hashes the compilation working directory and relevant
-Cargo path inputs. Identical source at different roots therefore proves neither reusable keys nor
-equal executable bytes. General path-normalization settings are not evidence of portable Rust keys.
-
-<a id="find-the-reuse-records"></a>
+The no-remapping profile imposes no cross-root hit-rate threshold. sccache 0.18.0 hashes the
+compilation working directory and relevant Cargo path inputs. Identical source at different roots
+therefore proves neither reusable keys nor equal executable bytes. General path-normalization
+settings are not evidence of portable Rust keys.
 
 ### Reuse records and completion
 
@@ -135,24 +118,12 @@ diagnostics, not a supported saved-report acceptance format. Offline `test_clien
 `test_client_evidence.py` challenge entry points and observers. Native/executable tests retain the
 server's same-key conflict and publication obligations.
 
-<a id="whole-build-outage-qualification-gap"></a>
-<a id="understand-the-whole-build-outage-limit"></a>
-
 ## Whole-build outage qualification
 
-The completed single-lookup and renewable-timeout campaigns are retired. Their commands, generated
-workspace, fault proxy, watchdogs and session configuration branches are no longer maintained.
-Retirement withdraws ongoing reproduction against changed environments, not the client contract or
-future selected-client fault qualification. A new investigation needs a credible aggregate
-failure-budget mechanism and redeclared inputs and acceptance. Historical results remain with their
-producing source, raw observations and command outcomes.
-
 Direct sccache has not met the
-[five-second additional whole-build outage allowance](../DESIGN.md#provisional-operating-contract).
-A relay-assisted experiment cannot establish acceptance for ordinary builds. Kuna doesn't provide a
+[five-second additional whole-build outage allowance](../DESIGN.md#whole-build-outage-allowance). A
+relay-assisted experiment cannot establish acceptance for ordinary builds. Kuna doesn't provide a
 client companion to turn that experiment into the supported path.
-
-<a id="know-what-the-client-timeouts-actually-bound"></a>
 
 ### Client timeout boundaries
 
@@ -171,8 +142,6 @@ The [released configuration](https://github.com/mozilla/sccache/blob/v0.18.0/doc
 and [command handling](https://github.com/mozilla/sccache/blob/v0.18.0/src/commands.rs#L314-L350)
 show those boundaries.
 
-<a id="complete-the-missing-direct-client-trials"></a>
-
 ### Outstanding direct-client trials
 
 Qualification still needs direct-client trials for startup absence and stall, runtime absence and
@@ -186,55 +155,17 @@ allowance. Supported client configuration or an upstream change remains unresolv
 Do not kill an in-flight compiler and retry it against the same outputs. Do not classify a missing
 PUT reply as publication failure. Neither action resolves the unknown outcome.
 
-<a id="reproduce-one-stalled-lookup"></a>
+### Why per-lookup timeouts are insufficient
 
-### Historical single-lookup investigation
+The investigated upstream [#2953](https://github.com/mozilla/sccache/pull/2953), merge revision
+`dac6c807c65f5c9009efe492f458288a3c16248a`, added `SCCACHE_CACHE_READ_TIMEOUT_SECS`. It renews for
+each lookup and does not bound startup, writes or the sum of waits along a build's dependency graph.
+It does not replace the pinned sccache 0.18.0 profile.
 
-The retired diagnostic compared a refused upstream connection with one accepted cache-key GET held
-without a response. Cached compiler outputs, including dep-info, had to match an uncached reference.
-Startup checks were skipped to isolate runtime lookup behavior, so command timings excluded daemon
-startup and retirement. A 90-second safety watchdog failed the experiment if it assisted progress.
-These were compiler-command observations, not a whole-build bound.
-
-For retained results, use the instructions and tools from their recorded producing source. Keep the
-original compiler outputs, HTTP traces, identities, completion records and observed command outcome
-together. No current command or saved-file verifier replaces this diagnostic. Do not rewrite its
-source manifest to match current inputs. The shared compiler probe and trace transport remain with
-client qualification.
-
-The old per-lookup timeout request, [sccache #2820](https://github.com/mozilla/sccache/issues/2820),
-is closed. That does not resolve Kuna's aggregate outage requirement or justify keeping a reproducer
-current without a selected external need.
-
-<a id="investigate-configurable-upstream-timeouts"></a>
-
-### Historical configurable-timeout finding
-
-The investigated upstream [#2953](https://github.com/mozilla/sccache/pull/2953) added
-`SCCACHE_CACHE_READ_TIMEOUT_SECS`. It accepts positive whole seconds and defaults to 60. The timeout
-renews for each lookup. It does not bound startup, writes or the sum of waits along a build's
-dependency graph. The 29 October 2026 upstream check found `main` at the merge revision
-`dac6c807c65f5c9009efe492f458288a3c16248a`. The latest release at that check, v0.19.0, predates it.
-This research revision does not replace the supported 0.18.0 pin.
-
-The retired synthetic workload had four independent chains of eight Rust libraries, four Cargo jobs,
-fresh targets at the same compiler-visible path and no incremental state. Worker-local uncached
-controls checked rlib, metadata, dep-info and executable bytes, including the literal executable
-result `32`. A response-free fault held runtime GETs while PUTs reached the healthy backend. One
-clean build and a same-daemon repeat exposed recurring waits. Recovery stopped new GET faults
-without releasing old handlers. Cleanup released and joined those handlers, and watchdog assistance
-was a failure.
-
-The retained windows measure builds through client-reported write settlement. Startup and observed
-final client retirement were recorded separately. A window already over five additional seconds
-disproves the whole-build cap, but a window below it cannot qualify that cap. Raw logs, statistics,
-traces, generated workload source and outputs remain source-bound evidence, not a current regression
-lane. Client write settlement still does not establish physical server settlement. Startup faults,
-interrupted transfers, overload and lost PUT replies remain separate qualification cases.
-
-The pinned research build, SHA-256
-`db64b9b0d140131a32be9f675576d54d27756d981099cffe3eb112c2ab95cb63`, demonstrated that a configurable
-lookup timeout alone is insufficient:
+A synthetic experiment used four independent chains of eight Rust libraries, four Cargo jobs, fixed
+compiler-visible paths and no incremental compilation. Cached compiler and executable outputs
+matched worker-local uncached controls. The unoptimized research executable SHA-256 was
+`db64b9b0d140131a32be9f675576d54d27756d981099cffe3eb112c2ab95cb63`:
 
 | Observation                           | Elapsed seconds | Additional seconds against uncached |
 | ------------------------------------- | --------------: | ----------------------------------: |
@@ -242,16 +173,11 @@ lookup timeout alone is insufficient:
 | Response-free runtime GETs            |            9.02 |                                8.35 |
 | Second clean build in the same daemon |            8.66 |                                7.99 |
 
-Each stalled build recorded 32 cache timeouts and 32 completed writes, with no watchdog assistance.
-Healthy reuse and subsequent recovery each produced 32 hits. All retained executable and compiler
-outputs matched the uncached control. The separate compiler-failure probe retained E0425. Startup
-cost 0.035 seconds and final observed client retirement cost 0.008 seconds, neither included in the
-already-failing additional-time windows. The single-lookup diagnostic completed in 1.22 seconds
-against a 0.066-second uncached compiler command.
+Both stalled builds completed without watchdog assistance. Healthy reuse and subsequent recovery
+each produced 32 hits. The windows excluded startup and final client retirement, so they already
+exceeded the five-second additional whole-build allowance without those costs.
 
-These are discriminating synthetic observations, not workload timing qualification. The unoptimized
-research client is not a released performance profile. Nevertheless, eight dependency levels expose
-the renewable waits even with four concurrent jobs. The remaining upstream question is how direct
-sccache could bound aggregate backend failure cost across a whole Cargo build without a companion,
-while preserving healthy reuse, later recovery and unknown PUT outcomes. This experiment does not
-supply that behavior or relax the five-second contract.
+This is source-bound synthetic evidence, not released-client performance qualification. Eight
+dependency levels exposed renewable waits even with four concurrent jobs. A usable aggregate bound
+still needs to preserve healthy reuse, later recovery and unknown PUT outcomes. The five-second
+contract remains unchanged.

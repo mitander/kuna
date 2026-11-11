@@ -1,16 +1,24 @@
 # Configure protected access
 
 Use Kuna's optional nginx profile for TLS and separate reader, writer and operator credentials. This
-guide configures an owned foreground instance and describes the
-[prepared archive](#use-a-prepared-linux-archive) outside a checkout. Commands never grant
-permission to install a service, provision users or certificates, or expose a listener. Start with
-loopback bindings and disposable storage. The standalone [quick start](../README.md#start-kuna)
-needs no proxy.
+guide has two starting points:
+
+- For an owned foreground instance, [prepare storage and sockets](#prepare-storage-and-sockets),
+  then configure nginx and connect clients.
+- For a systemd trial outside a checkout,
+  [use a prepared Linux archive](#use-a-prepared-linux-archive). That route includes verification,
+  installation, restart, replacement and removal.
+
+Start with loopback bindings and disposable storage. Installing a service, provisioning users or
+certificates, and exposing a listener require explicit authorization. The standalone
+[quick start](../README.md#start-kuna) needs no proxy.
 
 The selected profile targets Debian 13 Linux x86-64, local ext4 storage on SSD and nginx 1.26.3.
 Record the exact package and executable digest and requalify affected behavior after updates.
-[Design](DESIGN.md#transport-and-access) owns the access contract, transport choices and readiness
-semantics. [Testing](TESTING.md#exercise-protected-tls-and-unix-access) owns qualification commands.
+[Design](DESIGN.md#protected-cache-and-operator-access) owns the access contract, transport choices
+and readiness semantics.
+[Service qualification](testing/service-qualification.md#exercise-protected-tls-and-unix-access)
+owns qualification commands.
 
 ## Prepare storage and sockets
 
@@ -117,16 +125,16 @@ permission to restart or remove storage.
 ## Use a prepared Linux archive
 
 Use the archive for a [disposable byte-storage trial](#start-inspect-and-stop), not as a supported
-client or capacity profile. The [installed-package check](TESTING.md#check-an-installed-archive)
-exercises the same layout through systemd in a separately authorized fresh guest. It contains
-`bin/kuna`, the unchanged protected nginx template, two systemd unit templates, an unselected
-capacity file, this guide and its references. `source/` contains the complete nonignored source
-snapshot, including new files. `build.json` binds its per-file SHA-256 inventory, Git
-revision/delta, compiler, target, flags and binary. `runtime.txt` records the ELF interpreter,
-shared libraries and required symbol versions. Configuration and documentation remain in
-`source/config/` and `source/docs/`, with their relative links intact. The configuration paths below
-are relative to that `source/` directory. No nginx executable, certificate, password, client or
-selected operating profile is bundled.
+client or capacity profile. The
+[installed-package check](testing/service-qualification.md#check-an-installed-archive) exercises the
+same layout through systemd in a separately authorized fresh guest. It contains `bin/kuna`, the
+unchanged protected nginx template, two systemd unit templates, an unselected capacity file, this
+guide and its references. `source/` contains the complete nonignored source snapshot, including new
+files. `build.json` binds its per-file SHA-256 inventory, Git revision/delta, compiler, target,
+flags and binary. `runtime.txt` records the ELF interpreter, shared libraries and required symbol
+versions. Configuration and documentation remain in `source/config/` and `source/docs/`, with their
+relative links intact. The configuration paths below are relative to that `source/` directory. No
+nginx executable, certificate, password, client or selected operating profile is bundled.
 
 The CPU baseline is explicitly LLVM's `x86-64`, not `native` or x86-64-v2/v3/v4. This does not
 promise an arbitrary Linux distribution will run the executable. Check the recorded libc/symbol

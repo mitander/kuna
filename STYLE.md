@@ -5,10 +5,10 @@ state machine from flags.
 
 ## Names and control flow
 
-Reuse the [design vocabulary](docs/DESIGN.md#vocabulary) across modules. Name actual contents and
-roles: a request-prefix buffer can contain both the HTTP head and body bytes. A slot is reusable
-storage, while a handle also identifies its generation. Don't name a helper after its current caller
-merely to record the call graph.
+Reuse the [design vocabulary](docs/DESIGN.md#keys-and-operation-identities) across modules. Name
+actual contents and roles: a request-prefix buffer can contain both the HTTP head and body bytes. A
+slot is reusable storage, while a handle also identifies its generation. Don't name a helper after
+its current caller merely to record the call graph.
 
 Put units and bounds last: `body_bytes`, `reader_count`, `disk_bytes_max`. Distinguish time points
 from durations and counts from limits. Boolean names read as predicates, such as
@@ -67,7 +67,7 @@ not a supported SDK. Don't widen visibility for tests or documentation diagnosti
 Move owned buffers, files and operation records when work can outlive its caller. Make success,
 failure and cancellation owners explicit. A copied identity doesn't retain a resource. RAII can
 close a file, but cannot prove unlink succeeded or authorize releasing a storage charge. Follow
-DESIGN's [coordination contract](docs/DESIGN.md#selected-coordinator-boundary) rather than
+DESIGN's [coordination contract](docs/DESIGN.md#production-coordination-and-simulation) rather than
 introducing another owner or state machine.
 
 Capacity exhaustion, invalid input, disconnect and I/O failure are operating conditions. Return an
@@ -92,11 +92,6 @@ System allocator for measurement. It must preserve the allocator contract, and c
 depend on its observations. Use maintained dependencies for OS calls, HTTP syntax, hashes and
 serialization. Bounded hot paths follow [DESIGN](docs/DESIGN.md#current-memory-accounting), not a
 general allocation ban.
-
-<a id="shared-facts-and-independent-expectations"></a>
-<a id="keep-expected-results-independent"></a>
-
-<a id="behavior-led-tests"></a>
 
 ## Tests and review
 
@@ -154,9 +149,6 @@ suppressions. A narrow exception needs a technical reason at its owner.
 Ruff's selected lints and strict Pyright checks cover every maintained Python file. Their rules live
 in `ruff.toml` and `pyrightconfig.json`.
 
-<a id="formatting-and-checks"></a>
-<a id="use-the-canonical-formatter"></a>
-
 ## Formatting and lints
 
 Run `cargo xtask fmt` for canonical formatting. It runs `cargo fmt --all` for Rust, pinned Ruff for
@@ -180,9 +172,6 @@ readability and documentation quality, not a separate prose-width gate.
 `redundant_clone`, `wildcard_imports` and production `unwrap_used`. Local test scopes allow ordinary
 `unwrap` and `super::*`. CI checks all maintained targets with warnings denied. Add lints for
 demonstrated problems, not blanket pedantic/nursery groups or lexical taste checks.
-
-<a id="documentation-and-checks"></a>
-<a id="document-caller-obligations-and-limits"></a>
 
 ## Caller-facing documentation
 
@@ -225,8 +214,11 @@ obligations.
 [README](README.md) owns product orientation, current support and quick start.
 [Contributing](CONTRIBUTING.md) is the contributor entry point, and [AGENTS](AGENTS.md) keeps
 agent-specific repository constraints. [Development](docs/DEVELOPMENT.md) owns setup and build/check
-commands. [Testing](docs/TESTING.md) owns check selection, CI and test boundaries, with linked
-client, measurement, evidence, simulation and diagnostic references. [Design](docs/DESIGN.md) owns
+commands. [Testing](docs/TESTING.md) owns check selection, CI and test boundaries.
+[Artifact qualification](docs/testing/artifact-qualification.md) owns API and application-client
+acceptance. [Service qualification](docs/testing/service-qualification.md) owns exact-artifact,
+protected-route and installed-service procedures. Client, measurement, evidence, simulation and
+diagnostic references cover their respective checks and observations. [Design](docs/DESIGN.md) owns
 behavior, architecture, resource equations and decisions. This guide owns code expression. Code and
 rustdoc own local mechanics.
 
@@ -239,7 +231,8 @@ product documentation.
 Update the owning explanation when a promise, limit, procedure or design changes. A helper rename or
 regression test doesn't require unrelated prose changes. Explain intentional design changes with
 their reason, obligations and affected checks. Resolve code/design disagreements rather than editing
-them away, and label selected but unimplemented behavior. Preserve inbound section links or repair
-them together.
+them away, and label selected but unimplemented behavior. Link directly to the owning page and its
+current heading. Update inbound references when moving sections instead of accumulating aliases for
+retired headings.
 
 Select completion checks in [TESTING](docs/TESTING.md#required-checks-for-a-change).

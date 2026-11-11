@@ -110,8 +110,8 @@ possibly foreign destination. The archive is attributable, not byte-reproducible
 
 Follow [the operator guide](protected-access.md#use-a-prepared-linux-archive) to verify the archive
 and understand its outside-checkout layout. It has no qualified capacity or client/service profile.
-[Testing](TESTING.md#test-an-existing-binary) keeps exact-artifact execution separate from assembly
-and separately authorized installation.
+[Service qualification](testing/service-qualification.md#test-an-existing-binary) keeps
+exact-artifact execution separate from assembly and separately authorized installation.
 
 ## Formatting
 
@@ -137,8 +137,8 @@ summaries. [Hosted CI](TESTING.md#hosted-ci) explains ordinary jobs, changed-own
 explicit full qualification. Detailed procedures live in the
 [client](testing/client-qualification.md), [measurement](testing/measurements.md) and
 [qualification-observation](testing/evidence.md) references. The
-[artifact-client requirements](TESTING.md#qualify-a-selected-artifact-client) cover a future second
-client. There isn't a separate artifact-client SDK or suite to install.
+[artifact-client requirements](testing/artifact-qualification.md#qualify-a-selected-artifact-client)
+cover a future second client. There isn't a separate artifact-client SDK or suite to install.
 
 ## Contributor tooling
 

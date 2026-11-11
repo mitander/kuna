@@ -15,7 +15,7 @@ editing.
 - Core transitions are deterministic. They do not allocate, call the OS, read clocks or generate
   randomness.
 - Engine privately owns Core. Serving and simulation share its operation and settlement lifecycle.
-  Follow the [coordination contract](docs/DESIGN.md#selected-coordinator-boundary).
+  Follow the [coordination contract](docs/DESIGN.md#production-coordination-and-simulation).
 - A request ending does not settle its issued work. Unknown physical outcomes retain credits,
   fences, pins and storage obligations until recovery or proven settlement resolves them.
 - Tests need independent expected values and resource observations. Do not widen internal APIs for
@@ -26,12 +26,3 @@ editing.
 
 Keep one editing process per checkout and preserve unrelated work. Do not commit, publish, deploy,
 install a service or expose a listener beyond loopback without explicit permission.
-
-## Earlier contributor links
-
-Existing links into this file now lead to [Contributing](CONTRIBUTING.md):
-
-- <a id="making-a-change"></a>[Make a change](CONTRIBUTING.md#make-a-change)
-- <a id="checks-and-evidence"></a><a id="run-checks-and-report-their-limits"></a>[Checks and review](CONTRIBUTING.md#checks-and-review)
-- <a id="request-the-long-linux-lanes"></a>[Hosted qualification](docs/TESTING.md#hosted-ci)
-- <a id="keep-live-actions-explicit"></a>[Permissions](CONTRIBUTING.md#permissions)
