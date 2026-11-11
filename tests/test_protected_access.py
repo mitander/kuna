@@ -4,6 +4,7 @@ Run with explicit NGINX_BINARY and KUNA_BINARY. These tests use only owned loopb
 private temporary storage. Distinct-account bypass checks require the separately authorized guest.
 """
 
+import hashlib
 import http.client
 import json
 import os
@@ -16,6 +17,7 @@ import unittest
 from pathlib import Path
 
 import transport_cases
+from kuna_tooling.benchmark_workload import request_with_deadline
 from kuna_tooling.protected_access import BCRYPT_COST, CONFIG, ProtectedNginx
 from kuna_tooling.resources import retire_thread
 from kuna_tooling.server import Daemon, object_path
@@ -103,6 +105,10 @@ class ProtectedAccessTests(transport_cases.TransportCases):
         path = object_path("c" * 64)
         payload = b"private fixture payload"
         self.assertEqual(self.request(proxy, "PUT", path, payload)[0], 201)
+        received = request_with_deadline(
+            proxy.connection(), "GET", path, None, {"Authorization": proxy.authorization("reader")}
+        )
+        self.assertEqual(received, (200, len(payload), hashlib.sha256(payload).digest()))
         started = time.monotonic()
         status, body = self.request(
             proxy, "GET", "/_inspect?slot=0", role="operator", operator=True

@@ -25,6 +25,135 @@ transfer/worker, admission-pressure or inspection costs. State the changed polic
 before judging timings. It has no automatic speed threshold and does not qualify a workload/release
 profile by itself. A full opt-in hosted request runs the client journey and this benchmark.
 
+## Standalone operating-envelope baseline
+
+The proposed v0.1 profile starts at the current defaults: 256 entries, 1 GiB of logical storage and
+a 64 MiB Core-pool ceiling. The service route is nginx 1.26.3 with TLS, bcrypt cost 12 and separate
+reader, writer and operator credentials, over private data/operator Unix sockets. All writers are
+trusted for the whole cache. The candidate host has two x86-64 CPUs, 2 GiB RAM and local ext4 SSD
+storage without external writers. These are proposed limits, not qualified support. The larger
+32-GiB/65,536-entry candidate is not selected.
+
+Provision the existing unprivileged protected tools with
+`bash tests/setup-protected.sh NEW_TOOL_DIR` and export its `tools.env`. The default source list is
+Ubuntu's `/etc/apt/sources.list.d/ubuntu.sources`. On Debian, pass the distribution source-list file
+explicitly as the second argument, for example `/etc/apt/sources.list`. Indexes, extracted packages
+and builds stay in the owned tool directory. No system packages or services are installed. Then run
+the maintained command with this explicit workload extension:
+
+```sh
+KUNA_BENCH_STANDALONE=1 cargo xtask experiment bench --output .build/standalone-results
+```
+
+The ordinary three-repetition HTTP workload still runs completely. The extension retains
+`standalone-identity.json`, per-operation/physical observations in `standalone-baseline.json` and
+post-acceptance/retirement completion in `standalone-completed.json`. No installed service is
+started.
+
+### Declare the study before execution
+
+The baseline asks whether the existing implementation can serve successful mixed-size work near
+these limits without an immediate resource, cleanup or eager-recovery obstacle. It does not measure
+application demand, avoided derivation, superiority or sustained capacity. The comparison is the
+existing direct-loopback HTTP benchmark, not another proposed release profile. It exposes proxy and
+authentication costs, but its different workload prevents attributing the difference solely to TLS.
+No larger resident-object diagnostic is selected.
+
+Use two fresh stores and two repetitions of this fixed protected-route sequence:
+
+| Phase              | Required work per repetition                                                                                                                                   | Independent observation                                                                                                         |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| Populate           | 240 successful PUTs: 112 × 8 MiB, 96 × 1 MiB, 16 × 64 KiB, 16 × 4 KiB                                                                                          | Deterministic key/version-specific bytes, then read and hash every stored file                                                  |
+| Near-full service  | 32 rounds at concurrency 1, then 32 at concurrency 4. Each round offers two GETs, one new PUT and one replacement PUT, followed by GETs of both written values | All 384 operations succeed with exact bytes. Read and write latency groups remain separate                                      |
+| Retention          | Read the last 16 newly inserted keys after arrivals stop                                                                                                       | 16/16 exact values, with no intervening writes                                                                                  |
+| Pinned replacement | Hold an 8-MiB old reader, replace it, finish that reader, then GET the replacement                                                                             | Old descriptor returns old bytes. New GET returns new bytes. Pin/charge observations supplement, not replace, byte observations |
+| Interrupted upload | Disconnect after a partial body, then stop arrivals                                                                                                            | Physical private files disappear and reservations/read/operation owners settle within 5 seconds                                 |
+| Recovery           | Kill and restart the same daemon once, retaining its settled store                                                                                             | Readiness within 30 seconds, identical independently hashed retained inventory, then 16 successful retained GETs                |
+
+Population starts at 993.0625 MiB plus 240 independently specified 48-byte envelopes, about 97% of
+the logical limit. Payloads are generated one operation at a time, not retained as a GiB-sized
+client buffer. Required GETs name recent writes, not arbitrary old values that eviction may discard.
+Retention is a workload-specific observation, not an LRU promise. The native pinned-reader and
+unknown-outcome histories remain the owners of controlled execution/application intervals. The
+baseline must not claim to inject those hidden intervals through HTTP.
+
+Before execution, retain the exact source manifest, binary/configuration/proxy digests, compiler,
+OS, CPU affinity and actual store filesystem. Restrict the workload and its children to two
+available CPUs. Record host RAM and cgroup limits. An unconstrained host is not a demonstrated 2-GiB
+host. Capture Kuna and nginx CPU/RSS/high-water separately at phase boundaries, plus physical
+allocated bytes, available filesystem bytes/inodes and inspection latency. The single-process nginx
+fixture has no unobserved worker process. Neither logical charges nor Rust allocation counts
+establish these physical costs. Page cache is uncontrolled. File hashing is outside timed request
+windows and can warm subsequent reads. Closed-loop batches are not an open-loop capacity or
+production-tail test.
+
+The study budget is two repetitions, at most 1,500 protected requests and 20 minutes of measured
+work including setup, observation and retirement. The ordinary benchmark and build/check gates are
+separate. Stop on the first wrong byte, unexpected operation result, missing required observation,
+resource-limit breach or elapsed budget. A failed run retains raw observations and never writes
+completion. A timer does not settle work. Process/fixture retirement remains mandatory, with roots
+retained when retirement is unresolved. Do not add cases or optimize a discovered bottleneck here.
+
+Existing `native` checks supply corruption-before-200, interrupted publication, multi-victim
+admission, physical descriptors, lost outcomes and passive cleanup fault schedules. Existing HTTP
+windows supply direct transfer/pressure timings. The minimal extension needed here is the selected
+near-full protected sequence, process-pair/physical snapshots and timed restart, dispatched by the
+existing benchmark command. It does not replace the complete ordinary HTTP workload or introduce a
+second qualification runner.
+
+### Baseline observations and decision
+
+The bounded Linux study completed both repetitions. Each made all 659 required data operations
+successful, plus one protected operator request. The ordinary three-repetition HTTP workload and the
+complete protected transport/writer/reader journey also passed their executing observers.
+
+| Observation                                                         | Repetition 1 | Repetition 2 |
+| ------------------------------------------------------------------- | -----------: | -----------: |
+| Mixed C1 successful operations/s                                    |        4.474 |        4.422 |
+| Mixed C4 successful operations/s                                    |        4.525 |        4.520 |
+| Mixed C4 GET p99                                                    |     884.3 ms |     884.7 ms |
+| Mixed C4 PUT p99                                                    |     863.8 ms |     862.4 ms |
+| Largest successful GET latency, including retention/recovery probes |   2,517.3 ms |   3,188.6 ms |
+| Kuna + nginx lifetime high-water sum                                |    14.51 MiB |    14.46 MiB |
+| Mixed C4 Kuna/nginx CPU seconds                                     | 1.74 / 39.68 | 1.74 / 39.70 |
+| Mixed C4 wall time                                                  |      42.43 s |      42.48 s |
+| Interrupted-upload settlement                                       |      43.1 ms |      53.0 ms |
+| Eager retained-store readiness                                      |      3.321 s |      3.326 s |
+| Protected operator request, otherwise idle                          |     209.3 ms |     210.8 ms |
+
+The measured source inventory SHA-256 is
+`f8dc2554c328697bfa72e78b9009ea26bb104a87b95a441da45a0879f7d0353a`, based on revision
+`856297c304536003b4236f56923f234e5cad0b97` plus the baseline-tooling/documentation delta. The exact
+Linux executable SHA-256 is `5a0eee442850111cfdd43c86380ad1110b1c17679d7e450f04e28921fe46f072`. The
+standalone configuration SHA-256 is
+`a136741c50bef2a2e2961041d20659b7e3614602f82da1375921fc106592eaac` and nginx executable SHA-256 is
+`b83988533e668d51ae1a7c54bd9dfb7e77f75da9736559b4ea6ee29f76896413`. Retain the original manifest,
+executable, configuration identity, raw operations/captures and command outcome together. These
+measurements do not automatically qualify later source changes.
+
+The actual environment was Debian 13's Linux 6.12.48 x86-64, with affinity restricted to CPUs 0 and
+1, about 23.4 GiB host RAM and loop-backed ext4 mounted with `rw,nosuid,nodev,relatime`. The receipt
+did not establish the backing device's SSD identity or effective cgroup memory/CPU limits. The page
+cache and other host activity were uncontrolled. This is not evidence of a 2-GiB machine, cold
+storage, remote-network performance or installed service cost. Phase-boundary `VmHWM` captures
+observe process lifetime RSS peaks, not page-cache/kernel memory. Summing individual peaks is
+conservative, not proof that they occurred simultaneously.
+
+Population occupied 1,041,313,024 logical bytes and about 994 MiB of allocated file blocks. Churn
+eventually filled 255 entry slots but reduced allocated file bytes to about 747 MiB. Thus the study
+starts near the byte limit and reaches entry pressure, but does not establish sustained byte-full
+operation. Directory block counts also omit unlinked pinned descriptors. The pinned reader
+independently returned all old bytes while protected GET returned the replacement. Recovery
+preserved the entire independently checked settled inventory, not merely its count.
+
+Keep the smaller profile as the proposed qualification envelope. The baseline shows no immediate
+reason to expand metadata capacity or replace eager recovery. Authentication dominated observed
+process CPU, but this is not an optimization mandate. The longer retention/recovery GET samples
+remain part of the evidence rather than being pooled away into the mixed-window percentiles. The
+[final criteria](../TESTING.md#standalone-final-qualification-criteria) deliberately require
+separate byte-full and entry-full sustained windows and the actual constrained/installed
+environment. No sustained or application-usefulness claim follows from this study.
+
 <a id="build-history-experiment"></a>
 <a id="measure-retention-across-build-history"></a>
 

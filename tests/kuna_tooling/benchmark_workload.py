@@ -7,6 +7,8 @@ import concurrent.futures
 import hashlib
 import http.client
 import os
+import socket
+import threading
 import time
 from pathlib import Path
 from typing import NamedTuple, TypedDict
@@ -93,9 +95,21 @@ class WorkloadResult(TypedDict):
 
 
 def request(port: int, method: str, path: str, body: bytes | None) -> ResponseObservation:
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    return request_connection(
+        http.client.HTTPConnection("127.0.0.1", port, timeout=30), method, path, body
+    )
+
+
+def request_connection(
+    connection: http.client.HTTPConnection,
+    method: str,
+    path: str,
+    body: bytes | None,
+    headers: dict[str, str] | None = None,
+) -> ResponseObservation:
+    """Consume and close one connection, hashing a streamed response without retaining its body."""
     try:
-        connection.request(method, path, body)
+        connection.request(method, path, body, headers or {})
         response = connection.getresponse()
 
         response_body_bytes = 0
@@ -106,6 +120,59 @@ def request(port: int, method: str, path: str, body: bytes | None) -> ResponseOb
         return ResponseObservation(
             response.status, response_body_bytes, response_body_digest.digest()
         )
+    finally:
+        connection.close()
+
+
+def request_with_deadline(
+    connection: http.client.HTTPConnection,
+    method: str,
+    path: str,
+    body: bytes | None,
+    headers: dict[str, str] | None = None,
+    *,
+    timeout_seconds: float = 5,
+) -> ResponseObservation:
+    """Bound a numeric-loopback HTTP(S) request, including slow headers and trickled bodies.
+
+    TCP connection and TLS handshake each get at most half the remaining budget. Once connected,
+    an owned duplicate can shut down the transport even after HTTPResponse takes over the socket.
+    The watchdog retires before its descriptor closes. This cancels client waiting, not server I/O.
+    """
+    if connection.host != "127.0.0.1" or timeout_seconds <= 0:
+        raise ValueError("deadline requests require numeric loopback and a positive budget")
+    deadline = time.monotonic() + timeout_seconds
+    connection.timeout = timeout_seconds / 2
+    try:
+        connection.connect()
+        if connection.sock is None:
+            raise RuntimeError("deadline request did not acquire its transport")
+        remaining_seconds = deadline - time.monotonic()
+        if remaining_seconds <= 0:
+            raise TimeoutError("absolute request deadline expired during connection")
+        connection.sock.settimeout(remaining_seconds)
+        with socket.socket(fileno=os.dup(connection.sock.fileno())) as cancellation:
+            expired = threading.Event()
+
+            def expire() -> None:
+                expired.set()
+                try:
+                    cancellation.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    # A peer may already have closed. The request still owns closure and the error.
+                    pass
+
+            watchdog = threading.Timer(remaining_seconds, expire)
+            watchdog.start()
+            try:
+                try:
+                    return request_connection(connection, method, path, body, headers)
+                finally:
+                    if expired.is_set():
+                        raise TimeoutError("absolute request deadline expired")
+            finally:
+                watchdog.cancel()
+                watchdog.join()
     finally:
         connection.close()
 

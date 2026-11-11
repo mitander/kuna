@@ -120,7 +120,9 @@ class BenchmarkCommandTests(unittest.TestCase):
         cleanup = ExitStack()
         self.addCleanup(cleanup.close)
         self.root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
-        cleanup.enter_context(patch.dict(os.environ, {"KUNA_BENCH_REPETITIONS": "1"}))
+        cleanup.enter_context(
+            patch.dict(os.environ, {"KUNA_BENCH_REPETITIONS": "1", "KUNA_BENCH_STANDALONE": "0"})
+        )
         self.daemon = cleanup.enter_context(patch("kuna_tooling.benchmark.Daemon"))
         cleanup.enter_context(
             patch(
@@ -209,6 +211,21 @@ class BenchmarkCommandTests(unittest.TestCase):
         self.assertEqual(len(windows), 18)
         self.assertEqual(windows[-1]["comparison"], "inspection_pair")
         self.assertTrue((repetition / "inspection-True-capture.json").exists())
+
+    def test_standalone_extension_runs_before_completion_and_cannot_be_skipped_on_failure(
+        self,
+    ) -> None:
+        with (
+            patch.dict(os.environ, {"KUNA_BENCH_STANDALONE": "1"}),
+            patch("kuna_tooling.benchmark_standalone.baseline") as baseline,
+        ):
+            evidence = self.run_command("standalone")
+            baseline.assert_called_once_with(evidence.resolve())
+            self.assertTrue((evidence / "benchmark-completed.json").exists())
+            baseline.side_effect = RuntimeError("baseline failed")
+            with self.assertRaisesRegex(RuntimeError, "baseline failed"):
+                self.run_command("failed-standalone")
+            self.assertFalse((self.root / "failed-standalone/benchmark-completed.json").exists())
 
     def test_default_and_explicit_repetitions_execute_the_complete_work(self) -> None:
         for value, expected in ((None, 3), ("1", 1), ("2", 2), ("4", 4), ("5", 5)):
@@ -444,7 +461,9 @@ class BenchmarkObserverTests(unittest.TestCase):
         connection = Mock()
         request_arguments: tuple[str, str, bytes | None] | None = None
 
-        def send(method: str, path: str, body: bytes | None) -> None:
+        def send(
+            method: str, path: str, body: bytes | None, _headers: dict[str, str] | None = None
+        ) -> None:
             nonlocal request_arguments
             request_arguments = method, path, body
 

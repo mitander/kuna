@@ -28,9 +28,11 @@ class ProtectedSetupTests(unittest.TestCase):
                 )
                 apt.chmod(0o755)
                 tools = root / "tools"
+                sources = root / "distribution.sources"
+                sources.write_text("Types: deb\n")
                 log = root / "apt-calls"
                 result = subprocess.run(
-                    ["bash", str(script), str(tools)],
+                    ["bash", str(script), str(tools), str(sources)],
                     env={
                         **os.environ,
                         "PATH": str(commands) + os.pathsep + os.environ["PATH"],
@@ -49,13 +51,28 @@ class ProtectedSetupTests(unittest.TestCase):
                     [
                         f'Dir::Etc::Parts "{tools}/apt/empty";',
                         'Dir::Etc::main "/dev/null";',
-                        'Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";',
+                        f'Dir::Etc::sourcelist "{sources}";',
                         f'Dir::Etc::sourceparts "{tools}/apt/empty";',
                         f'Dir::State::lists "{tools}/apt/lists";',
                         f'Dir::Cache "{tools}/apt/cache";',
                         'APT::Update::Error-Mode "any";',
                     ],
                 )
+
+    def test_missing_and_unsafe_sources_fail_before_creating_the_tool_root(self) -> None:
+        script = Path(__file__).resolve().parents[2] / "tests/setup-protected.sh"
+        with tempfile.TemporaryDirectory() as temporary:
+            tools = Path(temporary) / "tools"
+            for sources in ("/no/such/sources.list", '/tmp/source"; injected', "relative.sources"):
+                with self.subTest(sources=sources):
+                    result = subprocess.run(
+                        ["bash", str(script), str(tools), sources],
+                        capture_output=True,
+                        timeout=5,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 2)
+                    self.assertFalse(tools.exists())
 
 
 class ProtectedEntrypointTests(unittest.TestCase):

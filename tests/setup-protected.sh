@@ -2,22 +2,27 @@
 # Provision only into a new owned directory. No sudo, service, system trust or guest setup.
 set -euo pipefail
 
-if (($# != 1)); then
-  printf 'usage: setup-protected.sh NEW_TOOL_DIRECTORY\n' >&2
+if (($# < 1 || $# > 2)); then
+  printf 'usage: setup-protected.sh NEW_TOOL_DIRECTORY [APT_SOURCE_LIST]\n' >&2
+  exit 2
+fi
+sources=${2:-/etc/apt/sources.list.d/ubuntu.sources}
+if [[ ! "$sources" =~ ^/[a-zA-Z0-9_./-]+$ ]] || [[ ! -r "$sources" ]]; then
+  printf 'supply a readable absolute distribution APT source-list file\n' >&2
   exit 2
 fi
 mkdir "$1"
 cd "$1"
 tools=$PWD
 
-# Refresh signed Ubuntu indexes in this owned root. Runner-image indexes can name
+# Refresh signed distribution indexes in this owned root. Runner-image indexes can name
 # superseded packages. APT_CONFIG loads first, excluding host update hooks before parsing.
 # Keep distribution source/key declarations, but never alter host lists, caches or packages.
 mkdir -p apt/lists/partial apt/cache/archives/partial apt/empty
 printf '%s\n' \
   "Dir::Etc::Parts \"$tools/apt/empty\";" \
   'Dir::Etc::main "/dev/null";' \
-  'Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";' \
+  "Dir::Etc::sourcelist \"$sources\";" \
   "Dir::Etc::sourceparts \"$tools/apt/empty\";" \
   "Dir::State::lists \"$tools/apt/lists\";" \
   "Dir::Cache \"$tools/apt/cache\";" \

@@ -10,13 +10,67 @@ import socket
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import xml.etree.ElementTree as xml
+from functools import partial
 from pathlib import Path
 
-from kuna_tooling.resources import FixtureResources
+from kuna_tooling.benchmark_workload import request_with_deadline
+from kuna_tooling.resources import FixtureResources, retire_thread
 from kuna_tooling.server import CoreSnapshot, Daemon, binary_path, object_path, unused_port
+
+
+class RequestDeadlineTests(unittest.TestCase):
+    def test_slow_progress_does_not_renew_the_whole_request_budget(self) -> None:
+        for phase in ("headers", "body"):
+            with self.subTest(phase=phase), FixtureResources() as resources:
+                listener = socket.socket()
+                resources.callback(listener.close)
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                listener.settimeout(2)
+                stop = threading.Event()
+                sent: list[int] = []
+
+                def respond(
+                    listener: socket.socket, stop: threading.Event, sent: list[int], phase: str
+                ) -> None:
+                    with listener.accept()[0] as peer:
+                        peer.settimeout(2)
+                        peer.recv(8192)
+                        header = (
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n"
+                        )
+                        if phase == "body":
+                            peer.sendall(header)
+                        payload = header if phase == "headers" else b"x" * 200
+                        try:
+                            for byte in payload:
+                                if stop.wait(0.02):
+                                    break
+                                peer.sendall(bytes([byte]))
+                                sent.append(byte)
+                        except OSError:
+                            # Deadline shutdown can retire the peer during its next tiny write.
+                            pass
+
+                worker = threading.Thread(target=respond, args=(listener, stop, sent, phase))
+                resources.callback(partial(retire_thread, worker))
+                resources.callback(stop.set)
+                worker.start()
+                started = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    request_with_deadline(
+                        http.client.HTTPConnection("127.0.0.1", listener.getsockname()[1]),
+                        "GET",
+                        "/",
+                        None,
+                        timeout_seconds=0.25,
+                    )
+                self.assertLess(time.monotonic() - started, 1)
+                self.assertGreater(len(sent), 2)
 
 
 class ReplayEvidenceTests(unittest.TestCase):

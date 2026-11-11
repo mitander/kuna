@@ -1,8 +1,9 @@
 # Kuna
 
-Kuna is a self-hosted artifact cache, written in Rust. The first client is
-[sccache](https://github.com/mozilla/sccache), using its WebDAV backend. Clients decide what can be
-reused. Kuna's part is to store whole values, bound resource use and make failures understandable.
+Kuna is a standalone, single-node disk cache for recomputable opaque artifacts, written in Rust.
+Clients decide what can be reused. Kuna stores whole values, bounds resource use and makes failures
+understandable. The existing object route also works with
+[sccache](https://github.com/mozilla/sccache)'s WebDAV backend as an experimental integration.
 
 The goal is useful service from a full cache on modest hardware, without a separate database.
 Ordinary files hold the bytes. One metadata owner tracks visibility and resource lifetimes. The
@@ -127,16 +128,18 @@ storage/socket permissions, credential rotation and pressure diagnosis.
 
 A [prepared Linux archive](docs/protected-access.md#use-a-prepared-linux-archive) includes the
 executable, attributable source/build inputs and service templates for use outside a checkout.
-Capacity settings remain explicit and unselected. Preparation does not qualify an installed service.
-Keep the standalone loopback quick start for local trials. Never expose its unauthenticated TCP
-listener as a substitute.
+Capacity settings remain explicit. The
+[proposed operating envelope](docs/DESIGN.md#worker-memory-qualification-model) is not yet
+qualified. Preparation does not qualify an installed service. Keep the standalone loopback quick
+start for local trials. Never expose its unauthenticated TCP listener as a substitute.
 
 ## Current support and limitations
 
 | Route                       | Where it stands                                                                              |
 | --------------------------- | -------------------------------------------------------------------------------------------- |
 | sccache 0.18.0 with WebDAV  | Experimental integration. Whole-build outage and installed-service requirements are not met. |
-| Other artifact producers    | Client boundary designed. A real second client and workload still need testing.              |
+| Standalone artifact API     | Existing bounded GET/PUT route. Operating envelope and installed service remain unqualified. |
+| Application integrations    | Each application separately qualifies identity, applicability and bounded fallback.          |
 | Qualified installed service | Not available yet.                                                                           |
 
 The [client reference](docs/testing/client-qualification.md) describes the pinned Linux/ripgrep
@@ -153,8 +156,10 @@ Shared-store interference is outside that first profile. The
 [client contract](docs/DESIGN.md#artifact-and-client-contract) explains identity, applicability and
 fallback. General WebDAV and a new neutral route aren't part of the API.
 
-An artifact-only release can qualify independently of sccache. Each claimed client still needs its
-own workload, fallback and installed-route evidence. The
+The standalone artifact API can qualify with a reproducible byte-storage consumer, without waiting
+for an application producer or sccache. This establishes storage behavior, not application reuse.
+Each claimed application integration still needs its own applicability, fallback and installed-route
+evidence. The
 [release requirements](docs/DESIGN.md#qualify-the-assembled-service-before-claiming-support) keep
 that distinction explicit.
 

@@ -70,17 +70,18 @@ and authoritative annotations stay outside Kuna. A warm hit grants no new permis
 remain correct if the whole cache disappears, so Kuna cannot be the sole home for source or durable
 records.
 
-### First artifact-client transport and isolation
+### Standalone artifact transport and isolation
 
-The first artifact-client trial uses the existing `/rust-ci/v1/a/b/c/KEY` route, with fanout
-matching the first three key characters. It needs GET with no body and PUT with one numeric
-Content-Length under the [protocol limits](#protocol-and-resource-budget). GET success requires 200
-and the complete declared body. PUT returns 201 after publication application. Connections close. No
-HEAD, DELETE, conditional writes, listing or general WebDAV support is implied.
+The standalone artifact API uses the existing `/rust-ci/v1/a/b/c/KEY` route, with fanout matching
+the first three key characters. It needs GET with no body and PUT with one numeric Content-Length
+under the [protocol limits](#protocol-and-resource-budget). GET success requires 200 and the
+complete declared body. PUT returns 201 after publication application. Connections close. No HEAD,
+DELETE, conditional writes, listing or general WebDAV support is implied.
 
 The route spelling is compatibility, not a compiler-format parser. A neutral route would add parser
 and qualification work without changing storage ownership. No new route, namespace or SDK is
-selected without a demonstrated client requirement. No second artifact client is qualified yet.
+selected without a demonstrated client requirement. Application integrations qualify separately from
+this byte-storage API.
 
 Use a dedicated loopback instance and owned store for each client trial. Mixed-client shared-store
 interference is excluded from the first support profile, not qualified isolation. Shared entry and
@@ -204,10 +205,11 @@ workers. Restart always goes through store recovery.
 
 ### What still needs proof
 
-No second producer or installed service is qualified. Each producer must establish applicability,
-useful reuse and fallback for its own profile. Server/service qualification separately establishes
-capacity, access and lifecycle behavior. An artifact-only release need not wait for sccache, but
-cannot claim build support by preserving compatibility alone. See the
+The standalone API and installed service qualify with a small reproducible byte-storage consumer,
+without waiting for an application producer. Server/service qualification establishes capacity,
+access, complete bytes and lifecycle behavior. Each application separately establishes
+applicability, useful reuse and fallback for its own profile. Artifact API qualification cannot
+claim build support by preserving compatibility alone. See the
 [guarantee map](TESTING.md#artifact-contract-evidence) and
 [release requirements](#qualify-the-assembled-service-before-claiming-support).
 
@@ -1097,10 +1099,18 @@ connection-owned. Removing that copy would require another owner until socket co
 These owned-storage equations are not RSS bounds. Host size, cache size, entry count and worker,
 credit and buffer counts still need workload qualification, not just representable allocations.
 
-One starting profile to qualify is a 2-vCPU, 2-GiB host with 32 GiB of logical cache on local ext4
-SSD and 65,536 entry slots. These are candidate settings, not measured minimums, optimal values or
-supported capacity. Select or revise them from actual runner reuse, object sizes and churn before
-judging full-cache service.
+The proposed v0.1 profile uses two x86-64 CPUs, 2 GiB RAM, local ext4 SSD storage, 256 entry slots
+and 1 GiB of logical storage, with the existing 64-MiB Core-pool ceiling and fixed worker budgets.
+nginx 1.26.3 supplies TLS and cost-12 bcrypt authentication over private data/operator Unix sockets.
+Four simultaneous consumer operations are the selected service load, not a reduction of the server's
+sixteen connection slots. Provision at least 1 GiB of free physical space and 1,000 free inodes
+beyond the populated cache. All writers remain trusted across the whole cache.
+
+These are proposed qualification inputs, not measured host minimums or current support. Starting at
+the defaults bounds the initial claim without assuming linear lookup and eager recovery scale to
+65,536 entries. The former 32-GiB/65,536-entry candidate is not selected. The finite
+[baseline study](testing/measurements.md#standalone-operating-envelope-baseline) informs this
+decision. Sustained full-cache and installed-route qualification remain separate.
 
 The Rust allocation meter totals allocation calls and requested bytes over time, including library
 and runtime startup and recovery. It doesn't measure live heap, allocator bookkeeping, libc, stacks,
@@ -1476,8 +1486,13 @@ safe removal. Cache-data retention needs an explicit policy too.
 
 An experimental Linux x86-64 0.1.0 release needs correctness, protected-access and
 resource-lifecycle evidence for its claimed profile. That includes worker failure and shutdown and
-the assembled installed client/operator journey. An artifact-only profile must qualify its selected
-real producer's identity, applicability and whole-operation fallback policy. It need not qualify
-sccache, but preserving the compatibility route alone cannot justify a build-support claim. A
-production release follows use of the experimental release. Comparisons inform that work, but
-beating every other cache is not a release condition.
+the assembled installed API/operator journey. The standalone profile uses the existing bounded
+object route and a reproducible consumer with independently specified bytes, no sibling product and
+a five-second absolute budget per optional GET or PUT, with no retries. Miss, rejection, incomplete
+body, invalid value or unavailability returns control to the consumer. An uncertain optional PUT
+must not invalidate an already available result. Authoritative inputs stay outside the cache.
+Application identity, applicability, avoided work and bounded fallback remain separate integration
+qualification. Standalone qualification need not qualify sccache, but preserving the compatibility
+route alone cannot justify a build-support claim. A production release follows use of the
+experimental release. Comparisons inform that work, but beating every other cache is not a release
+condition.

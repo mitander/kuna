@@ -4,10 +4,11 @@ The command supplies its existing observations after daemon retirement. Required
 repetitions and windows are expectations here, not a second saved-report format.
 """
 
+import hashlib
 import re
 from collections.abc import Mapping, Sequence
 
-from kuna_tooling.evidence_json import count, number, object_record, require
+from kuna_tooling.evidence_json import array, count, number, object_record, require
 
 
 def benchmark_windows() -> list[tuple[str, int, int, int, bool, bool]]:
@@ -95,6 +96,127 @@ def verify_benchmark_outcomes(window: Mapping[str, object]) -> None:
         successful_count > 0 and (bool(window["pressure"]) or successful_count == offered_count),
         "benchmark lacks required healthy progress",
     )
+
+
+def verify_standalone(repetitions: Sequence[Mapping[str, object]]) -> None:
+    """Expect the finite protected baseline independently of its dispatcher and result types."""
+    require(len(repetitions) == 2, "standalone requires two fresh-store repetitions")
+    inventory = {
+        "populate": {"PUT": 240},
+        "mixed-1": {"PUT": 64, "GET": 128},
+        "mixed-4": {"PUT": 64, "GET": 128},
+        "retention": {"GET": 16},
+        "pinned": {"PUT": 2, "GET": 1},
+        "recovered": {"GET": 16},
+    }
+    for repetition in repetitions:
+        require(repetition.get("retired") is True, "standalone processes did not retire")
+        operations = [object_record(item) for item in array(repetition["operations"])]
+        require(len(operations) == 659, "standalone required-operation inventory differs")
+        require(
+            {operation["phase"] for operation in operations} == set(inventory),
+            "standalone phase inventory differs",
+        )
+        for phase, methods in inventory.items():
+            selected = [operation for operation in operations if operation["phase"] == phase]
+            require(
+                {method: sum(item["method"] == method for item in selected) for method in methods}
+                == methods
+                and len(selected) == sum(methods.values()),
+                "standalone required method inventory differs",
+            )
+        for operation in operations:
+            require(
+                operation["status"] == (201 if operation["method"] == "PUT" else 200)
+                and operation["outcome"] == "success"
+                and 0 <= number(operation["elapsed_ms"]) <= 5000,
+                "standalone unsuccessful work or operation budget exceeded",
+            )
+
+        def key(index: int) -> str:
+            return hashlib.sha256(f"standalone-v1/{index}".encode()).hexdigest()
+
+        population_keys = {key(index) for index in range(240)}
+        require(
+            {item["key"] for item in operations if item["phase"] == "populate"} == population_keys,
+            "standalone population key inventory differs",
+        )
+        populated = object_record(repetition["populated"])
+        require(
+            set(object_record(populated["objects"])) == population_keys
+            and populated["body_bytes"] == 1041301504
+            and populated["charged_bytes"] == 1041313024,
+            "standalone near-full population differs",
+        )
+        for size, expected in ((8388608, 112), (1048576, 96), (65536, 16), (4096, 16)):
+            require(
+                sum(
+                    operation["body_bytes"] == size
+                    for operation in operations
+                    if operation["phase"] == "populate"
+                )
+                == expected,
+                "standalone population distribution differs",
+            )
+        for phase, start in (("mixed-1", 0), ("mixed-4", 32)):
+            expected_mixed: list[tuple[str, str, int, int]] = []
+            sizes = (4096, 65536, 1048576, 8388608)
+            for index in range(start, start + 32):
+                # Specify the required schedule from its inputs, not the dispatcher's results.
+                previous = key(238) if index == 0 else key(999 + index)
+                previous_size = 4096 if index == 0 else sizes[(index - 1) % 4]
+                older = key(237 + index) if index < 2 else key(998 + index)
+                older_size = 4096 if index < 2 else sizes[(index - 2) % 4]
+                expected_mixed.extend(
+                    [
+                        ("GET", older, 0, older_size),
+                        ("GET", previous, 0, previous_size),
+                        ("PUT", key(1000 + index), 0, sizes[index % 4]),
+                        ("PUT", key(239), index + 1, 4096),
+                        ("GET", key(1000 + index), 0, sizes[index % 4]),
+                        ("GET", key(239), index + 1, 4096),
+                    ]
+                )
+            require(
+                [
+                    (item["method"], item["key"], item["version"], item["body_bytes"])
+                    for item in operations
+                    if item["phase"] == phase
+                ]
+                == expected_mixed,
+                "standalone mixed key/version/size inventory differs",
+            )
+        for phase in ("retention", "recovered"):
+            require(
+                {item["key"] for item in operations if item["phase"] == phase}
+                == {key(index) for index in range(1048, 1064)},
+                "standalone retained key inventory differs",
+            )
+        require(
+            repetition["before_restart"] == repetition["after_restart"]
+            and 0 < number(repetition["recovery_seconds"]) <= 30
+            and 0 <= number(object_record(repetition["cleanup"])["seconds"]) <= 5
+            and object_record(repetition["pinned"])["old_body_bytes"] == 8388608
+            and object_record(repetition["pinned"])["old_exact"] is True
+            and 0 <= number(repetition["operator_ms"]) <= 2000,
+            "standalone pin/cleanup/recovery/operator observations differ",
+        )
+        captures = object_record(repetition["captures"])
+        require(
+            set(captures) == {"initial", "populated", "mixed-1", "mixed-4", "settled", "recovered"},
+            "standalone physical capture inventory differs",
+        )
+        for value in captures.values():
+            capture = object_record(value)
+            require(
+                sum(
+                    count(object_record(capture[name])["VmHWM_bytes"]) for name in ("kuna", "nginx")
+                )
+                <= 268435456
+                and count(capture["available_bytes"]) >= 1073741824
+                and count(capture["available_inodes"]) >= 1000,
+                "standalone physical headroom budget exceeded",
+            )
 
 
 def verify_benchmark(
