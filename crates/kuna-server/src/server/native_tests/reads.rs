@@ -77,6 +77,111 @@ fn native_owned_read_keeps_open_fence_and_cancelled_verification_descriptor_unti
 }
 
 #[test]
+#[ignore = "real filesystem and descriptors: cargo xtask native"]
+fn native_envelope_failures_preserve_classification_and_ownership_until_close_application() {
+    use kuna_engine::{OpenResult, ReadFailure};
+
+    for failure in [ReadFailure::Io, ReadFailure::Corrupt] {
+        let mut fixture = Fixture::new(4096);
+        let entry = fixture.put(b"old");
+        let path = fixture.directory.0.join("a".repeat(64));
+        if failure == ReadFailure::Corrupt {
+            // Literal malformed bytes must not be repaired by the production envelope encoder.
+            fs::write(&path, b"broken").unwrap();
+        }
+        let before = fs::read(&path).unwrap();
+        let job = fixture.server.engine.prepare_read(key()).unwrap().unwrap();
+        let job = issue_job(&mut fixture.server.engine, job);
+        let fault = faults::install(Faults {
+            should_fail_envelope_read: failure == ReadFailure::Io,
+            ..Faults::default()
+        });
+        let mut descriptor = None;
+        let completion = job.open(|value| {
+            let result = fixture.server.storage.open_value(value);
+            let OpenResult::Failed { file: Some(file), failure: observed } = &result else {
+                panic!("an envelope failure must return the opened descriptor");
+            };
+            assert_eq!(*observed, failure);
+            descriptor = Some(DescriptorObservation::new(file, &path));
+            result
+        });
+        drop(fault);
+        let descriptor = descriptor.unwrap();
+        descriptor.assert_open();
+        fixture.assert_namespace_fenced();
+        fixture
+            .server
+            .engine
+            .finished(completion.receipt())
+            .unwrap();
+        descriptor.assert_open();
+        assert_eq!(
+            fixture.server.engine.entry(entry).unwrap().reader_count(),
+            1
+        );
+        fixture.assert_charges(0, 51);
+
+        let applied = fixture
+            .server
+            .engine
+            .apply_read_retained(completion, &mut [])
+            .unwrap();
+        assert_eq!(applied.outcome.failure(), Some(failure));
+        assert_eq!(applied.outcome.read_bytes(), 0);
+        let read = applied.read.unwrap();
+        assert!(!read.is_verified());
+        descriptor.assert_open();
+        assert_eq!(
+            fixture.server.engine.entry(entry).unwrap().reader_count(),
+            1
+        );
+        fixture.assert_charges(0, 51);
+
+        // Replacing the name makes the old charge depend on this failed reader's closure.
+        fixture.put(b"newer");
+        assert_eq!(
+            fixture.server.engine.entry(entry).unwrap().reader_count(),
+            1
+        );
+        fixture.assert_charges(0, 104);
+        let job = fixture
+            .server
+            .engine
+            .prepare_close(Closing::Read(read))
+            .unwrap();
+        let job = issue_job(&mut fixture.server.engine, job);
+        descriptor.assert_open();
+        let completion = job.close();
+        descriptor.assert_closed();
+        assert_eq!(
+            fixture.server.engine.entry(entry).unwrap().reader_count(),
+            1
+        );
+        fixture.assert_charges(0, 104);
+        fixture
+            .server
+            .engine
+            .finished(completion.receipt())
+            .unwrap();
+        assert_eq!(
+            fixture.server.engine.entry(entry).unwrap().reader_count(),
+            1
+        );
+        fixture.assert_charges(0, 104);
+        fixture.server.engine.apply_close(completion).unwrap();
+        assert!(fixture.server.engine.entry(entry).is_none());
+        fixture.assert_charges(0, 53);
+        assert_eq!(fixture.server.engine.operations().available, 8);
+        // The independent hard link retains the failed file's bytes, not its descriptor or pin.
+        assert_eq!(
+            fs::read(descriptor._inode.0.join("observed")).unwrap(),
+            before
+        );
+    }
+}
+
+#[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
 fn native_owned_eviction_keeps_charge_and_fence_after_unlink_and_observed_failure() {
     for succeeds in [false, true] {

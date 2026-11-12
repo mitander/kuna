@@ -132,6 +132,11 @@ pub(super) fn write_private(file: &mut File, bytes: &[u8]) -> io::Result<usize> 
 /// Validates the envelope and regular-file length without moving the descriptor's cursor.
 /// This does not hash the body. Serving and recovery must verify its bytes independently.
 pub(super) fn read_envelope(file: &File) -> Result<Envelope, Error> {
+    #[cfg(test)]
+    if faults::should_fail_envelope_read() {
+        return Err(Error::Io);
+    }
+
     let mut bytes = [0; ENVELOPE_BYTES as usize];
     file.read_exact_at(&mut bytes, 0).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
@@ -360,8 +365,9 @@ impl Files {
         Ok(file)
     }
 
-    /// Opens a pinned value and validates its envelope against immutable metadata. Return any
-    /// opened descriptor even on envelope failure so the coordinator preserves error-response pins.
+    /// Opens a pinned value and validates its envelope against immutable metadata. Distinguishes
+    /// unreadable envelopes from invalid bytes. Returns any opened descriptor even on envelope
+    /// failure so the coordinator preserves error-response pins.
     pub(super) fn open_value(&self, value: Value) -> OpenResult<File> {
         let file = match self.open_read(value.key()) {
             Ok(file) => file,
@@ -372,11 +378,12 @@ impl Files {
 
         let envelope = match read_envelope(&file) {
             Ok(envelope) => envelope,
-            Err(_) => {
-                return OpenResult::Failed {
-                    file: Some(file),
-                    failure: ReadFailure::Corrupt,
+            Err(error) => {
+                let failure = match error {
+                    Error::Corrupt => ReadFailure::Corrupt,
+                    _ => ReadFailure::Io,
                 };
+                return OpenResult::Failed { file: Some(file), failure };
             }
         };
         if envelope.body_bytes != value.body_bytes() || envelope.digest != value.digest() {

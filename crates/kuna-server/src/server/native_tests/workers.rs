@@ -556,6 +556,48 @@ fn native_worker_partial_failure_passive_unlink_retry_and_negative_cleanup_contr
 }
 
 #[test]
+#[ignore = "real workers and HTTP: cargo xtask native"]
+fn native_worker_envelope_io_failure_allows_fresh_read_of_unchanged_value() {
+    let mut fixture = Fixture::new(4096);
+    let entry = fixture.put(b"old");
+    let path = fixture.directory.0.join("a".repeat(64));
+    let before = fs::read(&path).unwrap();
+    let metadata = fs::metadata(&path).unwrap();
+    let injected = Arc::new(Mutex::new(Faults {
+        should_fail_envelope_read: true,
+        ..Faults::default()
+    }));
+    let mut poller = PollFixture::start(
+        fixture,
+        Controls {
+            faults: Some(Arc::clone(&injected)),
+            ..Controls::default()
+        },
+    );
+
+    let peer = poller.request("GET", b'a', 0, b"");
+    assert_eq!(
+        poller.response(peer),
+        b"HTTP/1.1 500 Result\r\nContent-Length: 12\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nread failed\n"
+    );
+    poller.until(|poller| poller.settled(51).is_ok());
+    assert_eq!(poller.fixture.server.engine.lookup(key()), Some(entry));
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    *injected.lock().unwrap() = Faults::default();
+    let peer = poller.request("GET", b'a', 0, b"");
+    assert_eq!(
+        poller.response(peer),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nold"
+    );
+    poller.until(|poller| poller.settled(51).is_ok());
+    assert_eq!(poller.fixture.server.engine.lookup(key()), Some(entry));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let after = fs::metadata(&path).unwrap();
+    assert_eq!((after.dev(), after.ino()), (metadata.dev(), metadata.ino()));
+}
+
+#[test]
 #[ignore = "real workers and descriptor closure: cargo xtask native"]
 fn native_worker_close_holds_pin_and_credit_before_and_after_physical_closure() {
     let before = Arc::new(Gate::default());

@@ -1,6 +1,6 @@
 //! Injected syscall failures for the current native test thread, with no production controls.
 //!
-//! Injects enumeration, envelope/body-write, rename and cleanup failures while using real files
+//! Injects enumeration, envelope-read/write, body-write, rename and cleanup failures using real files
 //! and directory iteration. A guard restores previous settings even if an assertion panics.
 
 use std::{cell::Cell, ffi::CStr};
@@ -15,6 +15,7 @@ pub(crate) struct Faults {
     pub(crate) initial_envelope_prefix_bytes: Option<usize>,
     pub(crate) private_write_bytes_before_failure: Option<usize>,
     pub(crate) final_envelope_prefix_bytes: Option<usize>,
+    pub(crate) should_fail_envelope_read: bool,
     pub(crate) should_fail_rename: bool,
     pub(crate) should_fail_private_unlink: bool,
 }
@@ -25,6 +26,7 @@ thread_local! {
         initial_envelope_prefix_bytes: None,
         private_write_bytes_before_failure: None,
         final_envelope_prefix_bytes: None,
+        should_fail_envelope_read: false,
         should_fail_rename: false,
         should_fail_private_unlink: false,
     }) };
@@ -87,6 +89,11 @@ pub(crate) fn take_final_envelope_prefix() -> Option<usize> {
     let prefix = faults.final_envelope_prefix_bytes.take();
     ACTIVE.set(faults);
     prefix
+}
+
+/// Returns whether envelope reads should fail after the caller has opened a real file.
+pub(crate) fn should_fail_envelope_read() -> bool {
+    ACTIVE.get().should_fail_envelope_read
 }
 
 /// Redirects rename to the store directory itself to obtain a real syscall failure, even as root.

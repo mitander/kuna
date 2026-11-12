@@ -1270,20 +1270,27 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
     #[derive(Debug)]
     enum Damage {
         Missing,
+        EnvelopeIo,
         Envelope,
         LengthOverflow,
         Metadata,
         Body,
     }
 
-    for damage in
-        [Damage::Missing, Damage::Envelope, Damage::LengthOverflow, Damage::Metadata, Damage::Body]
-    {
+    for damage in [
+        Damage::Missing,
+        Damage::EnvelopeIo,
+        Damage::Envelope,
+        Damage::LengthOverflow,
+        Damage::Metadata,
+        Damage::Body,
+    ] {
         let mut fixture = Fixture::new(4096);
         let old = fixture.put(b"old");
         let path = fixture.directory.0.join("a".repeat(64));
         match damage {
             Damage::Missing => fs::remove_file(&path).unwrap(),
+            Damage::EnvelopeIo => {}
             Damage::Envelope => fs::write(&path, b"broken").unwrap(),
             Damage::LengthOverflow | Damage::Metadata | Damage::Body => {
                 let mut bytes = fs::read(&path).unwrap();
@@ -1291,7 +1298,7 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
                     Damage::LengthOverflow => bytes[8..16].copy_from_slice(&u64::MAX.to_le_bytes()),
                     Damage::Metadata => bytes[16] ^= 1,
                     Damage::Body => bytes[48..].copy_from_slice(b"bad"),
-                    Damage::Missing | Damage::Envelope => unreachable!(),
+                    Damage::Missing | Damage::EnvelopeIo | Damage::Envelope => unreachable!(),
                 }
                 fs::write(&path, bytes).unwrap();
             }
@@ -1302,7 +1309,12 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
             _ => Some((fs::metadata(&path).unwrap(), fs::read(&path).unwrap())),
         };
         let (mut connection, _peer) = connected_pair();
+        let fault = faults::install(Faults {
+            should_fail_envelope_read: matches!(damage, Damage::EnvelopeIo),
+            ..Faults::default()
+        });
         fixture.begin_read(&mut connection);
+        drop(fault);
         if matches!(connection.request.as_ref().unwrap().phase, Phase::Verify(_)) {
             fixture
                 .step_connection(
@@ -1314,6 +1326,18 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
         }
         assert!(
             connection.buffer.starts_with(b"HTTP/1.1 500 "),
+            "{damage:?}"
+        );
+        let expected_body: &[u8] = match damage {
+            Damage::Missing | Damage::EnvelopeIo => b"read failed\n",
+            Damage::Envelope | Damage::LengthOverflow => b"corrupt object\n",
+            Damage::Metadata => b"corrupt metadata\n",
+            Damage::Body => b"checksum mismatch\n",
+        };
+        let head_bytes = protocol::complete_head_bytes(&connection.buffer).unwrap();
+        assert_eq!(
+            &connection.buffer[head_bytes..head_bytes + expected_body.len()],
+            expected_body,
             "{damage:?}"
         );
         let view = connection.view(0).unwrap();

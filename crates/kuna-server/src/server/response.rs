@@ -54,10 +54,10 @@ pub(super) const UPLOAD_TOO_LARGE: Message<'static> = Message::text(413, b"uploa
 /// Rejects a request whose head or buffered collection body cannot fit the request-prefix buffer.
 pub(super) const HEAD_TOO_LARGE: Message<'static> = Message::text(431, b"");
 
-/// Reports failure to open a pinned value's file.
+/// Reports an I/O failure opening or reading a pinned value.
 pub(super) const READ_FAILED: Message<'static> = Message::text(500, b"read failed\n");
 
-/// Reports an unreadable or invalid object envelope.
+/// Reports a structurally invalid object envelope or file length.
 pub(super) const CORRUPT_OBJECT: Message<'static> = Message::text(500, b"corrupt object\n");
 
 /// Reports disagreement between the file envelope and pinned metadata.
