@@ -315,11 +315,7 @@ mod tests {
             engine.executing(id).unwrap();
             let completion = job.open(|_| OpenResult::Opened(()));
             engine.finished(completion.receipt()).unwrap();
-            let read = engine
-                .apply_read(completion, &mut [])
-                .unwrap()
-                .read
-                .unwrap();
+            let read = engine.apply_read(completion, &mut []).unwrap().read;
             let job = engine.prepare_verification(read).unwrap();
             engine.buffers[0] = Some(vec![0; TRANSFER_BYTES].into_boxed_slice());
             let result = catch_unwind(AssertUnwindSafe(|| {

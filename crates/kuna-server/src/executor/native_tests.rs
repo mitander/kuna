@@ -8,7 +8,7 @@ use std::{
 };
 
 use kuna_core::{Config, EntryId, Failure, Key, UploadId};
-use kuna_engine::{Job, Limits, OperationError, PrivateFile, Rejected, Submission};
+use kuna_engine::{Closing, Job, Limits, OperationError, PrivateFile, Rejected, Submission};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use super::{work::DiskCompletion, *};
@@ -473,11 +473,7 @@ fn native_executor_partial_write_and_cancelled_generation_settle_then_make_healt
     else {
         panic!("open result");
     };
-    let read = engine
-        .apply_read(completion, &mut [])
-        .unwrap()
-        .read
-        .unwrap();
+    let read = engine.apply_read(completion, &mut []).unwrap().read;
     assert_eq!(engine.reader(read.reader()).unwrap().entry(), current);
     let job = engine.prepare_verification(read).unwrap();
     submit(&mut engine, &mut executor, job, DiskJob::Read, read_job).unwrap();
@@ -486,11 +482,7 @@ fn native_executor_partial_write_and_cancelled_generation_settle_then_make_healt
     else {
         panic!("verify result");
     };
-    let read = engine
-        .apply_read(completion, &mut [])
-        .unwrap()
-        .read
-        .unwrap();
+    let read = engine.apply_read(completion, &mut []).unwrap().read;
     assert!(read.is_verified());
     let job = engine.prepare_stream(read).unwrap();
     submit(&mut engine, &mut executor, job, DiskJob::Read, read_job).unwrap();
@@ -500,13 +492,22 @@ fn native_executor_partial_write_and_cancelled_generation_settle_then_make_healt
         panic!("stream result");
     };
     let mut bytes = [0; 7];
-    let read = engine
-        .apply_read(completion, &mut bytes)
-        .unwrap()
-        .read
-        .unwrap();
+    let read = engine.apply_read(completion, &mut bytes).unwrap().read;
     assert_eq!(&bytes, b"healthy");
-    engine.close_read(read).unwrap();
+    let job = engine.prepare_close(Closing::Read(read)).unwrap().unwrap();
+    submit(&mut engine, &mut executor, job, DiskJob::Close, |job| {
+        let DiskJob::Close(job) = job else {
+            panic!("different job kind");
+        };
+        job
+    })
+    .unwrap();
+    let (DiskCompletion::Close(completion), _store) =
+        completed(&mut executor, &mut engine).into_parts()
+    else {
+        panic!("close result");
+    };
+    engine.apply_close(completion).unwrap();
     assert_eq!(engine.entry(current).unwrap().reader_count(), 0);
     assert_eq!(
         (

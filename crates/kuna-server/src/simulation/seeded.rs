@@ -872,8 +872,7 @@ impl History {
             .state
             .apply_read(completion, &mut [])
             .map_err(|rejected| rejected.into_parts().0)?
-            .read
-            .ok_or(Error::Check("open lost read owner"))?;
+            .read;
         let reader = read.reader();
         self.execution.reads[index].read = Some(read);
         self.model.pinned[index] = Some(PinnedValue {
@@ -925,7 +924,7 @@ impl History {
         require(read.reader() == pin.reader, "read identity owner")?;
         let had_credit = self.model.has_credit();
         match self.execution.state.prepare_close(Closing::Read(read)) {
-            Ok(job) => {
+            Ok(Some(job)) => {
                 require(had_credit, "close claimed unavailable credit")?;
                 pin.close = Some(CloseIntent::Prepared(job.id()));
                 self.execution.reads[index].close = Some(job);
@@ -936,6 +935,7 @@ impl History {
                 }
                 Ok(true)
             }
+            Ok(None) => Err(Error::Check("opened descriptor lost its close job")),
             Err(rejected) => {
                 let (error, owner) = rejected.into_parts();
                 let Closing::Read(read) = owner else {
@@ -1387,7 +1387,7 @@ fn run_events(seed: u64, event_count: u32) -> Result<RunResult, Error> {
 mod tests {
     use super::scheduler::{FAULT_WINDOW_EVENTS, WORKLOAD_WINDOW_EVENTS};
     use super::*;
-    use crate::simulation::operations::{open_model_read, publish};
+    use crate::simulation::operations::{close_model_read, open_model_read, publish};
     use kuna_engine::inspection::NamespaceOwner;
 
     #[test]
@@ -1411,7 +1411,7 @@ mod tests {
             model.check(&state, &mut signature),
             Err(Error::Check("reader/model bijection"))
         ));
-        state.close_read(reader).unwrap();
+        close_model_read(&mut state, reader).unwrap();
         model.check(&state, &mut signature).unwrap();
     }
 

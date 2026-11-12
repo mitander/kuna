@@ -27,8 +27,7 @@ fn native_owned_read_keeps_open_fence_and_cancelled_verification_descriptor_unti
         .engine
         .apply_read(completion, &mut [])
         .unwrap()
-        .read
-        .unwrap();
+        .read;
     let original = read.file().unwrap().metadata().unwrap();
     let descriptor = DescriptorObservation::new(
         read.file().unwrap(),
@@ -65,10 +64,49 @@ fn native_owned_read_keeps_open_fence_and_cancelled_verification_descriptor_unti
         .engine
         .apply_read(completion, &mut [])
         .unwrap();
-    assert!(applied.read.is_none());
+    let read = applied.read;
+    descriptor.assert_open();
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 103);
+    assert_eq!(fixture.server.engine.operations().available, 8);
     assert_eq!(applied.outcome.read_bytes(), 3);
     assert_eq!(applied.outcome.failure(), None);
+    let job = fixture
+        .server
+        .engine
+        .prepare_close(Closing::Read(read))
+        .unwrap()
+        .unwrap();
+    let job = issue_job(&mut fixture.server.engine, job);
+    let completion = job.close();
     descriptor.assert_closed();
+    assert_eq!(
+        fixture
+            .server
+            .engine
+            .entry(old_entry)
+            .unwrap()
+            .reader_count(),
+        1
+    );
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 103);
+    assert_eq!(fixture.server.engine.operations().available, 7);
+    fixture
+        .server
+        .engine
+        .finished(completion.receipt())
+        .unwrap();
+    assert_eq!(
+        fixture
+            .server
+            .engine
+            .entry(old_entry)
+            .unwrap()
+            .reader_count(),
+        1
+    );
+    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 103);
+    assert_eq!(fixture.server.engine.operations().available, 7);
+    fixture.server.engine.apply_close(completion).unwrap();
     assert!(fixture.server.engine.entry(old_entry).is_none());
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 52);
     assert_eq!(fixture.server.engine.operations().buffers_available, 8);
@@ -125,11 +163,11 @@ fn native_envelope_failures_preserve_classification_and_ownership_until_close_ap
         let applied = fixture
             .server
             .engine
-            .apply_read_retained(completion, &mut [])
+            .apply_read(completion, &mut [])
             .unwrap();
         assert_eq!(applied.outcome.failure(), Some(failure));
         assert_eq!(applied.outcome.read_bytes(), 0);
-        let read = applied.read.unwrap();
+        let read = applied.read;
         assert!(!read.is_verified());
         descriptor.assert_open();
         assert_eq!(
@@ -149,6 +187,7 @@ fn native_envelope_failures_preserve_classification_and_ownership_until_close_ap
             .server
             .engine
             .prepare_close(Closing::Read(read))
+            .unwrap()
             .unwrap();
         let job = issue_job(&mut fixture.server.engine, job);
         descriptor.assert_open();
@@ -330,7 +369,7 @@ fn native_buffer_pressure_defers_verification_without_losing_pins() {
         .rollback_read(held_verification)
         .unwrap()
         .unwrap();
-    fixture.server.engine.close_read(read).unwrap();
+    fixture.finish_read(read);
     assert_eq!(fixture.server.engine.readers().count(), 0);
     fixture.put(b"healthy");
 }
@@ -422,7 +461,7 @@ fn native_stream_buffer_exhaustion_retains_file_and_retired_charge_until_close()
     assert_eq!(fixture.server.engine.entry(old).unwrap().reader_count(), 1);
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 104);
 
-    fixture.server.engine.close_read(read).unwrap();
+    fixture.finish_read(read);
     assert!(fixture.server.engine.entry(old).is_none());
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 53);
     assert_eq!(&fs::read(path).unwrap()[48..], b"newer");

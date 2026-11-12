@@ -80,8 +80,7 @@ pub(super) fn progress_other_key(fixture: &mut Fixture, held: NamespaceOwner) {
         .engine
         .apply_read(completion, &mut [])
         .unwrap()
-        .read
-        .unwrap();
+        .read;
     let descriptor = DescriptorObservation::new(read.file().unwrap(), &path);
     let named = fs::metadata(&path).unwrap();
     let opened = read.file().unwrap().metadata().unwrap();
@@ -106,7 +105,7 @@ pub(super) fn progress_other_key(fixture: &mut Fixture, held: NamespaceOwner) {
         .apply_read(completion, &mut [])
         .unwrap();
     assert_eq!(applied.outcome.failure(), None);
-    let read = applied.read.unwrap();
+    let read = applied.read;
     assert!(read.is_verified());
     let job = fixture.server.engine.prepare_stream(read).unwrap();
     let completion = fixture
@@ -122,11 +121,7 @@ pub(super) fn progress_other_key(fixture: &mut Fixture, held: NamespaceOwner) {
         .unwrap();
     assert_eq!(&bytes, b"bravo");
     assert_eq!(applied.outcome.failure(), None);
-    fixture
-        .server
-        .engine
-        .close_read(applied.read.unwrap())
-        .unwrap();
+    fixture.finish_read(applied.read);
     descriptor.assert_closed();
     assert_eq!(
         fixture.server.engine.entry(entry).unwrap().reader_count(),
@@ -208,15 +203,15 @@ fn native_cancelled_open_orders_same_key_publication_without_blocking_other_keys
     progress_other_key(&mut fixture, owner);
     descriptor.assert_open();
     fixture.assert_charges(52, 51);
-    assert!(
-        fixture
-            .server
-            .engine
-            .apply_read(completion, &mut [])
-            .unwrap()
-            .read
-            .is_none()
-    );
+    let read = fixture
+        .server
+        .engine
+        .apply_read(completion, &mut [])
+        .unwrap()
+        .read;
+    descriptor.assert_open();
+    assert_eq!(fixture.server.engine.entry(old).unwrap().reader_count(), 1);
+    fixture.finish_read(read);
     descriptor.assert_closed();
     assert_eq!(fixture.server.engine.entry(old).unwrap().reader_count(), 0);
     let job = fixture
@@ -241,7 +236,7 @@ fn native_cancelled_open_orders_same_key_publication_without_blocking_other_keys
     let mut bytes = [0; 4];
     read.file().unwrap().read_exact_at(&mut bytes, 48).unwrap();
     assert_eq!(&bytes, b"next");
-    fixture.server.engine.close_read(read).unwrap();
+    fixture.finish_read(read);
     assert!(fixture.server.engine.entry(old).is_none());
     fixture.assert_charges(0, 52);
     assert_owners(&fixture, &[]);

@@ -12,7 +12,7 @@ use kuna_engine::{
 };
 
 #[cfg(test)]
-use kuna_engine::{OpenResult, PinnedRead};
+use kuna_engine::{Closing, OpenResult, PinnedRead};
 
 use super::{EXPECTED_ENVELOPE_BYTES, Error, MODEL_ENGINE_LIMITS, ModelFile, require};
 
@@ -327,7 +327,27 @@ pub(super) fn open_model_read(
     let applied = state
         .apply_read(completion, &mut [])
         .map_err(|rejected| rejected.into_parts().0)?;
-    Ok(applied.read)
+    Ok(Some(applied.read))
+}
+
+#[cfg(test)]
+pub(super) fn close_model_read(
+    state: &mut Engine,
+    read: PinnedRead<ModelFile>,
+) -> Result<(), Error> {
+    if let Some(job) = state
+        .prepare_close(Closing::Read(read))
+        .map_err(|rejected| rejected.into_parts().0)?
+    {
+        let job = submit_job(state, job)?;
+        state.executing(job.id())?;
+        let completion = job.close();
+        state.finished(completion.receipt())?;
+        state
+            .apply_close(completion)
+            .map_err(|rejected| rejected.into_parts().0)?;
+    }
+    Ok(())
 }
 
 // This driver writes zero-filled bodies but seals with semantic version digests. It checks value
@@ -661,14 +681,14 @@ mod tests {
                 assert_eq!(state.inspect(0).stored_bytes, 51);
             }
 
-            state.close_read(reader).unwrap();
+            close_model_read(&mut state, reader).unwrap();
             assert_eq!(
                 state.inspect(0).stored_bytes,
                 if succeeds { 52 } else { 51 }
             );
 
             let reader = open_model_read(&mut state, key_for(0)).unwrap().unwrap();
-            state.close_read(reader).unwrap();
+            close_model_read(&mut state, reader).unwrap();
             publish(&mut state, key_for(1), 2, digest_for(3)).unwrap();
             assert!(state.lookup(key_for(1)).is_some());
         }
@@ -840,7 +860,7 @@ mod tests {
             );
             assert_eq!(state.begin_upload(key_for(1), 1), Err(Failure::Capacity));
 
-            state.close_read(reader).unwrap();
+            close_model_read(&mut state, reader).unwrap();
             assert_eq!(state.inspect(0).stored_bytes, charge_bytes);
             let next = state.begin_upload(key_for(1), 1).unwrap();
             let garbage = state.cancel_upload(next).unwrap();

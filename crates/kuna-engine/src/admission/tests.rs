@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Job, Limits, OpenResult, Submission};
+use crate::{Closing, Job, Limits, OpenResult, Submission};
 use kuna_core::Config;
 
 fn key(index: u8) -> Key {
@@ -108,13 +108,7 @@ fn unit_pressure_scan_budget_and_credit_exhaustion_do_not_turn_into_unbounded_re
         let job = issue(&mut engine, job);
         let completion = job.open(|_| OpenResult::Opened(()));
         engine.finished(completion.receipt()).unwrap();
-        pins.push(
-            engine
-                .apply_read(completion, &mut [])
-                .unwrap()
-                .read
-                .unwrap(),
-        );
+        pins.push(engine.apply_read(completion, &mut []).unwrap().read);
     }
     let owner = engine.prepare_admission(key(6), 98).unwrap();
     for remaining in (1..8).rev() {
@@ -139,7 +133,11 @@ fn unit_pressure_scan_budget_and_credit_exhaustion_do_not_turn_into_unbounded_re
     );
     assert!(engine.admission_owner().is_none());
     for pin in pins {
-        engine.close_read(pin).unwrap();
+        let job = engine.prepare_close(Closing::Read(pin)).unwrap().unwrap();
+        let job = issue(&mut engine, job);
+        let completion = job.close();
+        engine.finished(completion.receipt()).unwrap();
+        engine.apply_close(completion).unwrap();
     }
 
     // A separate small pool makes every credit occupied without claiming a second admission pool.

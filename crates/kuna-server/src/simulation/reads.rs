@@ -12,7 +12,7 @@ use kuna_engine::{
 };
 
 use super::{
-    operations::{digest_for, finish_publication, key_for, setup, submit_job},
+    operations::{close_model_read, digest_for, finish_publication, key_for, setup, submit_job},
     *,
 };
 
@@ -57,7 +57,7 @@ fn open_abc_read(state: &mut Engine) -> PinnedRead<ModelFile> {
 
     let completion = job.open(|_| OpenResult::Opened(abc_file()));
     state.finished(completion.receipt()).unwrap();
-    state.apply_read(completion, &mut []).unwrap().read.unwrap()
+    state.apply_read(completion, &mut []).unwrap().read
 }
 
 fn complete_read_chunk(
@@ -128,137 +128,217 @@ fn sim_read_cancellation_in_every_pending_phase_settles_without_delivery() {
             CancellationPhase::Executing,
             CancellationPhase::AwaitingApplication,
         ] {
-            for retain_cancelled in [false, true] {
-                let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
-                state.recover_value(key_for(0), 3, ABC_DIGEST).unwrap();
-                let job = match stage {
-                    ReadStage::Open => state
-                        .prepare_read::<ModelFile>(key_for(0))
-                        .unwrap()
-                        .unwrap(),
-                    ReadStage::Verification => {
-                        let read = open_abc_read(&mut state);
-                        state.prepare_verification(read).unwrap()
-                    }
-                    ReadStage::Streaming => {
-                        let read = open_abc_read(&mut state);
-                        let job = state.prepare_verification(read).unwrap();
-                        let applied = complete_read_chunk(&mut state, job, &mut []);
-                        assert_eq!(applied.outcome.failure(), None);
-                        let read = applied.read.unwrap();
-                        assert!(read.is_verified());
-                        state.prepare_stream(read).unwrap()
-                    }
-                };
-                let reader = job.reader();
-                let old_entry = state.reader(reader).unwrap().entry();
-                let is_opening = stage == ReadStage::Open;
-                check_read_owners(
-                    &state.operations(),
-                    [1, 0, 0, 0],
-                    usize::from(!is_opening),
-                    is_opening,
-                )
-                .unwrap();
-
-                if cancellation_phase == CancellationPhase::Preparing {
-                    state.cancel_read(reader).unwrap();
-                }
-                let job = submit_job(&mut state, job).unwrap();
-                if cancellation_phase == CancellationPhase::Queued {
-                    state.cancel_read(reader).unwrap();
-                }
-                state.executing(job.id()).unwrap();
-                if cancellation_phase == CancellationPhase::Executing {
-                    state.cancel_read(reader).unwrap();
-                }
-
-                let completion = match stage {
-                    ReadStage::Open => job.open(|_| OpenResult::Opened(abc_file())),
-                    ReadStage::Verification | ReadStage::Streaming => job.read(read_at),
-                };
-                let receipt = completion.receipt();
-                state.finished(receipt).unwrap();
-                if cancellation_phase == CancellationPhase::AwaitingApplication {
-                    state.cancel_read(reader).unwrap();
-                }
-                check_read_owners(
-                    &state.operations(),
-                    [0, 0, 0, 1],
-                    usize::from(!is_opening),
-                    is_opening,
-                )
-                .unwrap();
-                assert_eq!(state.entry(old_entry).unwrap().reader_count(), 1);
-
-                if is_opening {
-                    assert_eq!(state.begin_upload(key_for(0), 1), Err(Failure::Busy));
-                    assert!(state.prepare_eviction(4).unwrap().is_none());
-                } else {
-                    // Already-open operations must neither block replacement nor lose their old pin.
-                    replace_abc_value(&mut state);
-                    assert_eq!(state.inspect(0).stored_bytes, 100);
-                    assert_eq!(state.entry(old_entry).unwrap().state(), EntryState::Retired);
-                }
-
-                let mut output = [0x7f; 3];
-                let applied = if retain_cancelled {
-                    state.apply_read_retained(completion, &mut output).unwrap()
-                } else {
-                    state.apply_read(completion, &mut output).unwrap()
-                };
-                assert_eq!(output, [0x7f; 3]);
-                check_read_owners(&state.operations(), [0; 4], 0, false).unwrap();
-                if retain_cancelled {
-                    let read = applied
-                        .read
-                        .expect("cancelled read retains its physical close owner");
-                    assert_eq!(read.reader(), reader);
-                    assert_eq!(&read.file().unwrap().get_ref()[48..], b"abc");
-                    assert_eq!(state.entry(old_entry).unwrap().reader_count(), 1);
-                    assert_eq!(
-                        state.inspect(0).stored_bytes,
-                        if is_opening { 51 } else { 100 }
-                    );
-                    let job = state.prepare_close(Closing::Read(read)).unwrap();
-                    check_read_owners(&state.operations(), [1, 0, 0, 0], 0, false).unwrap();
-                    let job = submit_job(&mut state, job).unwrap();
-                    state.executing(job.id()).unwrap();
-                    let completion = job.close();
-                    check_read_owners(&state.operations(), [0, 0, 1, 0], 0, false).unwrap();
-                    assert_eq!(state.entry(old_entry).unwrap().reader_count(), 1);
-                    assert_eq!(
-                        state.inspect(0).stored_bytes,
-                        if is_opening { 51 } else { 100 }
-                    );
-                    state.finished(completion.receipt()).unwrap();
-                    check_read_owners(&state.operations(), [0, 0, 0, 1], 0, false).unwrap();
-                    assert!(state.reader(reader).is_some());
-                    state.apply_close(completion).unwrap();
-                } else {
-                    assert!(
-                        applied.read.is_none(),
-                        "{stage:?}, cancelled while {cancellation_phase:?}"
-                    );
-                }
-                assert!(state.reader(reader).is_none());
-                assert_eq!(
-                    state.inspect(0).stored_bytes,
-                    if is_opening { 51 } else { 49 }
-                );
-                check_read_owners(&state.operations(), [0; 4], 0, false).unwrap();
-
-                let next = state
+            let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
+            state.recover_value(key_for(0), 3, ABC_DIGEST).unwrap();
+            let job = match stage {
+                ReadStage::Open => state
                     .prepare_read::<ModelFile>(key_for(0))
                     .unwrap()
-                    .unwrap();
-                assert_ne!(next.reader(), reader);
-                let before = state.inspect(0);
-                assert!(!state.finished(receipt).unwrap());
-                assert_eq!(state.inspect(0), before);
-                state.rollback_read(next).unwrap();
+                    .unwrap(),
+                ReadStage::Verification => {
+                    let read = open_abc_read(&mut state);
+                    state.prepare_verification(read).unwrap()
+                }
+                ReadStage::Streaming => {
+                    let read = open_abc_read(&mut state);
+                    let job = state.prepare_verification(read).unwrap();
+                    let applied = complete_read_chunk(&mut state, job, &mut []);
+                    assert_eq!(applied.outcome.failure(), None);
+                    let read = applied.read;
+                    assert!(read.is_verified());
+                    state.prepare_stream(read).unwrap()
+                }
+            };
+            let reader = job.reader();
+            let old_entry = state.reader(reader).unwrap().entry();
+            let is_opening = stage == ReadStage::Open;
+            check_read_owners(
+                &state.operations(),
+                [1, 0, 0, 0],
+                usize::from(!is_opening),
+                is_opening,
+            )
+            .unwrap();
+
+            if cancellation_phase == CancellationPhase::Preparing {
+                state.cancel_read(reader).unwrap();
             }
+            let job = submit_job(&mut state, job).unwrap();
+            if cancellation_phase == CancellationPhase::Queued {
+                state.cancel_read(reader).unwrap();
+            }
+            state.executing(job.id()).unwrap();
+            if cancellation_phase == CancellationPhase::Executing {
+                state.cancel_read(reader).unwrap();
+            }
+
+            let completion = match stage {
+                ReadStage::Open => job.open(|_| OpenResult::Opened(abc_file())),
+                ReadStage::Verification | ReadStage::Streaming => job.read(read_at),
+            };
+            let receipt = completion.receipt();
+            state.finished(receipt).unwrap();
+            if cancellation_phase == CancellationPhase::AwaitingApplication {
+                state.cancel_read(reader).unwrap();
+            }
+            check_read_owners(
+                &state.operations(),
+                [0, 0, 0, 1],
+                usize::from(!is_opening),
+                is_opening,
+            )
+            .unwrap();
+            assert_eq!(state.entry(old_entry).unwrap().reader_count(), 1);
+
+            if is_opening {
+                assert_eq!(state.begin_upload(key_for(0), 1), Err(Failure::Busy));
+                assert!(state.prepare_eviction(4).unwrap().is_none());
+            } else {
+                // Already-open operations must neither block replacement nor lose their old pin.
+                replace_abc_value(&mut state);
+                assert_eq!(state.inspect(0).stored_bytes, 100);
+                assert_eq!(state.entry(old_entry).unwrap().state(), EntryState::Retired);
+            }
+
+            let mut output = [0x7f; 3];
+            let applied = state.apply_read(completion, &mut output).unwrap();
+            assert_eq!(output, [0x7f; 3]);
+            check_read_owners(&state.operations(), [0; 4], 0, false).unwrap();
+            let read = applied.read;
+            assert_eq!(read.reader(), reader);
+            assert_eq!(&read.file().unwrap().get_ref()[48..], b"abc");
+            assert_eq!(state.entry(old_entry).unwrap().reader_count(), 1);
+            assert_eq!(
+                state.inspect(0).stored_bytes,
+                if is_opening { 51 } else { 100 }
+            );
+            let job = state.prepare_close(Closing::Read(read)).unwrap().unwrap();
+            check_read_owners(&state.operations(), [1, 0, 0, 0], 0, false).unwrap();
+            let job = submit_job(&mut state, job).unwrap();
+            state.executing(job.id()).unwrap();
+            let completion = job.close();
+            check_read_owners(&state.operations(), [0, 0, 1, 0], 0, false).unwrap();
+            assert_eq!(state.entry(old_entry).unwrap().reader_count(), 1);
+            assert_eq!(
+                state.inspect(0).stored_bytes,
+                if is_opening { 51 } else { 100 }
+            );
+            state.finished(completion.receipt()).unwrap();
+            check_read_owners(&state.operations(), [0, 0, 0, 1], 0, false).unwrap();
+            assert!(state.reader(reader).is_some());
+            state.apply_close(completion).unwrap();
+            assert!(state.reader(reader).is_none());
+            assert_eq!(
+                state.inspect(0).stored_bytes,
+                if is_opening { 51 } else { 49 }
+            );
+            check_read_owners(&state.operations(), [0; 4], 0, false).unwrap();
+
+            let next = state
+                .prepare_read::<ModelFile>(key_for(0))
+                .unwrap()
+                .unwrap();
+            assert_ne!(next.reader(), reader);
+            let before = state.inspect(0);
+            assert!(!state.finished(receipt).unwrap());
+            assert_eq!(state.inspect(0), before);
+            state.rollback_read(next).unwrap();
         }
+    }
+}
+
+#[test]
+fn sim_cancelled_read_rollback_preserves_descriptor_through_close_rejections() {
+    for stage in [ReadStage::Open, ReadStage::Verification, ReadStage::Streaming] {
+        let mut state =
+            Engine::new(MODEL_CONFIG, Limits { operations_max: 1, buffers_max: 1 }).unwrap();
+        state.recover_value(key_for(0), 3, ABC_DIGEST).unwrap();
+        let job = match stage {
+            ReadStage::Open => state
+                .prepare_read::<ModelFile>(key_for(0))
+                .unwrap()
+                .unwrap(),
+            ReadStage::Verification => {
+                let read = open_abc_read(&mut state);
+                state.prepare_verification(read).unwrap()
+            }
+            ReadStage::Streaming => {
+                let read = open_abc_read(&mut state);
+                let job = state.prepare_verification(read).unwrap();
+                let read = complete_read_chunk(&mut state, job, &mut []).read;
+                state.prepare_stream(read).unwrap()
+            }
+        };
+        let reader = job.reader();
+        let entry = state.reader(reader).unwrap().entry();
+        state.cancel_read(reader).unwrap();
+        let (_, job) = state
+            .submit(job, Submission::Rejected)
+            .unwrap_err()
+            .into_parts();
+        let returned = state.rollback_read(job).unwrap();
+        assert_eq!(state.operations().available, 1);
+        assert_eq!(state.operations().buffers_available, 1);
+        assert!(
+            state
+                .operations()
+                .namespace_owners
+                .iter()
+                .all(Option::is_none)
+        );
+        if stage == ReadStage::Open {
+            assert!(returned.is_none());
+            assert!(state.reader(reader).is_none());
+            continue;
+        }
+
+        let read = returned.expect("cancelled unissued chunk still owes descriptor closure");
+        assert_eq!(read.reader(), reader);
+        assert_eq!(&read.file().unwrap().get_ref()[48..], b"abc");
+        replace_abc_value(&mut state);
+        let held_open = state
+            .prepare_read::<ModelFile>(key_for(0))
+            .unwrap()
+            .unwrap();
+        let before = state.operations();
+        let (error, closing) = state
+            .prepare_close(Closing::Read(read))
+            .err()
+            .unwrap()
+            .into_parts();
+        assert_eq!(error, OperationError::OperationsFull);
+        assert_eq!(state.operations(), before);
+        assert_eq!(state.entry(entry).unwrap().reader_count(), 1);
+        assert_eq!(state.inspect(0).stored_bytes, 100);
+        let Closing::Read(read) = &closing else {
+            panic!("rejection must retain the read")
+        };
+        assert_eq!(&read.file().unwrap().get_ref()[48..], b"abc");
+        state.rollback_read(held_open).unwrap();
+
+        let job = state.prepare_close(closing).unwrap().unwrap();
+        let (_, job) = state
+            .submit(job, Submission::Rejected)
+            .unwrap_err()
+            .into_parts();
+        assert_eq!(state.operations().preparing, 1);
+        assert_eq!(state.operations().available, 0);
+        assert_eq!(state.entry(entry).unwrap().reader_count(), 1);
+        let job = submit_job(&mut state, job).unwrap();
+        state.executing(job.id()).unwrap();
+        let completion = job.close();
+        assert_eq!(state.entry(entry).unwrap().reader_count(), 1);
+        assert_eq!(state.inspect(0).stored_bytes, 100);
+        assert_eq!(state.operations().available, 0);
+        state.finished(completion.receipt()).unwrap();
+        assert_eq!(state.entry(entry).unwrap().reader_count(), 1);
+        assert_eq!(state.inspect(0).stored_bytes, 100);
+        assert_eq!(state.operations().available, 0);
+        state.apply_close(completion).unwrap();
+        assert!(state.reader(reader).is_none());
+        assert!(state.entry(entry).is_none());
+        assert_eq!(state.inspect(0).stored_bytes, 49);
+        assert_eq!(state.operations().available, 1);
     }
 }
 
@@ -270,7 +350,7 @@ fn sim_lost_close_keeps_retired_pin_credit_and_charge() {
         let read = open_abc_read(&mut state);
         let reader = read.reader();
         let entry = state.reader(reader).unwrap().entry();
-        let job = state.prepare_close(Closing::Read(read)).unwrap();
+        let job = state.prepare_close(Closing::Read(read)).unwrap().unwrap();
         let job = submit_job(&mut state, job).unwrap();
         state.executing(job.id()).unwrap();
         // Neither dropping a lost job nor losing a physical-close result is known settlement.
@@ -359,7 +439,7 @@ fn sim_read_rejection_hashing_streaming_and_unapplied_negative_controls() {
 
     let applied = state.apply_read(completion, &mut []).unwrap();
     assert_eq!(applied.outcome.read_bytes(), 3);
-    let read = applied.read.unwrap();
+    let read = applied.read;
     assert!(read.is_verified());
     assert_eq!(read.verified_bytes(), 3);
 
@@ -382,9 +462,9 @@ fn sim_read_rejection_hashing_streaming_and_unapplied_negative_controls() {
     let applied = state.apply_read(completion, &mut output).unwrap();
     assert_eq!(&output, b"abc");
     assert_eq!(applied.outcome.failure(), None);
-    let read = applied.read.unwrap();
+    let read = applied.read;
     assert_eq!(read.streamed_bytes(), 3);
-    state.close_read(read).unwrap();
+    close_model_read(&mut state, read).unwrap();
     check_read_owners(&state.operations(), [0; 4], 0, false).unwrap();
 }
 
@@ -402,13 +482,11 @@ fn sim_open_fence_allows_private_chunks_and_already_open_reads_to_progress() {
     let namespace_owners = state.operations().namespace_owners;
 
     let job = state.prepare_verification(read).unwrap();
-    let read = complete_read_chunk(&mut state, job, &mut []).read.unwrap();
+    let read = complete_read_chunk(&mut state, job, &mut []).read;
     assert!(read.is_verified());
     let job = state.prepare_stream(read).unwrap();
     let mut output = [0; 3];
-    let read = complete_read_chunk(&mut state, job, &mut output)
-        .read
-        .unwrap();
+    let read = complete_read_chunk(&mut state, job, &mut output).read;
     assert_eq!(&output, b"abc");
 
     let job = state.prepare_write(upload, private, b"x").unwrap();
@@ -423,7 +501,7 @@ fn sim_open_fence_allows_private_chunks_and_already_open_reads_to_progress() {
     assert_eq!(state.operations().available, 3);
 
     state.rollback_read(held_open).unwrap();
-    state.close_read(read).unwrap();
+    close_model_read(&mut state, read).unwrap();
     finish_publication(&mut state, upload, applied.private).unwrap();
     assert!(state.lookup(key_for(1)).is_some());
 }
@@ -440,7 +518,7 @@ fn sim_read_partial_error_and_eof_keep_pin_and_actual_progress() {
         let mut read = open_abc_read(&mut state);
         if is_streaming {
             let job = state.prepare_verification(read).unwrap();
-            read = complete_read_chunk(&mut state, job, &mut []).read.unwrap();
+            read = complete_read_chunk(&mut state, job, &mut []).read;
         }
         let reader = read.reader();
         let job = if is_streaming {
@@ -470,7 +548,7 @@ fn sim_read_partial_error_and_eof_keep_pin_and_actual_progress() {
         assert_eq!(applied.outcome.read_bytes(), 1);
         assert_eq!(applied.outcome.failure(), Some(failure));
         assert!(state.reader(reader).is_some());
-        let read = applied.read.unwrap();
+        let read = applied.read;
         assert_eq!(
             if is_streaming {
                 read.streamed_bytes()
@@ -480,7 +558,7 @@ fn sim_read_partial_error_and_eof_keep_pin_and_actual_progress() {
             1
         );
         let (_, read) = state.prepare_stream(read).err().unwrap().into_parts();
-        state.close_read(read).unwrap();
+        close_model_read(&mut state, read).unwrap();
         assert!(state.reader(reader).is_none());
     }
 }
@@ -497,11 +575,11 @@ fn sim_failed_complete_verification_does_not_permit_streaming() {
         applied.outcome.failure(),
         Some(ReadFailure::ChecksumMismatch)
     );
-    let read = applied.read.unwrap();
+    let read = applied.read;
     assert!(!read.is_verified());
     let (error, read) = state.prepare_stream(read).err().unwrap().into_parts();
     assert_eq!(error, OperationError::State);
-    state.close_read(read).unwrap();
+    close_model_read(&mut state, read).unwrap();
 }
 
 #[test]
@@ -542,16 +620,17 @@ fn sim_read_pressure_returns_owner_for_healthy_retry() {
 
         state.rollback(held_write).unwrap();
         let job = state.prepare_verification(read).unwrap();
-        let read = complete_read_chunk(&mut state, job, &mut []).read.unwrap();
+        let read = complete_read_chunk(&mut state, job, &mut []).read;
         assert!(read.is_verified());
-        state.close_read(read).unwrap();
+        close_model_read(&mut state, read).unwrap();
     }
 }
 
 #[test]
 fn sim_failed_open_retains_pin_through_replacement_until_close() {
     for failure in [ReadFailure::Io, ReadFailure::Corrupt, ReadFailure::MetadataMismatch] {
-        let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
+        let mut state =
+            Engine::new(MODEL_CONFIG, Limits { operations_max: 1, buffers_max: 1 }).unwrap();
         state.recover_value(key_for(0), 3, ABC_DIGEST).unwrap();
         let old_entry = state.lookup(key_for(0)).unwrap();
         let job = state
@@ -565,14 +644,22 @@ fn sim_failed_open_retains_pin_through_replacement_until_close() {
         state.finished(completion.receipt()).unwrap();
         let applied = state.apply_read(completion, &mut []).unwrap();
         assert_eq!(applied.outcome.failure(), Some(failure));
-        let read = applied.read.unwrap();
+        let read = applied.read;
         assert!(read.file().is_none());
 
         replace_abc_value(&mut state);
         assert_eq!(state.inspect(0).stored_bytes, 100);
-        state.close_read(read).unwrap();
+        let held_open = state
+            .prepare_read::<ModelFile>(key_for(0))
+            .unwrap()
+            .unwrap();
+        let before = state.operations();
+        assert_eq!(before.available, 0);
+        assert!(state.prepare_close(Closing::Read(read)).unwrap().is_none());
+        assert_eq!(state.operations(), before);
         assert!(state.entry(old_entry).is_none());
         assert_eq!(state.inspect(0).stored_bytes, 49);
+        state.rollback_read(held_open).unwrap();
     }
 }
 
@@ -583,7 +670,7 @@ fn sim_eviction_holds_physical_unlink_through_application_and_crash_windows() {
         state.recover_value(key_for(0), 3, ABC_DIGEST).unwrap();
         let read = open_abc_read(&mut state);
         assert!(state.prepare_eviction(4).unwrap().is_none());
-        state.close_read(read).unwrap();
+        close_model_read(&mut state, read).unwrap();
 
         let job = state.prepare_eviction(4).unwrap().unwrap();
         let (_, job) = state

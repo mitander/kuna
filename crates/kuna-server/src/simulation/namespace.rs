@@ -153,15 +153,11 @@ fn sim_cancelled_open_orders_same_key_publication_while_another_publication_appl
         .unwrap()
         .unwrap();
     state.rollback_read(read_b).unwrap();
-    // Cancelling A did not free its pin, entry or conflict. Only result application can do so.
+    // Applying cancelled A releases its conflict, not its pin. Close application releases the pin.
     state.finished(completion_a.receipt()).unwrap();
-    assert!(
-        state
-            .apply_read(completion_a, &mut [])
-            .unwrap()
-            .read
-            .is_none()
-    );
+    let read = state.apply_read(completion_a, &mut []).unwrap().read;
+    assert_eq!(state.entry(old_a).unwrap().reader_count(), 1);
+    super::operations::close_model_read(&mut state, read).unwrap();
     assert_eq!(state.entry(old_a).unwrap().reader_count(), 0);
     let publication = state
         .prepare_publication(upload_a, private_a.unwrap())

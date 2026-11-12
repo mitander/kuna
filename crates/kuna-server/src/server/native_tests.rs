@@ -327,7 +327,20 @@ impl Fixture {
             .apply_read(completion, &mut [])
             .unwrap()
             .read
+    }
+
+    fn finish_read(&mut self, read: kuna_engine::PinnedRead<fs::File>) {
+        if let Some(job) = self
+            .server
+            .engine
+            .prepare_close(Closing::Read(read))
             .unwrap()
+        {
+            let job = issue_job(&mut self.server.engine, job);
+            let completion = job.close();
+            self.server.engine.finished(completion.receipt()).unwrap();
+            self.server.engine.apply_close(completion).unwrap();
+        }
     }
 
     fn put(&mut self, body: &[u8]) -> EntryId {
@@ -844,7 +857,7 @@ fn native_publication_errors_preserve_old_value_and_charge_until_cleanup_retry()
             let mut bytes = [0; 3];
             read.file().unwrap().read_exact_at(&mut bytes, 48).unwrap();
             assert_eq!(&bytes, b"old");
-            fixture.server.engine.close_read(read).unwrap();
+            fixture.finish_read(read);
 
             fixture.close_connection(&mut connection).unwrap();
             fixture.cleanup_step().unwrap();
@@ -958,8 +971,8 @@ fn native_rename_completion_retains_namespace_and_descriptors_until_application(
                 fixture.server.engine.entry(old).unwrap().state(),
                 EntryState::Retired
             );
-            fixture.server.engine.close_read(current).unwrap();
-            fixture.server.engine.close_read(reader).unwrap();
+            fixture.finish_read(current);
+            fixture.finish_read(reader);
             fixture.assert_charges(0, 56);
         } else {
             assert_eq!(current_entry, old);
@@ -967,8 +980,8 @@ fn native_rename_completion_retains_namespace_and_descriptors_until_application(
                 fixture.server.engine.entry(entry).unwrap().state(),
                 EntryState::Garbage
             );
-            fixture.server.engine.close_read(current).unwrap();
-            fixture.server.engine.close_read(reader).unwrap();
+            fixture.finish_read(current);
+            fixture.finish_read(reader);
             {
                 let _fault = faults::install(Faults {
                     should_fail_private_unlink: true,

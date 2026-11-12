@@ -235,8 +235,8 @@ impl Server {
                 let output = current
                     .as_mut()
                     .map_or(&mut [][..], |(_, buffer)| &mut **buffer);
-                let applied = checked(self.engine.apply_read_retained(completion, output));
-                let read = applied.read.ok_or(Error::State)?;
+                let applied = checked(self.engine.apply_read(completion, output));
+                let read = applied.read;
                 let Some((request, buffer)) = current else {
                     return self.retire(Closing::Read(read));
                 };
@@ -320,7 +320,8 @@ impl Server {
                 continue;
             };
             match self.engine.prepare_close(closing) {
-                Ok(job) => self.enqueue(DiskJob::Close(job), Continuation::Close)?,
+                Ok(Some(job)) => self.enqueue(DiskJob::Close(job), Continuation::Close)?,
+                Ok(None) => {}
                 Err(rejected) => {
                     let (error, closing) = rejected.into_parts();
                     self.closing[index] = Some(closing);

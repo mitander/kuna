@@ -17,7 +17,7 @@ pub(crate) struct CloseWork {
 pub enum Closing<F> {
     /// A private descriptor whose charge must not be cleaned up before closure.
     Private(EntryId, PrivateFile<F>),
-    /// An idle read whose pin stays active until closure is applied.
+    /// An idle read whose pin stays active until close application, or descriptor-free preparation.
     Read(PinnedRead<F>),
 }
 
@@ -39,8 +39,10 @@ impl<F> Job<Closing<F>> {
 }
 
 impl Engine {
-    /// Claims a close credit for an idle descriptor. Pending read or private work rejects the exact
-    /// owner. On pressure, retain it and retry without permitting private cleanup in the meantime.
+    /// Claims a close credit for an idle descriptor. A read without a descriptor releases its pin
+    /// immediately and returns None, without claiming a credit or issuing physical work.
+    /// Pending read or private work rejects the exact owner. On pressure, retain it and retry
+    /// without permitting private cleanup in the meantime.
     #[expect(
         clippy::result_large_err,
         reason = "Rejection returns inline descriptor ownership"
@@ -48,7 +50,7 @@ impl Engine {
     pub fn prepare_close<F>(
         &mut self,
         closing: Closing<F>,
-    ) -> Result<CloseJob<F>, Rejected<Closing<F>>> {
+    ) -> Result<Option<CloseJob<F>>, Rejected<Closing<F>>> {
         let preparation = (|| {
             let record = match &closing {
                 Closing::Private(entry, _) => CloseWork { entry: *entry, reader: None },
@@ -74,16 +76,27 @@ impl Engine {
             })) {
                 return Err(OperationError::State);
             }
-            let slot = self.available_operation()?;
-            Ok((slot, record))
+            Ok(record)
         })();
-        match preparation {
-            Ok((slot, record)) => {
-                let id = self.prepare_operation(slot, Work::Close(record));
-                Ok(Job { id, payload: closing })
-            }
-            Err(error) => Err(Rejected { error, owned: closing }),
+        let record = match preparation {
+            Ok(record) => record,
+            Err(error) => return Err(Rejected { error, owned: closing }),
+        };
+        if let Closing::Read(read) = &closing
+            && read.file().is_none()
+        {
+            self.core
+                .end_read(read.reader())
+                .expect("idle descriptor-free read retains its pin");
+            return Ok(None);
         }
+
+        let slot = match self.available_operation() {
+            Ok(slot) => slot,
+            Err(error) => return Err(Rejected { error, owned: closing }),
+        };
+        let id = self.prepare_operation(slot, Work::Close(record));
+        Ok(Some(Job { id, payload: closing }))
     }
 
     /// Applies observed closure, then releases the pin and credit exactly once. No filesystem work

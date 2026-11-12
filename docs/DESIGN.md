@@ -635,10 +635,10 @@ rollback releases its unissued fence. Acceptance moves the upload to noncancella
 Read-open claims the same fence when it pins metadata and releases it only when the adapter applies
 the open result, including failure. Eviction claims it at victim selection and releases it after
 successful metadata application or observed unlink failure. Unknown outcomes keep the fence held.
-Cancelling an issued open retains its pin and fence until open-result application. Production then
-releases the open credit/fence but retains the pin and returned descriptor for a worker close job.
-Only close application releases the pin. Failed eviction unlink retains the visible value and
-charge. Successful but unapplied unlink retains its charge and fence.
+Cancelling an issued open retains its pin and fence until open-result application. Application
+releases the open credit/fence but returns the pin and any descriptor for close preparation. If a
+descriptor was opened, only close application releases its pin. Failed eviction unlink retains the
+visible value and charge. Successful but unapplied unlink retains its charge and fence.
 
 ### Operation credits and buffers
 
@@ -682,13 +682,16 @@ application. Partial reads retain actual progress even on error. EOF or failure 
 closes the stream rather than completing it successfully. An error response can retain a failed
 read's file and pin until connection close.
 
-Cancelling pending read work suppresses delivery, not settlement. Production uses
-`apply_read_retained` to recover its descriptor and pin without closing on the owner. A close job
-then drops the descriptor on a worker. Only application of that close releases the pin, including a
-retired version replaced while closure was pending. Idle reads take the same close route. Private
-close jobs retain their entry and same-key fence until application, preventing cleanup or reuse
-before closure. Read closure needs no namespace fence because its pin already retains the version.
-Operation/buffer pressure produces bounded rejection or deferred work, not an invariant failure.
+Cancelling pending read work suppresses delivery, not settlement. `apply_read` always returns its
+descriptor and pin without closing on the owner. Serving and modeled execution retire idle reads
+through `prepare_close` and `apply_close`. A close job drops the descriptor on a worker. Only
+application of that close releases the pin, including a retired version replaced while closure was
+pending. An unissued open has no descriptor, so rollback releases its pin immediately. Close
+preparation also releases a descriptor-free failed read's pin without claiming a credit or issuing
+physical work. Private close jobs retain their entry and same-key fence until application,
+preventing cleanup or reuse before closure. Read closure needs no namespace fence because its pin
+already retains the version. Operation/buffer pressure produces bounded rejection or deferred work,
+not an invariant failure.
 
 ### HTTP continuations and passive maintenance
 

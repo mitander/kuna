@@ -1,7 +1,7 @@
 //! Owned read-open, bounded verification and streaming on the shared operation lifecycle.
 //!
 //! A read keeps its Core pin through failed I/O and error responses. Cancellation of pending work
-//! suppresses delivery, but only application closes returned files and releases the pin. Executors
+//! suppresses delivery, but returns the owner for close preparation and application. Executors
 //! never borrow request buffers. Streaming is possible only after complete-value verification.
 
 use std::io;
@@ -69,7 +69,8 @@ enum ReadState {
 
 /// One read's descriptor, integrity state and pin. Only Engine constructs this owner.
 /// A failed open can own a pin without a descriptor while an error response is pending.
-/// Finish an idle owner with Engine::close_read. Dropping it cannot release the Core pin.
+/// Retire an idle owner through Engine::prepare_close and Engine::apply_close. Dropping it cannot
+/// release the Core pin.
 pub struct PinnedRead<F> {
     reader: ReaderId,
     value: Value,
@@ -161,10 +162,11 @@ pub type ReadJob<F> = Job<ReadOperation<F>>;
 /// A known read result retains all resources until metadata application.
 pub type ReadCompletion<F> = Completion<ReadOperation<F>>;
 
-/// An applied read result. Cancelled work has no deliverable read, but has fully settled its pin.
+/// An applied read result. Cancellation suppresses output, not ownership or close obligations.
 pub struct AppliedRead<F> {
-    /// Returned pin/file owner, including failed-open or failed-verification error responses.
-    pub read: Option<PinnedRead<F>>,
+    /// Returned pin/file owner, including cancelled work and failed reads. Retire obsolete owners
+    /// through Engine::prepare_close and Engine::apply_close before releasing their pins.
+    pub read: PinnedRead<F>,
     /// Actual progress and failure, independent of delivery to an active request.
     pub outcome: ReadOutcome,
 }
@@ -406,7 +408,7 @@ impl Engine {
     }
 
     /// Marks pending read work undeliverable without releasing its pin, credit, buffer or fence.
-    /// Apply the eventual known result even after cancellation. Idle owners use close_read instead.
+    /// Apply the eventual known result even after cancellation. Idle owners use prepare_close.
     pub fn cancel_read(&mut self, reader: ReaderId) -> Result<(), OperationError> {
         for operation in &mut self.operations {
             if let Some(Work::Read(work)) = operation.phase.work_mut()
@@ -419,8 +421,9 @@ impl Engine {
         Err(OperationError::Core(Failure::Stale))
     }
 
-    /// Rolls back an unissued read and returns its descriptor for retry. A cancelled job or an
-    /// unissued open closes its resources and releases its pin. Never use for issued/lost work.
+    /// Rolls back an unissued read. An unissued open has no descriptor and releases its pin
+    /// immediately. A chunk returns its pin/file owner, including cancelled work, for retry or
+    /// prepare_close. Never use for issued/lost work.
     #[expect(
         clippy::result_large_err,
         reason = "Rollback returns inline owned resources without allocation"
@@ -438,9 +441,10 @@ impl Engine {
             self.return_buffer(slot, buffer);
         }
         self.release_operation(job.id);
-        if work.is_cancelled || matches!(work.kind, ReadKind::Open) {
-            self.close_read(job.payload.read)
-                .expect("prepared read retains its pin");
+        if matches!(work.kind, ReadKind::Open) {
+            self.core
+                .end_read(job.payload.read.reader)
+                .expect("unissued open retains its pin without a descriptor");
             Ok(None)
         } else {
             Ok(Some(job.payload.read))
@@ -449,8 +453,9 @@ impl Engine {
 
     /// Applies a known read exactly once, returning its file/pin and releasing credit/buffer/fence.
     /// Streaming copies the actual prefix to caller-owned output before returning the fixed buffer.
-    /// A short output rejects application without losing resources. Cancelled work closes its file
-    /// before releasing its pin and never writes output or returns deliverable resources.
+    /// A short output rejects application without losing resources. Cancelled work never writes
+    /// output, but still returns its owner. Route obsolete reads through prepare_close and
+    /// apply_close. Returning a failed or cancelled read does not authorize delivery or retry.
     #[expect(
         clippy::result_large_err,
         reason = "Rejected outcomes retain inline resources without allocation"
@@ -459,36 +464,6 @@ impl Engine {
         &mut self,
         completion: ReadCompletion<F>,
         output: &mut [u8],
-    ) -> Result<AppliedRead<F>, Rejected<ReadCompletion<F>>> {
-        self.apply_read_inner(completion, output, false)
-    }
-
-    /// Applies progress without dropping a cancelled read on the owner thread. Always returns the
-    /// pin/file owner, including cancelled work. The caller must route obsolete reads through
-    /// prepare_close and apply_close before their pins can be released. Cancellation still
-    /// suppresses streaming output. This transfers closure responsibility, not permission to retry
-    /// a failed read. The controlled apply_read route instead closes cancelled resources inline.
-    #[expect(
-        clippy::result_large_err,
-        reason = "Rejected outcomes retain inline resources"
-    )]
-    pub fn apply_read_retained<F>(
-        &mut self,
-        completion: ReadCompletion<F>,
-        output: &mut [u8],
-    ) -> Result<AppliedRead<F>, Rejected<ReadCompletion<F>>> {
-        self.apply_read_inner(completion, output, true)
-    }
-
-    #[expect(
-        clippy::result_large_err,
-        reason = "Rejected outcomes retain inline resources"
-    )]
-    fn apply_read_inner<F>(
-        &mut self,
-        completion: ReadCompletion<F>,
-        output: &mut [u8],
-        retain_cancelled: bool,
     ) -> Result<AppliedRead<F>, Rejected<ReadCompletion<F>>> {
         let (Ok(Work::Read(work)), Outcome::Read(outcome)) =
             (self.awaiting(&completion), completion.outcome)
@@ -518,37 +493,6 @@ impl Engine {
             self.return_buffer(slot, buffer);
         }
         self.release_operation(completion.job.id);
-        let read = if work.is_cancelled && !retain_cancelled {
-            self.close_read(read).expect("pending read retains its pin");
-            None
-        } else {
-            Some(read)
-        };
         Ok(AppliedRead { read, outcome })
-    }
-
-    /// Closes an idle read's descriptor before releasing its Core pin. Pending work must instead be
-    /// cancelled and applied. Rejection retains the owner unchanged and does not release its pin.
-    #[expect(
-        clippy::result_large_err,
-        reason = "Rejection retains the inline file and pin owner without allocation"
-    )]
-    pub fn close_read<F>(&mut self, read: PinnedRead<F>) -> Result<(), Rejected<PinnedRead<F>>> {
-        let has_pending_read = self.operations.iter().any(|operation| {
-            matches!(operation.phase.work(), Some(Work::Read(work)) if work.reader == read.reader)
-        });
-        if has_pending_read {
-            return Err(Rejected {
-                error: OperationError::State,
-                owned: read,
-            });
-        }
-
-        let reader = read.reader;
-        drop(read);
-        self.core
-            .end_read(reader)
-            .expect("owned idle read retains a live pin");
-        Ok(())
     }
 }
