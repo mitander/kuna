@@ -3,9 +3,8 @@
 The HTTP benchmark measures transfer, pressure and inspection costs with independently expected
 bytes.
 
-Use the [testing guide](../TESTING.md#required-checks-for-a-change) to choose checks. Its
-[Linux preparation](../TESTING.md#run-linux-qualification) and
-[run definitions](../TESTING.md#runs-suites-and-ci-lanes) apply throughout.
+Use the [testing guide](../TESTING.md#required-checks-for-a-change) to choose checks. Follow its
+[Linux preparation](../TESTING.md#run-linux-qualification) before running an experiment.
 
 ## Run an experiment
 

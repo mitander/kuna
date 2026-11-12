@@ -40,8 +40,7 @@ them. A new artifact type doesn't need server-owned recipes or workflow semantic
 Metadata changes go through the
 [coordination owner](docs/DESIGN.md#production-coordination-and-simulation), shared by serving and
 modeled execution. Tests exercise that owner rather than a second coordinator or a wider testing
-API. The [guarantee map](docs/TESTING.md#artifact-contract-evidence) shows where to observe each
-promise.
+API. The [test boundary map](docs/TESTING.md#test-boundaries) shows where to observe each promise.
 
 Inspect the finished diff, including its explanation. If a design changes intentionally, document
 why, what it costs and which checks cover it. [Style](STYLE.md#documentation-responsibilities)

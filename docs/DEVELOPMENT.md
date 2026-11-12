@@ -150,7 +150,6 @@ build their own fixtures and own their temporary stores and listeners.
 A tooling replacement must retire a complete responsibility while preserving its observations and
 process ownership. Compiler-command exit is not daemon retirement. Keep shared process support until
 all consumers move, and retire duplicate implementations. Preserve the
-[protocol/storage and lifecycle checks](TESTING.md#coverage-by-guarantee), credential redaction and
-the executing checkers' input safety and raw negative fixtures. Implementation language or two
-passing copies do not establish reduced maintenance. A complete Rust migration is not a V1 release
-gate.
+[protocol/storage and lifecycle checks](TESTING.md#test-boundaries), credential redaction and the
+executing checkers' input safety and raw negative fixtures. Implementation language or two passing
+copies do not establish reduced maintenance. A complete Rust migration is not a V1 release gate.

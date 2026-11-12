@@ -1,71 +1,59 @@
 # Client qualification
 
-A compiler-cache hit is useful only if the build gets the right output. A cache outage should cost
-less than the work it was meant to save. This guide checks the existing sccache route against
-uncached output controls and keeps the unresolved whole-build outage limit visible.
+A compiler-cache hit is useful only if the build gets the right output. This guide checks the
+released sccache route against uncached controls and keeps the unresolved whole-build outage limit
+visible.
 
 Choose checks with the [testing guide](../TESTING.md#required-checks-for-a-change), then follow its
-[Linux preparation](../TESTING.md#run-linux-qualification) in a fresh owned Linux x86-64 checkout.
-Run xtask commands from the Kuna repository root. The prepared-fixture rerun below uses the ripgrep
-checkout.
+[Linux preparation](../TESTING.md#run-linux-qualification). Run checkout commands from the Kuna
+repository root. The prepared-fixture rerun below uses the ripgrep checkout.
 
 ## Released client and fixture
 
 The fixture builds
 [ripgrep 15.2.0](https://github.com/BurntSushi/ripgrep/tree/e89fff89ac9af12e8d4ce9d5fd07beb408ca730f)
 with its checked lockfile, checksum-pinned
-[sccache 0.18.0](https://github.com/mozilla/sccache/releases/tag/v0.18.0) and Rust 1.98.0. It owns
-`.build/client-fixture` and refuses to reuse a checkout already there. `tests/setup-client.sh`
-downloads the client and fetches dependencies once, before offline builds start.
+[sccache 0.18.0](https://github.com/mozilla/sccache/releases/tag/v0.18.0) and Rust 1.98.0.
+`tests/setup-client.sh` owns `.build/client-fixture`, refuses an existing checkout and prepares
+tools and dependencies before offline builds start.
 
-The fixture uses its own Cargo workspace, temporary cache, targets and loopback listeners. It
-neither changes Kuna's Cargo files nor installs a service. This is source-built, loopback
-qualification, not qualification of an installed remote service.
+The trial owns its stores, Cargo targets, client sockets and loopback listeners. It neither changes
+Kuna's Cargo files nor installs a service. A failed command aborts the trial. Do not retry a
+compiler against its previous outputs. [Fixture retirement](evidence.md#fixture-retirement) must
+finish before dependent roots are removed or the run reports completion.
 
-Transient commands run in separate process sessions. A timeout or interrupted observation kills the
-command's process group and allows up to ten seconds to reap the direct child. The separately
-managed sccache daemon still has explicit shutdown and retirement checks. A failed command aborts
-the run instead of retrying a compiler against the same outputs.
+## Run the client journey
 
-### One two-worker journey
+Run `cargo xtask qualify client --output .build/client-results` from a fresh owned Linux x86-64
+checkout. The journey uses two independent worker roots sharing one cache. It exercises population,
+warm reuse, retained-store restart, cache loss, simultaneous startup and interrupted work.
 
-Run `cargo xtask qualify client --output .build/client-results` from a fresh owned checkout. The
-suite prepares two separate worker roots with independent targets, client sockets, configuration and
-uncached references. A buffering, hashing trace proxy observes each worker's actual HTTP traffic.
-Worker roots are retired after their processes and sockets, not retained as another workload export.
+### Compare outputs and observe startup
 
-The campaign performs eight full four-job ripgrep builds:
+Each worker needs its own uncached reference. Compare complete compiler-output inventories and
+executable behavior, not agreement between two cached builds. Empty or incomplete inventories must
+fail even if they match. Warm and retained-cache restart builds must reuse all eligible
+compilations. Writer builds require no cache-write errors and settled client writes. Those counters
+do not prove physical server settlement.
 
-- Worker A: uncached reference, population, warm reuse, retained-cache restart and empty-cache
-  restart.
-- Worker B: its own uncached reference, shared-cache population and same-root warm reuse.
+Trace both workers' actual startup GETs and PUTs rather than trusting daemon exit status. A 409
+conflict is not publication: require the other worker's successful write of matching bytes in that
+startup pair.
 
-Every cached executable, rlib, metadata and dep-info output must match that worker's uncached
-reference. Independently expected inventories contain 33 rlibs, 33 metadata files and 34 dep-info
-files. Executables also pass a literal search-output check. Warm and retained-restart builds require
-33 hits. All writer builds require zero write errors and settled client writes. These statistics do
-not establish physical server settlement.
+The [live client observer](../../tests/kuna_tooling/client_evidence.py) owns the pinned fixture's
+required work, artifact counts and expected outcomes independently of the execution schedule. The
+scenario owns causal fault ordering and physical observations. Extend both when changing what the
+journey is intended to establish.
 
-`client_evidence.py` checks the live observations and independently specifies required work. It does
-not import the driver's schedule or producer record types. `ClientSuite` owns the ordered writer
-recipe, also used through protected access, while `RipgrepWorkload` collects outputs and statistics.
-Missing work, matching empty inventories and absent startup traffic must fail before completion.
-There is no second semantic reread of client result JSON in the outer qualification runner.
+### Check failure and recovery
 
-The suite runs one compiler-probe fault sequence after the full builds:
+Reject invalid compilation without accepting cached output. An interrupted upload must remain
+invisible, and its private file must retire within the two-second conformance allowance **before**
+one repair and later warm reuse. A client write failure alone is not evidence of that retirement.
+Compare repaired outputs with an uncached control.
 
-- Invalid compilation must report E0425 without hits or compiled outputs. Rustc may emit dep-info.
-- An interrupted upload must remain invisible. Observe physical private-file retirement within the
-  two-second conformance bound **before** one repair and later warm hit. A client write failure is
-  not backend retirement. Never retry a compiler against its previous outputs.
-- An absent backend must produce the expected runtime fallback and startup rejection.
-
-Successful probe outputs, including dep-info, must match a worker-local uncached reference.
-`CompilerProbe` collects these facts without choosing faults or loading ripgrep. The scenario
-arranges faults after startup, and the independent observer judges their results.
-
-This instrumented journey establishes correctness and same-root reuse, not uninstrumented
-performance or a cross-root hit rate.
+Exercise backend absence during both runtime and startup. The current client can fall back at
+runtime yet reject startup. These observations do not establish bounded whole-build fallback.
 
 ### Rerun in a prepared checkout
 
@@ -77,46 +65,21 @@ directory or its parent, set `KUNA_SOURCE_MANIFEST` to its absolute path:
 PYTHONPATH=/path/to/kuna/tests python3 -m kuna_tooling.client
 ```
 
-The rerun executes the same complete eight-build journey and live observer, with fresh owned worker
-roots. It is not an uninstrumented timing mode.
+The rerun executes the complete journey and live observer with fresh owned worker roots. It is not
+an uninstrumented timing mode.
 
 ## Worker-root reuse
 
-The single client journey includes both roots. Worker A populates the shared cache before B builds.
-Each root retains its own output controls and must produce 33 same-root warm hits. A second root's
-bytes cannot serve as the uncached reference.
+The first worker populates the cache before the second builds. Each root must demonstrate its own
+warm reuse and correct outputs. The no-remapping profile imposes no cross-root hit-rate threshold:
+sccache 0.18.0 hashes the compilation working directory and relevant Cargo path inputs. Identical
+source at different roots therefore proves neither reusable keys nor equal executable bytes. General
+path-normalization settings are not evidence of portable Rust keys.
 
-### Worker-local artifact controls
-
-Each cached rlib, metadata and dependency-info file must match that worker's uncached artifact.
-Every executable also needs an independent search-output check. Valid population and warm probe
-controls run before invalid-source rejection.
-
-Full inventories apply to all eight builds and to protected writer/reader output checks. Equality of
-two incomplete inventories is not acceptance.
-
-### Cross-root key limits
-
-The no-remapping profile imposes no cross-root hit-rate threshold. sccache 0.18.0 hashes the
-compilation working directory and relevant Cargo path inputs. Identical source at different roots
-therefore proves neither reusable keys nor equal executable bytes. General path-normalization
-settings are not evidence of portable Rust keys.
-
-### Reuse records and completion
-
-Under `client/`, retain `client-identity.json` and each worker's `results.json`, `http.jsonl`,
-command logs and probe reference. Both workers must make actual startup GET and PUT attempts. An
-overlapping probe PUT may receive 409 under the same-key conflict contract. That response is not
-publication: the live observer requires a successful write of matching length and digest from the
-other worker in that startup pair. Missing traffic, two conflicts, different bytes and other errors
-fail.
-
-Require actual command success, a passed run summary and `client/client-completed.json`. The client
-writes completion only after its live checks and owned-process retirement. The outer checker binds
-source/executable identity and completion without interpreting client result files. Raw files remain
-diagnostics, not a supported saved-report acceptance format. Offline `test_client.py` and
-`test_client_evidence.py` challenge entry points and observers. Native/executable tests retain the
-server's same-key conflict and publication obligations.
+Keep command success, the run summary, worker logs, HTTP traces and uncached references together.
+`client/client-completed.json` follows live acceptance and owned-process retirement. Saved client
+records are diagnostics, not a public certification interface. See
+[reading results](evidence.md#read-completed-results) for their interpretation.
 
 ## Whole-build outage qualification
 

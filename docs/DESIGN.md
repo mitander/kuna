@@ -212,7 +212,7 @@ without waiting for an application producer. Server/service qualification establ
 access, complete bytes and lifecycle behavior. Each application separately establishes
 applicability, useful reuse and fallback for its own profile. Artifact API qualification cannot
 claim build support by preserving compatibility alone. See the
-[guarantee map](TESTING.md#artifact-contract-evidence) and
+[test boundary map](TESTING.md#test-boundaries) and
 [release requirements](#installed-service-qualification).
 
 ### Useful at capacity
@@ -370,8 +370,8 @@ A lost completion or unknown rename outcome takes neither application path. Keep
 and storage obligation until recovery or a proven settlement path resolves it. A missing HTTP reply
 can leave the client uncertain even after the server has applied success. Neither kind of unknown
 outcome is a failed publication to retry blindly. A timeout cannot undo filesystem work. The
-[held-result and native checks](TESTING.md#owned-operations-and-namespace-ordering) exercise these
-distinctions alongside the [integrated worker histories](TESTING.md#integrated-worker-driver).
+[held-result and native checks](TESTING.md#test-boundaries) exercise these distinctions alongside
+the [integrated worker histories](../crates/kuna-server/src/server/native_tests/workers.rs).
 
 ## Reads, replacement and eviction
 
@@ -1134,7 +1134,7 @@ that a replacement must preserve.
 Simulation runs production Engine/Core transitions against a simpler, independent model of values
 and resources. The oracle must expose ownership defects even when production assertions don't fire.
 The [simulation contract](testing/simulation.md#simulation-contract) defines the independent
-observations and fixed-history requirements. Its [guarantee map](TESTING.md#coverage-by-guarantee)
+observations and fixed-history requirements. The [test boundary map](TESTING.md#test-boundaries)
 connects contracts to their observations.
 
 Modeled execution lets tests hold physical outcomes before metadata application, but cannot supply
@@ -1263,7 +1263,8 @@ not an additional admitted request pool.
 
 Progress assumes a scheduled, runnable metadata owner. OS starvation, blocked startup logging,
 process failure, a wedged owner and nginx's shared authentication/CPU capacity can prevent service.
-The [native and protected checks](TESTING.md#integrated-worker-driver) use finite fixture
+The [native checks](TESTING.md#test-boundaries) and
+[protected checks](testing/service-qualification.md#transport-and-roles) use finite fixture
 allowances, not production latency or cancellation guarantees. External probes need a whole-request
 deadline that reports timeout or unavailability when the owner or proxy cannot respond.
 

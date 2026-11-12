@@ -214,7 +214,7 @@ obligations.
 [README](README.md) owns product orientation, current support and quick start.
 [Contributing](CONTRIBUTING.md) is the contributor entry point, and [AGENTS](AGENTS.md) keeps
 agent-specific repository constraints. [Development](docs/DEVELOPMENT.md) owns setup and build/check
-commands. [Testing](docs/TESTING.md) owns check selection, CI and test boundaries.
+commands. [Testing](docs/TESTING.md) owns testing strategy, check selection and CI.
 [Artifact qualification](docs/testing/artifact-qualification.md) owns API and application-client
 acceptance. [Service qualification](docs/testing/service-qualification.md) owns exact-artifact,
 protected-route and installed-service procedures. Client, measurement, evidence, simulation and

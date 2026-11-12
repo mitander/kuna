@@ -1,142 +1,78 @@
 # Qualification observations
 
-A qualification run checks raw observations before reporting success. Keep its source manifest,
-executable, logs, observations and actual command outcome together. A successful command covers the
-selected work, not an installed service or a performance claim.
+A qualification run must check what happened before reporting success. Keep its source manifest,
+executable, logs, raw observations and actual command outcome together. A pass covers the selected
+work, not an installed service or a performance claim.
 
-Use the [testing guide](../TESTING.md#required-checks-for-a-change) to select checks and the
-[run summary](../TESTING.md#run-summaries) to find their results.
+Use the [testing guide](../TESTING.md#required-checks-for-a-change) to select checks.
 
-## Maintained evidence checks
+## Keep acceptance independent of the workload
 
-Offline controls live under `tests/offline/` and are discovered together by `ci`. Native and
-protected observations retain their separate executable entry points.
+A driver supplies work and collects observations. It must not choose the expected result from
+whatever it happened to execute. Require complete work and output inventories, not agreement between
+two potentially incomplete results.
 
-The client command checks its observations live with `client_evidence.py`. Required build
-inventories, artifact cardinalities, worker-local output, strict writer counters and simultaneous
-startup publication have independent expectations there, not in the driver's schedule or producer
-schemas. Matching empty artifact inventories and successful startups without HTTP traffic fail
-through the executing entry point. Prepared reruns and protected writer/reader access use the same
-observer. Live invisibility and physical retirement before repair remain in the causal fault
-scenario.
+| Check                               | Responsibility                                                                                                                                                                                          |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Client correctness and reuse        | The [client observer](../../tests/kuna_tooling/client_evidence.py) independently expects the required builds, worker-local outputs, cache outcomes and startup traffic.                                 |
+| Benchmark completeness and progress | The [benchmark observer](../../tests/kuna_tooling/benchmark_evidence.py) independently expects the requested workload, repetitions and outcome accounting.                                              |
+| Physical effects and fault ordering | Live scenarios and native observers establish bytes, descriptors, cleanup and causal ordering that saved counters cannot reconstruct.                                                                   |
+| Run identity and completion         | The [outer checker](../../tests/kuna_tooling/verify_evidence.py) binds source, executable, selected phases and post-retirement completion. It does not reinterpret the suites' diagnostic result files. |
 
-The benchmark command also checks its observations before completion. `benchmark_evidence.py`
-independently expects the requested repetitions and complete window inventory, cardinalities,
-outcome accounting and progress. It consumes the existing in-memory measurements after daemon
-retirement, without importing the driver's schedule or producer records. Live response and
-allocation observers remain at the boundaries that see those facts.
-[measurement.py](../../tests/kuna_tooling/measurement.py) owns shared identities, store observations
-and HTTP benchmark measurements. It does not sample client resources.
+Challenge these checks with wrong output, missing work, matching empty inventories, missing traffic
+and unsafe input. A control must reach the condition it challenges. Production assertions and
+self-consistent records do not replace independent detection. Coverage of acceptance must exercise
+the executing checks, not just the workload producers.
 
-After child commands finish, `QualificationRun.verify()` calls `verify_evidence.py` before setting
-`passed`. That outer checker independently expects selected phases, checks source/executable/replay
-identities and requires post-retirement completion. Benchmark completion must agree with its
-configuration's repetition count. The outer checker does not reinterpret client or benchmark result
-JSON.
-
-The summary records whether executing verification passed. Current tooling does not accept saved
-summaries as a public input format or promise compatibility with historical layouts.
-
-| Observations                                                                                     | Responsibility and owner                                                                                                                                                                               | Offline controls                                                         |
-| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------ |
-| Selected phases, successful commands and completion                                              | `run.py` owns command outcomes. `verify_evidence.py` independently expects selected phases. Client completion follows live checks and cleanup, not compiler exit alone.                                | `test_linux.py`, `test_evidence.py`, `test_client.py`                    |
-| Source, executable, configuration and replay identities                                          | `evidence_identity.py` binds the full source inventory and exact executable. Equal replay captures and bookmark parameters bind execution, not simulation semantics.                                   | `test_evidence.py`, client profile controls                              |
-| Required client work, complete worker-local output, hits, faults and actual simultaneous startup | `client_evidence.py` judges live facts. `client.py` owns fault ordering, invisibility and cleanup before repair. A conflict needs another worker's matching successful write in the same startup pair. | `test_client.py`, `test_client_evidence.py`, native trace tests          |
-| Protected writer/reader behavior and nonmutation                                                 | The shared client observer checks full parallel builds and read-only counters. `protected_client.py` independently observes stored bytes and owns route/process retirement.                            | `test_client.py`, access configuration tests, required live access lanes |
-| Benchmark inventories, outcome accounting and progress                                           | `benchmark_evidence.py` judges live repetition/window observations before completion. Live byte/resource observers stay in the workload. Unknown publication outcomes are not failed or settled work.  | `test_benchmark_evidence.py`, `test_benchmark.py`, `test_measurement.py` |
-| Bounded stationary regular-file reads and external counters                                      | `evidence_files.py` still reads source and subprocess output. sccache validates consumed external statistics before live acceptance. `evidence_json.py` also serves coverage.                          | `test_files_evidence.py`, `test_client.py`, `test_coverage.py`           |
-
-Client workloads collect outputs and statistics without implementing a second hit/output oracle. The
-independent observer keeps fixed required-work inventories and artifact counts rather than accepting
-whatever the driver happened to run. The executable's literal search result and causal physical
-observations still execute at their direct owners. Replay byte equality retains its existing
-boundary. Identity consistency does not establish later handoff integrity.
-
-The [access checks](service-qualification.md#exercise-protected-tls-and-unix-access) own TLS/Unix
-transport, parallel strict-writer, reader nonmutation and separate-identity guarantees. When a
-workload changes, update its scenario, owning observations and negative controls together. Keep live
-required-work expectations independent of producer records.
+Keep observations at the boundary that can establish them. For example, HTTP 507 can mean admission
+rejection or a later storage failure. Classify the actual response while receiving it, rather than
+inferring admission from counters. [Outcome classification](measurements.md#outcome-classification)
+explains that distinction. Equal replay captures establish repeatability, not simulation semantics.
 
 ## Fixture retirement
 
-[client_fixture.py](../../tests/kuna_tooling/client_fixture.py) owns client/backend sessions, with
-separate compiler-command and daemon retirement. A session owns cleanup before issuing startup, even
-if its command fails or loses its reply. Its process inventory is bounded by the fixture process's
-birth: older host services cannot own its fresh socket roots. Unreadable in-scope processes keep
-retirement unresolved.
+Register cleanup before starting a process: failed startup can still leave a daemon. Retire only
+work owned by the trial, and attempt independent cleanup even when another stop fails. Commands,
+daemons, serving threads and request handlers must retire before dependent roots are removed. A
+closed listener alone is not proof of retirement.
 
-Closing a fixture attempts each independent resource's retirement even when another stop fails.
-[FixtureResources](../../tests/kuna_tooling/resources.py) owns dependent roots for client,
-executable, transport, benchmark and coverage fixtures. It removes them only after all registered
-cleanup succeeds, including when the scenario failed. Failed cleanup reports and retains private
-roots without a directory finalizer. A close retry repeats the cleanup sequence, including final
-credential redaction.
-
-The trace proxy owns and joins both its serving thread and request handlers. Listener closure alone
-cannot settle a held request or its final trace write. Retained roots can contain fixture
-credentials and are not copied into result artifacts. The standalone permission observer keeps its
-no-checkout-import boundary and independently requires its issued children to have retired before
-removing its private workspace.
+If ownership or retirement remains unresolved, fail and retain the roots. Cleanup must also run
+after a failed scenario. Retained roots can contain fixture credentials and must not be copied into
+result artifacts. The shared [resource owner](../../tests/kuna_tooling/resources.py) implements
+these lifetime and cleanup rules.
 
 ## Read completed results
 
-Check the original command or CI job outcome, then inspect `summary.json` and raw observations.
-Common preparation runs `ci`, `native` and exact-executable replay. The selected client command runs
-one complete two-worker journey. A common-only run qualifies no client or measurement suite.
+Check the original command or CI job outcome, then inspect `summary.json` and its referenced logs,
+identities and raw observations. Every selected phase must pass. A killed runner may leave status
+`running`. Suite completion follows live acceptance and owned-process retirement, not compiler exit
+alone. A common-only run qualifies no client or measurement suite.
 
-Current tooling does not automatically detect later report corruption, inconsistent persisted
-summaries or incomplete copied handoffs. It also does not semantically recheck client or benchmark
-diagnostic files between the live observer and outer completion. A saved `passed` field or
-completion marker alone does not prove execution. Actual command success and the executing observers
-remain necessary.
+A saved `passed` field or completion marker does not prove execution. Diagnostic files are not
+independently recertified after completion. Consistent records cannot establish an honest producer
+or reconstruct unobserved work. There is no public saved-report certification interface or
+compatibility promise for historical layouts. Keep historical reports unchanged with their producing
+source and original command outcomes. Do not rewrite records or manifests to fit current code.
 
-Keep historical reports unchanged with their producing source and original command outcomes. A
-historical checker only checks its own format. Do not rewrite records or manifests to fit current
-code.
+## Bind results to their inputs
 
-## Source identity
+The run checks source paths and digests against the manifest and binds the exact executable and
+effective configuration. The inventory covers the source checked by preparation, not just a selected
+suite's imports. Paths are workspace-relative so checkout and Cargo target locations do not supply
+identity. `KUNA_RUN_ID` and `KUNA_SOURCE_ID` are caller labels, not verified identities. Changed
+inputs require new evidence even when the Git revision is unchanged.
 
-The executing check compares every source path and digest with the run manifest. Broad provenance is
-intentional: preparation runs CI across all inventoried tests. It is not a dependency-inventory
-system and does not narrow identity to a suite's imports.
+## Read retained files safely
 
-Replay identity covers product package sources, manifests/build scripts, the workspace
-manifest/lockfile, Cargo configuration and formatter/lint configuration hashed by the server build
-script. Qualification also includes maintained fixtures, xtask and Python type-check configuration.
-Paths are workspace-relative, independent of checkout and Cargo target directories.
+File-based verification reads stationary outputs after the producing child commands retire, with a
+trusted, stationary source root. Descriptor-relative reads reject traversal, symlinks, hard links
+and nonregular files. Detected size or timestamp changes fail acceptance. This is not an atomic
+snapshot and does not support hostile concurrent writers.
 
-`KUNA_RUN_ID` and `KUNA_SOURCE_ID` remain optional caller labels. They do not supply content
-identity or prove execution. A different Git HEAD with identical inputs does not change those
-inputs, but historical results never automatically qualify changed source.
-
-## Observation limits
-
-Rust's simulation tests own semantic expectations, including fixed cancellation snapshots. The
-qualification checker does not interpret simulation or Core debug-page layouts. Equal captures still
-compare every diagnostic byte.
-
-Benchmark windows omit response bodies. The live aggregate observer can validate the recorded 507
-error/rejection split, not independently prove rejection before admission. The response observer
-checks the rejection body while receiving the response. Consistent records cannot establish an
-honest producer, replay historical responses or reconstruct work that never ran.
-
-## Input safety
-
-After child retirement, the checker reads stationary output with a trusted, stationary source root.
-Component-relative descriptor reads reject traversal, symlinks, hard links and nonregular files.
-Detected size or timestamp changes fail acceptance. This is not an atomic snapshot and does not
-support hostile concurrent writers.
-
-| Read scope            | Limit                                           |
-| --------------------- | ----------------------------------------------- |
-| Each selected root    | 4,000 files and 512 MiB of cumulative reads     |
-| Each JSON/source file | 4 MiB                                           |
-| Executable            | 128 MiB                                         |
-| Phase logs            | Remaining root budget, without parsing contents |
-
-Filesystem calls have no hard wall-clock deadline. Invalid or incomplete observations fail the run.
-Reader and malformed-input controls remain in `ci`. Coverage collection still requires execution of
-`verify_evidence.py`, because it remains the qualification oracle.
+The [file reader](../../tests/kuna_tooling/evidence_files.py) and
+[identity checker](../../tests/kuna_tooling/evidence_identity.py) own file, count and cumulative
+read bounds. Filesystem calls have no hard wall-clock deadline. Invalid, oversized or incomplete
+inputs must fail the run, with malformed-input controls in ordinary CI.
 
 ## Change acceptance
 
