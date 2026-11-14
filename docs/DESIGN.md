@@ -696,11 +696,14 @@ not an invariant failure.
 ### HTTP continuations and passive maintenance
 
 A connection waiting on disk owns an operation identity, cancellation identity and diagnostic
-progress, not a borrowed worker buffer. The driver retains at most one continuation per Engine
-credit. Completion routing finds that identity among the fixed connection slots. A disconnected or
-reused slot cannot receive an old result. The owner still applies that result and retires returned
-resources. Upload setup, writes, verification, streaming and admission after eviction all resume
-through explicit phases. A short socket write retains the connection output copy unchanged.
+progress, not a borrowed worker buffer. Operation-specific pending-request variants determine
+cancellation ownership, diagnostic phase and progress together. Callers cannot independently pair an
+upload cancellation owner with a read phase tag. The driver retains at most one continuation per
+Engine credit. Completion routing finds that identity among the fixed connection slots. A
+disconnected or reused slot cannot receive an old result. The owner still applies that result and
+retires returned resources. Upload setup, writes, verification, streaming and admission after
+eviction all resume through explicit phases. A short socket write retains the connection output copy
+unchanged.
 
 An unissued queue rejection keeps the exact Preparing job in its bounded continuation for another
 nonblocking offer. If the request disconnects while publication is still unissued, the driver rolls
@@ -1188,8 +1191,11 @@ reach Kuna.
 The protected profile uses distinct private data and operator Unix sockets, with no backend TCP
 listener. The operator socket admits only inspection GETs/pages. Its separate admission cannot be
 obtained by reserving slots after parsing on a shared listener, where incomplete data headers could
-already exhaust classification capacity. Omitting the operator socket keeps legacy single-listener
-behavior without independent operator capacity.
+already exhaust classification capacity. Operator requests have their own header/response state,
+which cannot hold upload reservations, pinned readers or pending disk jobs. They share protocol
+parsing, response encoding and socket helpers with data requests, not resource-bearing phases.
+Omitting the operator socket keeps legacy single-listener behavior without independent operator
+capacity.
 
 Store ownership, private modes, trusted socket parents and group-restricted 0660 sockets prevent
 local bypass. End users must not join the proxy group. Kuna never replaces existing socket entries

@@ -8,8 +8,8 @@ use kuna_engine::{AdmissionProgress, OperationError};
 use rustix::event::PollFlags;
 
 use super::{
-    Admission, CONNECTION_COUNT, Connection, ConnectionAction, ConnectionPhase, ConnectionView,
-    DiskJob, Download, Error, Output, Owner, Phase, Request, Server, Upload, UploadStart,
+    Admission, CONNECTION_COUNT, Connection, ConnectionAction, ConnectionView, DiskJob, Download,
+    Error, Output, Phase, Request, Server, Upload, UploadStart, connection::PendingRequest,
     jobs::Continuation, operation_error, read_rejection, receive, response, send, upload_rejection,
 };
 use crate::{
@@ -129,12 +129,7 @@ impl Server {
                     else {
                         return Err(Error::State);
                     };
-                    request.wait(
-                        job.id(),
-                        Owner::Admission(owner),
-                        0,
-                        ConnectionPhase::Headers,
-                    );
+                    request.wait(job.id(), PendingRequest::Admission { admission: owner });
                     return self.enqueue(DiskJob::Evict(job), Continuation::Admission(admission));
                 }
                 Ok(AdmissionProgress::Continue) | Err(OperationError::OperationsFull) => {
@@ -200,12 +195,7 @@ impl Server {
             Err(OperationError::OperationsFull) => return Ok(()),
             Err(error) => return Err(operation_error(error)),
         };
-        request.wait(
-            job.id(),
-            Owner::Reservation(start.id),
-            0,
-            ConnectionPhase::Headers,
-        );
+        request.wait(job.id(), PendingRequest::Setup { upload: start.id });
         self.enqueue(DiskJob::Setup(job), Continuation::Setup(start))
     }
 
@@ -234,12 +224,7 @@ impl Server {
             }
             Err(error) => return Err(operation_error(error)),
         };
-        request.wait(
-            job.id(),
-            Owner::Reader(job.reader()),
-            0,
-            ConnectionPhase::Headers,
-        );
+        request.wait(job.id(), PendingRequest::ReadOpen { reader: job.reader() });
         self.enqueue(DiskJob::Open(job), Continuation::Open)
     }
 
@@ -277,9 +262,10 @@ impl Server {
         };
         request.wait(
             job.id(),
-            Owner::Reservation(start.id),
-            start.written_bytes,
-            ConnectionPhase::Upload,
+            PendingRequest::Write {
+                upload: start.id,
+                written_bytes: start.written_bytes,
+            },
         );
         self.enqueue(DiskJob::Write(job), Continuation::Write(start))
     }
@@ -294,10 +280,7 @@ impl Server {
             Ok(job) => job,
             Err(rejected) => {
                 let (error, file) = rejected.into_parts();
-                request.phase = Phase::Upload(Upload {
-                    file: file.ok_or(Error::State)?,
-                    ..upload
-                });
+                request.phase = Phase::Upload(Upload { file, ..upload });
                 return if pressure(error) || error == OperationError::Core(Failure::Busy) {
                     Ok(())
                 } else {
@@ -307,9 +290,7 @@ impl Server {
         };
         request.wait(
             job.id(),
-            Owner::None,
-            upload.written_bytes,
-            ConnectionPhase::Upload,
+            PendingRequest::Publication { written_bytes: upload.written_bytes },
         );
         self.enqueue(
             DiskJob::PublishClosed(job),
@@ -380,7 +361,7 @@ impl Server {
             }
             Phase::Verify(_) => {
                 let read = request.take_read()?;
-                let progress = read.verified_bytes();
+                let verified_bytes = read.verified_bytes();
                 let reader = read.reader();
                 let job = match self.engine.prepare_verification(read) {
                     Ok(job) => job,
@@ -396,9 +377,7 @@ impl Server {
                 };
                 request.wait(
                     job.id(),
-                    Owner::Reader(reader),
-                    progress,
-                    ConnectionPhase::Verify,
+                    PendingRequest::Verification { reader, verified_bytes },
                 );
                 self.enqueue(DiskJob::Read(job), Continuation::Verify)?;
             }
@@ -413,7 +392,7 @@ impl Server {
                     return Ok(ConnectionAction::Close);
                 }
                 let read = request.take_read()?;
-                let progress = read.streamed_bytes();
+                let streamed_bytes = read.streamed_bytes();
                 let reader = read.reader();
                 let job = match self.engine.prepare_stream(read) {
                     Ok(job) => job,
@@ -432,9 +411,7 @@ impl Server {
                 };
                 request.wait(
                     job.id(),
-                    Owner::Reader(reader),
-                    progress,
-                    ConnectionPhase::Send,
+                    PendingRequest::Streaming { reader, streamed_bytes },
                 );
                 self.enqueue(DiskJob::Read(job), Continuation::Stream)?;
             }

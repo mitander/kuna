@@ -217,7 +217,7 @@ fn native_cancelled_open_orders_same_key_publication_without_blocking_other_keys
     let job = fixture
         .server
         .engine
-        .prepare_publication(upload, private.unwrap())
+        .prepare_publication(upload, private)
         .unwrap();
     let completion = fixture
         .execute_job(job, |job, storage| {

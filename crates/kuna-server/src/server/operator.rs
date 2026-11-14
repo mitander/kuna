@@ -8,8 +8,8 @@ use std::io;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use super::{
-    Connection, ConnectionAction, Error, Phase, Request, Server, fatal_invariant, receive,
-    response, send, transport::Listener,
+    Connection, ConnectionAction, Error, Output, Server, fatal_invariant, receive, response, send,
+    transport::{Listener, Socket},
 };
 use crate::{
     configuration,
@@ -28,9 +28,45 @@ const CONNECTIONS_MAX: usize = 2;
 const LIFETIME_MS: u64 = 1_000;
 const OUTPUT_BYTES: usize = CAPTURE_BYTES_MAX + 1024;
 
+/// Fixed operator buffers and transport state, with no data-request resource owners.
+struct OperatorConnection {
+    request: Option<OperatorRequest>,
+    request_prefix: Box<[u8]>,
+    buffer: Box<[u8]>,
+}
+
+struct OperatorRequest {
+    socket: Socket,
+    deadline_ms: u64,
+    phase: OperatorPhase,
+}
+
+/// Operator requests cannot enter upload, pinned-read or pending-job phases.
+enum OperatorPhase {
+    Headers { used_bytes: usize },
+    Response(Output),
+}
+
+impl OperatorRequest {
+    fn new(socket: impl Into<Socket>, deadline_ms: u64) -> Self {
+        Self {
+            socket: socket.into(),
+            deadline_ms,
+            phase: OperatorPhase::Headers { used_bytes: 0 },
+        }
+    }
+
+    /// Begins output only after successful encoding. On failure, discard partial buffer bytes.
+    fn respond(&mut self, buffer: &mut [u8], message: response::Message<'_>) -> Result<(), Error> {
+        let used_bytes = message.encode(buffer)?;
+        self.phase = OperatorPhase::Response(Output { used_bytes, sent_bytes: 0 });
+        Ok(())
+    }
+}
+
 pub(super) struct Operator {
     listener: Listener,
-    connections: [Connection; CONNECTIONS_MAX],
+    connections: [OperatorConnection; CONNECTIONS_MAX],
     rejected_count: u64,
 }
 
@@ -40,7 +76,7 @@ impl Operator {
     pub(super) fn bind(path: &std::path::Path) -> io::Result<Self> {
         Ok(Self {
             listener: Listener::bind(&configuration::Endpoint::Unix(path.to_owned()))?,
-            connections: std::array::from_fn(|_| Connection {
+            connections: std::array::from_fn(|_| OperatorConnection {
                 request: None,
                 request_prefix: vec![0; HEADER_BYTES_MAX].into_boxed_slice(),
                 buffer: vec![0; OUTPUT_BYTES].into_boxed_slice(),
@@ -59,7 +95,7 @@ impl Operator {
                 None => PollFd::new(&self.listener, PollFlags::empty()),
                 Some(request) => PollFd::new(
                     &request.socket,
-                    if matches!(request.phase, Phase::Response(_)) {
+                    if matches!(request.phase, OperatorPhase::Response(_)) {
                         PollFlags::OUT
                     } else {
                         PollFlags::IN
@@ -114,8 +150,10 @@ impl Operator {
                     if let Some(connection) =
                         self.connections.iter_mut().find(|c| c.request.is_none())
                     {
-                        connection.request =
-                            Some(Request::new(socket, now_ms.saturating_add(LIFETIME_MS)));
+                        connection.request = Some(OperatorRequest::new(
+                            socket,
+                            now_ms.saturating_add(LIFETIME_MS),
+                        ));
                     } else {
                         self.rejected_count = self.rejected_count.saturating_add(1);
                     }
@@ -149,14 +187,14 @@ impl Operator {
 
     fn step(
         server: &Server,
-        connection: &mut Connection,
+        connection: &mut OperatorConnection,
         events: PollFlags,
         views: &[Option<ConnectionView>; CONNECTION_COUNT],
         operator: OperatorView,
     ) -> Result<ConnectionAction, Error> {
         let request = connection.request.as_mut().ok_or(Error::State)?;
         match &mut request.phase {
-            Phase::Headers { used_bytes } if events.contains(PollFlags::IN) => {
+            OperatorPhase::Headers { used_bytes } if events.contains(PollFlags::IN) => {
                 let Some(count) = receive(
                     &request.socket,
                     &mut connection.request_prefix[*used_bytes..],
@@ -181,12 +219,16 @@ impl Operator {
                                 } else if received.len() != head_bytes {
                                     Some(response::INVALID_BODY)
                                 } else {
-                                    server.respond_inspection(
-                                        request,
-                                        &mut connection.buffer,
+                                    let mut capture = [0; CAPTURE_BYTES_MAX];
+                                    let body = server.encode_inspection(
+                                        &mut capture,
                                         slot,
                                         views,
                                         Some(operator),
+                                    )?;
+                                    request.respond(
+                                        &mut connection.buffer,
+                                        response::inspection(body),
                                     )?;
                                     None
                                 }
@@ -201,14 +243,13 @@ impl Operator {
                     request.respond(&mut connection.buffer, response::HEAD_TOO_LARGE)?;
                 }
             }
-            Phase::Response(response) if events.contains(PollFlags::OUT) => {
-                if response.output.sent_bytes == response.output.used_bytes {
+            OperatorPhase::Response(output) if events.contains(PollFlags::OUT) => {
+                if output.sent_bytes == output.used_bytes {
                     return Ok(ConnectionAction::Close);
                 }
-                return send(&request.socket, &connection.buffer, &mut response.output);
+                return send(&request.socket, &connection.buffer, output);
             }
-            Phase::Headers { .. } | Phase::Response(_) => {}
-            _ => return Err(Error::State),
+            OperatorPhase::Headers { .. } | OperatorPhase::Response(_) => {}
         }
         Ok(ConnectionAction::KeepOpen)
     }

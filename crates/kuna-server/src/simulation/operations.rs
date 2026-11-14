@@ -221,7 +221,7 @@ pub(super) fn complete_write_with_lifecycles(
         limits,
     )?;
     let applied = state
-        .apply(completion)
+        .apply_write(completion)
         .map_err(|rejected| rejected.into_parts().0)?;
     require(
         applied.outcome.failure().is_some() == should_fail,
@@ -408,7 +408,7 @@ mod tests {
             .into_parts();
         assert_eq!(error, OperationError::Submission);
         check_credits(&state.operations(), [1, 0, 0, 0]).unwrap();
-        let private = state.rollback(returned).unwrap();
+        let private = state.rollback_write(returned).unwrap();
         assert!(private.file().get_ref().is_empty());
         check_credits(&state.operations(), [0; 4]).unwrap();
 
@@ -437,7 +437,7 @@ mod tests {
         });
         assert_eq!(state.upload(upload).unwrap().written_bytes(), 0);
         assert_eq!(state.inspect(0).reserved_bytes, 52);
-        let (error, completion) = state.apply(completion).err().unwrap().into_parts();
+        let (error, completion) = state.apply_write(completion).err().unwrap().into_parts();
         assert_eq!(error, OperationError::State);
         check_credits(&state.operations(), [0, 0, 1, 0]).unwrap();
         let receipt = completion.receipt();
@@ -455,7 +455,7 @@ mod tests {
             Err(Error::Check("operation credit owners"))
         ));
 
-        let AppliedWrite { private, outcome, delivered } = state.apply(completion).unwrap();
+        let AppliedWrite { private, outcome, delivered } = state.apply_write(completion).unwrap();
         assert!(delivered);
         assert_eq!(outcome.written_bytes(), 3);
         assert_eq!(outcome.failure(), Some(kuna_engine::WriteFailure::DiskFull));
@@ -558,10 +558,10 @@ mod tests {
             assert_eq!(state.upload(second).unwrap().written_bytes(), 0);
             assert_eq!(state.operations().preparing, 1);
             assert_eq!(state.operations().buffers_available, 0);
-            let first = state.rollback(job).unwrap();
+            let first = state.rollback_write(job).unwrap();
             assert_eq!(*first.file(), 11);
             let job = state.prepare_write(second, returned, b"b").unwrap();
-            let returned = state.rollback(job).unwrap();
+            let returned = state.rollback_write(job).unwrap();
             assert_eq!(*returned.file(), 22);
             assert_eq!(state.operations().available, limits.operations_max);
             assert_eq!(state.operations().buffers_available, 1);
@@ -790,7 +790,7 @@ mod tests {
             state.prepare_setup::<ModelFile>(first).err(),
             Some(OperationError::OperationsFull)
         );
-        state.rollback(job).unwrap();
+        state.rollback_write(job).unwrap();
         setup(&mut state, first).unwrap();
     }
 

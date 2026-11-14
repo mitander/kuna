@@ -87,7 +87,7 @@ fn replace_abc_value(state: &mut Engine) {
 
     let completion = job.execute(|file, bytes| file.write(bytes));
     state.finished(completion.receipt()).unwrap();
-    let applied = state.apply(completion).unwrap();
+    let applied = state.apply_write(completion).unwrap();
     finish_publication(state, upload, applied.private).unwrap();
 }
 
@@ -494,7 +494,7 @@ fn sim_open_fence_allows_private_chunks_and_already_open_reads_to_progress() {
     state.executing(job.id()).unwrap();
     let completion = job.execute(|file, bytes| file.write(bytes));
     state.finished(completion.receipt()).unwrap();
-    let applied = state.apply(completion).unwrap();
+    let applied = state.apply_write(completion).unwrap();
     assert!(applied.delivered);
     assert_eq!(applied.outcome.written_bytes(), 1);
     assert_eq!(state.operations().namespace_owners, namespace_owners);
@@ -618,7 +618,7 @@ fn sim_read_pressure_returns_owner_for_healthy_retry() {
             );
         }
 
-        state.rollback(held_write).unwrap();
+        state.rollback_write(held_write).unwrap();
         let job = state.prepare_verification(read).unwrap();
         let read = complete_read_chunk(&mut state, job, &mut []).read;
         assert!(read.is_verified());

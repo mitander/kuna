@@ -246,7 +246,7 @@ fn put(executor: &mut Executor, engine: &mut Engine, body: &[u8]) -> EntryId {
     else {
         panic!("expected write completion");
     };
-    let applied = engine.apply(completion).unwrap();
+    let applied = engine.apply_write(completion).unwrap();
     assert!(applied.delivered);
     assert_eq!(applied.outcome.failure(), None);
     let job = engine.prepare_publication(upload, applied.private).unwrap();
@@ -437,7 +437,7 @@ fn native_executor_partial_write_and_cancelled_generation_settle_then_make_healt
     let (DiskCompletion::Write(completion), _store) = returned.into_parts() else {
         panic!("write result");
     };
-    let applied = engine.apply(completion).unwrap();
+    let applied = engine.apply_write(completion).unwrap();
     assert!(!applied.delivered);
     assert_eq!(applied.outcome.written_bytes(), 2);
     assert!(applied.outcome.failure().is_some());

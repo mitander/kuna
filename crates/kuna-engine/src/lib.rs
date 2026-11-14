@@ -31,7 +31,7 @@
 //! let private = PrivateFile::new(Vec::<u8>::new());
 //! let job = engine.prepare_write(upload, private, b"abc").unwrap();
 //! let (_, job) = engine.submit(job, Submission::Rejected).unwrap_err().into_parts();
-//! let private = engine.rollback(job).unwrap();
+//! let private = engine.rollback_write(job).unwrap();
 //!
 //! // No executor wrote to this modeled file.
 //! assert!(private.file().is_empty());
@@ -244,7 +244,7 @@ mod tests {
         );
         assert_eq!(engine.operations(), before);
 
-        engine.rollback(job).unwrap();
+        engine.rollback_write(job).unwrap();
         let before = engine.operations();
         assert!(catch_unwind(AssertUnwindSafe(|| engine.release_operation(id))).is_err());
         assert_eq!(engine.operations(), before);
@@ -294,9 +294,9 @@ mod tests {
                     engine.executing(id).unwrap();
                     let completion = job.execute(|_, bytes| Ok(bytes.len()));
                     engine.finished(completion.receipt()).unwrap();
-                    engine.apply(completion).unwrap();
+                    engine.apply_write(completion).unwrap();
                 } else {
-                    engine.rollback(job).unwrap();
+                    engine.rollback_write(job).unwrap();
                 }
             }));
             assert!(result.is_err(), "write apply={apply}");
@@ -391,6 +391,56 @@ mod tests {
         let engine = Engine::new(Config::standard(1024), Limits::default()).unwrap();
         let snapshot = engine.operations();
         assert_eq!((snapshot.available, snapshot.buffers_available), (8, 8));
+    }
+
+    #[test]
+    fn unit_publication_rejection_returns_private_owner_without_claiming_credit_or_fence() {
+        let mut engine = Engine::new(
+            Config::standard(1024),
+            Limits { operations_max: 1, buffers_max: 1 },
+        )
+        .unwrap();
+        let incomplete = engine.begin_upload(kuna_core::Key::Probe, 1).unwrap();
+        let private = PrivateFile::new(Box::new(123_u32));
+        let owner = &**private.file() as *const u32;
+        let (error, private) = engine
+            .prepare_publication(incomplete, private)
+            .err()
+            .unwrap()
+            .into_parts();
+        assert_eq!(error, OperationError::Core(Failure::Length));
+        assert_eq!(&**private.file() as *const u32, owner);
+        assert_eq!(engine.operations().available, 1);
+        assert_eq!(engine.operations().namespace_owners, [None; OPERATIONS_MAX]);
+
+        let other = engine
+            .begin_upload(kuna_core::Key::object(&[b'a'; 64]).unwrap(), 0)
+            .unwrap();
+        let occupied = engine.prepare_write(incomplete, private, b"x").unwrap();
+        let private = PrivateFile::new(Box::new(456_u32));
+        let owner = &**private.file() as *const u32;
+        let (error, private) = engine
+            .prepare_publication(other, private)
+            .err()
+            .unwrap()
+            .into_parts();
+        assert_eq!(error, OperationError::OperationsFull);
+        assert_eq!(&**private.file() as *const u32, owner);
+        assert_eq!(
+            engine.upload(other).unwrap().state(),
+            kuna_core::UploadState::Ready
+        );
+        assert_eq!(engine.operations().available, 0);
+        assert_eq!(engine.operations().namespace_owners, [None; OPERATIONS_MAX]);
+
+        let _ = engine.rollback_write(occupied).unwrap();
+        let job = engine.prepare_publication(other, private).unwrap();
+        assert_eq!(engine.operations().available, 0);
+        assert!(engine.operations().namespace_owners[0].is_some());
+        let private = engine.rollback_lifecycle(job).unwrap().unwrap();
+        assert_eq!(&**private.file() as *const u32, owner);
+        assert_eq!(engine.operations().available, 1);
+        assert_eq!(engine.operations().namespace_owners, [None; OPERATIONS_MAX]);
     }
 
     #[test]

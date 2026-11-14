@@ -181,7 +181,7 @@ impl Server {
                 self.write_upload_chunk(request, buffer, start.buffered_bytes)
             }
             (Continuation::Write(start), DiskCompletion::Write(completion)) => {
-                let applied = checked(self.engine.apply(completion));
+                let applied = checked(self.engine.apply_write(completion));
                 let Some((request, _)) = current else {
                     return self.retire(Closing::Private(start.entry, applied.private));
                 };

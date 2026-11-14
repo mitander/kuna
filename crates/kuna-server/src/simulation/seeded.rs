@@ -790,7 +790,7 @@ impl History {
             }
             Err(rejected) => {
                 let (error, file) = rejected.into_parts();
-                self.execution.uploads[index].private = file;
+                self.execution.uploads[index].private = Some(file);
                 if !matches!(
                     error,
                     OperationError::Core(Failure::Busy) | OperationError::OperationsFull

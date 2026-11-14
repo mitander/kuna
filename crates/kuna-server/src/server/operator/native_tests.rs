@@ -55,17 +55,17 @@ fn native_operator_retires_physically_blocked_output_at_its_absolute_deadline() 
 
     // Construct a maximum bounded response at its actual owner. This test controls only transport
     // setup, not metadata or the scheduler. Literal body size is independent of capture encoding.
-    let mut request = Request::new(producer, server.now_ms() + 1000);
+    let mut request = OperatorRequest::new(producer, server.now_ms() + 1000);
     request
         .respond(
             &mut operator.connections[0].buffer,
             response::inspection(&[b'x'; 16384]),
         )
         .unwrap();
-    let Phase::Response(response) = &request.phase else {
+    let OperatorPhase::Response(output) = &request.phase else {
         panic!("response phase")
     };
-    let total_bytes = response.output.used_bytes;
+    let total_bytes = output.used_bytes;
     operator.connections[0].request = Some(request);
     server.operator = Some(operator);
     let core_before = server.engine.inspect(0);
@@ -78,15 +78,15 @@ fn native_operator_retires_physically_blocked_output_at_its_absolute_deadline() 
             .request
             .as_ref()
             .expect("output must not expire before observing backpressure");
-        let Phase::Response(response) = &request.phase else {
+        let OperatorPhase::Response(output) = &request.phase else {
             panic!("response phase")
         };
         let mut fd = [PollFd::new(&request.socket, PollFlags::OUT)];
         poll(&mut fd, Some(&Timespec { tv_sec: 0, tv_nsec: 0 })).unwrap();
         if !fd[0].revents().contains(PollFlags::OUT) {
-            assert!(response.output.sent_bytes > 0);
+            assert!(output.sent_bytes > 0);
             assert!(
-                response.output.sent_bytes < total_bytes,
+                output.sent_bytes < total_bytes,
                 "must independently observe unsent output"
             );
             break;

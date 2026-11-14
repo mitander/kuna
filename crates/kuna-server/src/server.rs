@@ -30,8 +30,7 @@ use crate::{
     executor::{DiskExecutor, DiskJob, Settings},
     files::{self, Files},
     inspection::{
-        CAPTURE_BYTES_MAX, CONNECTION_COUNT, Capture, ConnectionPhase, ConnectionView,
-        OperatorView, Readiness,
+        CAPTURE_BYTES_MAX, CONNECTION_COUNT, Capture, ConnectionView, OperatorView, Readiness,
     },
 };
 
@@ -362,6 +361,19 @@ impl Server {
         views: &[Option<ConnectionView>; CONNECTION_COUNT],
         operator: Option<OperatorView>,
     ) -> Result<(), Error> {
+        let mut output = [0; CAPTURE_BYTES_MAX];
+        let body = self.encode_inspection(&mut output, slot, views, operator)?;
+        request.respond(buffer, response::inspection(body))
+    }
+
+    /// Encodes applied facts without changing request phases or acquiring resource ownership.
+    fn encode_inspection<'a>(
+        &self,
+        output: &'a mut [u8; CAPTURE_BYTES_MAX],
+        slot: usize,
+        views: &[Option<ConnectionView>; CONNECTION_COUNT],
+        operator: Option<OperatorView>,
+    ) -> Result<&'a [u8], Error> {
         let (allocation_count, allocated_bytes) = crate::allocation::counts();
         let operations = self.engine.operations();
         let capture = Capture {
@@ -387,9 +399,7 @@ impl Server {
             application_allocated_bytes: allocated_bytes,
             file_io_concurrency_max: Settings::default().workers_max as u32,
         };
-        let mut output = [0; CAPTURE_BYTES_MAX];
-        let body = crate::diagnostic::encode(&mut output, &capture).map_err(|_| Error::Encoding)?;
-        request.respond(buffer, response::inspection(body))
+        crate::diagnostic::encode(output, &capture).map_err(|_| Error::Encoding)
     }
 }
 

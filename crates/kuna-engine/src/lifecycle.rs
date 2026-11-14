@@ -140,12 +140,13 @@ impl<F> Completion<UploadLifecycle<F>> {
 }
 
 impl Engine {
-    fn claim_lifecycle<F>(
+    // Preserve the input's ownership shape on rejection. Only a claimed job stores an optional file.
+    fn claim_lifecycle<F, P: Into<Option<PrivateFile<F>>>>(
         &mut self,
         record: Lifecycle,
         value: Value,
-        private: Option<PrivateFile<F>>,
-    ) -> Result<LifecycleJob<F>, Rejected<Option<PrivateFile<F>>>> {
+        private: P,
+    ) -> Result<LifecycleJob<F>, Rejected<P>> {
         let slot = match self.available_operation() {
             Ok(slot) => slot,
             Err(error) => {
@@ -156,7 +157,7 @@ impl Engine {
         let id = self.prepare_operation(slot, Work::Lifecycle(record));
         Ok(Job {
             id,
-            payload: UploadLifecycle { record, value, private },
+            payload: UploadLifecycle { record, value, private: private.into() },
         })
     }
 
@@ -206,7 +207,7 @@ impl Engine {
         &mut self,
         upload: UploadId,
         private: PrivateFile<F>,
-    ) -> Result<LifecycleJob<F>, Rejected<Option<PrivateFile<F>>>> {
+    ) -> Result<LifecycleJob<F>, Rejected<PrivateFile<F>>> {
         let preparation = (|| {
             let description = self
                 .core
@@ -245,7 +246,7 @@ impl Engine {
         let (description, value) = match preparation {
             Ok(facts) => facts,
             Err(error) => {
-                return Err(Rejected { error, owned: Some(private) });
+                return Err(Rejected { error, owned: private });
             }
         };
 
@@ -257,7 +258,7 @@ impl Engine {
                 request: Some(description.request_id()),
             },
             value,
-            Some(private),
+            private,
         )
     }
 

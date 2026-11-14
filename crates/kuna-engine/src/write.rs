@@ -242,7 +242,7 @@ impl Engine {
         clippy::result_large_err,
         reason = "Rollback returns inline resources without allocation"
     )]
-    pub fn rollback<F>(
+    pub fn rollback_write<F>(
         &mut self,
         job: WriteJob<F>,
     ) -> Result<PrivateFile<F>, Rejected<WriteJob<F>>> {
@@ -261,7 +261,7 @@ impl Engine {
         clippy::result_large_err,
         reason = "Rejected outcomes retain resources without allocation"
     )]
-    pub fn apply<F>(
+    pub fn apply_write<F>(
         &mut self,
         completion: WriteCompletion<F>,
     ) -> Result<AppliedWrite<F>, Rejected<WriteCompletion<F>>> {

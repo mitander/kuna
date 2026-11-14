@@ -307,7 +307,7 @@ impl Fixture {
         let completion = self
             .execute_job(job, |job, _| job.execute(files::write_private))
             .unwrap();
-        let written = self.server.engine.apply(completion).unwrap();
+        let written = self.server.engine.apply_write(completion).unwrap();
         assert!(written.delivered);
         assert_eq!(written.outcome.written_bytes(), body.len());
         assert_eq!(written.outcome.failure(), None);
@@ -744,7 +744,7 @@ fn native_private_body_partial_error_applies_progress_before_cancel_and_cleanup(
             let completion = fixture
                 .execute_job(job, |job, _| job.execute(files::write_private))
                 .unwrap();
-            let applied = fixture.server.engine.apply(completion).unwrap();
+            let applied = fixture.server.engine.apply_write(completion).unwrap();
             assert!(applied.delivered);
             assert_eq!(applied.outcome.written_bytes(), prefix_bytes);
             assert!(applied.outcome.failure().is_some());
@@ -1038,7 +1038,7 @@ fn native_cancelled_owned_write_settles_before_cleanup_after_slot_reuse() {
     assert!(path.is_file());
     assert_eq!(fixture.server.engine.operations().awaiting_application, 1);
     let AppliedWrite { private: file, outcome, delivered } =
-        fixture.server.engine.apply(completion).unwrap();
+        fixture.server.engine.apply_write(completion).unwrap();
     assert!(!delivered);
     assert_eq!(outcome.written_bytes(), 4);
     assert_eq!(outcome.failure(), None);

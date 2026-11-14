@@ -21,7 +21,7 @@ fn written(state: &mut Engine, key: Key, body: &[u8]) -> (UploadId, PrivateFile<
     state.executing(job.id()).unwrap();
     let completion = job.execute(|file, bytes| file.write(bytes));
     state.finished(completion.receipt()).unwrap();
-    let applied = state.apply(completion).unwrap();
+    let applied = state.apply_write(completion).unwrap();
     assert!(applied.delivered);
     assert_eq!(applied.outcome.written_bytes(), body.len());
     (upload, applied.private)
@@ -111,7 +111,7 @@ fn sim_cancelled_open_orders_same_key_publication_while_another_publication_appl
         state.upload(upload_a).unwrap().state(),
         UploadState::Receiving
     );
-    assert_eq!(private_a.as_ref().unwrap().file().get_ref(), b"a");
+    assert_eq!(private_a.file().get_ref(), b"a");
 
     // B can admit and execute a replacement while A's physical open result is held.
     let (upload_b, private_b) = written(&mut state, key_for(1), b"bbb");
@@ -159,9 +159,7 @@ fn sim_cancelled_open_orders_same_key_publication_while_another_publication_appl
     assert_eq!(state.entry(old_a).unwrap().reader_count(), 1);
     super::operations::close_model_read(&mut state, read).unwrap();
     assert_eq!(state.entry(old_a).unwrap().reader_count(), 0);
-    let publication = state
-        .prepare_publication(upload_a, private_a.unwrap())
-        .unwrap();
+    let publication = state.prepare_publication(upload_a, private_a).unwrap();
     let (_, publication) = state
         .submit(publication, Submission::Rejected)
         .unwrap_err()
