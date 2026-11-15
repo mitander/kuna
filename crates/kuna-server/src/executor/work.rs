@@ -100,11 +100,13 @@ impl DiskJob {
         let completion = match self {
             Self::Setup(job) => DiskCompletion::Lifecycle(job.setup(|entry| {
                 let Ok(file) = store.create(entry) else {
-                    return SetupResult { private: None, succeeded: false };
+                    return SetupResult::Failed { private: None };
                 };
                 let mut private = PrivateFile::new(file);
-                let succeeded = files::write_initial_envelope(private.file_mut()).is_ok();
-                SetupResult { private: Some(private), succeeded }
+                match files::write_initial_envelope(private.file_mut()) {
+                    Ok(()) => SetupResult::Created(private),
+                    Err(_) => SetupResult::Failed { private: Some(private) },
+                }
             })),
             Self::Write(job) => DiskCompletion::Write(job.execute(files::write_private)),
             #[cfg(test)]

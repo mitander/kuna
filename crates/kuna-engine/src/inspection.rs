@@ -225,11 +225,15 @@ impl Engine {
                     view.reader = Some(record.reader);
                     view.kind = Some(match record.kind {
                         ReadKind::Open => OperationKind::ReadOpen,
-                        ReadKind::Chunk(ReadChunkKind::Verify) => OperationKind::Verify,
-                        ReadKind::Chunk(ReadChunkKind::Stream) => OperationKind::Stream,
+                        ReadKind::Chunk { kind, offset_bytes, count_bytes, .. } => {
+                            view.offset_bytes = offset_bytes;
+                            view.count_bytes = count_bytes;
+                            match kind {
+                                ReadChunkKind::Verify => OperationKind::Verify,
+                                ReadChunkKind::Stream => OperationKind::Stream,
+                            }
+                        }
                     });
-                    view.offset_bytes = record.offset_bytes;
-                    view.count_bytes = record.count_bytes;
                 }
                 Work::Eviction(_) => {
                     view.kind = Some(OperationKind::Evict);

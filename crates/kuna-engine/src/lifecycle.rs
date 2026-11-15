@@ -41,11 +41,14 @@ pub type LifecycleJob<F> = Job<UploadLifecycle<F>>;
 pub type LifecycleCompletion<F> = Completion<UploadLifecycle<F>>;
 
 /// Physical setup result. A failed initialization must still return any created descriptor.
-pub struct SetupResult<F> {
-    /// Created descriptor, including an empty or partly initialized file on failure.
-    pub private: Option<PrivateFile<F>>,
-    /// True only if both creation and the initial envelope write completed.
-    pub succeeded: bool,
+pub enum SetupResult<F> {
+    /// Creation and the initial envelope write completed, retaining the initialized file.
+    Created(PrivateFile<F>),
+    /// A known creation or initialization failure, retaining any file created before failure.
+    Failed {
+        /// Created descriptor, including an empty or partly initialized file on failure.
+        private: Option<PrivateFile<F>>,
+    },
 }
 
 /// An applied upload result. Close any returned descriptor before requesting cleanup.
@@ -63,7 +66,7 @@ impl<F> Job<UploadLifecycle<F>> {
     /// A panic or lost result retains the coordinator's credit and storage charge.
     ///
     /// # Panics
-    /// Panics for a job not from [`Engine::prepare_setup`] or callback success without a file.
+    /// Panics for a job not from [`Engine::prepare_setup`].
     /// Submit before execution. Apply its start notification before recording the returned result.
     pub fn setup(
         mut self,
@@ -71,15 +74,19 @@ impl<F> Job<UploadLifecycle<F>> {
     ) -> LifecycleCompletion<F> {
         assert_eq!(self.payload.record.kind, UploadKind::Setup);
 
-        let result = create(self.payload.record.entry);
-        assert!(
-            !result.succeeded || result.private.is_some(),
-            "successful setup needs a file"
-        );
-        self.payload.private = result.private;
+        let succeeded = match create(self.payload.record.entry) {
+            SetupResult::Created(private) => {
+                self.payload.private = Some(private);
+                true
+            }
+            SetupResult::Failed { private } => {
+                self.payload.private = private;
+                false
+            }
+        };
         Completion {
             job: self,
-            outcome: Outcome::Lifecycle(result.succeeded),
+            outcome: Outcome::Lifecycle(succeeded),
         }
     }
 

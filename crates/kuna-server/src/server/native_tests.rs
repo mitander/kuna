@@ -287,8 +287,10 @@ impl Fixture {
             .execute_job(job, |job, storage| {
                 job.setup(|entry| {
                     let mut private = PrivateFile::new(storage.create(entry).unwrap());
-                    let succeeded = files::write_initial_envelope(private.file_mut()).is_ok();
-                    SetupResult { private: Some(private), succeeded }
+                    match files::write_initial_envelope(private.file_mut()) {
+                        Ok(()) => SetupResult::Created(private),
+                        Err(_) => SetupResult::Failed { private: Some(private) },
+                    }
                 })
             })
             .unwrap();
@@ -1083,8 +1085,10 @@ fn native_owned_setup_and_unlink_retain_descriptors_and_charges_until_applicatio
     });
     let completion = job.setup(|entry| {
         let mut file = PrivateFile::new(fixture.server.storage.create(entry).unwrap());
-        let success = files::write_initial_envelope(file.file_mut()).is_ok();
-        SetupResult { private: Some(file), succeeded: success }
+        match files::write_initial_envelope(file.file_mut()) {
+            Ok(()) => SetupResult::Created(file),
+            Err(_) => SetupResult::Failed { private: Some(file) },
+        }
     });
     let path = fixture.private_path(entry);
     assert_eq!(fs::metadata(&path).unwrap().len(), 7);

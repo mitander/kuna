@@ -228,6 +228,73 @@ mod tests {
     }
 
     #[test]
+    fn unit_read_finished_rejects_impossible_progress_without_releasing_owners() {
+        use crate::operation::Outcome;
+
+        for is_open in [true, false] {
+            let mut engine = Engine::new(Config::standard(1024), Limits::default()).unwrap();
+            engine
+                .recover_value(kuna_core::Key::Probe, 3, [0; 32])
+                .unwrap();
+            let job = engine
+                .prepare_read::<()>(kuna_core::Key::Probe)
+                .unwrap()
+                .unwrap();
+            let job = queue_job(&mut engine, job);
+            engine.executing(job.id()).unwrap();
+            let completion = job.open(|_| OpenResult::Opened(()));
+            let completion = if is_open {
+                completion
+            } else {
+                engine.finished(completion.receipt()).unwrap();
+                let read = engine.apply_read(completion, &mut []).unwrap().read;
+                let job = engine.prepare_verification(read).unwrap();
+                let job = queue_job(&mut engine, job);
+                engine.executing(job.id()).unwrap();
+                job.read(|_, bytes, _| {
+                    bytes.fill(0);
+                    Ok(bytes.len())
+                })
+            };
+            let before = engine.operations();
+            let core_before = engine.inspect(0);
+            let receipt = completion.receipt();
+            let offered_bytes = if is_open { 0 } else { 3 };
+
+            for failure in [None, Some(ReadFailure::Io)] {
+                let invalid = Receipt {
+                    id: receipt.id,
+                    outcome: Outcome::Read(ReadOutcome { read_bytes: offered_bytes + 1, failure }),
+                };
+                assert_eq!(engine.finished(invalid), Err(OperationError::Length));
+                assert_eq!(engine.operations(), before);
+                assert_eq!(engine.inspect(0), core_before);
+            }
+            if !is_open {
+                let incomplete = Receipt {
+                    id: receipt.id,
+                    outcome: Outcome::Read(ReadOutcome { read_bytes: 2, failure: None }),
+                };
+                assert_eq!(engine.finished(incomplete), Err(OperationError::Length));
+                assert_eq!(engine.operations(), before);
+                assert_eq!(engine.inspect(0), core_before);
+            }
+
+            assert!(engine.finished(receipt).unwrap());
+            let read = engine.apply_read(completion, &mut []).unwrap().read;
+            let job = engine.prepare_close(Closing::Read(read)).unwrap().unwrap();
+            let job = queue_job(&mut engine, job);
+            engine.executing(job.id()).unwrap();
+            let completion = job.close();
+            engine.finished(completion.receipt()).unwrap();
+            engine.apply_close(completion).unwrap();
+            assert_eq!(engine.operations().available, 8);
+            assert_eq!(engine.operations().buffers_available, 8);
+            assert_eq!(engine.readers().count(), 0);
+        }
+    }
+
+    #[test]
     fn unit_guard_operation_claim_and_release_preconditions() {
         use std::panic::{AssertUnwindSafe, catch_unwind};
 

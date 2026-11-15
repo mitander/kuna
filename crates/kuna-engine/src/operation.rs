@@ -256,8 +256,12 @@ impl Engine {
                     (Work::Eviction(_), Outcome::Eviction(_)) => {}
                     (Work::Close(_), Outcome::Close) => {}
                     (Work::Read(read), Outcome::Read(outcome)) => {
-                        if outcome.read_bytes > read.count_bytes
-                            || (outcome.failure.is_none() && outcome.read_bytes != read.count_bytes)
+                        let count_bytes = match read.kind {
+                            crate::read::ReadKind::Open => 0,
+                            crate::read::ReadKind::Chunk { count_bytes, .. } => count_bytes,
+                        };
+                        if outcome.read_bytes > count_bytes
+                            || (outcome.failure.is_none() && outcome.read_bytes != count_bytes)
                         {
                             return Err(OperationError::Length);
                         }

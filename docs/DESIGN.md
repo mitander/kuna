@@ -667,9 +667,10 @@ pool. Body writes, verification and streaming take transfer buffers. Open, publi
 jobs need a credit but no transfer buffer. Exhausted operation generations retire permanently and
 are reported separately from available credits. A rejected submission returns the job in Preparing
 state. Explicit rollback returns its credit and any buffer without applying bytes. Merely receiving
-a completion returns neither. Setup returns a created descriptor even after a partial envelope
-failure. Application cancels failed setup and retains its full cleanup charge. Failed unlink retains
-that charge for retry, while successful unlink releases it only at application.
+a completion returns neither. Setup success carries the initialized descriptor. Known failure
+retains any descriptor created before initialization failed. Application cancels failed setup and
+retains its full cleanup charge. Failed unlink retains that charge for retry, while successful
+unlink releases it only at application.
 
 An entry cannot be reaped while any write for it remains pending, including an unapplied or missing
 outcome. Before releasing its charge, the adapter must close the returned descriptor and observe

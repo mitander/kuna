@@ -120,11 +120,16 @@ pub(crate) enum ReadChunkKind {
     Stream,
 }
 
-/// Runtime read kind, separate from upload lifecycles and diagnostic labels.
+/// Copied read coordination: only chunks claim a buffer slot and bounded body progress facts.
 #[derive(Clone, Copy)]
 pub(crate) enum ReadKind {
     Open,
-    Chunk(ReadChunkKind),
+    Chunk {
+        kind: ReadChunkKind,
+        offset_bytes: u64,
+        count_bytes: usize,
+        buffer_slot: usize,
+    },
 }
 
 /// Copied coordination facts. Cancellation and buffer-slot ownership never move to the executor.
@@ -134,9 +139,6 @@ pub(crate) struct ReadWork {
     pub(crate) request: RequestId,
     pub(crate) entry: EntryId,
     pub(crate) kind: ReadKind,
-    pub(crate) offset_bytes: u64,
-    pub(crate) count_bytes: usize,
-    pub(crate) buffer_slot: Option<usize>,
     pub(crate) is_cancelled: bool,
 }
 
@@ -294,9 +296,6 @@ impl Engine {
             request: description.request_id(),
             entry: description.entry(),
             kind: ReadKind::Open,
-            offset_bytes: 0,
-            count_bytes: 0,
-            buffer_slot: None,
             is_cancelled: false,
         };
         let read = PinnedRead {
@@ -387,10 +386,12 @@ impl Engine {
             reader: read.reader,
             request: description.request_id(),
             entry: description.entry(),
-            kind: ReadKind::Chunk(kind),
-            offset_bytes,
-            count_bytes,
-            buffer_slot: Some(buffer_slot),
+            kind: ReadKind::Chunk {
+                kind,
+                offset_bytes,
+                count_bytes,
+                buffer_slot,
+            },
             is_cancelled: false,
         };
 
@@ -436,9 +437,12 @@ impl Engine {
             return Err(Rejected { error: OperationError::State, owned: job });
         };
 
-        if let ReadExecution::Chunk { buffer, .. } = job.payload.execution {
-            let slot = work.buffer_slot.expect("prepared chunk owns a buffer slot");
-            self.return_buffer(slot, buffer);
+        match (work.kind, job.payload.execution) {
+            (ReadKind::Open, ReadExecution::Open) => {}
+            (ReadKind::Chunk { buffer_slot, .. }, ReadExecution::Chunk { buffer, .. }) => {
+                self.return_buffer(buffer_slot, buffer);
+            }
+            _ => unreachable!("read execution matches its prepared kind"),
         }
         self.release_operation(job.id);
         if matches!(work.kind, ReadKind::Open) {
@@ -473,8 +477,11 @@ impl Engine {
                 owned: completion,
             });
         };
-        let copies_output =
-            !work.is_cancelled && matches!(work.kind, ReadKind::Chunk(ReadChunkKind::Stream));
+        let copies_output = !work.is_cancelled
+            && matches!(
+                work.kind,
+                ReadKind::Chunk { kind: ReadChunkKind::Stream, .. }
+            );
         if copies_output && output.len() < outcome.read_bytes {
             return Err(Rejected {
                 error: OperationError::Length,
@@ -483,14 +490,15 @@ impl Engine {
         }
 
         let ReadOperation { read, execution } = completion.job.payload;
-        if let ReadExecution::Chunk { buffer, .. } = execution {
-            if copies_output {
-                output[..outcome.read_bytes].copy_from_slice(&buffer[..outcome.read_bytes]);
+        match (work.kind, execution) {
+            (ReadKind::Open, ReadExecution::Open) => {}
+            (ReadKind::Chunk { buffer_slot, .. }, ReadExecution::Chunk { buffer, .. }) => {
+                if copies_output {
+                    output[..outcome.read_bytes].copy_from_slice(&buffer[..outcome.read_bytes]);
+                }
+                self.return_buffer(buffer_slot, buffer);
             }
-            let slot = work
-                .buffer_slot
-                .expect("completed chunk retains its buffer slot");
-            self.return_buffer(slot, buffer);
+            _ => unreachable!("read execution matches its prepared kind"),
         }
         self.release_operation(completion.job.id);
         Ok(AppliedRead { read, outcome })

@@ -268,10 +268,8 @@ pub(super) fn setup(state: &mut Engine, upload: UploadId) -> Result<PrivateFile<
     let job = state.prepare_setup(upload)?;
     let job = submit_job(state, job)?;
     state.executing(job.id())?;
-    let completion = job.setup(|_| SetupResult {
-        private: Some(PrivateFile::new(ModelFile::new(Vec::new()))),
-        succeeded: true,
-    });
+    let completion =
+        job.setup(|_| SetupResult::Created(PrivateFile::new(ModelFile::new(Vec::new()))));
     apply_lifecycle(state, completion)?
         .private
         .ok_or(Error::Check("setup file missing"))
@@ -795,6 +793,70 @@ mod tests {
     }
 
     #[test]
+    fn sim_setup_results_retain_created_files_and_settle_only_at_application() {
+        for (result, expected_bytes, succeeds) in [
+            (
+                SetupResult::Created(PrivateFile::new(ModelFile::new(vec![0; 48]))),
+                Some(&[0; 48][..]),
+                true,
+            ),
+            (SetupResult::Failed { private: None }, None, false),
+            (
+                SetupResult::Failed {
+                    private: Some(PrivateFile::new(ModelFile::new(vec![7; 7]))),
+                },
+                Some(&[7; 7][..]),
+                false,
+            ),
+        ] {
+            let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
+            let upload = state.begin_upload(key_for(0), 8).unwrap();
+            let entry = state.upload(upload).unwrap().entry();
+            let job = state.prepare_setup(upload).unwrap();
+            let job = submit_job(&mut state, job).unwrap();
+            state.executing(job.id()).unwrap();
+
+            let completion = job.setup(|created_entry| {
+                assert_eq!(created_entry, entry);
+                result
+            });
+            let receipt = completion.receipt();
+            assert!(state.finished(receipt).unwrap());
+            check_owned_credits(&state.operations(), [0; 4], [0, 0, 0, 1]).unwrap();
+            assert_eq!(state.inspect(0).reserved_bytes, 56);
+            assert_eq!(state.inspect(0).stored_bytes, 0);
+            assert_eq!(state.upload(upload).unwrap().written_bytes(), 0);
+
+            let applied = state.apply_lifecycle(completion).unwrap();
+            assert_eq!(applied.succeeded, succeeds);
+            assert!(applied.delivered);
+            assert_eq!(
+                applied
+                    .private
+                    .as_ref()
+                    .map(|private| private.file().get_ref().as_slice()),
+                expected_bytes
+            );
+            assert_eq!(state.upload(upload).is_some(), succeeds);
+            assert_eq!(
+                state.inspect(0).reserved_bytes,
+                if succeeds { 56 } else { 0 }
+            );
+            assert_eq!(state.inspect(0).stored_bytes, if succeeds { 0 } else { 56 });
+            check_owned_credits(&state.operations(), [0; 4], [0; 4]).unwrap();
+            assert!(!state.finished(receipt).unwrap());
+
+            drop(applied.private);
+            if succeeds {
+                state.cancel_upload(upload).unwrap();
+            }
+            cleanup(&mut state, entry).unwrap();
+            assert_eq!(state.inspect(0).reserved_bytes, 0);
+            assert_eq!(state.inspect(0).stored_bytes, 0);
+        }
+    }
+
+    #[test]
     fn sim_setup_outlives_cancellation_and_retains_partial_file_and_cleanup_charge() {
         let mut config = MODEL_CONFIG;
         config.uploads_max = 1;
@@ -811,9 +873,8 @@ mod tests {
             state.prepare_cleanup::<ModelFile>(entry).err(),
             Some(OperationError::State)
         );
-        let completion = job.setup(|_| SetupResult {
+        let completion = job.setup(|_| SetupResult::Failed {
             private: Some(PrivateFile::new(ModelFile::new(vec![7; 7]))),
-            succeeded: false,
         });
         let receipt = completion.receipt();
         assert!(state.finished(receipt).unwrap());
