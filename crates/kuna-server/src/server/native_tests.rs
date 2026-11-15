@@ -25,7 +25,7 @@ use std::{
 
 use kuna_core::{Config, EntryId, Key, UploadId};
 use kuna_engine::{
-    AppliedLifecycle, AppliedWrite, Completion, Job, PrivateFile, SetupResult, Submission,
+    AppliedUpload, AppliedWrite, Completion, Job, PrivateFile, SetupResult, Submission,
 };
 
 use super::*;
@@ -232,11 +232,11 @@ impl Fixture {
 
     // Direct Engine/adapter histories control execution, notification and application explicitly.
     // HTTP phase tests instead use complete(), which routes the executor events in production code.
-    fn execute_job<P>(
+    fn execute_job<P, R>(
         &mut self,
         job: Job<P>,
-        execute: impl FnOnce(Job<P>, &Files) -> Completion<P>,
-    ) -> Result<Completion<P>, Error> {
+        execute: impl FnOnce(Job<P>, &Files) -> Completion<R>,
+    ) -> Result<Completion<R>, Error> {
         let job = issue_job(&mut self.server.engine, job);
         let completion = execute(job, &self.server.storage);
         assert!(self.server.engine.finished(completion.receipt()).unwrap());
@@ -294,7 +294,7 @@ impl Fixture {
                 })
             })
             .unwrap();
-        let setup = self.server.engine.apply_lifecycle(completion).unwrap();
+        let setup = self.server.engine.apply_setup(completion).unwrap();
         assert!(setup.succeeded && setup.delivered);
         (upload, setup.private.unwrap())
     }
@@ -945,7 +945,7 @@ fn native_rename_completion_retains_namespace_and_descriptors_until_application(
             assert_eq!(fixture.server.engine.finished(receipt).unwrap(), !notified);
         }
 
-        let applied = fixture.server.engine.apply_lifecycle(completion).unwrap();
+        let applied = fixture.server.engine.apply_publication(completion).unwrap();
         assert_eq!(applied.succeeded, succeeds);
         assert!(applied.delivered);
         let returned = applied.private.unwrap();
@@ -1024,11 +1024,7 @@ fn native_cancelled_owned_write_settles_before_cleanup_after_slot_reuse() {
     fixture.cleanup_step().unwrap();
     assert!(path.is_file());
     assert_eq!(
-        fixture
-            .server
-            .engine
-            .prepare_cleanup::<std::fs::File>(entry)
-            .err(),
+        fixture.server.engine.prepare_cleanup(entry).err(),
         Some(kuna_engine::OperationError::State)
     );
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 52);
@@ -1105,11 +1101,11 @@ fn native_owned_setup_and_unlink_retain_descriptors_and_charges_until_applicatio
             .unwrap()
     );
     assert_eq!(fixture.server.engine.operations().awaiting_application, 1);
-    let AppliedLifecycle {
+    let AppliedUpload {
         private: file,
         succeeded: success,
         delivered,
-    } = fixture.server.engine.apply_lifecycle(completion).unwrap();
+    } = fixture.server.engine.apply_setup(completion).unwrap();
     assert!(!success && !delivered);
     let file = file.unwrap();
     let held = file.file().metadata().unwrap();
@@ -1117,11 +1113,7 @@ fn native_owned_setup_and_unlink_retain_descriptors_and_charges_until_applicatio
     assert_eq!((held.dev(), held.ino()), (named.dev(), named.ino()));
     assert_eq!(held.len(), 7);
     drop(file);
-    let job = fixture
-        .server
-        .engine
-        .prepare_cleanup::<std::fs::File>(entry)
-        .unwrap();
+    let job = fixture.server.engine.prepare_cleanup(entry).unwrap();
     let job = issue_job(&mut fixture.server.engine, job);
     let completion = job.cleanup(|entry| fixture.server.storage.remove_private(entry).is_ok());
     assert!(!path.exists());
@@ -1134,7 +1126,7 @@ fn native_owned_setup_and_unlink_retain_descriptors_and_charges_until_applicatio
             .unwrap()
     );
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 56);
-    fixture.server.engine.apply_lifecycle(completion).unwrap();
+    fixture.server.engine.apply_cleanup(completion).unwrap();
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 0);
     fixture.server.engine.cancel_upload(replacement).unwrap();
     fixture.cleanup_step().unwrap();

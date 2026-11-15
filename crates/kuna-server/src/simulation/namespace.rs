@@ -139,7 +139,7 @@ fn sim_cancelled_open_orders_same_key_publication_while_another_publication_appl
     assert!(check_conflicts(&forged, &owners).is_err());
 
     state.finished(completion_b.receipt()).unwrap();
-    drop(state.apply_lifecycle(completion_b).unwrap().private);
+    drop(state.apply_publication(completion_b).unwrap().private);
     check_conflicts(&state.operations(), &[NamespaceOwner::ReadOpen(open_id)]).unwrap();
     assert_eq!(
         (
@@ -164,7 +164,7 @@ fn sim_cancelled_open_orders_same_key_publication_while_another_publication_appl
         .submit(publication, Submission::Rejected)
         .unwrap_err()
         .into_parts();
-    drop(state.rollback_lifecycle(publication).unwrap());
+    drop(state.rollback_publication(publication).unwrap());
     let garbage = state.cancel_upload(upload_a).unwrap();
     cleanup(&mut state, garbage).unwrap();
     check_conflicts(&state.operations(), &[]).unwrap();
@@ -294,7 +294,7 @@ fn sim_cancelled_preparation_and_reused_generations_cannot_release_another_confl
         .unwrap_err()
         .into_parts();
     assert_eq!(error, OperationError::Core(Failure::Stale));
-    drop(state.rollback_lifecycle(publication).unwrap());
+    drop(state.rollback_publication(publication).unwrap());
     cleanup(&mut state, garbage).unwrap();
     assert_eq!(
         state.upload(replacement).unwrap().state(),
@@ -306,7 +306,7 @@ fn sim_cancelled_preparation_and_reused_generations_cannot_release_another_confl
     let new_id = job.id();
     assert!(!state.finished(old_receipt).unwrap());
     check_conflicts(&state.operations(), &[NamespaceOwner::Publication(new_id)]).unwrap();
-    state.rollback_lifecycle(job).unwrap();
+    state.rollback_publication(job).unwrap();
     let garbage = state.cancel_upload(replacement).unwrap();
     cleanup(&mut state, garbage).unwrap();
     assert_eq!(state.operations().available, 4);

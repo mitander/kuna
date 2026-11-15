@@ -15,8 +15,8 @@ mod scheduler;
 
 use kuna_core::{Digest, EntryId, Failure, Key, ReaderId, RequestId, UploadId};
 use kuna_engine::{
-    AppliedWrite, CloseCompletion, CloseJob, Closing, Engine, LifecycleCompletion, LifecycleJob,
-    OpenResult, OperationError, OperationId, PinnedRead, PrivateFile, WriteJob,
+    AppliedWrite, CloseCompletion, CloseJob, Closing, Engine, OpenResult, OperationError,
+    OperationId, PinnedRead, PrivateFile, PublicationCompletion, PublicationJob, WriteJob,
     inspection::OperationPhase,
 };
 
@@ -169,8 +169,8 @@ struct PinnedValue {
 struct UploadExecution {
     private: Option<PrivateFile<ModelFile>>,
     write: Option<WriteJob<ModelFile>>,
-    publication: Option<LifecycleJob<ModelFile>>,
-    completion: Option<LifecycleCompletion<ModelFile>>,
+    publication: Option<PublicationJob<ModelFile>>,
+    completion: Option<PublicationCompletion<ModelFile>>,
 }
 
 #[derive(Default)]
@@ -592,7 +592,7 @@ impl History {
         let applied = self
             .execution
             .state
-            .apply_lifecycle(completion)
+            .apply_publication(completion)
             .map_err(|rejected| rejected.into_parts().0)?;
         require(
             applied.succeeded == succeeded && applied.delivered,

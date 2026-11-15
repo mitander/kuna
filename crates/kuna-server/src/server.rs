@@ -343,7 +343,7 @@ impl Server {
             {
                 continue;
             }
-            let job = match self.engine.prepare_cleanup::<std::fs::File>(entry.id()) {
+            let job = match self.engine.prepare_cleanup(entry.id()) {
                 Ok(job) => job,
                 Err(OperationError::OperationsFull) => continue,
                 Err(error) => return Err(operation_error(error)),

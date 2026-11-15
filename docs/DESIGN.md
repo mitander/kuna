@@ -569,11 +569,24 @@ _Figure 1. Selected architecture. Calls transfer control. Jobs and completions t
 files, buffers, hash state and outcomes. The independent oracle isn't shown._
 
 All disk work shares one job/completion envelope and credit phase machine. Operation-specific
-payloads own files, buffers, hash state and physical outcomes. Known partial/error outcomes return
-resources with actual progress. Rejected submission returns the unissued job for retry or rollback.
-Engine applies each outcome once, including work whose request is obsolete. Copied receipts identify
-work without carrying its resources or settlement authority. Core remains independent of filesystem
-and runtime types, with thread-specific requirements at the worker boundary.
+payloads own files, buffers, hash state and physical outcomes. Upload preparation returns concrete
+setup, publication or cleanup jobs. A setup job exposes only creation, a publication job owns its
+sealed private file, and cleanup carries only the entry identity without a file type. Executors no
+longer select among three methods on an all-purpose upload payload or assert its kind at execution.
+Publication returns a distinct payload whose descriptor may be closed before delivery, so the
+unissued publication job never needs an optional file. Setup still returns any partly initialized
+file on known failure.
+
+These payloads and their concrete application/rollback methods cost additional API names and enum
+arms at the heterogeneous executor queue. They do not add a credit pool, allocation or phase
+machine. Copied coordination records retain their discriminant for namespace fencing, settlement and
+inspection. Types constrain the operation available to a job, not the truth of a receipt or I/O
+outcome. Generation, phase, exact-outcome and progress checks remain in the shared Engine lifecycle.
+Known partial/error outcomes return resources with actual progress. Rejected submission returns the
+unissued job for retry or rollback. Engine applies each outcome once, including work whose request
+is obsolete. Copied receipts identify work without carrying its resources or settlement authority.
+Core remains independent of filesystem and runtime types, with thread-specific requirements at the
+worker boundary.
 
 These cross-crate Rust interfaces are private implementation contracts, not a supported SDK. The
 external interfaces are HTTP, configuration, diagnostics and installation behavior. Tests must work
@@ -732,7 +745,10 @@ passive removal at 256 and 16,384 entries with no inspection requests during the
 
 The native executor in `crates/kuna-server/src/executor.rs` implements the production submission and
 return protocol. Its concrete job/completion variants execute Engine operations and the file
-adapter. There is no second metadata owner, boxed per-job callback or public executor SDK.
+adapter. Setup, publication and cleanup each have a distinct variant carrying the corresponding
+Engine payload. Completion routing applies that concrete outcome without recovering its execution
+kind from a shared upload payload. There is no second metadata owner, boxed per-job callback or
+public executor SDK.
 
 Standard-library `sync_channel` supplies bounded owned transport and disconnection without a custom
 queue. Kuna still owns return reservations, notification order, wakeup and settlement. A shared

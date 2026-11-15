@@ -147,8 +147,8 @@ impl Server {
     ) -> Result<(), Error> {
         let (completion, _store) = returned.into_parts();
         match (continuation, completion) {
-            (Continuation::Setup(start), DiskCompletion::Lifecycle(completion)) => {
-                let applied = checked(self.engine.apply_lifecycle(completion));
+            (Continuation::Setup(start), DiskCompletion::Setup(completion)) => {
+                let applied = checked(self.engine.apply_setup(completion));
                 let Some((request, buffer)) = current else {
                     if let Some(file) = applied.private {
                         self.retire(Closing::Private(start.entry, file))?;
@@ -208,9 +208,9 @@ impl Server {
             }
             (
                 Continuation::Publish { entry, written_bytes, .. },
-                DiskCompletion::Lifecycle(completion),
+                DiskCompletion::Publication(completion),
             ) => {
-                let applied = checked(self.engine.apply_lifecycle(completion));
+                let applied = checked(self.engine.apply_publication(completion));
                 if let Some(file) = applied.private {
                     self.retire(Closing::Private(entry, file))?;
                 }
@@ -289,9 +289,9 @@ impl Server {
                 }
                 Ok(())
             }
-            (Continuation::Cleanup, DiskCompletion::Lifecycle(completion)) => {
-                let applied = checked(self.engine.apply_lifecycle(completion));
-                if !applied.succeeded {
+            (Continuation::Cleanup, DiskCompletion::Cleanup(completion)) => {
+                let succeeded = checked(self.engine.apply_cleanup(completion));
+                if !succeeded {
                     self.record_io_failure(Error::Io);
                 }
                 Ok(())
@@ -370,8 +370,7 @@ impl Server {
         else {
             fatal_invariant()
         };
-        let file =
-            checked(self.engine.rollback_lifecycle(job)).unwrap_or_else(|| fatal_invariant());
+        let file = checked(self.engine.rollback_publication(job));
         self.retire(Closing::Private(entry, file))?;
         self.engine.cancel_upload(upload)?;
         Ok(())

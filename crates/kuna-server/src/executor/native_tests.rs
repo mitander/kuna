@@ -114,11 +114,25 @@ fn submit<P>(
     })
 }
 
-fn lifecycle(job: DiskJob) -> kuna_engine::LifecycleJob<fs::File> {
-    match job {
-        DiskJob::Setup(job) | DiskJob::Publish(job) | DiskJob::Cleanup(job) => job,
-        _ => panic!("returned a different job kind"),
-    }
+fn setup_job(job: DiskJob) -> kuna_engine::SetupJob<fs::File> {
+    let DiskJob::Setup(job) = job else {
+        panic!("returned a different job kind");
+    };
+    job
+}
+
+fn publication_job(job: DiskJob) -> kuna_engine::PublicationJob<fs::File> {
+    let DiskJob::Publish(job) = job else {
+        panic!("returned a different job kind");
+    };
+    job
+}
+
+fn cleanup_job(job: DiskJob) -> kuna_engine::CleanupJob {
+    let DiskJob::Cleanup(job) = job else {
+        panic!("returned a different job kind");
+    };
+    job
 }
 
 fn write_job(job: DiskJob) -> kuna_engine::WriteJob<fs::File> {
@@ -163,15 +177,15 @@ fn completed(executor: &mut Executor, engine: &mut Engine) -> Returned {
     }
 }
 
-fn applied_lifecycle(
+fn applied_setup(
     executor: &mut Executor,
     engine: &mut Engine,
-) -> kuna_engine::AppliedLifecycle<fs::File> {
+) -> kuna_engine::AppliedUpload<fs::File> {
     let returned = completed(executor, engine);
-    let (DiskCompletion::Lifecycle(completion), _store) = returned.into_parts() else {
-        panic!("expected lifecycle completion");
+    let (DiskCompletion::Setup(completion), _store) = returned.into_parts() else {
+        panic!("expected setup completion");
     };
-    engine.apply_lifecycle(completion).unwrap()
+    engine.apply_setup(completion).unwrap()
 }
 
 fn finish(executor: &mut Executor, expects_failure: bool) {
@@ -225,16 +239,20 @@ fn check_settled(engine: &Engine, stored_bytes: u64) -> Result<(), &'static str>
 
 fn setup(executor: &mut Executor, engine: &mut Engine, upload: UploadId) -> PrivateFile<fs::File> {
     let job = engine.prepare_setup(upload).unwrap();
-    submit(engine, executor, job, DiskJob::Setup, lifecycle).unwrap();
-    let applied = applied_lifecycle(executor, engine);
+    submit(engine, executor, job, DiskJob::Setup, setup_job).unwrap();
+    let applied = applied_setup(executor, engine);
     assert!(applied.succeeded && applied.delivered);
     applied.private.unwrap()
 }
 
 fn cleanup(executor: &mut Executor, engine: &mut Engine, entry: EntryId) {
     let job = engine.prepare_cleanup(entry).unwrap();
-    submit(engine, executor, job, DiskJob::Cleanup, lifecycle).unwrap();
-    assert!(applied_lifecycle(executor, engine).succeeded);
+    submit(engine, executor, job, DiskJob::Cleanup, cleanup_job).unwrap();
+    let (DiskCompletion::Cleanup(completion), _store) = completed(executor, engine).into_parts()
+    else {
+        panic!("expected cleanup completion");
+    };
+    assert!(engine.apply_cleanup(completion).unwrap());
 }
 
 fn put(executor: &mut Executor, engine: &mut Engine, body: &[u8]) -> EntryId {
@@ -250,8 +268,13 @@ fn put(executor: &mut Executor, engine: &mut Engine, body: &[u8]) -> EntryId {
     assert!(applied.delivered);
     assert_eq!(applied.outcome.failure(), None);
     let job = engine.prepare_publication(upload, applied.private).unwrap();
-    submit(engine, executor, job, DiskJob::Publish, lifecycle).unwrap();
-    let applied = applied_lifecycle(executor, engine);
+    submit(engine, executor, job, DiskJob::Publish, publication_job).unwrap();
+    let (DiskCompletion::Publication(completion), _store) =
+        completed(executor, engine).into_parts()
+    else {
+        panic!("expected publication completion");
+    };
+    let applied = engine.apply_publication(completion).unwrap();
     assert!(applied.succeeded);
     drop(applied.private);
     engine.lookup(Key::Probe).unwrap()
@@ -340,23 +363,23 @@ fn native_executor_rejection_returns_job_and_reserved_returns_survive_owner_back
     let first_entry = engine.upload(first).unwrap().entry();
     let second_entry = engine.upload(second).unwrap().entry();
     let job = engine.prepare_setup(first).unwrap();
-    let first_id = submit(&mut engine, &mut executor, job, DiskJob::Setup, lifecycle).unwrap();
+    let first_id = submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job).unwrap();
     let job = engine.prepare_setup(second).unwrap();
     let rejected_id = job.id();
-    let (error, job) = submit(&mut engine, &mut executor, job, DiskJob::Setup, lifecycle)
+    let (error, job) = submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job)
         .unwrap_err()
         .into_parts();
     assert_eq!(error, OperationError::Submission);
     assert_eq!(job.id(), rejected_id);
     assert!(!store.private(second_entry).exists());
-    engine.rollback_lifecycle(job).unwrap();
+    engine.rollback_setup(job).unwrap();
     assert_eq!(engine.operations().available, 1);
     assert_eq!(executor.returns_reserved, 2);
 
     dequeue.open();
     started.wait();
     let job = engine.prepare_setup(second).unwrap();
-    let second_id = submit(&mut engine, &mut executor, job, DiskJob::Setup, lifecycle).unwrap();
+    let second_id = submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job).unwrap();
     assert_eq!(executor.returns_reserved, 4);
     started.open();
     assert_eq!(physical_done.recv_timeout(WAIT_MAX).unwrap(), first_id);
@@ -380,9 +403,9 @@ fn native_executor_rejection_returns_job_and_reserved_returns_survive_owner_back
         (2, 0)
     );
     assert!(!executor.join_if_drained().unwrap());
-    let first_result = applied_lifecycle(&mut executor, &mut engine);
+    let first_result = applied_setup(&mut executor, &mut engine);
     drop(first_result.private);
-    let second_result = applied_lifecycle(&mut executor, &mut engine);
+    let second_result = applied_setup(&mut executor, &mut engine);
     drop(second_result.private);
     assert_eq!(executor.returns_reserved, 0);
     assert_eq!(engine.operations().available, 2);
@@ -601,7 +624,7 @@ fn native_executor_broken_wake_stops_admission_but_retains_known_results() {
         .unwrap();
     let upload = engine.begin_upload(Key::Probe, 0).unwrap();
     let job = engine.prepare_setup(upload).unwrap();
-    submit(&mut engine, &mut executor, job, DiskJob::Setup, lifecycle).unwrap();
+    submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job).unwrap();
     let deadline = Instant::now() + WAIT_MAX;
     let returned = loop {
         match executor.try_next().unwrap() {
@@ -616,20 +639,20 @@ fn native_executor_broken_wake_stops_admission_but_retains_known_results() {
     };
     assert_eq!(executor.failure(), Some(Error::Wake));
     assert!(engine.finished(returned.receipt()).unwrap());
-    let (DiskCompletion::Lifecycle(completion), _store) = returned.into_parts() else {
+    let (DiskCompletion::Setup(completion), _store) = returned.into_parts() else {
         panic!("setup result");
     };
-    let applied = engine.apply_lifecycle(completion).unwrap();
+    let applied = engine.apply_setup(completion).unwrap();
     assert!(applied.succeeded);
     drop(applied.private);
     let next_upload = engine
         .begin_upload(Key::object(&[b'a'; 64]).unwrap(), 0)
         .unwrap();
     let job = engine.prepare_setup(next_upload).unwrap();
-    let (_, job) = submit(&mut engine, &mut executor, job, DiskJob::Setup, lifecycle)
+    let (_, job) = submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job)
         .unwrap_err()
         .into_parts();
-    engine.rollback_lifecycle(job).unwrap();
+    engine.rollback_setup(job).unwrap();
     assert_eq!(engine.operations().available, 2);
     finish(&mut executor, true);
 }
@@ -659,7 +682,14 @@ fn native_executor_panic_after_rename_retains_unknown_credit_and_conflict() {
     let job = engine.prepare_publication(upload, private).unwrap();
     let id = job.id();
     *target.lock().unwrap() = Some(id);
-    submit(&mut engine, &mut executor, job, DiskJob::Publish, lifecycle).unwrap();
+    submit(
+        &mut engine,
+        &mut executor,
+        job,
+        DiskJob::Publish,
+        publication_job,
+    )
+    .unwrap();
     match next(&mut executor) {
         Event::Started(started) => {
             assert_eq!(started, id);
@@ -694,10 +724,10 @@ fn native_executor_panic_after_rename_retains_unknown_credit_and_conflict() {
         .begin_upload(Key::object(&[b'a'; 64]).unwrap(), 0)
         .unwrap();
     let job = engine.prepare_setup(next_upload).unwrap();
-    let (_, job) = submit(&mut engine, &mut executor, job, DiskJob::Setup, lifecycle)
+    let (_, job) = submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job)
         .unwrap_err()
         .into_parts();
-    engine.rollback_lifecycle(job).unwrap();
+    engine.rollback_setup(job).unwrap();
     assert_eq!(engine.operations().available, 1);
     finish(&mut executor, true);
 }
@@ -721,14 +751,14 @@ fn native_executor_last_worker_disconnect_retains_queued_obligations_until_recov
     let first = engine.begin_upload(Key::Probe, 0).unwrap();
     let first_entry = engine.upload(first).unwrap().entry();
     let job = engine.prepare_setup(first).unwrap();
-    let first_id = submit(&mut engine, &mut executor, job, DiskJob::Setup, lifecycle).unwrap();
+    let first_id = submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job).unwrap();
     gate.wait();
     let second = engine
         .begin_upload(Key::object(&[b'a'; 64]).unwrap(), 0)
         .unwrap();
     let second_entry = engine.upload(second).unwrap().entry();
     let job = engine.prepare_setup(second).unwrap();
-    submit(&mut engine, &mut executor, job, DiskJob::Setup, lifecycle).unwrap();
+    submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job).unwrap();
     gate.open();
     match next(&mut executor) {
         Event::Started(id) => {
@@ -804,13 +834,13 @@ fn native_executor_owner_disconnect_keeps_store_locked_until_jobs_and_returns_re
             Executor::start_inner(&engine, store.files(), settings(2, 2), controls).unwrap();
         let first = engine.begin_upload(Key::Probe, 0).unwrap();
         let job = engine.prepare_setup(first).unwrap();
-        let first_id = submit(&mut engine, &mut executor, job, DiskJob::Setup, lifecycle).unwrap();
+        let first_id = submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job).unwrap();
         gate.wait();
         let second = engine
             .begin_upload(Key::object(&[b'a'; 64]).unwrap(), 0)
             .unwrap();
         let job = engine.prepare_setup(second).unwrap();
-        let second_id = submit(&mut engine, &mut executor, job, DiskJob::Setup, lifecycle).unwrap();
+        let second_id = submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job).unwrap();
         // The second worker completes despite the first worker being held outside the dequeue
         // mutex. Routing must name that job, not the older operation that is still held.
         let mut returned = Some(completed(&mut executor, &mut engine));

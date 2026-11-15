@@ -19,7 +19,7 @@ fn seed(fixture: &mut Fixture) {
                 job.publish(|file, entry, value| storage.publish(file, entry, value).is_ok())
             })
             .unwrap();
-        let applied = fixture.server.engine.apply_lifecycle(completion).unwrap();
+        let applied = fixture.server.engine.apply_publication(completion).unwrap();
         assert!(applied.succeeded);
         drop(applied.private);
     }

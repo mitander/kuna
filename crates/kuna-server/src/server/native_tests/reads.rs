@@ -321,11 +321,7 @@ fn native_operation_pressure_rejects_new_reads_and_defers_setup_and_cleanup() {
     fixture.cleanup_step().unwrap();
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 100);
 
-    fixture
-        .server
-        .engine
-        .rollback_lifecycle(held_setup)
-        .unwrap();
+    fixture.server.engine.rollback_setup(held_setup).unwrap();
     fixture.server.engine.cancel_upload(upload).unwrap();
     fixture.cleanup_step().unwrap();
     fixture.cleanup_step().unwrap();

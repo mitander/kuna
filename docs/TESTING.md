@@ -73,6 +73,15 @@ Units, simulation and offline tooling-observer controls run in `ci`. Ignored nat
 executable/socket checks run through `native`. Serving and modeled histories use production Engine
 coordination rather than a second coordinator or a wider testing API.
 
+Engine rustdoc examples exercise exported preparation return types. The compiling upload example
+runs setup, publication and cleanup through shared submission and notification. Compile-fail
+examples reject cross-kind execution methods and publication-only closure on a setup completion.
+These checks establish method availability, not receipt validity or physical settlement. Unit checks
+retain exact-outcome and phase rejection, while modeled and native histories still observe held
+results, partial setup, failed unlink, slot reuse and unknown publication outcomes. Run the examples
+with `cargo test --locked --offline -p kuna-engine --doc -- --show-output` to inspect their compiler
+diagnostics as well as the result.
+
 ### Add a regression at its owner
 
 Start with the value or resource that could be wrong, then choose how to observe it independently.

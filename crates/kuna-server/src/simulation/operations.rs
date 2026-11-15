@@ -7,8 +7,9 @@ use std::io::{self, Write as _};
 
 use kuna_core::{Digest, EntryId, EntryState, Key, UploadId};
 use kuna_engine::{
-    AppliedLifecycle, AppliedWrite, Engine, Job, LifecycleCompletion, Limits, PrivateFile,
-    SetupResult, Submission, WriteJob, inspection::EngineSnapshot,
+    AppliedUpload, AppliedWrite, CleanupCompletion, Engine, Job, Limits, PrivateFile,
+    PublicationCompletion, SetupCompletion, SetupResult, Submission, WriteJob,
+    inspection::EngineSnapshot,
 };
 
 #[cfg(test)]
@@ -248,14 +249,14 @@ pub(super) fn submit_job<P>(state: &mut Engine, job: Job<P>) -> Result<Job<P>, E
     queued.ok_or(Error::Check("missing executor owner"))
 }
 
-pub(super) fn apply_lifecycle(
+pub(super) fn apply_publication(
     state: &mut Engine,
-    completion: LifecycleCompletion<ModelFile>,
-) -> Result<AppliedLifecycle<ModelFile>, Error> {
+    completion: PublicationCompletion<ModelFile>,
+) -> Result<AppliedUpload<ModelFile>, Error> {
     let receipt = completion.receipt();
     require(state.finished(receipt)?, "lifecycle notification accepted")?;
     let applied = state
-        .apply_lifecycle(completion)
+        .apply_publication(completion)
         .map_err(|rejected| rejected.into_parts().0)?;
     require(
         !state.finished(receipt)?,
@@ -264,13 +265,42 @@ pub(super) fn apply_lifecycle(
     Ok(applied)
 }
 
+fn apply_setup(
+    state: &mut Engine,
+    completion: SetupCompletion<ModelFile>,
+) -> Result<AppliedUpload<ModelFile>, Error> {
+    let receipt = completion.receipt();
+    require(state.finished(receipt)?, "setup notification accepted")?;
+    let applied = state
+        .apply_setup(completion)
+        .map_err(|rejected| rejected.into_parts().0)?;
+    require(
+        !state.finished(receipt)?,
+        "duplicate setup notification accepted",
+    )?;
+    Ok(applied)
+}
+
+fn apply_cleanup(state: &mut Engine, completion: CleanupCompletion) -> Result<bool, Error> {
+    let receipt = completion.receipt();
+    require(state.finished(receipt)?, "cleanup notification accepted")?;
+    let succeeded = state
+        .apply_cleanup(completion)
+        .map_err(|rejected| rejected.into_parts().0)?;
+    require(
+        !state.finished(receipt)?,
+        "duplicate cleanup notification accepted",
+    )?;
+    Ok(succeeded)
+}
+
 pub(super) fn setup(state: &mut Engine, upload: UploadId) -> Result<PrivateFile<ModelFile>, Error> {
     let job = state.prepare_setup(upload)?;
     let job = submit_job(state, job)?;
     state.executing(job.id())?;
     let completion =
         job.setup(|_| SetupResult::Created(PrivateFile::new(ModelFile::new(Vec::new()))));
-    apply_lifecycle(state, completion)?
+    apply_setup(state, completion)?
         .private
         .ok_or(Error::Check("setup file missing"))
 }
@@ -289,7 +319,7 @@ pub(super) fn cleanup_outcome(
     state.executing(job.id())?;
     let completion = job.cleanup(|_| succeeds);
     require(
-        apply_lifecycle(state, completion)?.succeeded == succeeds,
+        apply_cleanup(state, completion)? == succeeds,
         "cleanup outcome",
     )
 }
@@ -305,7 +335,7 @@ pub(super) fn finish_publication(
     let job = submit_job(state, job)?;
     state.executing(job.id())?;
     let completion = job.publish(|_, _, _| true);
-    drop(apply_lifecycle(state, completion)?.private);
+    drop(apply_publication(state, completion)?.private);
     Ok(())
 }
 
@@ -500,7 +530,7 @@ mod tests {
         assert_ne!(old.generation(), replacement.generation());
         assert!(!state.can_cleanup(entry));
         assert_eq!(
-            state.prepare_cleanup::<ModelFile>(entry).err(),
+            state.prepare_cleanup(entry).err(),
             Some(OperationError::State)
         );
         let AppliedWrite { private: returned, delivered, .. } =
@@ -588,7 +618,7 @@ mod tests {
                 .submit(job, Submission::Rejected)
                 .unwrap_err()
                 .into_parts();
-            let private = state.rollback_lifecycle(rejected).unwrap().unwrap();
+            let private = state.rollback_publication(rejected).unwrap();
             assert!(
                 state
                     .prepare_read::<ModelFile>(key_for(1))
@@ -639,8 +669,8 @@ mod tests {
                 (52, 51)
             );
 
-            let AppliedLifecycle { private, succeeded: observed_success, .. } =
-                state.apply_lifecycle(completion).unwrap();
+            let AppliedUpload { private, succeeded: observed_success, .. } =
+                state.apply_publication(completion).unwrap();
             assert_eq!(observed_success, succeeds);
             drop(private);
             assert!(!state.finished(receipt).unwrap());
@@ -665,17 +695,17 @@ mod tests {
                 let job = submit_job(&mut state, job).unwrap();
                 state.executing(job.id()).unwrap();
                 let completion = job.cleanup(|_| false);
-                let applied = apply_lifecycle(&mut state, completion).unwrap();
-                assert!(!applied.succeeded);
+                let succeeded = apply_cleanup(&mut state, completion).unwrap();
+                assert!(!succeeded);
                 assert_eq!(state.inspect(0).stored_bytes, 103);
 
-                let job = state.prepare_cleanup::<ModelFile>(garbage).unwrap();
+                let job = state.prepare_cleanup(garbage).unwrap();
                 let job = submit_job(&mut state, job).unwrap();
                 state.executing(job.id()).unwrap();
                 let completion = job.cleanup(|_| true);
                 assert!(state.finished(completion.receipt()).unwrap());
                 assert_eq!(state.inspect(0).stored_bytes, 103);
-                state.apply_lifecycle(completion).unwrap();
+                state.apply_cleanup(completion).unwrap();
                 assert_eq!(state.inspect(0).stored_bytes, 51);
             }
 
@@ -781,7 +811,7 @@ mod tests {
             .unwrap_err()
             .into_parts();
         assert_eq!(state.operations().preparing, 1);
-        state.rollback_lifecycle(job).unwrap();
+        state.rollback_setup(job).unwrap();
         assert_eq!(state.operations().available, 1);
         let job = state.prepare_write(second, file, b"b").unwrap();
         assert_eq!(
@@ -827,7 +857,7 @@ mod tests {
             assert_eq!(state.inspect(0).stored_bytes, 0);
             assert_eq!(state.upload(upload).unwrap().written_bytes(), 0);
 
-            let applied = state.apply_lifecycle(completion).unwrap();
+            let applied = state.apply_setup(completion).unwrap();
             assert_eq!(applied.succeeded, succeeds);
             assert!(applied.delivered);
             assert_eq!(
@@ -870,7 +900,7 @@ mod tests {
         let replacement = state.begin_upload(key_for(1), 4).unwrap();
         assert_eq!(upload.slot(), replacement.slot());
         assert_eq!(
-            state.prepare_cleanup::<ModelFile>(entry).err(),
+            state.prepare_cleanup(entry).err(),
             Some(OperationError::State)
         );
         let completion = job.setup(|_| SetupResult::Failed {
@@ -880,8 +910,8 @@ mod tests {
         assert!(state.finished(receipt).unwrap());
         check_owned_credits(&state.operations(), [0; 4], [0, 0, 0, 1]).unwrap();
         assert_eq!(state.inspect(0).stored_bytes, 56);
-        let AppliedLifecycle { private: file, succeeded, delivered } =
-            state.apply_lifecycle(completion).unwrap();
+        let AppliedUpload { private: file, succeeded, delivered } =
+            state.apply_setup(completion).unwrap();
         assert!(!succeeded && !delivered);
         assert_eq!(file.as_ref().unwrap().file().get_ref(), &vec![7; 7]);
         assert_eq!(state.upload(replacement).unwrap().written_bytes(), 0);
@@ -978,7 +1008,7 @@ mod tests {
             }
             if crash_stage >= CrashStage::MetadataApplied {
                 drop(
-                    apply_lifecycle(&mut state, completion.take().unwrap())
+                    apply_publication(&mut state, completion.take().unwrap())
                         .unwrap()
                         .private,
                 );

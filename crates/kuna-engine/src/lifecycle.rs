@@ -27,18 +27,43 @@ pub(crate) struct Lifecycle {
     pub(crate) request: Option<RequestId>,
 }
 
-/// Upload execution resources. Only Engine constructs a job containing this payload.
-pub struct UploadLifecycle<F> {
-    record: Lifecycle,
-    value: Value,
+/// Private-file creation resources. Only Engine constructs setup jobs.
+/// The optional descriptor is filled by execution, including partial initialization failure.
+pub struct UploadSetup<F> {
+    entry: EntryId,
     private: Option<PrivateFile<F>>,
 }
 
-/// An upload setup/publication/cleanup job, with the same ownership envelope as a body write.
-pub type LifecycleJob<F> = Job<UploadLifecycle<F>>;
+/// Publication owns the private file and immutable facts copied after sealing.
+pub struct Publication<F> {
+    entry: EntryId,
+    value: Value,
+    private: PrivateFile<F>,
+}
 
-/// Returned upload resources awaiting metadata application and credit/fence release.
-pub type LifecycleCompletion<F> = Completion<UploadLifecycle<F>>;
+/// Publication resources after execution. The worker may close the returned file before delivery.
+/// This payload cannot execute publication again.
+pub struct Published<F> {
+    private: Option<PrivateFile<F>>,
+}
+
+/// Private unlink needs an entry identity, not a descriptor or file type.
+pub struct Cleanup {
+    entry: EntryId,
+}
+
+/// An owned private-file setup job.
+pub type SetupJob<F> = Job<UploadSetup<F>>;
+/// Setup resources awaiting application, including any partly initialized file.
+pub type SetupCompletion<F> = Completion<UploadSetup<F>>;
+/// An owned sealed-file publication job.
+pub type PublicationJob<F> = Job<Publication<F>>;
+/// A known publication outcome awaiting metadata application.
+pub type PublicationCompletion<F> = Completion<Published<F>>;
+/// An owned private unlink job.
+pub type CleanupJob = Job<Cleanup>;
+/// A known private unlink outcome awaiting charge settlement.
+pub type CleanupCompletion = Completion<Cleanup>;
 
 /// Physical setup result. A failed initialization must still return any created descriptor.
 pub enum SetupResult<F> {
@@ -51,30 +76,23 @@ pub enum SetupResult<F> {
     },
 }
 
-/// An applied upload result. Close any returned descriptor before requesting cleanup.
-pub struct AppliedLifecycle<F> {
+/// Applied setup or publication resources. Close any returned descriptor before cleanup.
+pub struct AppliedUpload<F> {
     /// Returned file, if setup created one or publication owned one.
     pub private: Option<PrivateFile<F>>,
     /// Observed physical success. Missing/ambiguous outcomes never become applied results.
     pub succeeded: bool,
-    /// Whether the originating upload existed when application began. Cleanup has no upload.
+    /// Whether the originating upload existed when application began.
     pub delivered: bool,
 }
 
-impl<F> Job<UploadLifecycle<F>> {
+impl<F> Job<UploadSetup<F>> {
     /// Executes setup. Return any created descriptor even if envelope initialization fails.
     /// A panic or lost result retains the coordinator's credit and storage charge.
     ///
-    /// # Panics
-    /// Panics for a job not from [`Engine::prepare_setup`].
     /// Submit before execution. Apply its start notification before recording the returned result.
-    pub fn setup(
-        mut self,
-        create: impl FnOnce(EntryId) -> SetupResult<F>,
-    ) -> LifecycleCompletion<F> {
-        assert_eq!(self.payload.record.kind, UploadKind::Setup);
-
-        let succeeded = match create(self.payload.record.entry) {
+    pub fn setup(mut self, create: impl FnOnce(EntryId) -> SetupResult<F>) -> SetupCompletion<F> {
+        let succeeded = match create(self.payload.entry) {
             SetupResult::Created(private) => {
                 self.payload.private = Some(private);
                 true
@@ -89,45 +107,40 @@ impl<F> Job<UploadLifecycle<F>> {
             outcome: Outcome::Lifecycle(succeeded),
         }
     }
+}
 
+impl<F> Job<Publication<F>> {
     /// Executes publication against the owned file and immutable sealed facts.
     /// Return false only for an observed failure, never for an unknown rename outcome.
     ///
-    /// # Panics
-    /// Panics unless this is a job from [`Engine::prepare_publication`]. Submit before execution.
-    /// Acceptance makes publication noncancellable before another owner transition can run.
+    /// Submit before execution. Acceptance makes publication noncancellable before another
+    /// owner transition can run.
     /// Apply its start notification before recording the returned result.
     pub fn publish(
         mut self,
         publish: impl FnOnce(&mut F, EntryId, Value) -> bool,
-    ) -> LifecycleCompletion<F> {
-        assert_eq!(self.payload.record.kind, UploadKind::Publish);
-        let private = self
-            .payload
-            .private
-            .as_mut()
-            .expect("publication owns its file");
-
+    ) -> PublicationCompletion<F> {
         let succeeded = publish(
-            private.file_mut(),
-            self.payload.record.entry,
+            self.payload.private.file_mut(),
+            self.payload.entry,
             self.payload.value,
         );
         Completion {
-            job: self,
+            job: Job {
+                id: self.id,
+                payload: Published { private: Some(self.payload.private) },
+            },
             outcome: Outcome::Lifecycle(succeeded),
         }
     }
+}
 
+impl Job<Cleanup> {
     /// Executes private unlink. Confirmed absence counts as success, an unknown outcome does not.
     ///
-    /// # Panics
-    /// Panics unless this is a job from [`Engine::prepare_cleanup`]. Submit before execution and
-    /// apply its start notification before recording the returned result.
-    pub fn cleanup(self, unlink: impl FnOnce(EntryId) -> bool) -> LifecycleCompletion<F> {
-        assert_eq!(self.payload.record.kind, UploadKind::Cleanup);
-
-        let succeeded = unlink(self.payload.record.entry);
+    /// Submit before execution and apply its start notification before recording the result.
+    pub fn cleanup(self, unlink: impl FnOnce(EntryId) -> bool) -> CleanupCompletion {
+        let succeeded = unlink(self.payload.entry);
         Completion {
             job: self,
             outcome: Outcome::Lifecycle(succeeded),
@@ -135,47 +148,95 @@ impl<F> Job<UploadLifecycle<F>> {
     }
 }
 
-impl<F> Completion<UploadLifecycle<F>> {
+impl<F> Completion<Published<F>> {
     /// Closes publication's descriptor on the executing thread before delivering its known result.
     /// The original credit, namespace fence and charge remain held until metadata application.
-    /// Setup must return its descriptor instead. Panics if this is not a publication completion.
+    /// Setup completions instead retain their descriptor for the next write or explicit closure.
     pub fn close_publication_file(mut self) -> Self {
-        assert_eq!(self.job.payload.record.kind, UploadKind::Publish);
         drop(self.job.payload.private.take());
         self
     }
 }
 
 impl Engine {
-    // Preserve the input's ownership shape on rejection. Only a claimed job stores an optional file.
-    fn claim_lifecycle<F, P: Into<Option<PrivateFile<F>>>>(
-        &mut self,
-        record: Lifecycle,
-        value: Value,
-        private: P,
-    ) -> Result<LifecycleJob<F>, Rejected<P>> {
-        let slot = match self.available_operation() {
-            Ok(slot) => slot,
-            Err(error) => {
-                return Err(Rejected { error, owned: private });
-            }
-        };
-
-        let id = self.prepare_operation(slot, Work::Lifecycle(record));
-        Ok(Job {
-            id,
-            payload: UploadLifecycle { record, value, private: private.into() },
-        })
-    }
-
     /// Claims setup ownership before creating the file. The caller must not already have created
     /// this upload's private file. Checks zero applied body bytes and rejects pending entry work,
     /// but cannot detect an earlier settled setup. Cancellation after issue keeps the credit until
     /// application and the full storage charge until successful cleanup is applied.
-    pub fn prepare_setup<F>(
-        &mut self,
-        upload: UploadId,
-    ) -> Result<LifecycleJob<F>, OperationError> {
+    ///
+    /// Setup, publication and cleanup share submission and notification, but expose different
+    /// execution methods. This example models known outcomes without filesystem I/O:
+    ///
+    /// ```
+    /// use kuna_core::{Config, Key};
+    /// use kuna_engine::{Engine, Job, Limits, PrivateFile, SetupResult, Submission};
+    ///
+    /// fn issue<P>(engine: &mut Engine, job: Job<P>) -> Job<P> {
+    ///     let mut queued = None;
+    ///     let id = engine.submit(job, |job| {
+    ///         queued = Some(job);
+    ///         Submission::Accepted
+    ///     }).unwrap();
+    ///     engine.executing(id).unwrap();
+    ///     queued.unwrap()
+    /// }
+    /// let mut engine = Engine::new(Config::standard(1024), Limits::default()).unwrap();
+    /// let upload = engine.begin_upload(Key::Probe, 0).unwrap();
+    /// let entry = engine.upload(upload).unwrap().entry();
+    /// let job = engine.prepare_setup(upload).unwrap();
+    /// let completion = issue(&mut engine, job)
+    ///     .setup(|_| SetupResult::Created(PrivateFile::new(())));
+    /// engine.finished(completion.receipt()).unwrap();
+    /// let private = engine.apply_setup(completion).unwrap().private.unwrap();
+    ///
+    /// let job = engine.prepare_publication(upload, private).unwrap();
+    /// let completion = issue(&mut engine, job)
+    ///     .publish(|_, _, value| { assert_eq!(value.body_bytes(), 0); false })
+    ///     .close_publication_file();
+    /// engine.finished(completion.receipt()).unwrap();
+    /// let applied = engine.apply_publication(completion).unwrap();
+    /// assert!(!applied.succeeded && applied.private.is_none());
+    ///
+    /// let job = engine.prepare_cleanup(entry).unwrap();
+    /// let completion = issue(&mut engine, job).cleanup(|_| true);
+    /// engine.finished(completion.receipt()).unwrap();
+    /// assert!(engine.apply_cleanup(completion).unwrap());
+    /// assert_eq!(engine.operations().available, 8);
+    /// assert_eq!(engine.inspect(0).stored_bytes, 0);
+    /// ```
+    ///
+    /// A prepared setup cannot publish or unlink:
+    ///
+    /// ```compile_fail,E0599
+    /// # use kuna_core::UploadId;
+    /// # use kuna_engine::Engine;
+    /// # fn wrong(engine: &mut Engine, upload: UploadId) {
+    /// let job = engine.prepare_setup::<()>(upload).unwrap();
+    /// job.publish(|_, _, _| true);
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail,E0599
+    /// # use kuna_core::UploadId;
+    /// # use kuna_engine::Engine;
+    /// # fn wrong(engine: &mut Engine, upload: UploadId) {
+    /// let job = engine.prepare_setup::<()>(upload).unwrap();
+    /// job.cleanup(|_| true);
+    /// # }
+    /// ```
+    ///
+    /// Setup must return even a partly initialized file, not close it as a publication result:
+    ///
+    /// ```compile_fail,E0599
+    /// # use kuna_core::UploadId;
+    /// # use kuna_engine::{Engine, SetupResult};
+    /// # fn wrong(engine: &mut Engine, upload: UploadId) {
+    /// let job = engine.prepare_setup::<()>(upload).unwrap();
+    /// let completion = job.setup(|_| SetupResult::Failed { private: None });
+    /// completion.close_publication_file();
+    /// # }
+    /// ```
+    pub fn prepare_setup<F>(&mut self, upload: UploadId) -> Result<SetupJob<F>, OperationError> {
         let description = self
             .core
             .upload(upload)
@@ -186,23 +247,18 @@ impl Engine {
         {
             return Err(OperationError::State);
         }
-        let value = self
-            .core
-            .entry(description.entry())
-            .ok_or(OperationError::State)?
-            .value();
-
-        self.claim_lifecycle(
-            Lifecycle {
-                kind: UploadKind::Setup,
-                entry: description.entry(),
-                upload: Some(upload),
-                request: Some(description.request_id()),
-            },
-            value,
-            None,
-        )
-        .map_err(|rejected| rejected.error)
+        let slot = self.available_operation()?;
+        let record = Lifecycle {
+            kind: UploadKind::Setup,
+            entry: description.entry(),
+            upload: Some(upload),
+            request: Some(description.request_id()),
+        };
+        let id = self.prepare_operation(slot, Work::Lifecycle(record));
+        Ok(Job {
+            id,
+            payload: UploadSetup { entry: record.entry, private: None },
+        })
     }
 
     /// Seals a fully written upload and claims publication plus the namespace fence before issue.
@@ -210,11 +266,31 @@ impl Engine {
     /// Rejection returns the descriptor. If sealing succeeds but credits are exhausted, the upload
     /// stays Ready and can retry preparation with the same file. Preparation performs no I/O.
     /// Accepted submission makes publication noncancellable. Never retry unknown publication I/O.
+    ///
+    /// Publication cannot create another file or unlink the private name:
+    ///
+    /// ```compile_fail,E0599
+    /// # use kuna_core::UploadId;
+    /// # use kuna_engine::{Engine, PrivateFile, SetupResult};
+    /// # fn wrong(engine: &mut Engine, upload: UploadId, private: PrivateFile<()>) {
+    /// let job = engine.prepare_publication(upload, private).unwrap();
+    /// job.setup(|_| SetupResult::Failed { private: None::<PrivateFile<()>> });
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail,E0599
+    /// # use kuna_core::UploadId;
+    /// # use kuna_engine::{Engine, PrivateFile};
+    /// # fn wrong(engine: &mut Engine, upload: UploadId, private: PrivateFile<()>) {
+    /// let job = engine.prepare_publication(upload, private).unwrap();
+    /// job.cleanup(|_| true);
+    /// # }
+    /// ```
     pub fn prepare_publication<F>(
         &mut self,
         upload: UploadId,
         private: PrivateFile<F>,
-    ) -> Result<LifecycleJob<F>, Rejected<PrivateFile<F>>> {
+    ) -> Result<PublicationJob<F>, Rejected<PrivateFile<F>>> {
         let preparation = (|| {
             let description = self
                 .core
@@ -257,24 +333,46 @@ impl Engine {
             }
         };
 
-        self.claim_lifecycle(
-            Lifecycle {
-                kind: UploadKind::Publish,
-                entry: description.entry(),
-                upload: Some(upload),
-                request: Some(description.request_id()),
-            },
-            value,
-            private,
-        )
+        let slot = match self.available_operation() {
+            Ok(slot) => slot,
+            Err(error) => return Err(Rejected { error, owned: private }),
+        };
+        let record = Lifecycle {
+            kind: UploadKind::Publish,
+            entry: description.entry(),
+            upload: Some(upload),
+            request: Some(description.request_id()),
+        };
+        let id = self.prepare_operation(slot, Work::Lifecycle(record));
+        Ok(Job {
+            id,
+            payload: Publication { entry: record.entry, value, private },
+        })
     }
 
     /// Claims a garbage entry only after every earlier operation has settled and files were closed.
     /// Close returned setup/write/publication descriptors before preparing cleanup.
-    pub fn prepare_cleanup<F>(
-        &mut self,
-        entry: EntryId,
-    ) -> Result<LifecycleJob<F>, OperationError> {
+    ///
+    /// Cleanup has no file type and cannot create or publish a file:
+    ///
+    /// ```compile_fail,E0599
+    /// # use kuna_core::EntryId;
+    /// # use kuna_engine::{Engine, PrivateFile, SetupResult};
+    /// # fn wrong(engine: &mut Engine, entry: EntryId) {
+    /// let job = engine.prepare_cleanup(entry).unwrap();
+    /// job.setup(|_| SetupResult::Failed { private: None::<PrivateFile<()>> });
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail,E0599
+    /// # use kuna_core::EntryId;
+    /// # use kuna_engine::Engine;
+    /// # fn wrong(engine: &mut Engine, entry: EntryId) {
+    /// let job = engine.prepare_cleanup(entry).unwrap();
+    /// job.publish(|_, _, _| true);
+    /// # }
+    /// ```
+    pub fn prepare_cleanup(&mut self, entry: EntryId) -> Result<CleanupJob, OperationError> {
         let description = self
             .core
             .entry(entry)
@@ -283,48 +381,100 @@ impl Engine {
             return Err(OperationError::State);
         }
 
-        self.claim_lifecycle(
-            Lifecycle {
-                kind: UploadKind::Cleanup,
-                entry,
-                upload: None,
-                request: None,
-            },
-            description.value(),
-            None,
-        )
-        .map_err(|rejected| rejected.error)
+        let slot = self.available_operation()?;
+        let record = Lifecycle {
+            kind: UploadKind::Cleanup,
+            entry,
+            upload: None,
+            request: None,
+        };
+        let id = self.prepare_operation(slot, Work::Lifecycle(record));
+        Ok(Job { id, payload: Cleanup { entry } })
     }
 
-    /// Rolls back unissued upload work, returning descriptors and releasing its credit/fence.
-    /// Setup/publication rollback leaves the upload and its reservation intact until cancellation
-    /// or further work. Cleanup rollback leaves the garbage entry and its charge intact.
-    #[expect(
-        clippy::result_large_err,
-        reason = "Rollback returns rejected resources without allocation"
-    )]
-    pub fn rollback_lifecycle<F>(
+    /// Releases an unissued setup credit. The upload and its reservation remain intact.
+    #[expect(clippy::result_large_err, reason = "Rejection retains the inline job")]
+    pub fn rollback_setup<F>(&mut self, job: SetupJob<F>) -> Result<(), Rejected<SetupJob<F>>> {
+        self.rollback_upload_work(job).map(|_| ())
+    }
+
+    /// Releases an unissued publication credit/fence and returns its exact private file.
+    /// The sealed upload stays Ready until retry or cancellation.
+    #[expect(clippy::result_large_err, reason = "Rejection retains the inline job")]
+    pub fn rollback_publication<F>(
         &mut self,
-        job: LifecycleJob<F>,
-    ) -> Result<Option<PrivateFile<F>>, Rejected<LifecycleJob<F>>> {
+        job: PublicationJob<F>,
+    ) -> Result<PrivateFile<F>, Rejected<PublicationJob<F>>> {
+        self.rollback_upload_work(job)
+            .map(|payload| payload.private)
+    }
+
+    /// Releases an unissued cleanup credit, leaving the garbage entry and charge intact.
+    pub fn rollback_cleanup(&mut self, job: CleanupJob) -> Result<(), Rejected<CleanupJob>> {
+        self.rollback_upload_work(job).map(|_| ())
+    }
+
+    fn rollback_upload_work<P>(&mut self, job: Job<P>) -> Result<P, Rejected<Job<P>>> {
         if !matches!(self.preparing(job.id), Ok(Work::Lifecycle(_))) {
             return Err(Rejected { error: OperationError::State, owned: job });
         }
 
         self.release_operation(job.id);
-        Ok(job.payload.private)
+        Ok(job.payload)
     }
 
-    /// Applies physical setup/publication/cleanup before releasing its credit and namespace fence.
-    /// Failed unlink retains the charge. Unknown/lost outcomes never reach this method.
+    /// Applies setup before releasing its credit. Failed setup cancels the original upload and
+    /// retains its cleanup charge. Return any created descriptor to writes or explicit closure.
     #[expect(
         clippy::result_large_err,
-        reason = "Rejected outcomes retain owned resources without allocation"
+        reason = "Rejection retains the inline completion"
     )]
-    pub fn apply_lifecycle<F>(
+    pub fn apply_setup<F>(
         &mut self,
-        completion: LifecycleCompletion<F>,
-    ) -> Result<AppliedLifecycle<F>, Rejected<LifecycleCompletion<F>>> {
+        completion: SetupCompletion<F>,
+    ) -> Result<AppliedUpload<F>, Rejected<SetupCompletion<F>>> {
+        let (payload, succeeded, delivered) = self.settle_upload_work(completion)?;
+        Ok(AppliedUpload {
+            private: payload.private,
+            succeeded,
+            delivered,
+        })
+    }
+
+    /// Applies known publication before releasing its credit and namespace fence.
+    /// Close any returned descriptor before cleanup. Unknown outcomes must not reach this method.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Rejection retains the inline completion"
+    )]
+    pub fn apply_publication<F>(
+        &mut self,
+        completion: PublicationCompletion<F>,
+    ) -> Result<AppliedUpload<F>, Rejected<PublicationCompletion<F>>> {
+        let (payload, succeeded, delivered) = self.settle_upload_work(completion)?;
+        Ok(AppliedUpload {
+            private: payload.private,
+            succeeded,
+            delivered,
+        })
+    }
+
+    /// Applies known unlink before releasing its credit. Only success releases the garbage charge.
+    /// Returns physical success. Failure leaves the entry charged for a later cleanup attempt.
+    pub fn apply_cleanup(
+        &mut self,
+        completion: CleanupCompletion,
+    ) -> Result<bool, Rejected<CleanupCompletion>> {
+        self.settle_upload_work(completion)
+            .map(|(_, succeeded, _)| succeeded)
+    }
+
+    // Payloads constrain execution, not receipts or physical settlement. All three operations use
+    // the same generation, exact-outcome and metadata-before-credit-release checks.
+    fn settle_upload_work<P>(
+        &mut self,
+        completion: Completion<P>,
+    ) -> Result<(P, bool, bool), Rejected<Completion<P>>> {
         let (Ok(Work::Lifecycle(record)), Outcome::Lifecycle(succeeded)) =
             (self.awaiting(&completion), completion.outcome)
         else {
@@ -361,10 +511,126 @@ impl Engine {
         }
 
         self.release_operation(completion.job.id);
-        Ok(AppliedLifecycle {
-            private: completion.job.payload.private,
-            succeeded,
-            delivered,
-        })
+        Ok((completion.job.payload, succeeded, delivered))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "Test assertions fail by panicking")]
+mod tests {
+    use super::*;
+    use crate::{Limits, Submission};
+    use kuna_core::{Config, Key};
+
+    fn issue<P>(engine: &mut Engine, job: Job<P>) -> Job<P> {
+        let mut queued = None;
+        let id = engine
+            .submit(job, |job| {
+                queued = Some(job);
+                Submission::Accepted
+            })
+            .unwrap();
+        engine.executing(id).unwrap();
+        queued.unwrap()
+    }
+
+    #[test]
+    fn unit_lifecycle_typed_application_rejects_unnotified_and_wrong_exact_outcome() {
+        let mut engine = Engine::new(Config::standard(1024), Limits::default()).unwrap();
+        let upload = engine.begin_upload(Key::Probe, 0).unwrap();
+        let entry = engine.upload(upload).unwrap().entry();
+        let job = engine.prepare_setup(upload).unwrap();
+        let completion = issue(&mut engine, job)
+            .setup(|_| SetupResult::Created(PrivateFile::new(Box::new(123_u32))));
+        let before = engine.operations();
+        let (error, completion) = engine.apply_setup(completion).err().unwrap().into_parts();
+        assert_eq!(error, OperationError::State);
+        assert_eq!(engine.operations(), before);
+        assert!(engine.finished(completion.receipt()).unwrap());
+        let private = engine.apply_setup(completion).unwrap().private.unwrap();
+        let owner = &**private.file() as *const u32;
+
+        let job = engine.prepare_publication(upload, private).unwrap();
+        let completion = issue(&mut engine, job).publish(|file, _, _| {
+            assert_eq!(&**file as *const u32, owner);
+            false
+        });
+        let receipt = completion.receipt();
+        // A typed payload cannot certify a copied notification. Exact outcome validation still
+        // rejects application if a contradictory notification was recorded.
+        let mut wrong = receipt;
+        wrong.outcome = Outcome::Lifecycle(true);
+        assert!(engine.finished(wrong).unwrap());
+        let before = engine.operations();
+        let (error, completion) = engine
+            .apply_publication(completion)
+            .err()
+            .unwrap()
+            .into_parts();
+        assert_eq!(error, OperationError::State);
+        assert_eq!(engine.operations(), before);
+        assert_eq!(engine.inspect(0).reserved_bytes, 48);
+        assert_eq!(engine.lookup(Key::Probe), None);
+        assert_eq!(engine.cancel_upload(upload), Err(Failure::State));
+        assert_eq!(
+            engine.prepare_cleanup(entry).err(),
+            Some(OperationError::State)
+        );
+        drop(completion);
+        assert_eq!(engine.operations(), before);
+    }
+
+    #[test]
+    fn unit_lifecycle_cleanup_rollback_and_failed_unlink_retain_charge() {
+        let mut engine = Engine::new(Config::standard(1024), Limits::default()).unwrap();
+        let upload = engine.begin_upload(Key::Probe, 5).unwrap();
+        let job = engine.prepare_setup::<()>(upload).unwrap();
+        let id = job.id();
+        let (_, job) = engine
+            .submit(job, Submission::Rejected)
+            .unwrap_err()
+            .into_parts();
+        assert_eq!(job.id(), id);
+        engine.rollback_setup(job).unwrap();
+        assert_eq!(engine.inspect(0).reserved_bytes, 53);
+        let entry = engine.cancel_upload(upload).unwrap();
+        let job = engine.prepare_cleanup(entry).unwrap();
+        let id = job.id();
+        let (_, job) = engine
+            .submit(job, Submission::Rejected)
+            .unwrap_err()
+            .into_parts();
+        assert_eq!(job.id(), id);
+        engine.rollback_cleanup(job).unwrap();
+        assert_eq!(engine.inspect(0).stored_bytes, 53);
+        assert_eq!(engine.operations().available, 8);
+
+        let mut old_receipt = None;
+        for succeeded in [false, true] {
+            let job = engine.prepare_cleanup(entry).unwrap();
+            let job = issue(&mut engine, job);
+            if let Some(receipt) = old_receipt {
+                assert!(!engine.finished(receipt).unwrap());
+            }
+            let completion = job.cleanup(|observed| {
+                assert_eq!(observed, entry);
+                succeeded
+            });
+            let before = engine.operations();
+            let (error, completion) = engine.apply_cleanup(completion).unwrap_err().into_parts();
+            assert_eq!(error, OperationError::State);
+            assert_eq!(engine.operations(), before);
+            let receipt = completion.receipt();
+            assert!(engine.finished(receipt).unwrap());
+            assert_eq!(engine.inspect(0).stored_bytes, 53);
+            assert_eq!(engine.apply_cleanup(completion).unwrap(), succeeded);
+            assert!(!engine.finished(receipt).unwrap());
+            assert_eq!(
+                engine.inspect(0).stored_bytes,
+                if succeeded { 0 } else { 53 }
+            );
+            assert_eq!(engine.operations().available, 8);
+            old_receipt = Some(receipt);
+        }
     }
 }

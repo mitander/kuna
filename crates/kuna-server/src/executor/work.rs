@@ -3,21 +3,21 @@
 use std::{fs::File, sync::Arc};
 
 use kuna_engine::{
-    CloseCompletion, CloseJob, EvictionCompletion, EvictionJob, LifecycleCompletion, LifecycleJob,
-    OperationId, PrivateFile, ReadCompletion, ReadJob, Receipt, SetupResult, WriteCompletion,
-    WriteJob,
+    CleanupCompletion, CleanupJob, CloseCompletion, CloseJob, EvictionCompletion, EvictionJob,
+    OperationId, PrivateFile, PublicationCompletion, PublicationJob, ReadCompletion, ReadJob,
+    Receipt, SetupCompletion, SetupJob, SetupResult, WriteCompletion, WriteJob,
 };
 
 use crate::files::{self, Files};
 
 /// The owned jobs accepted by the native executor. No variant borrows connection storage.
 pub(crate) enum DiskJob {
-    Setup(LifecycleJob<File>),
+    Setup(SetupJob<File>),
     Write(WriteJob<File>),
     #[cfg(test)]
-    Publish(LifecycleJob<File>),
-    PublishClosed(LifecycleJob<File>),
-    Cleanup(LifecycleJob<File>),
+    Publish(PublicationJob<File>),
+    PublishClosed(PublicationJob<File>),
+    Cleanup(CleanupJob),
     Open(ReadJob<File>),
     Read(ReadJob<File>),
     Evict(EvictionJob),
@@ -26,7 +26,9 @@ pub(crate) enum DiskJob {
 
 /// Known physical outcomes. A panic or lost result cannot be encoded as an I/O failure here.
 pub(crate) enum DiskCompletion {
-    Lifecycle(LifecycleCompletion<File>),
+    Setup(SetupCompletion<File>),
+    Publication(PublicationCompletion<File>),
+    Cleanup(CleanupCompletion),
     Write(WriteCompletion<File>),
     Read(ReadCompletion<File>),
     Eviction(EvictionCompletion),
@@ -83,7 +85,9 @@ impl DiskJob {
 
     pub(crate) fn id(&self) -> OperationId {
         match self {
-            Self::Setup(job) | Self::PublishClosed(job) | Self::Cleanup(job) => job.id(),
+            Self::Setup(job) => job.id(),
+            Self::PublishClosed(job) => job.id(),
+            Self::Cleanup(job) => job.id(),
             #[cfg(test)]
             Self::Publish(job) => job.id(),
             Self::Write(job) => job.id(),
@@ -98,7 +102,7 @@ impl DiskJob {
     pub(crate) fn execute(self, store: Arc<Files>) -> Returned {
         let operation = self.id();
         let completion = match self {
-            Self::Setup(job) => DiskCompletion::Lifecycle(job.setup(|entry| {
+            Self::Setup(job) => DiskCompletion::Setup(job.setup(|entry| {
                 let Ok(file) = store.create(entry) else {
                     return SetupResult::Failed { private: None };
                 };
@@ -110,15 +114,15 @@ impl DiskJob {
             })),
             Self::Write(job) => DiskCompletion::Write(job.execute(files::write_private)),
             #[cfg(test)]
-            Self::Publish(job) => DiskCompletion::Lifecycle(
+            Self::Publish(job) => DiskCompletion::Publication(
                 job.publish(|file, entry, value| store.publish(file, entry, value).is_ok()),
             ),
-            Self::PublishClosed(job) => DiskCompletion::Lifecycle(
+            Self::PublishClosed(job) => DiskCompletion::Publication(
                 job.publish(|file, entry, value| store.publish(file, entry, value).is_ok())
                     .close_publication_file(),
             ),
             Self::Cleanup(job) => {
-                DiskCompletion::Lifecycle(job.cleanup(|entry| store.remove_private(entry).is_ok()))
+                DiskCompletion::Cleanup(job.cleanup(|entry| store.remove_private(entry).is_ok()))
             }
             Self::Open(job) => DiskCompletion::Read(job.open(|value| store.open_value(value))),
             Self::Read(job) => DiskCompletion::Read(
@@ -143,7 +147,9 @@ impl Returned {
     /// Copies a notification without moving descriptors or releasing the store reference.
     pub(crate) fn receipt(&self) -> Receipt {
         match &self.completion {
-            DiskCompletion::Lifecycle(completion) => completion.receipt(),
+            DiskCompletion::Setup(completion) => completion.receipt(),
+            DiskCompletion::Publication(completion) => completion.receipt(),
+            DiskCompletion::Cleanup(completion) => completion.receipt(),
             DiskCompletion::Write(completion) => completion.receipt(),
             DiskCompletion::Read(completion) => completion.receipt(),
             DiskCompletion::Eviction(completion) => completion.receipt(),

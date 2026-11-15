@@ -52,7 +52,7 @@ pub(super) fn progress_other_key(fixture: &mut Fixture, held: NamespaceOwner) {
         fixture
             .server
             .engine
-            .apply_lifecycle(completion)
+            .apply_publication(completion)
             .unwrap()
             .private,
     );
@@ -228,7 +228,7 @@ fn native_cancelled_open_orders_same_key_publication_without_blocking_other_keys
         fixture
             .server
             .engine
-            .apply_lifecycle(completion)
+            .apply_publication(completion)
             .unwrap()
             .succeeded
     );

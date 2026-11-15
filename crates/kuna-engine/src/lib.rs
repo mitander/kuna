@@ -10,8 +10,11 @@
 //! Construct [`Engine`] before storage recovery or admission. Prepare an owned [`Job`], offer it
 //! through [`Engine::submit`]. Executors report start before returning the result. Apply that start
 //! with [`Engine::executing`] before passing the completion's [`Receipt`] to [`Engine::finished`].
-//! Workers may physically finish before either notification is applied. The operation-specific
-//! apply method settles metadata and returns resources. A rejected submission instead returns the
+//! Workers may physically finish before either notification is applied. Upload setup, publication
+//! and cleanup have distinct payloads with only their valid execution method. Publication owns its
+//! sealed file, while cleanup has no descriptor or file type. See [`Engine::prepare_setup`] for
+//! the complete upload usage model. The operation-specific apply method settles metadata and
+//! returns resources. A rejected submission instead returns the
 //! unissued job for retry or rollback. Dropping a job or completion does not roll back its credit
 //! or settle its charge.
 //!
@@ -61,7 +64,8 @@ pub use self::{
     close::{CloseCompletion, CloseJob, Closing},
     eviction::{EvictionCompletion, EvictionJob, EvictionOperation},
     lifecycle::{
-        AppliedLifecycle, LifecycleCompletion, LifecycleJob, SetupResult, UploadLifecycle,
+        AppliedUpload, Cleanup, CleanupCompletion, CleanupJob, Publication, PublicationCompletion,
+        PublicationJob, Published, SetupCompletion, SetupJob, SetupResult, UploadSetup,
     },
     operation::{Completion, Job, Receipt, Rejected, Submission},
     read::{
@@ -504,7 +508,7 @@ mod tests {
         let job = engine.prepare_publication(other, private).unwrap();
         assert_eq!(engine.operations().available, 0);
         assert!(engine.operations().namespace_owners[0].is_some());
-        let private = engine.rollback_lifecycle(job).unwrap().unwrap();
+        let private = engine.rollback_publication(job).unwrap();
         assert_eq!(&**private.file() as *const u32, owner);
         assert_eq!(engine.operations().available, 1);
         assert_eq!(engine.operations().namespace_owners, [None; OPERATIONS_MAX]);
