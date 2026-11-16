@@ -115,6 +115,7 @@ impl Random {
     }
 
     pub(super) fn below(&mut self, upper: u64) -> usize {
-        (self.next() % upper) as usize
+        usize::try_from(self.next() % upper)
+            .expect("scheduler bounds are small fixture counts representable as usize")
     }
 }

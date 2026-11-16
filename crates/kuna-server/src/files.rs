@@ -26,6 +26,14 @@ pub(super) const TRANSFER_BYTES: usize = kuna_engine::TRANSFER_BYTES;
 const MAGIC: &[u8; 8] = b"KUNA0001";
 const BODY_LENGTH_OFFSET: usize = MAGIC.len();
 const DIGEST_OFFSET: usize = BODY_LENGTH_OFFSET + size_of::<u64>();
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The constant assertion checks representability before casting"
+)]
+const ENVELOPE_BUFFER_BYTES: usize = {
+    assert!(ENVELOPE_BYTES <= usize::MAX as u64);
+    ENVELOPE_BYTES as usize
+};
 const KEY_NAME_BYTES: usize = 65;
 const PRIVATE_NAME_BYTES_MAX: usize = 80;
 const PRIVATE_NAME_PREFIX: &str = ".upload-";
@@ -87,8 +95,8 @@ pub(super) struct Envelope {
 
 /// Encodes an envelope without validating length or hashing the body. Publication supplies the
 /// sealed length and digest. New private files use a placeholder body length of zero.
-pub(super) fn encode_envelope(body_bytes: u64, digest: Digest) -> [u8; ENVELOPE_BYTES as usize] {
-    let mut bytes = [0; ENVELOPE_BYTES as usize];
+pub(super) fn encode_envelope(body_bytes: u64, digest: Digest) -> [u8; ENVELOPE_BUFFER_BYTES] {
+    let mut bytes = [0; ENVELOPE_BUFFER_BYTES];
     bytes[..BODY_LENGTH_OFFSET].copy_from_slice(MAGIC);
     bytes[BODY_LENGTH_OFFSET..DIGEST_OFFSET].copy_from_slice(&body_bytes.to_le_bytes());
     bytes[DIGEST_OFFSET..].copy_from_slice(&digest);
@@ -137,7 +145,7 @@ pub(super) fn read_envelope(file: &File) -> Result<Envelope, Error> {
         return Err(Error::Io);
     }
 
-    let mut bytes = [0; ENVELOPE_BYTES as usize];
+    let mut bytes = [0; ENVELOPE_BUFFER_BYTES];
     file.read_exact_at(&mut bytes, 0).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
             Error::Corrupt
@@ -187,7 +195,8 @@ fn private_name(
 ) -> Result<&CStr, Error> {
     let mut output = Cursor::new(&mut buffer[..]);
     write!(output, "{PRIVATE_NAME_PREFIX}{slot}-{generation}\0")?;
-    let used_bytes = output.position() as usize;
+    let used_bytes = usize::try_from(output.position())
+        .expect("successful private-name encoding stays within the supplied slice");
     CStr::from_bytes_with_nul(&buffer[..used_bytes]).map_err(|_| Error::Io)
 }
 
@@ -470,7 +479,8 @@ fn verify_stored_value(file: &File, buffer: &mut [u8; TRANSFER_BYTES]) -> Result
 
     while read_bytes < envelope.body_bytes {
         let remaining_bytes = envelope.body_bytes - read_bytes;
-        let wanted_bytes = TRANSFER_BYTES.min(remaining_bytes as usize);
+        let wanted_bytes = usize::try_from(remaining_bytes.min(TRANSFER_BYTES as u64))
+            .expect("read length is bounded by the usize transfer-buffer capacity");
         let count_bytes = read_at(
             file,
             &mut buffer[..wanted_bytes],
@@ -516,10 +526,6 @@ pub(super) fn read_at(file: &File, buffer: &mut [u8], offset_bytes: u64) -> io::
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod tests {
     use super::*;
 

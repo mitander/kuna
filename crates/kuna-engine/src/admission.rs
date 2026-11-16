@@ -5,10 +5,6 @@
 //! admit the complete upload. The caller supplies bounded turns and an external request deadline.
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod tests;
 
 use kuna_core::{Failure, Key, UploadId};

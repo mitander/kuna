@@ -135,7 +135,8 @@ pub(super) fn collection<'a>(buffer: &'a mut [u8], target: &str) -> Result<Messa
         target = target
     )
     .map_err(|_| Error::ResponseTooLarge)?;
-    let body_bytes = output.position() as usize;
+    let body_bytes = usize::try_from(output.position())
+        .expect("successful collection encoding stays within the supplied slice");
     Ok(Message {
         status: 207,
         body: &buffer[..body_bytes],
@@ -171,7 +172,8 @@ impl Head<'_> {
         }
         write_line(&mut output, format_args!("Connection: close"))?;
         write_line(&mut output, format_args!(""))?;
-        Ok(output.position() as usize)
+        Ok(usize::try_from(output.position())
+            .expect("successful head encoding stays within the supplied slice"))
     }
 }
 
@@ -185,10 +187,6 @@ fn write_line(output: &mut Cursor<&mut [u8]>, line: fmt::Arguments<'_>) -> Resul
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod tests {
     use super::*;
 

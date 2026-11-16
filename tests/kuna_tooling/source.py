@@ -13,6 +13,7 @@ def source_paths(root: Path) -> list[str]:
         "Cargo.lock",
         "rust-toolchain.toml",
         "rustfmt.toml",
+        "clippy.toml",
         "dprint.json",
         "ruff.toml",
         "pyrightconfig.json",

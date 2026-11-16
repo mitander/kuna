@@ -305,7 +305,6 @@ fn capture_bytes(command: &mut Command) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "Test assertions fail by panicking")]
 mod tests {
     use super::*;
 

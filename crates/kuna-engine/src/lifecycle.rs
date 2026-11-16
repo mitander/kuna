@@ -527,7 +527,6 @@ impl Engine {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "Test assertions fail by panicking")]
 mod tests {
     use super::*;
     use crate::{Limits, Submission};

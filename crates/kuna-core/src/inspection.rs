@@ -154,10 +154,6 @@ impl Core {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod tests {
     use crate::{Config, Core, Key};
 
@@ -179,7 +175,9 @@ mod tests {
 
             let upload = state.begin_upload(key, 1).unwrap();
             state.wrote(upload, 0, 1).unwrap();
-            state.seal(upload, [index as u8; 32]).unwrap();
+            state
+                .seal(upload, [u8::try_from(index).unwrap(); 32])
+                .unwrap();
             state.start_publish(upload).unwrap();
             state.published(upload).unwrap();
             state.begin_read(key).unwrap().unwrap();

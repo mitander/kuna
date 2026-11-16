@@ -11,8 +11,6 @@
 //! with [`Core::end_read`]. Core checks identities and phases, not whether reported I/O happened.
 //! Serving coordinates these obligations through `kuna-engine`, which owns its Core privately.
 
-#![deny(unsafe_code)]
-
 pub mod inspection;
 mod transitions;
 
@@ -583,10 +581,6 @@ fn allocate_pool<T: Default + Clone>(capacity: usize) -> Result<Box<[T]>, Failur
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod tests {
     use super::*;
 
@@ -855,7 +849,9 @@ mod tests {
                 Err(Failure::Oversize)
             );
             for index in 1..capacity {
-                state.begin_upload(key(index as u8), 1).unwrap();
+                state
+                    .begin_upload(key(u8::try_from(index).unwrap()), 1)
+                    .unwrap();
             }
             assert_eq!(state.begin_upload(key(9), 1), Err(Failure::MetadataFull));
             let garbage = state.cancel_upload(first).unwrap();

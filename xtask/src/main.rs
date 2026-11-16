@@ -69,6 +69,8 @@ fn execute() -> Result<(), String> {
         "ci" => {
             format(FormatMode::Check)?;
             tools::Tools::local().check_python_types()?;
+            // Cargo 1.100's build.warnings=deny does not fail raw JSON diagnostic runs. Keep
+            // compiler warning denial so the gate remains strict regardless of output format.
             cargo(&[
                 "clippy",
                 "--offline",
@@ -326,10 +328,6 @@ fn capture_stdout(command: &mut Command) -> Result<String, String> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod tests {
     use super::*;
 

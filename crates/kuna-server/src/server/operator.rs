@@ -18,10 +18,6 @@ use crate::{
 };
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod native_tests;
 
 const CONNECTIONS_MAX: usize = 2;

@@ -189,6 +189,38 @@ class AssembledEvidenceTests(EvidenceFixture):
         with self.assertRaisesRegex(ValueError, "inventory differs"):
             self.verify()
 
+    def test_clippy_policy_changes_invalidate_source_and_replay_identity(self) -> None:
+        self.assembled([])
+        self.verify()
+
+        changed_policy = b"allow-unwrap-in-tests = false\n"
+        (self.source / "clippy.toml").write_bytes(changed_policy)
+        with self.assertRaisesRegex(ValueError, r"source contents differ: clippy\.toml"):
+            self.verify()
+
+        updated_inputs = {**self.inputs, "clippy.toml": changed_policy}
+        manifest = "".join(
+            f"{sha256(contents)}  {path}\n" for path, contents in sorted(updated_inputs.items())
+        ).encode()
+        self.write("source-sha256.txt", manifest)
+        self.summary["source_manifest_sha256"] = sha256(manifest)
+        with self.assertRaisesRegex(ValueError, "replay source identity differs"):
+            self.verify()
+
+    def test_rehashing_manifest_cannot_hide_omitted_clippy_policy(self) -> None:
+        self.assembled([])
+        manifest = b"".join(
+            line
+            for line in (self.artifacts / "source-sha256.txt")
+            .read_bytes()
+            .splitlines(keepends=True)
+            if not line.endswith(b"  clippy.toml\n")
+        )
+        self.write("source-sha256.txt", manifest)
+        self.summary["source_manifest_sha256"] = sha256(manifest)
+        with self.assertRaisesRegex(ValueError, "inventory differs"):
+            self.verify()
+
     def test_replay_semantics_remain_rust_owned_but_all_diagnostic_bytes_must_match(self) -> None:
         self.assembled([])
         capture = deepcopy(self.replay)

@@ -158,7 +158,7 @@ impl Server {
     }
 
     fn now_ms(&self) -> u64 {
-        self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     fn poll_turn(
@@ -392,12 +392,14 @@ impl Server {
             core: self.engine.inspect(slot),
             engine: operations,
             connections: views,
-            file_io_queue_depth: operations.queued as u32,
+            file_io_queue_depth: u32::try_from(operations.queued)
+                .expect("queued work is bounded by at most 16 Engine operation slots"),
             io_failure_count: self.io_failure_count,
             last_io_failure: self.last_io_failure,
             application_allocations: allocation_count,
             application_allocated_bytes: allocated_bytes,
-            file_io_concurrency_max: Settings::default().workers_max as u32,
+            file_io_concurrency_max: u32::try_from(Settings::default().workers_max)
+                .expect("default worker count fits the inspection schema"),
         };
         crate::diagnostic::encode(output, &capture).map_err(|_| Error::Encoding)
     }
@@ -513,16 +515,8 @@ impl From<files::Error> for Error {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod native_tests;
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod tests {
     //! Admission classification at the HTTP boundary.
 

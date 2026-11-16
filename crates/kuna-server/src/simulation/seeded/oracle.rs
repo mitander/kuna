@@ -83,7 +83,9 @@ impl Model {
         self.check_pins(&state.inspect(0))?;
 
         for (index, expected) in self.live.iter().enumerate() {
-            let found = state.lookup(key_for(index as u8));
+            let found = state.lookup(key_for(
+                u8::try_from(index).expect("model key indices are below eight"),
+            ));
             require(expected.is_some() == found.is_some(), "lookup presence")?;
             let mut observed_digest = [0; 32];
             if let Some(value) = expected {
@@ -287,7 +289,8 @@ impl Model {
                     OperationPhase::Queued,
                     None,
                     request.written_bytes,
-                    count_bytes as usize,
+                    usize::try_from(count_bytes)
+                        .expect("modeled write chunks are at most 17 bytes"),
                 ),
                 PendingIo::Publish { operation, stage } => {
                     (operation, stage.phase(), Some(OperationKind::Publish), 0, 0)

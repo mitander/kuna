@@ -38,13 +38,17 @@ const PINNED_READS_MAX: usize = MODEL_CONFIG.readers_max;
 // These workload settings and the RNG draw order define scheduler version 6.
 const INITIAL_VALUE_COUNT: usize = 2;
 const INITIAL_BODY_BYTES: u64 = 32;
-const WRITE_CHUNK_BYTES_MAX: u64 = 17;
+const WRITE_CHUNK_BYTES_MAX: usize = 17;
 const UPLOAD_BODY_BYTES_MAX: u64 = 64;
 
 // No arrivals, restart or failing I/O are allowed in the settlement tail. Each scheduled attempt
 // consumes an event, including unsuccessful attempts, so a stuck obligation exhausts the budget.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The constant assertion checks the complete allowance before casting"
+)]
 const SETTLEMENT_EVENT_ALLOWANCE: u32 = {
-    let write_chunks_max = UPLOAD_BODY_BYTES_MAX.div_ceil(WRITE_CHUNK_BYTES_MAX) as u32;
+    let write_chunks_max = UPLOAD_BODY_BYTES_MAX.div_ceil(WRITE_CHUNK_BYTES_MAX as u64);
     // Issue and return each chunk.
     let write_events_max = 2 * write_chunks_max;
     // Seal, prepare, execute, notify and apply.
@@ -56,16 +60,19 @@ const SETTLEMENT_EVENT_ALLOWANCE: u32 = {
     // reader once. With returning successful I/O, at least one obligation advances per sweep:
     // a full pool has issued work to return, and a held close always advances without a new credit.
     // Count every unsuccessful pressure/fence retry too, using the full sweep width as the bound.
-    let close_readers = 4 * PINNED_READS_MAX as u32;
-    let drain_uploads = PENDING_UPLOADS_MAX as u32 * upload_events_max;
+    let close_readers = 4 * PINNED_READS_MAX as u64;
+    let drain_uploads = PENDING_UPLOADS_MAX as u64 * upload_events_max;
     let settle_sweeps =
-        (PENDING_UPLOADS_MAX + PINNED_READS_MAX) as u32 * (drain_uploads + close_readers);
+        (PENDING_UPLOADS_MAX + PINNED_READS_MAX) as u64 * (drain_uploads + close_readers);
     // Allow an admission attempt and a victim scan for each entry, plus the successful retry.
-    let admit_fresh_upload = 2 * (MODEL_CONFIG.entries_max as u32 + 1);
+    let admit_fresh_upload = 2 * (MODEL_CONFIG.entries_max as u64 + 1);
     let publish_fresh_upload = upload_events_max;
     let read_and_close_fresh_value = 5;
 
-    settle_sweeps + admit_fresh_upload + publish_fresh_upload + read_and_close_fresh_value
+    let events =
+        settle_sweeps + admit_fresh_upload + publish_fresh_upload + read_and_close_fresh_value;
+    assert!(events <= u32::MAX as u64);
+    events as u32
 };
 
 const READ_RELEASE_INTERVAL_EVENTS: u32 = 16;
@@ -201,7 +208,10 @@ impl Execution {
     // Semantic digests encode a version here. They do not verify an artifact body's SHA-256.
     fn publish(&mut self, value: kuna_core::Value) -> Result<(), Error> {
         let key_index = (0..KEY_COUNT)
-            .find(|&index| value.key() == key_for(index as u8))
+            .find(|&index| {
+                value.key()
+                    == key_for(u8::try_from(index).expect("model key indices are below eight"))
+            })
             .ok_or(Error::Check("physical publication key"))?;
         let digest = value.digest();
         let mut version_bytes = [0; 8];
@@ -261,7 +271,7 @@ impl History {
             };
             *slot = Some(value);
             execution.state.recover_value(
-                key_for(index as u8),
+                key_for(u8::try_from(index).expect("model key indices are below eight")),
                 value.body_bytes,
                 value_digest(value),
             )?;
@@ -320,7 +330,9 @@ impl History {
         });
         let had_spare_credit = self.model.has_credit();
         let selected_key = match selection.operation {
-            Operation::BeginUpload | Operation::BeginRead => Some(selection.key_index as u8),
+            Operation::BeginUpload | Operation::BeginRead => Some(
+                u8::try_from(selection.key_index).expect("selected key indices are below eight"),
+            ),
             Operation::IssueWrite
             | Operation::CompleteIo
             | Operation::NotifyPublication
@@ -395,10 +407,12 @@ impl History {
             version: u64::from(selection.event_index) + INITIAL_VALUE_COUNT as u64 + 1,
             body_bytes: 1 + random.below(UPLOAD_BODY_BYTES_MAX) as u64,
         };
+        let key_index =
+            u8::try_from(selection.key_index).expect("selected key indices are below eight");
         let admitted = self
             .execution
             .state
-            .begin_upload(key_for(selection.key_index as u8), value.body_bytes);
+            .begin_upload(key_for(key_index), value.body_bytes);
         if self.model.is_fenced(selection.key_index) {
             require(
                 admitted == Err(Failure::Busy),
@@ -417,7 +431,7 @@ impl History {
                         .upload(upload)
                         .ok_or(Error::Check("admitted upload absent"))?
                         .entry(),
-                    key_index: selection.key_index as u8,
+                    key_index,
                     value,
                     written_bytes: 0,
                     physical_bytes: 0,
@@ -450,7 +464,9 @@ impl History {
             return Ok(false);
         }
         let remaining_bytes = request.value.body_bytes - request.written_bytes;
-        let count_bytes = WRITE_CHUNK_BYTES_MAX.min(remaining_bytes);
+        let count_bytes = (WRITE_CHUNK_BYTES_MAX as u64).min(remaining_bytes);
+        let write_bytes = usize::try_from(count_bytes)
+            .expect("modeled write length is bounded by the usize chunk capacity");
         let other_queued = self.model.queued_writes();
         let lifecycles = self.model.lifecycle_phases();
         let private = self.execution.uploads[index]
@@ -461,7 +477,7 @@ impl History {
             &mut self.execution.state,
             request.upload,
             private,
-            &[0; WRITE_CHUNK_BYTES_MAX as usize][..count_bytes as usize],
+            &[0; WRITE_CHUNK_BYTES_MAX][..write_bytes],
             other_queued,
             lifecycles,
             SEEDED_ENGINE_LIMITS,
@@ -829,10 +845,12 @@ impl History {
         if self.model.pinned[index].is_some() {
             return Ok(false);
         }
+        let key_index =
+            u8::try_from(selection.key_index).expect("selected key indices are below eight");
         let prepared = self
             .execution
             .state
-            .prepare_read::<ModelFile>(key_for(selection.key_index as u8));
+            .prepare_read::<ModelFile>(key_for(key_index));
         if self.model.is_fenced(selection.key_index) {
             require(
                 prepared.err() == Some(OperationError::Core(Failure::Busy)),
@@ -889,7 +907,7 @@ impl History {
                 .reader(reader)
                 .ok_or(Error::Check("missing reader"))?
                 .entry(),
-            key_index: selection.key_index as u8,
+            key_index,
             value: self.model.live[selection.key_index]
                 .ok_or(Error::Check("read missing model value"))?,
             close: None,
@@ -1092,7 +1110,7 @@ impl History {
         for (index, stored) in self.model.disk.iter().enumerate() {
             if let Some(value) = stored {
                 self.execution.state.recover_value(
-                    key_for(index as u8),
+                    key_for(u8::try_from(index).expect("model key indices are below eight")),
                     value.body_bytes,
                     value_digest(*value),
                 )?;
@@ -1380,10 +1398,6 @@ fn run_events(seed: u64, event_count: u32) -> Result<RunResult, Error> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod tests {
     use super::scheduler::{FAULT_WINDOW_EVENTS, WORKLOAD_WINDOW_EVENTS};
     use super::*;
@@ -1464,7 +1478,7 @@ mod tests {
         let mut history = History::new(0, 0).unwrap();
         for index in 0..2 {
             let selection = Selection {
-                event_index: index as u32,
+                event_index: u32::try_from(index).unwrap(),
                 key_index: index + 2,
                 upload_index: index,
                 read_index: 0,
@@ -1577,7 +1591,8 @@ mod tests {
     fn sim_publication_resource_checks_reject_a_private_file_in_place_of_a_job() {
         let mut history = publication_history();
         let publication = history.execution.uploads[0].publication.take();
-        let physical_bytes = history.model.pending[0].unwrap().physical_bytes as usize;
+        let physical_bytes =
+            usize::try_from(history.model.pending[0].unwrap().physical_bytes).unwrap();
         history.execution.uploads[0].private =
             Some(PrivateFile::new(ModelFile::new(vec![0; physical_bytes])));
         assert!(matches!(

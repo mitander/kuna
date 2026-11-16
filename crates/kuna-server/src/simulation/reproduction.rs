@@ -101,10 +101,6 @@ fn write_then<T>(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 

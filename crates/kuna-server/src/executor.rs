@@ -12,18 +12,10 @@
 //! This protocol is qualified separately before production driver integration.
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod native_tests;
 pub(super) mod work;
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Controlled test transport setup fails by panicking"
-)]
 mod controlled;
 #[cfg(test)]
 pub(super) use controlled::DiskExecutor;
@@ -267,6 +259,10 @@ impl Executor {
                     // No admission has occurred. Disconnect recv before joining idle workers.
                     drop(sender);
                     for handle in workers {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "Join every idle worker and preserve the original startup failure even if one panicked"
+                        )]
                         let _ = handle.join();
                     }
                     return Err(Error::Startup);
@@ -471,12 +467,12 @@ impl Worker {
                 hook();
             }
             // Only dequeue is serialized. The receiver guard is dropped before notification/I/O.
-            let issued = match self
+            let received = self
                 .jobs
                 .lock()
                 .expect("dequeue mutex is not held across I/O")
-                .recv()
-            {
+                .recv();
+            let issued = match received {
                 Ok(issued) => issued,
                 Err(_) => break,
             };

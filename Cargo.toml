@@ -23,19 +23,47 @@ overflow-checks = true
 
 [workspace.lints.rust]
 missing_docs = "deny"
+unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"
 
 [workspace.lints.clippy]
-all = { level = "warn", priority = -1 }
+# Keep the default checks without lowering correctness errors to local warnings.
+all = { level = "warn", priority = -2 }
+correctness = { level = "deny", priority = -1 }
 
-# Catch unfinished code, debug leftovers and unnecessary clones in maintained code.
-# CI denies warnings. Add lints for concrete problems, not entire pedantic/nursery groups.
+# Catch unfinished code, debug leftovers and unnecessary ownership copies.
+# CI denies warnings. Select individual extras rather than entire optional groups.
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 redundant_clone = "warn"
 wildcard_imports = "warn"
 unwrap_used = "warn"
+
+# Explain exceptions and the isolated unsafe boundary.
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
+
+# Preserve resource quantities and fixed-width external identities.
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
+host_endian_bytes = "warn"
+
+# Keep discarded results, skipped destructors and lock lifetimes visible.
+let_underscore_must_use = "warn"
+unused_result_ok = "warn"
+mem_forget = "warn"
+significant_drop_in_scrutinee = "warn"
+
+# Keep essential mutations in release builds and handle time underflow explicitly.
+debug_assert_with_mut_call = "warn"
+unchecked_time_subtraction = "warn"
+
+# Explain test exclusion and distinguish intended panic paths.
+ignore_without_reason = "warn"
+should_panic_without_expect = "warn"

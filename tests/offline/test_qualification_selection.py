@@ -93,6 +93,7 @@ class OwnerSelectionTests(unittest.TestCase):
                     "Cargo.lock",
                     "rust-toolchain.toml",
                     "rustfmt.toml",
+                    "clippy.toml",
                     ".cargo/config.toml",
                     "dprint.json",
                     "ruff.toml",

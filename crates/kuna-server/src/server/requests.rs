@@ -55,10 +55,12 @@ impl Server {
                 if body_bytes > COLLECTION_BODY_BYTES_MAX {
                     return request.respond(buffer, response::COLLECTION_TOO_LARGE);
                 }
-                if body_bytes as usize > HEADER_BYTES_MAX - head_bytes {
+                let body_bytes = usize::try_from(body_bytes)
+                    .expect("validated collection bodies are at most 1024 bytes");
+                if body_bytes > HEADER_BYTES_MAX - head_bytes {
                     return request.respond(buffer, response::HEAD_TOO_LARGE);
                 }
-                if received.len() - head_bytes < body_bytes as usize {
+                if received.len() - head_bytes < body_bytes {
                     return Ok(());
                 }
                 if head.method != Method::Propfind {
@@ -348,8 +350,10 @@ impl Server {
                     let count = upload.buffered_bytes;
                     self.write_upload_chunk(request, buffer, count)?;
                 } else if events.contains(PollFlags::IN) {
-                    let wanted = (upload.body_bytes - upload.written_bytes)
-                        .min(TRANSFER_BYTES as u64) as usize;
+                    let wanted = usize::try_from(
+                        (upload.body_bytes - upload.written_bytes).min(TRANSFER_BYTES as u64),
+                    )
+                    .expect("receive length is bounded by the usize transfer-buffer capacity");
                     let Some(count) = receive(&request.socket, &mut buffer[..wanted])? else {
                         return Ok(ConnectionAction::KeepOpen);
                     };

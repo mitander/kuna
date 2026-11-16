@@ -67,6 +67,7 @@ def replay_source_sha256(source: EvidenceFiles) -> str:
         "Cargo.lock",
         "rust-toolchain.toml",
         "rustfmt.toml",
+        "clippy.toml",
         ".cargo/config.toml",
         "dprint.json",
         "ruff.toml",

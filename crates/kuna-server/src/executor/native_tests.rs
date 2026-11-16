@@ -62,7 +62,10 @@ impl Gate {
         let hook = Arc::new(move || {
             if !used.swap(true, Ordering::AcqRel) {
                 entered.send(()).unwrap();
-                // Dropping the test's sender also opens the gate during assertion unwinding.
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "A message or sender disconnection opens the gate, including during assertion unwinding"
+                )]
                 let _ = allowed.lock().unwrap().recv();
             }
         });

@@ -267,6 +267,7 @@ class QualificationRunTests(unittest.TestCase):
             {
                 "Cargo.toml",
                 "Cargo.lock",
+                "clippy.toml",
                 ".cargo/config.toml",
                 "crates/kuna-engine/src/lib.rs",
                 "crates/kuna-server/src/main.rs",

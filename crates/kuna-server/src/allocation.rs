@@ -22,11 +22,11 @@ pub(super) fn counts() -> (u64, u64) {
 }
 
 fn record(size: usize) {
-    let _ = CALLS.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-        Some(value.saturating_add(1))
+    CALLS.update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        value.saturating_add(1)
     });
-    let _ = BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-        Some(value.saturating_add(size as u64))
+    BYTES.update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        value.saturating_add(size as u64)
     });
 }
 

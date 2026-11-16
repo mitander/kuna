@@ -425,7 +425,8 @@ impl Engine {
             ReadChunkKind::Stream => read.streamed_bytes,
         };
         let count_bytes =
-            (read.value.body_bytes() - offset_bytes).min(TRANSFER_BYTES as u64) as usize;
+            usize::try_from((read.value.body_bytes() - offset_bytes).min(TRANSFER_BYTES as u64))
+                .expect("chunk length is bounded by the usize transfer-buffer capacity");
         let work = ReadWork {
             reader: read.reader,
             request: description.request_id(),

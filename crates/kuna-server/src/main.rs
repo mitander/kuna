@@ -3,10 +3,10 @@
 //! Selects the CLI mode and installs allocation measurement. Policy, storage and serving stay in
 //! their own modules. The executable does not provide a supported Rust SDK.
 
-#![deny(unsafe_code)]
-
-// Measurement-only System allocator forwarding is the sole audited unsafe boundary.
-#[allow(unsafe_code)]
+#[allow(
+    unsafe_code,
+    reason = "Measurement-only System allocator forwarding is the sole audited unsafe boundary"
+)]
 mod allocation;
 mod configuration;
 mod diagnostic;

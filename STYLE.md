@@ -168,10 +168,26 @@ Wrap comments and Rustdoc prose to about 100 columns when editing them. Stable r
 reflow them. Links, tables, examples and exact literals may exceed the target. Review owns
 readability and documentation quality, not a separate prose-width gate.
 
-`Cargo.toml` starts with Clippy `all` and adds `dbg_macro`, `todo`, `unimplemented`,
-`redundant_clone`, `wildcard_imports` and production `unwrap_used`. Local test scopes allow ordinary
-`unwrap` and `super::*`. CI checks all maintained targets with warnings denied. Add lints for
-demonstrated problems, not blanket pedantic/nursery groups or lexical taste checks.
+`Cargo.toml` owns workspace lint levels. Clippy's default groups warn locally, with correctness
+errors kept at `deny`. Selected extra rules check unfinished code, unnecessary ownership copies,
+numeric conversions, explicit byte order, discarded results, lock lifetimes, unsafe explanations and
+test intent. Compiler lints also deny unsafe code and unused must-use results across every package,
+including contributor tooling. CI checks all maintained targets with warnings denied. Add rules for
+concrete failure modes, not blanket pedantic, nursery or restriction groups or lexical taste checks.
+
+`clippy.toml` configures those rules without selecting lint levels. It permits ordinary test
+`unwrap`, checks test MSRV and private unsafe contracts, and treats cross-crate APIs as internal
+implementation contracts rather than a supported SDK. Ordinary test `super::*` remains permitted.
+The MSRV comes from Cargo's `rust-version`. Other settings retain the pinned compiler's defaults.
+
+Keep exceptions narrow and explain their technical reason. Prefer `#[expect(..., reason = "...")]`
+for a concrete finding, so a stale exception becomes visible. Use `allow` for an intentional scope
+policy, such as the isolated unsafe allocator boundary. Checked conversions must preserve the
+existing failure policy. A proven bound can justify an invariant `expect` or a checked constant
+cast. Best-effort cleanup must not become a panic merely to consume its result. Retain local
+large-error and enum-size exceptions where boxing would change resource ownership or allocation,
+rather than raising global thresholds. Lint success does not prove physical settlement or replace
+independent observations.
 
 ## Caller-facing documentation
 

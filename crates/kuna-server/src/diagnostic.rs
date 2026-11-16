@@ -12,15 +12,12 @@ pub(super) fn encode<'a, T: Serialize>(
 ) -> Result<&'a [u8], serde_json::Error> {
     let mut output = Cursor::new(&mut *buffer);
     serde_json::to_writer(&mut output, value)?;
-    let used_bytes = output.position() as usize;
+    let used_bytes = usize::try_from(output.position())
+        .expect("successful serialization stays within the supplied slice");
     Ok(&buffer[..used_bytes])
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod tests {
     use super::*;
 

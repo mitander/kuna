@@ -43,7 +43,7 @@ pub(crate) fn install(faults: Faults) -> FaultGuard {
         .flatten()
     {
         assert!(
-            prefix_bytes < ENVELOPE_BYTES as usize,
+            (prefix_bytes as u64) < ENVELOPE_BYTES,
             "the injected write must leave an incomplete envelope"
         );
     }

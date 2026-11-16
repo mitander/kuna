@@ -396,6 +396,10 @@ fn download_verified(url: &str, path: &Path, digest: &str) -> Result<(), String>
         .arg(url))?;
 
     if let Err(error) = verify_checksum(path, digest) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "Cleanup is best effort and must not replace the checksum failure"
+        )]
         let _ = fs::remove_file(path);
         return Err(error);
     }
@@ -415,10 +419,6 @@ fn verify_checksum(path: &Path, digest: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod tests {
     use super::*;
 

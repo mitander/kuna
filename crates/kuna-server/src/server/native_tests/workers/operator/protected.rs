@@ -9,6 +9,10 @@ use std::{
 // A successful helper writes its capture only after reaping nginx.
 struct CaptureChild(Child);
 impl Drop for CaptureChild {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "Killing and reaping during unwinding are best effort and must not trigger a second panic"
+    )]
     fn drop(&mut self) {
         if matches!(self.0.try_wait(), Ok(None)) {
             let group =

@@ -371,10 +371,6 @@ impl Response {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod tests {
     use kuna_core::Config;
     use kuna_engine::{Engine, Limits};

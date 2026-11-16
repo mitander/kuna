@@ -392,7 +392,8 @@ pub(super) fn publish(
     let buffer = [0; kuna_engine::TRANSFER_BYTES];
     let mut written_bytes = 0;
     loop {
-        let count_bytes = (body_bytes - written_bytes).min(buffer.len() as u64) as usize;
+        let count_bytes = usize::try_from((body_bytes - written_bytes).min(buffer.len() as u64))
+            .expect("chunk length is bounded by the usize buffer capacity");
         let job = issue_write(state, upload, private, &buffer[..count_bytes], 0)?;
         let AppliedWrite { private: returned, delivered, .. } =
             complete_write(state, job, false, 0)?;
@@ -409,10 +410,6 @@ pub(super) fn publish(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod tests {
     use std::io;
 

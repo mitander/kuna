@@ -1,0 +1,9 @@
+# Cross-crate APIs are internal implementation contracts, not a supported SDK.
+avoid-breaking-exported-api = false
+
+# Tests use the same compiler baseline and may panic on failed assertions.
+check-incompatible-msrv-in-tests = true
+allow-unwrap-in-tests = true
+
+# Private unsafe helpers also need caller safety obligations.
+check-private-items = true

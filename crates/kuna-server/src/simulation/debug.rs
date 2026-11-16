@@ -114,10 +114,6 @@ pub(crate) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "Test setup and assertions fail by panicking"
-)]
 mod tests {
     use serde::Serialize;
 

@@ -21,6 +21,7 @@
     "xtask/Cargo.toml",
     "rust-toolchain.toml",
     "rustfmt.toml",
+    "clippy.toml",
     "ruff.toml",
     "pyrightconfig.json",
     ".cargo/config.toml",

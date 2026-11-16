@@ -179,12 +179,16 @@ impl PollFixture {
 impl Drop for PollFixture {
     fn drop(&mut self) {
         // Tests release every gate before here. Joining is an observation, not a cancellation API.
-        for connection in &mut self.connections {
-            let _ = self.fixture.server.close_connection(connection);
-        }
         if !std::thread::panicking() {
             self.fixture.server.drain(&mut self.connections);
         } else {
+            for connection in &mut self.connections {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "During assertion unwinding, attempt every close without triggering a second panic"
+                )]
+                let _ = self.fixture.server.close_connection(connection);
+            }
             let executor = &mut self.fixture.server.executor;
             executor.stop();
             let deadline = Instant::now() + WAIT;
@@ -741,15 +745,16 @@ fn native_worker_fatal_policy_ends_process_before_owner_unwind() {
         let _unwind = UnwindMarker(marker.with_extension("unwound"));
         let gate = Arc::new(Gate::default());
         let held = Arc::clone(&gate);
-        let worker_marker = marker;
+        let worker_marker = marker.clone();
         let worker_panic = mode == "worker";
         let calls = Arc::new(AtomicUsize::new(0));
         let executed = Arc::clone(&calls);
         let store = PathBuf::from(std::env::var_os("KUNA_NATIVE_FATAL_STORE").unwrap());
         fs::create_dir(&store).unwrap();
         let fixture = Fixture::in_directory(4096, OwnedDirectory(store));
-        let mut poller = PollFixture::start(
-            fixture,
+        let controls = if mode == "teardown" {
+            Controls::default()
+        } else {
             Controls {
                 after_execute: Some(Arc::new(move |_| {
                     if executed.fetch_add(1, Ordering::Relaxed) == if worker_panic { 2 } else { 0 }
@@ -762,8 +767,29 @@ fn native_worker_fatal_policy_ends_process_before_owner_unwind() {
                     }
                 })),
                 ..Controls::default()
-            },
-        );
+            }
+        };
+        let mut poller = PollFixture::start(fixture, controls);
+        if mode == "teardown" {
+            let engine = &mut poller.fixture.server.engine;
+            let upload = engine.begin_upload(key(), 0).unwrap();
+            let entry = engine.upload(upload).unwrap().entry();
+            engine.cancel_upload(upload).unwrap();
+            let (mut connection, _peer) = connected_pair();
+            connection.request.as_mut().unwrap().phase = Phase::CreatingUpload(UploadStart {
+                id: upload,
+                entry,
+                body_bytes: 0,
+                written_bytes: 0,
+                buffered_bytes: 0,
+            });
+            poller.connections[0] = connection;
+            fs::write(&marker, b"filesystem owner reached").unwrap();
+            // Normal teardown must surface the stale-owner close error. Do not install the fatal
+            // panic hook here: an unrelated assertion panic must not look like the expected abort.
+            drop(poller);
+            return;
+        }
         install_fatal_hook();
         let _peer = poller.request("PUT", b'a', 3, b"old");
         if worker_panic {
@@ -784,7 +810,7 @@ fn native_worker_fatal_policy_ends_process_before_owner_unwind() {
     }
 
     let directory = OwnedDirectory::new();
-    for mode in ["owner", "worker"] {
+    for mode in ["owner", "worker", "teardown"] {
         let marker = directory.0.join(mode);
         let store = directory.0.join(format!("{mode}-store"));
         let mut child = Command::new(std::env::current_exe().unwrap())
