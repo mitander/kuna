@@ -13,6 +13,18 @@ use crate::{
 
 /// Resources returned when preparation, submission, rollback or application is rejected.
 /// The caller retains the value and must not infer that a pending operation was settled.
+///
+/// Extract and handle the returned owner even when only the rejection was expected:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use kuna_core::UploadId;
+/// use kuna_engine::{Engine, PrivateFile};
+/// fn discard(engine: &mut Engine, upload: UploadId, private: PrivateFile<()>) {
+///     engine.prepare_write(upload, private, b"x").err().unwrap();
+/// }
+/// ```
+#[must_use = "recover the returned owner for retry or retirement, dropping a rejection does not settle it"]
 pub struct Rejected<T> {
     pub(crate) error: OperationError,
     pub(crate) owned: T,
@@ -35,6 +47,28 @@ impl<T> Rejected<T> {
 /// An operation identity and its exclusively owned execution payload. Jobs cannot be cloned.
 /// Submit, notify, roll back and apply only through the Engine that prepared this job. Dropping it
 /// does not release the Engine's credit, buffer accounting, pin or namespace fence.
+///
+/// Handling the outer Result is not enough. Successful unwrap and `?` still return an owned job:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use kuna_core::UploadId;
+/// use kuna_engine::Engine;
+/// fn discard(engine: &mut Engine, upload: UploadId) {
+///     engine.prepare_setup::<()>(upload).unwrap();
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use kuna_core::UploadId;
+/// use kuna_engine::{Engine, OperationError};
+/// fn discard(engine: &mut Engine, upload: UploadId) -> Result<(), OperationError> {
+///     engine.prepare_setup::<()>(upload)?;
+///     Ok(())
+/// }
+/// ```
+#[must_use = "submit or roll back the job through its Engine, dropping it does not release its Engine credit"]
 pub struct Job<P> {
     pub(crate) id: OperationId,
     pub(crate) payload: P,
@@ -48,6 +82,15 @@ impl<P> Job<P> {
 }
 
 /// Executor acceptance or rejection. Rejection must return the exact offered job without I/O.
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use kuna_engine::{SetupJob, Submission};
+/// fn discard(job: SetupJob<()>) {
+///     Submission::Rejected(job);
+/// }
+/// ```
+#[must_use = "handle submission rejection by retaining or rolling back the job, dropping it does not settle it"]
 pub enum Submission<J> {
     /// The executor retained the job.
     Accepted,
@@ -64,6 +107,27 @@ pub struct Receipt {
 }
 
 /// Returned resources and a known physical outcome. Delivery alone does not release a credit.
+///
+/// Execution returns an owner that must reach metadata application:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use kuna_engine::CleanupJob;
+/// fn discard(job: CleanupJob) {
+///     job.cleanup(|_| true);
+/// }
+/// ```
+///
+/// Even closing a publication descriptor leaves its completion awaiting application:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use kuna_engine::PublicationCompletion;
+/// fn discard(completion: PublicationCompletion<()>) {
+///     completion.close_publication_file();
+/// }
+/// ```
+#[must_use = "notify and apply the completion through its Engine, dropping it does not settle the operation"]
 pub struct Completion<P> {
     pub(crate) job: Job<P>,
     pub(crate) outcome: Outcome,

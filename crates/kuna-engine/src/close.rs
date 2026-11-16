@@ -14,6 +14,17 @@ pub(crate) struct CloseWork {
 }
 
 /// Resources awaiting physical descriptor closure. An unissued rejection returns them unchanged.
+///
+/// Wrapping a read for closure does not submit or apply that closure:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use kuna_engine::{Closing, PinnedRead};
+/// fn discard(read: PinnedRead<()>) {
+///     Closing::Read(read);
+/// }
+/// ```
+#[must_use = "prepare and apply closure through the Engine, dropping this owner does not release its pin or authorize cleanup"]
 pub enum Closing<F> {
     /// A private descriptor whose charge must not be cleaned up before closure.
     Private(EntryId, PrivateFile<F>),
@@ -43,6 +54,36 @@ impl Engine {
     /// immediately and returns None, without claiming a credit or issuing physical work.
     /// Pending read or private work rejects the exact owner. On pressure, retain it and retry
     /// without permitting private cleanup in the meantime.
+    ///
+    /// This modeled read keeps its pin until the close completion is applied:
+    ///
+    /// ```
+    /// #![deny(unused_must_use)]
+    /// use kuna_core::{Config, Key};
+    /// use kuna_engine::{Closing, Engine, Job, Limits, OpenResult, Submission};
+    /// fn issue<P>(engine: &mut Engine, job: Job<P>) -> Job<P> {
+    ///     let mut queued = None;
+    ///     let id = engine.submit(job, |job| {
+    ///         queued = Some(job);
+    ///         Submission::Accepted
+    ///     }).unwrap();
+    ///     engine.executing(id).unwrap();
+    ///     queued.unwrap()
+    /// }
+    /// let mut engine = Engine::new(Config::standard(1024), Limits::default()).unwrap();
+    /// engine.recover_value(Key::Probe, 0, [0; 32]).unwrap();
+    /// let job = engine.prepare_read(Key::Probe).unwrap().unwrap();
+    /// let completion = issue(&mut engine, job).open(|_| OpenResult::Opened(()));
+    /// engine.finished(completion.receipt()).unwrap();
+    /// let read = engine.apply_read(completion, &mut []).unwrap().read;
+    /// let job = engine.prepare_close(Closing::Read(read)).unwrap().unwrap();
+    /// let completion = issue(&mut engine, job).close();
+    /// assert_eq!(engine.readers().count(), 1);
+    /// engine.finished(completion.receipt()).unwrap();
+    /// engine.apply_close(completion).unwrap();
+    /// assert_eq!(engine.readers().count(), 0);
+    /// assert_eq!(engine.operations().available, 8);
+    /// ```
     #[expect(
         clippy::result_large_err,
         reason = "Rejection returns inline descriptor ownership"

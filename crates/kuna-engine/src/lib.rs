@@ -18,6 +18,16 @@
 //! unissued job for retry or rollback. Dropping a job or completion does not roll back its credit
 //! or settle its charge.
 //!
+//! Lifecycle owners carry targeted `#[must_use]` warnings for accidental discard, including after
+//! successful unwrap or `?`. These are warnings, not linear types or proof of eventual settlement.
+//! Binding a value, explicitly dropping it or hiding it in an unannotated wrapper can bypass the
+//! warning. In particular, `Option` does not propagate an inner owner's annotation, so inspect
+//! optional jobs and reads explicitly. Tuple results can warn for annotated elements, but ignoring
+//! an element during destructuring still bypasses that warning. The caller contracts above remain
+//! authoritative. Copyable identities and receipts carry no resource obligation. Payloads and raw
+//! private files are not independently annotated because their job, completion or applied-result
+//! envelope owns the lifecycle boundary.
+//!
 //! Keep jobs, completions, identities, private files and pinned reads with the Engine that created
 //! or admitted them. Identities are local to an Engine, not globally unique. Executors supply known
 //! physical outcomes. They must not turn a lost or ambiguous result into an observed failure.
@@ -26,6 +36,7 @@
 //! caller to recover its in-memory file without consuming a credit:
 //!
 //! ```
+//! #![deny(unused_must_use)]
 //! use kuna_core::{Config, Key};
 //! use kuna_engine::{Engine, Limits, PrivateFile, Submission};
 //!
@@ -329,6 +340,7 @@ mod tests {
         assert_eq!(engine.operations(), before);
 
         let current = job.id();
+        // Retain issued work while challenging early release. No outcome is supplied in this test.
         let _queued = queue_job(&mut engine, job);
         for executing in [false, true] {
             if executing {
@@ -365,9 +377,9 @@ mod tests {
                     engine.executing(id).unwrap();
                     let completion = job.execute(|_, bytes| Ok(bytes.len()));
                     engine.finished(completion.receipt()).unwrap();
-                    engine.apply_write(completion).unwrap();
+                    engine.apply_write(completion).unwrap().private
                 } else {
-                    engine.rollback_write(job).unwrap();
+                    engine.rollback_write(job).unwrap()
                 }
             }));
             assert!(result.is_err(), "write apply={apply}");
@@ -399,9 +411,9 @@ mod tests {
                         Ok(bytes.len())
                     });
                     engine.finished(completion.receipt()).unwrap();
-                    engine.apply_read(completion, &mut []).unwrap();
+                    Some(engine.apply_read(completion, &mut []).unwrap().read)
                 } else {
-                    engine.rollback_read(job).unwrap();
+                    engine.rollback_read(job).unwrap()
                 }
             }));
             assert!(result.is_err(), "read apply={apply}");

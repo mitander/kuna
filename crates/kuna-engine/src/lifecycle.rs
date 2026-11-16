@@ -77,6 +77,16 @@ pub enum SetupResult<F> {
 }
 
 /// Applied setup or publication resources. Close any returned descriptor before cleanup.
+/// Dropping this result can close the descriptor but does not settle a remaining storage charge.
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use kuna_engine::{Engine, SetupCompletion};
+/// fn discard(engine: &mut Engine, completion: SetupCompletion<()>) {
+///     engine.apply_setup(completion).unwrap();
+/// }
+/// ```
+#[must_use = "handle the outcome and retain or explicitly close any returned file before cleanup, dropping it does not settle a remaining charge"]
 pub struct AppliedUpload<F> {
     /// Returned file, if setup created one or publication owned one.
     pub private: Option<PrivateFile<F>>,
@@ -168,6 +178,7 @@ impl Engine {
     /// execution methods. This example models known outcomes without filesystem I/O:
     ///
     /// ```
+    /// #![deny(unused_must_use)]
     /// use kuna_core::{Config, Key};
     /// use kuna_engine::{Engine, Job, Limits, PrivateFile, SetupResult, Submission};
     ///
@@ -576,6 +587,7 @@ mod tests {
             engine.prepare_cleanup(entry).err(),
             Some(OperationError::State)
         );
+        // Deliberately lose the rejected outcome. Drop must not settle the contradictory record.
         drop(completion);
         assert_eq!(engine.operations(), before);
     }

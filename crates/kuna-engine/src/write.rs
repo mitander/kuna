@@ -150,6 +150,17 @@ impl<F> Job<PrivateWrite<F>> {
 }
 
 /// A fully applied completion. The descriptor and digest may now return to an active request.
+/// Retain the private file for more work or explicitly close it before cleanup. Dropping this
+/// result can close the descriptor but does not settle the upload or its storage charge.
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use kuna_engine::{Engine, WriteCompletion};
+/// fn discard(engine: &mut Engine, completion: WriteCompletion<()>) {
+///     engine.apply_write(completion).unwrap();
+/// }
+/// ```
+#[must_use = "retain or explicitly close the returned private file before cleanup, dropping it does not settle the storage charge"]
 pub struct AppliedWrite<F> {
     /// Returned descriptor and digest, no longer owned by a pending operation.
     pub private: PrivateFile<F>,

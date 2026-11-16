@@ -487,6 +487,13 @@ and TigerBeetle's
 [simulation design](https://github.com/tigerbeetle/tigerbeetle/blob/0450c32b2c3c3ab6114f3402cc601341cc8192aa/docs/internals/vopr.md)
 for bounded work, explicit invariants and independent fault histories, not its storage architecture.
 
+Engine's jobs, completions, pinned reads and obligation-bearing result wrappers carry targeted
+`#[must_use]` warnings. They catch accidental direct discard, including after successful unwrap or
+`?`, but are not linear types or proof of eventual settlement. Bindings, explicit drop and
+unannotated wrappers can bypass them. Dropping an owner cannot apply metadata or release its Engine
+credit, fence or pin. The operation's caller contract and independent settlement observations remain
+authoritative.
+
 Resource arithmetic and conversions are checked. Release overflow checks stay enabled, generations
 never wrap, and fixed-width external identities/byte quantities convert to indices with checks.
 Saturating diagnostics cannot invalidate an ordering or snapshot-identity claim.

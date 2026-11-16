@@ -76,10 +76,15 @@ coordination rather than a second coordinator or a wider testing API.
 Engine rustdoc examples exercise exported preparation return types. The compiling upload example
 runs setup, publication and cleanup through shared submission and notification. Compile-fail
 examples reject cross-kind execution methods and publication-only closure on a setup completion.
-These checks establish method availability, not receipt validity or physical settlement. Unit checks
-retain exact-outcome and phase rejection, while modeled and native histories still observe held
-results, partial setup, failed unlink, slot reuse and unknown publication outcomes. Run the examples
-with `cargo test --locked --offline -p kuna-engine --doc -- --show-output` to inspect their compiler
+Discard examples deny `unused_must_use` and reject unused jobs, completions, read owners and
+obligation-bearing wrappers, including successful unwrap and `?` paths. Compiling examples exercise
+submission, rollback, application and close with that lint denied. Inspect compile-fail diagnostics
+to distinguish the intended warning from an unrelated type error. These checks establish method
+availability and targeted discard warnings, not receipt validity or eventual physical settlement.
+Bindings, explicit drop and unannotated wrappers can bypass the warnings. Unit checks retain
+exact-outcome and phase rejection, while modeled and native histories still observe held results,
+partial setup, failed unlink, slot reuse and unknown publication outcomes. Run the examples with
+`cargo test --locked --offline -p kuna-engine --doc -- --show-output` to inspect their compiler
 diagnostics as well as the result.
 
 ### Add a regression at its owner

@@ -71,6 +71,27 @@ enum ReadState {
 /// A failed open can own a pin without a descriptor while an error response is pending.
 /// Retire an idle owner through Engine::prepare_close and Engine::apply_close. Dropping it cannot
 /// release the Core pin.
+///
+/// Extracting the read from an applied result still requires an owner:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use kuna_engine::{Engine, ReadCompletion};
+/// fn discard(engine: &mut Engine, completion: ReadCompletion<()>) {
+///     engine.apply_read(completion, &mut []).unwrap().read;
+/// }
+/// ```
+///
+/// Rolling back a chunk returns its read for retry or closure, not an already released pin:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use kuna_engine::{Engine, ReadJob};
+/// fn discard(engine: &mut Engine, job: ReadJob<()>) {
+///     engine.rollback_read(job).unwrap().unwrap();
+/// }
+/// ```
+#[must_use = "retain the read or retire it through Engine close preparation and application, dropping it does not release its pin"]
 pub struct PinnedRead<F> {
     reader: ReaderId,
     value: Value,
@@ -165,6 +186,29 @@ pub type ReadJob<F> = Job<ReadOperation<F>>;
 pub type ReadCompletion<F> = Completion<ReadOperation<F>>;
 
 /// An applied read result. Cancellation suppresses output, not ownership or close obligations.
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use kuna_engine::{Engine, ReadCompletion};
+/// fn discard(engine: &mut Engine, completion: ReadCompletion<()>) {
+///     engine.apply_read(completion, &mut []).unwrap();
+/// }
+/// ```
+///
+/// Propagating rejection with `?` still leaves the successful read owner to handle:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use kuna_engine::{Engine, ReadCompletion, Rejected};
+/// fn discard(
+///     engine: &mut Engine,
+///     completion: ReadCompletion<()>,
+/// ) -> Result<(), Rejected<ReadCompletion<()>>> {
+///     engine.apply_read(completion, &mut [])?;
+///     Ok(())
+/// }
+/// ```
+#[must_use = "retain or close the returned read through its Engine, dropping the applied result does not release its pin"]
 pub struct AppliedRead<F> {
     /// Returned pin/file owner, including cancelled work and failed reads. Retire obsolete owners
     /// through Engine::prepare_close and Engine::apply_close before releasing their pins.
