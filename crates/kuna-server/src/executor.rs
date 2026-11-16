@@ -32,6 +32,7 @@ pub(super) type DiskExecutor = Executor;
 
 use std::{
     io::{self, Read as _, Write as _},
+    mem::DropGuard,
     os::{
         fd::{AsFd as _, BorrowedFd},
         unix::net::UnixStream,
@@ -456,7 +457,14 @@ impl Worker {
     }
 
     fn run(self) {
-        let exit = WorkerExit { wake: Arc::clone(&self.wake) };
+        // Keep this one-purpose cleanup local rather than giving it a bespoke Drop type.
+        // The guard outlives loop locals and notifies before self drops its queues and store leases.
+        let _exit = DropGuard::new(Arc::clone(&self.wake), |wake| {
+            if thread::panicking() {
+                wake.health.worker_failed.store(true, Ordering::Release);
+            }
+            wake.notify();
+        });
         loop {
             #[cfg(test)]
             if let Some(hook) = &self.controls.before_dequeue {
@@ -511,23 +519,6 @@ impl Worker {
                 }
             }
         }
-        drop(exit);
-    }
-}
-
-struct WorkerExit {
-    wake: Arc<Wake>,
-}
-
-impl Drop for WorkerExit {
-    fn drop(&mut self) {
-        if thread::panicking() {
-            self.wake
-                .health
-                .worker_failed
-                .store(true, Ordering::Release);
-        }
-        self.wake.notify();
     }
 }
 

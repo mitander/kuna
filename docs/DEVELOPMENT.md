@@ -21,8 +21,10 @@ setup instructions, not downloads. Rustup can still install a missing pinned too
 starts. Set `RUSTUP_AUTO_INSTALL=0` if you want that case to fail instead. All dprint plugins use
 local paths, so checks cannot fetch a plugin even when dprint's cache is empty.
 
-The workspace root owns profiles and lints. Client fixtures use their own compiler and lockfile.
-Optional coverage and mutation tools have explicit [setup commands](testing/diagnostics.md).
+The workspace root owns profiles and lints. Kuna uses Rust 1.100.0. The separate ripgrep/sccache
+fixture stays on Rust 1.98.0 with its own lockfile and artifact collector. Upgrading Kuna's compiler
+does not qualify a new client compiler profile. Optional coverage and mutation tools have explicit
+[setup commands](testing/diagnostics.md).
 
 ## Edit and check
 

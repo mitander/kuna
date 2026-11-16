@@ -338,6 +338,99 @@ fn native_executor_partial_startup_joins_every_started_worker() {
 
 #[test]
 #[ignore = "actual threads, files and wake sockets: cargo xtask native"]
+fn native_executor_idle_exit_notifies_and_records_broken_wake() {
+    for broken_wake in [false, true] {
+        let store = Store::new();
+        let engine = engine(2);
+        let mut executor = Executor::start(&engine, store.files(), settings(2, 1)).unwrap();
+        if broken_wake {
+            executor
+                .wake
+                .writer
+                .shutdown(std::net::Shutdown::Write)
+                .unwrap();
+        }
+
+        executor.stop();
+        let deadline = Instant::now() + WAIT_MAX;
+        while !executor.workers[0].is_finished() {
+            assert!(Instant::now() < deadline, "idle worker did not exit");
+            thread::yield_now();
+        }
+
+        // With no jobs, only the exit guard can notify or detect a broken wake transport.
+        assert!(!executor.wake.health.worker_failed.load(Ordering::Acquire));
+        if broken_wake {
+            assert_eq!(executor.failure(), Some(Error::Wake));
+            assert_eq!(executor.join_if_drained(), Err(Error::Wake));
+        } else {
+            let mut bytes = [0; 2];
+            assert_eq!((&executor.wake_reader).read(&mut bytes).unwrap(), 1);
+            assert_eq!(bytes[0], 1);
+            assert_eq!(executor.failure(), None);
+            assert_eq!(executor.join_if_drained(), Ok(true));
+        }
+        assert!(executor.workers.is_empty());
+        assert!(executor.try_next().unwrap().is_none());
+        check_settled(&engine, 0).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "actual threads, files and wake sockets: cargo xtask native"]
+fn native_executor_outer_unwind_notifies_without_fabricating_job_outcome() {
+    let store = Store::new();
+    let mut engine = engine(2);
+    let gate = Gate::new();
+    let controls = Controls {
+        before_dequeue: Some(Arc::new({
+            let hook = Arc::clone(&gate.hook);
+            move || {
+                hook();
+                panic!("injected outer worker unwind");
+            }
+        })),
+        ..Controls::default()
+    };
+    let mut executor =
+        Executor::start_inner(&engine, store.files(), settings(2, 1), controls).unwrap();
+    gate.wait();
+    let upload = engine.begin_upload(Key::Probe, 0).unwrap();
+    let entry = engine.upload(upload).unwrap().entry();
+    let job = engine.prepare_setup(upload).unwrap();
+    submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job).unwrap();
+    let operations = engine.operations();
+
+    gate.open();
+    let deadline = Instant::now() + WAIT_MAX;
+    while !executor.workers[0].is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "outer unwind did not retire worker"
+        );
+        thread::yield_now();
+    }
+
+    // Check health before joining, so join's panic detection cannot mask a missing exit guard.
+    assert_eq!(executor.failure(), Some(Error::Worker));
+    let mut bytes = [0; 2];
+    assert_eq!((&executor.wake_reader).read(&mut bytes).unwrap(), 1);
+    assert_eq!(bytes[0], 1);
+    assert!(matches!(executor.try_next(), Err(Error::Disconnected)));
+    assert_eq!(executor.returns_reserved, 2);
+    assert_eq!(engine.operations(), operations);
+    assert_eq!(engine.inspect(0).reserved_bytes, 48);
+    assert!(!engine.can_cleanup(entry));
+    assert!(!store.private(entry).exists());
+    executor.stop();
+    assert_eq!(executor.join_if_drained(), Ok(false));
+    for handle in std::mem::take(&mut executor.workers) {
+        assert!(handle.join().is_err());
+    }
+}
+
+#[test]
+#[ignore = "actual threads, files and wake sockets: cargo xtask native"]
 fn native_executor_rejection_returns_job_and_reserved_returns_survive_owner_backpressure() {
     let store = Store::new();
     let mut engine = engine(2);

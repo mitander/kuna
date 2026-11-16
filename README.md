@@ -19,7 +19,7 @@ The goal is useful service from a full cache on modest hardware, without a separ
 
 ### Start Kuna
 
-Install [rustup](https://rustup.rs/), then build with the Rust 1.98.0 compiler pinned in
+Install [rustup](https://rustup.rs/), then build with the Rust 1.100.0 compiler pinned in
 [rust-toolchain.toml](rust-toolchain.toml):
 
 ```sh

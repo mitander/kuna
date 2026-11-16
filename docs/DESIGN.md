@@ -815,6 +815,12 @@ successful drain, settlement or recovery operation.
 
 ### Worker shutdown
 
+A local standard-library `DropGuard` beside the worker loop sends its exit wake before the worker's
+queues are dropped. It replaces a one-purpose destructor type while preserving cleanup order. If
+unwinding escapes the job boundary, the guard first marks worker failure. A caught job panic instead
+reports Unknown and retires normally from the loop. Neither exit path settles Engine obligations,
+and the guard does not run on process abort.
+
 On a recoverable poll/listener failure, the driver stops accepting sockets, cancels request owners,
 drains and applies known outcomes, closes returned descriptors, schedules garbage cleanup and then
 stops input and joins finished workers. This assumes issued filesystem calls return, unlink failures
