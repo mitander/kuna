@@ -40,9 +40,24 @@ def client_processes(socket_path: str) -> list[int]:
     """Observe current-user clients by their socket marker, failing on unavailable observation.
 
     Fresh fixture roots cannot belong to processes older than this observer. Unreadable
-    candidates born during its lifetime are unknown, not absent. Other users' environments
-    are not read.
+    candidates born during its lifetime are unknown, not absent. Retry permission failures
+    for at most one second, then fail closed. Other users' environments are not read.
     """
+    deadline_seconds = time.monotonic() + 1
+    while True:
+        try:
+            return _client_process_inventory(socket_path)
+        except PermissionError:
+            # Concurrent exec/exit can temporarily deny proc access. A retry must collect
+            # the whole inventory again, including UID and birth checks, not assume absence
+            # or reuse partial results. Persistent uncertainty must still retain ownership.
+            if time.monotonic() >= deadline_seconds:
+                raise
+            time.sleep(0.01)
+
+
+def _client_process_inventory(socket_path: str) -> list[int]:
+    """Collect one complete observation, discarding it if any candidate is unreadable."""
     proc = Path("/proc")
     (proc / "self/environ").read_bytes()
     observer_start_ticks = _process_start_ticks(proc / "self")

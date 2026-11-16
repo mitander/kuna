@@ -81,6 +81,7 @@ class ClientProcessObservationTests(unittest.TestCase):
             with (
                 self.subTest(start_ticks=start_ticks),
                 patch.object(Path, "read_bytes", autospec=True, side_effect=unreadable),
+                patch("kuna_tooling.sccache.time.monotonic", side_effect=[10, 11]),
             ):
                 if start_ticks < 100:
                     self.assertEqual(client_processes("/owned.sock"), [])
@@ -89,6 +90,73 @@ class ClientProcessObservationTests(unittest.TestCase):
                     with self.assertRaises(PermissionError):
                         client_processes("/owned.sock")
                     self.assertEqual(attempts, [process / "environ"])
+
+    def test_permission_retry_recollects_identity_and_never_accepts_partial_inventory(self) -> None:
+        read_bytes = Path.read_bytes
+        for outcome in ("matching", "unrelated", "gone", "older", "other-user"):
+            first = self.process(101, b"SCCACHE_SERVER_UDS=/owned.sock\0")
+            second = self.process(102, b"SCCACHE_SERVER_UDS=/owned.sock\0")
+            denied = False
+
+            def transient_permission(
+                path: Path, *, first: Path = first, second: Path = second, outcome: str = outcome
+            ) -> bytes:
+                nonlocal denied
+                if path == second / "environ" and not denied:
+                    denied = True
+                    # Change the already observed candidate too. A successful retry must
+                    # not retain its stale PID from the interrupted scan.
+                    (first / "environ").write_bytes(b"unrelated\0")
+                    if outcome == "unrelated":
+                        path.write_bytes(b"unrelated\0")
+                    elif outcome == "gone":
+                        path.unlink()
+                    elif outcome == "older":
+                        (second / "stat").write_bytes(process_stat(102, 99))
+                    elif outcome == "other-user":
+                        uid = os.getuid() + 1
+                        (second / "status").write_bytes(f"Uid:\t{uid} {uid} {uid} {uid}\n".encode())
+                    raise PermissionError("transient proc access")
+                return read_bytes(path)
+
+            with (
+                self.subTest(outcome=outcome),
+                patch.object(
+                    Path,
+                    "iterdir",
+                    side_effect=lambda first=first, second=second: iter([first, second]),
+                ),
+                patch.object(Path, "read_bytes", autospec=True, side_effect=transient_permission),
+                patch("kuna_tooling.sccache.time.monotonic", side_effect=[10, 10.1]),
+                patch("kuna_tooling.sccache.time.sleep") as wait,
+            ):
+                self.assertEqual(
+                    client_processes("/owned.sock"), [102] if outcome == "matching" else []
+                )
+                self.assertTrue(denied)
+                wait.assert_called_once_with(0.01)
+
+    def test_persistent_permission_failure_has_one_shared_retry_deadline(self) -> None:
+        process = self.process(101, b"SCCACHE_SERVER_UDS=/owned.sock\0")
+        read_bytes = Path.read_bytes
+        attempts = 0
+
+        def unreadable(path: Path) -> bytes:
+            nonlocal attempts
+            if path == process / "environ":
+                attempts += 1
+                raise PermissionError("still unreadable")
+            return read_bytes(path)
+
+        with (
+            patch.object(Path, "read_bytes", autospec=True, side_effect=unreadable),
+            patch("kuna_tooling.sccache.time.monotonic", side_effect=[10, 10.1, 10.9, 11]),
+            patch("kuna_tooling.sccache.time.sleep") as wait,
+            self.assertRaisesRegex(PermissionError, "still unreadable"),
+        ):
+            client_processes("/owned.sock")
+        self.assertEqual(attempts, 3)
+        self.assertEqual(wait.call_count, 2)
 
     def test_reused_pid_is_not_an_exemption_for_new_work(self) -> None:
         process = self.process(101, b"SCCACHE_SERVER_UDS=/owned.sock\0", start_ticks=99)
