@@ -16,6 +16,7 @@ import unittest
 import xml.etree.ElementTree as xml
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 from kuna_tooling.benchmark_workload import request_with_deadline
 from kuna_tooling.resources import FixtureResources, retire_thread
@@ -124,6 +125,68 @@ class ReplayEvidenceTests(unittest.TestCase):
         self.assertEqual(bookmark["schema_version"], 2)
 
 
+class FixtureReadinessTests(unittest.TestCase):
+    def test_failed_readiness_retains_roots_until_child_reaping_succeeds(self) -> None:
+        for transport in ("tcp", "unix"):
+            with self.subTest(transport=transport), FixtureResources() as resources:
+                root = resources.directory(prefix="kuna-start-", parent=Path("/tmp"))
+                endpoint = root / "http.sock" if transport == "unix" else None
+                daemon = Daemon(root, unix_socket=endpoint)
+                resources.callback(daemon.stop)
+                observed: list[tuple[int, bytes]] = []
+
+                def reject_inspection(
+                    daemon: Daemon,
+                    observed: list[tuple[int, bytes]],
+                    method: str,
+                    path: str,
+                    body: bytes | None = None,
+                    headers: dict[str, str] | None = None,
+                ) -> tuple[int, bytes]:
+                    response = Daemon.request(daemon, method, path, body, headers)
+                    observed.append(response)
+                    return 500, b"broken inspection"
+
+                with (
+                    patch.object(
+                        daemon, "request", side_effect=partial(reject_inspection, daemon, observed)
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "inspection returned 500"),
+                ):
+                    daemon.start()
+
+                self.assertEqual(len(observed), 1)
+                self.assertEqual(observed[0][0], 200)
+                process = daemon.process
+                log = daemon.log
+                if process is None or log is None:
+                    self.fail("failed startup lost its child or log")
+                self.assertEqual(json.loads(observed[0][1])["process_id"], process.pid)
+                self.assertIsNone(process.poll())
+                self.assertFalse(log.closed)
+
+                with (
+                    patch.object(process, "terminate"),
+                    patch.object(
+                        process, "wait", side_effect=subprocess.TimeoutExpired("kuna", 10)
+                    ),
+                    self.assertRaises(subprocess.TimeoutExpired),
+                ):
+                    resources.close()
+
+                self.assertTrue(root.is_dir())
+                if endpoint is not None:
+                    self.assertTrue(stat.S_ISSOCK(endpoint.stat().st_mode))
+                self.assertIs(daemon.process, process)
+                self.assertIs(daemon.log, log)
+                self.assertIsNone(process.poll())
+                self.assertFalse(log.closed)
+
+            self.assertIsNotNone(process.poll())
+            self.assertTrue(log.closed)
+            self.assertFalse(root.exists())
+
+
 class NativeServerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.resources = FixtureResources()
@@ -135,6 +198,14 @@ class NativeServerTests(unittest.TestCase):
 
         self.key = hashlib.sha256(b"compiler inputs, not payload").hexdigest()
         self.path = object_path(self.key)
+
+    def test_fixture_inspection_identifies_its_tcp_child(self) -> None:
+        process = self.daemon.process
+        if process is None:
+            self.fail("startup lost its child")
+        status, body = self.daemon.request("GET", "/_inspect")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["process_id"], process.pid)
 
     def test_publication_replacement_restart_and_corruption(self) -> None:
         self.assertEqual(self.daemon.request("GET", self.path)[0], 404)
@@ -701,6 +772,12 @@ class UnixServingTests(unittest.TestCase):
 
     def test_unix_serving_preserves_complete_bytes_and_inspection(self) -> None:
         self.daemon.start()
+        process = self.daemon.process
+        if process is None:
+            self.fail("startup lost its child")
+        status, body = self.daemon.request("GET", "/_inspect")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["process_id"], process.pid)
         self.assertTrue(stat.S_ISSOCK(self.endpoint.stat().st_mode))
         self.assertEqual(stat.S_IMODE(self.endpoint.stat().st_mode), 0o660)
         path = object_path("a" * 64)

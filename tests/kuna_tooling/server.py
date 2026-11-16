@@ -32,6 +32,11 @@ def _is_core_inspection(value: object) -> TypeGuard[_CoreInspection]:
     return isinstance(value, dict) and "core" in value
 
 
+class _Inspection(TypedDict):
+    core: CoreSnapshot
+    process_id: object
+
+
 def binary_path() -> Path:
     if explicit := os.environ.get("KUNA_BINARY"):
         return Path(explicit).resolve()
@@ -98,6 +103,7 @@ class Daemon:
         self.log: BinaryIO | None = None
 
     def start(self) -> None:
+        """Require a valid owned inspection, not a guarantee of subsequent request success."""
         for endpoint in (self.unix_socket, self.operator_socket):
             if endpoint is not None and (endpoint.exists() or endpoint.is_symlink()):
                 raise RuntimeError("fixture Unix endpoint must be unused")
@@ -122,7 +128,10 @@ class Daemon:
                 raise RuntimeError(self.log.read().decode(errors="replace"))
 
             try:
-                self.request("GET", "/_inspect")
+                inspection = self._inspection()
+                process_id = inspection["process_id"]
+                if type(process_id) is not int or process_id != self.process.pid:
+                    raise RuntimeError("inspection does not identify the owned Kuna process")
                 for endpoint in (self.unix_socket, self.operator_socket):
                     if endpoint is not None:
                         metadata = endpoint.stat()
@@ -196,6 +205,9 @@ class Daemon:
                 response.close()
 
     def snapshot(self) -> CoreSnapshot:
+        return self._inspection()["core"]
+
+    def _inspection(self) -> _Inspection:
         status, body = self.request("GET", "/_inspect")
         if status != 200:
             raise RuntimeError(f"inspection returned {status}")
@@ -207,4 +219,4 @@ class Daemon:
         core_snapshot: object = inspection_record["core"]
         if not _is_core_snapshot(core_snapshot):
             raise RuntimeError("inspection core has invalid byte counters")
-        return core_snapshot
+        return {"core": core_snapshot, "process_id": inspection_record.get("process_id")}

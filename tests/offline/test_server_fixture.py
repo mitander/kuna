@@ -15,6 +15,7 @@ from kuna_tooling.server import Daemon
 class DaemonLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.process = Mock()
+        self.process.pid = 24680
         self.process.poll.return_value = None
         self.log = io.BytesIO(b"startup failed\n")
         self.addCleanup(self.log.close)
@@ -61,6 +62,78 @@ class DaemonLifecycleTests(unittest.TestCase):
         self.assertTrue(self.log.closed)
         self.assertIsNone(self.daemon.process)
         self.assertIsNone(self.daemon.log)
+
+    def test_startup_requires_valid_owned_inspection_without_retrying_invalid_responses(
+        self,
+    ) -> None:
+        core = {"reserved_bytes": 0, "stored_bytes": 51, "disk_bytes_max": 1024}
+        invalid_inspections: list[object] = [
+            None,
+            [],
+            {},
+            {"process_id": 24680},
+            {"process_id": 24680, "core": None},
+            {"process_id": 24680, "core": {}},
+            {"process_id": 24680, "core": {**core, "stored_bytes": True}},
+            {"core": core},
+        ]
+        for process_id in (None, True, False, 24680.0, "24680", 24681):
+            invalid_inspections.append({"process_id": process_id, "core": core})
+        invalid_responses = [
+            (500, b"broken inspection"),
+            (503, json.dumps({"process_id": 24680, "core": core}).encode()),
+            (200, b'{"core":'),
+            (200, b"\xff"),
+            *((200, json.dumps(value).encode()) for value in invalid_inspections),
+        ]
+
+        for status, body in invalid_responses:
+            with self.subTest(status=status, body=body), io.BytesIO() as log:
+                daemon = Daemon(Path("unused"), startup_attempts=2)
+                self.addCleanup(daemon.stop, crash=True)
+                daemon.request = Mock(return_value=(status, body))
+                with (
+                    patch("kuna_tooling.server.tempfile.TemporaryFile", return_value=log),
+                    self.assertRaises((RuntimeError, ValueError)),
+                ):
+                    daemon.start()
+
+                daemon.request.assert_called_once_with("GET", "/_inspect")
+                self.sleep.assert_not_called()
+                self.assertIs(daemon.process, self.process)
+                self.assertIs(daemon.log, log)
+                self.assertFalse(log.closed)
+                daemon.stop(crash=True)
+                self.assertIsNone(daemon.process)
+                self.assertTrue(log.closed)
+
+    def test_owned_inspection_succeeds_after_connection_failure(self) -> None:
+        self.daemon.request = Mock(
+            side_effect=[
+                ConnectionRefusedError,
+                (
+                    200,
+                    json.dumps(
+                        {
+                            "process_id": 24680,
+                            "core": {
+                                "reserved_bytes": 0,
+                                "stored_bytes": 51,
+                                "disk_bytes_max": 1024,
+                            },
+                            "unconsumed": ["future observations"],
+                        }
+                    ).encode(),
+                ),
+            ]
+        )
+
+        self.daemon.start()
+
+        self.assertEqual(self.daemon.request.call_count, 2)
+        self.sleep.assert_called_once_with(0.01)
+        self.assertIs(self.daemon.process, self.process)
+        self.assertFalse(self.log.closed)
 
     def test_startup_exit_keeps_diagnostics_until_caller_cleanup(self) -> None:
         self.process.poll.return_value = 17
