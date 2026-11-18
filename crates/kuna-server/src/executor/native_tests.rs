@@ -125,7 +125,7 @@ fn setup_job(job: DiskJob) -> kuna_engine::SetupJob<fs::File> {
 }
 
 fn publication_job(job: DiskJob) -> kuna_engine::PublicationJob<fs::File> {
-    let DiskJob::Publish(job) = job else {
+    let DiskJob::PublishClosed(job) = job else {
         panic!("returned a different job kind");
     };
     job
@@ -271,7 +271,14 @@ fn put(executor: &mut Executor, engine: &mut Engine, body: &[u8]) -> EntryId {
     assert!(applied.delivered);
     assert_eq!(applied.outcome.failure(), None);
     let job = engine.prepare_publication(upload, applied.private).unwrap();
-    submit(engine, executor, job, DiskJob::Publish, publication_job).unwrap();
+    submit(
+        engine,
+        executor,
+        job,
+        DiskJob::PublishClosed,
+        publication_job,
+    )
+    .unwrap();
     let (DiskCompletion::Publication(completion), _store) =
         completed(executor, engine).into_parts()
     else {
@@ -279,7 +286,7 @@ fn put(executor: &mut Executor, engine: &mut Engine, body: &[u8]) -> EntryId {
     };
     let applied = engine.apply_publication(completion).unwrap();
     assert!(applied.succeeded);
-    drop(applied.private);
+    assert!(applied.private.is_none());
     engine.lookup(Key::Probe).unwrap()
 }
 
@@ -782,7 +789,7 @@ fn native_executor_panic_after_rename_retains_unknown_credit_and_conflict() {
         &mut engine,
         &mut executor,
         job,
-        DiskJob::Publish,
+        DiskJob::PublishClosed,
         publication_job,
     )
     .unwrap();

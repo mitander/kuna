@@ -14,8 +14,6 @@ use crate::files::{self, Files};
 pub(crate) enum DiskJob {
     Setup(SetupJob<File>),
     Write(WriteJob<File>),
-    #[cfg(test)]
-    Publish(PublicationJob<File>),
     PublishClosed(PublicationJob<File>),
     Cleanup(CleanupJob),
     Open(ReadJob<File>),
@@ -72,8 +70,6 @@ impl DiskJob {
         match self {
             Self::Setup(job) => offer!(job, Setup),
             Self::Write(job) => offer!(job, Write),
-            #[cfg(test)]
-            Self::Publish(job) => offer!(job, Publish),
             Self::PublishClosed(job) => offer!(job, PublishClosed),
             Self::Cleanup(job) => offer!(job, Cleanup),
             Self::Open(job) => offer!(job, Open),
@@ -88,8 +84,6 @@ impl DiskJob {
             Self::Setup(job) => job.id(),
             Self::PublishClosed(job) => job.id(),
             Self::Cleanup(job) => job.id(),
-            #[cfg(test)]
-            Self::Publish(job) => job.id(),
             Self::Write(job) => job.id(),
             Self::Open(job) | Self::Read(job) => job.id(),
             Self::Evict(job) => job.id(),
@@ -113,10 +107,6 @@ impl DiskJob {
                 }
             })),
             Self::Write(job) => DiskCompletion::Write(job.execute(files::write_private)),
-            #[cfg(test)]
-            Self::Publish(job) => DiskCompletion::Publication(
-                job.publish(|file, entry, value| store.publish(file, entry, value).is_ok()),
-            ),
             Self::PublishClosed(job) => DiskCompletion::Publication(
                 job.publish(|file, entry, value| store.publish(file, entry, value).is_ok())
                     .close_publication_file(),
