@@ -12,10 +12,10 @@ use syn::{
 };
 
 #[derive(Default)]
-struct SharedDocumentation {
+struct DocumentationVisitor {
     missing: Vec<String>,
     scope: Vec<String>,
-    is_shared_trait: bool,
+    trait_requires_docs: bool,
 }
 
 /// Checks product, build-script and xtask declarations for rustdoc without expanding macros.
@@ -76,7 +76,7 @@ fn collect_source_paths(
 
 fn missing_documentation(source: &str) -> Result<Vec<String>, syn::Error> {
     let file = syn::parse_file(source)?;
-    let mut documentation = SharedDocumentation::default();
+    let mut documentation = DocumentationVisitor::default();
     documentation.visit_file(&file);
     Ok(documentation.missing)
 }
@@ -100,7 +100,7 @@ fn has_documentation(attributes: &[Attribute]) -> bool {
     })
 }
 
-impl SharedDocumentation {
+impl DocumentationVisitor {
     fn require(&mut self, attributes: &[Attribute], name: &syn::Ident) {
         if !has_documentation(attributes) {
             let mut scope = self.scope.clone();
@@ -110,7 +110,7 @@ impl SharedDocumentation {
     }
 }
 
-impl<'ast> Visit<'ast> for SharedDocumentation {
+impl<'ast> Visit<'ast> for DocumentationVisitor {
     fn visit_item(&mut self, item: &'ast Item) {
         let declaration = match item {
             Item::Fn(item) => Some((&item.vis, &item.attrs, &item.sig.ident)),
@@ -185,16 +185,16 @@ impl<'ast> Visit<'ast> for SharedDocumentation {
     }
 
     fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
-        let was_shared_trait = self.is_shared_trait;
-        self.is_shared_trait = matches!(item.vis, Visibility::Public(_));
+        let previous_requirement = self.trait_requires_docs;
+        self.trait_requires_docs = matches!(item.vis, Visibility::Public(_));
         self.scope.push(item.ident.to_string());
         visit::visit_item_trait(self, item);
         self.scope.pop();
-        self.is_shared_trait = was_shared_trait;
+        self.trait_requires_docs = previous_requirement;
     }
 
     fn visit_trait_item(&mut self, item: &'ast TraitItem) {
-        if self.is_shared_trait {
+        if self.trait_requires_docs {
             match item {
                 TraitItem::Fn(item) => self.require(&item.attrs, &item.sig.ident),
                 TraitItem::Const(item) => self.require(&item.attrs, &item.ident),

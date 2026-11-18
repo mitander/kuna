@@ -17,17 +17,15 @@ mod seeded;
 
 use std::io;
 
-pub(super) use debug::debug_flow;
 use kuna_core::{Config, Failure, UploadId, inspection::CoreSnapshot};
 use kuna_engine::{Limits, OperationError};
-pub(super) use seeded::run;
 use serde::Serialize;
+
+pub(super) use debug::debug_flow;
+pub(super) use seeded::run;
 
 // Pending I/O still needs an owner after cancellation and reuse of its Core upload slot.
 const PENDING_UPLOADS_MAX: usize = 4;
-
-// Private file bytes have a real owned lifetime. Namespace values remain in the semantic oracle.
-type ModelFile = io::Cursor<Vec<u8>>;
 const MODEL_ENGINE_LIMITS: Limits = Limits {
     operations_max: PENDING_UPLOADS_MAX,
     buffers_max: PENDING_UPLOADS_MAX,
@@ -56,6 +54,9 @@ pub(super) const SCHEDULER_VERSION: u32 = 6;
 
 /// Largest event prefix accepted by both exploration and its CLI adapter.
 pub(super) const EVENT_COUNT_MAX: u32 = 1_000_000;
+
+// Private file bytes have a real owned lifetime. Namespace values remain in the semantic oracle.
+type ModelFile = io::Cursor<Vec<u8>>;
 
 /// An unexpected coordination/Core rejection, reproduction failure or independent observation
 /// error.
@@ -91,14 +92,6 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-fn require(condition: bool, label: &'static str) -> Result<(), Error> {
-    if condition {
-        Ok(())
-    } else {
-        Err(Error::Check(label))
-    }
-}
 
 /// Stop point in the fixed cancellation history, separate from the random scheduler prefix.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -176,4 +169,12 @@ pub(super) struct RunResult {
     // Internal progress assertion, deliberately excluded from the versioned replay output.
     #[serde(skip)]
     healthy_published_count: u32,
+}
+
+fn require(condition: bool, label: &'static str) -> Result<(), Error> {
+    if condition {
+        Ok(())
+    } else {
+        Err(Error::Check(label))
+    }
 }

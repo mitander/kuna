@@ -55,6 +55,11 @@ impl Engine {
     /// Pending read or private work rejects the exact owner. On pressure, retain it and retry
     /// without permitting private cleanup in the meantime.
     ///
+    /// A private close uses the entry to identify its key until application. Close any descriptor
+    /// returned by publication before preparing other work that could remove or replace that
+    /// entry. Preparing the close does not stop work on a different entry that was already issued
+    /// or prepared for the same key.
+    ///
     /// This modeled read keeps its pin until the close completion is applied:
     ///
     /// ```
@@ -106,15 +111,24 @@ impl Engine {
                     }
                 }
             };
-            if self.core.entry(record.entry).is_none()
-                || self.has_pending_entry(record.entry) && record.reader.is_none()
-            {
+
+            if self.core.entry(record.entry).is_none() {
                 return Err(OperationError::State);
             }
-            if record.reader.is_some_and(|reader| self.operations.iter().any(|operation| {
-                matches!(operation.phase.work(), Some(Work::Read(work)) if work.reader == reader)
-                    || matches!(operation.phase.work(), Some(Work::Close(work)) if work.reader == Some(reader))
-            })) {
+            let has_pending_entry_work = self.has_pending_entry(record.entry);
+            let has_conflict = match record.reader {
+                None => has_pending_entry_work,
+                Some(reader) => self.operations.iter().any(|operation| {
+                    matches!(
+                        operation.phase.work(),
+                        Some(Work::Read(work)) if work.reader == reader
+                    ) || matches!(
+                        operation.phase.work(),
+                        Some(Work::Close(work)) if work.reader == Some(reader)
+                    )
+                }),
+            };
+            if has_conflict {
                 return Err(OperationError::State);
             }
             Ok(record)
@@ -123,6 +137,7 @@ impl Engine {
             Ok(record) => record,
             Err(error) => return Err(Rejected { error, owned: closing }),
         };
+
         if let Closing::Read(read) = &closing
             && read.file().is_none()
         {

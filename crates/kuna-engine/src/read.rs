@@ -275,15 +275,15 @@ impl<F> Job<ReadOperation<F>> {
                     failure = Some(ReadFailure::UnexpectedEof);
                     break;
                 }
-                Ok(count_bytes) => {
+                Ok(received_bytes) => {
                     assert!(
-                        count_bytes <= bytes.len(),
+                        received_bytes <= bytes.len(),
                         "read adapter returned an impossible count"
                     );
                     if *kind == ReadChunkKind::Verify {
-                        read.hasher.update(&bytes[..count_bytes]);
+                        read.hasher.update(&bytes[..received_bytes]);
                     }
-                    read_bytes += count_bytes;
+                    read_bytes += received_bytes;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => {
@@ -385,74 +385,6 @@ impl Engine {
         self.prepare_read_chunk(read, ReadChunkKind::Stream)
     }
 
-    #[expect(
-        clippy::result_large_err,
-        reason = "Rejection returns inline file and hash ownership without allocation"
-    )]
-    fn prepare_read_chunk<F>(
-        &mut self,
-        read: PinnedRead<F>,
-        kind: ReadChunkKind,
-    ) -> Result<ReadJob<F>, Rejected<PinnedRead<F>>> {
-        let preparation = (|| {
-            let description = self
-                .core
-                .reader(read.reader)
-                .ok_or(OperationError::Core(Failure::Stale))?;
-            if !matches!(
-                (&read.state, kind),
-                (ReadState::Verifying, ReadChunkKind::Verify)
-                    | (ReadState::Verified, ReadChunkKind::Stream)
-            ) || read.file.is_none()
-            {
-                return Err(OperationError::State);
-            }
-            let slot = self.available_operation()?;
-            let buffer_slot = self
-                .buffers
-                .iter()
-                .position(Option::is_some)
-                .ok_or(OperationError::BuffersFull)?;
-            Ok((description, slot, buffer_slot))
-        })();
-        let (description, slot, buffer_slot) = match preparation {
-            Ok(facts) => facts,
-            Err(error) => return Err(Rejected { error, owned: read }),
-        };
-
-        let offset_bytes = match kind {
-            ReadChunkKind::Verify => read.verified_bytes,
-            ReadChunkKind::Stream => read.streamed_bytes,
-        };
-        let count_bytes =
-            usize::try_from((read.value.body_bytes() - offset_bytes).min(TRANSFER_BYTES as u64))
-                .expect("chunk length is bounded by the usize transfer-buffer capacity");
-        let work = ReadWork {
-            reader: read.reader,
-            request: description.request_id(),
-            entry: description.entry(),
-            kind: ReadKind::Chunk {
-                kind,
-                offset_bytes,
-                count_bytes,
-                buffer_slot,
-            },
-            is_cancelled: false,
-        };
-
-        let buffer = self.buffers[buffer_slot]
-            .take()
-            .expect("selected available buffer");
-        let id = self.prepare_operation(slot, Work::Read(work));
-        Ok(Job {
-            id,
-            payload: ReadOperation {
-                read,
-                execution: ReadExecution::Chunk { buffer, kind, offset_bytes, count_bytes },
-            },
-        })
-    }
-
     /// Marks pending read work undeliverable without releasing its pin, credit, buffer or fence.
     /// Apply the eventual known result even after cancellation. Idle owners use prepare_close.
     pub fn cancel_read(&mut self, reader: ReaderId) -> Result<(), OperationError> {
@@ -522,6 +454,7 @@ impl Engine {
                 owned: completion,
             });
         };
+
         let copies_output = !work.is_cancelled
             && matches!(
                 work.kind,
@@ -547,5 +480,73 @@ impl Engine {
         }
         self.release_operation(completion.job.id);
         Ok(AppliedRead { read, outcome })
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "Rejection returns inline file and hash ownership without allocation"
+    )]
+    fn prepare_read_chunk<F>(
+        &mut self,
+        read: PinnedRead<F>,
+        kind: ReadChunkKind,
+    ) -> Result<ReadJob<F>, Rejected<PinnedRead<F>>> {
+        let preparation = (|| {
+            let description = self
+                .core
+                .reader(read.reader)
+                .ok_or(OperationError::Core(Failure::Stale))?;
+            if !matches!(
+                (&read.state, kind),
+                (ReadState::Verifying, ReadChunkKind::Verify)
+                    | (ReadState::Verified, ReadChunkKind::Stream)
+            ) || read.file.is_none()
+            {
+                return Err(OperationError::State);
+            }
+            let slot = self.available_operation()?;
+            let buffer_slot = self
+                .buffers
+                .iter()
+                .position(Option::is_some)
+                .ok_or(OperationError::BuffersFull)?;
+            Ok((description, slot, buffer_slot))
+        })();
+        let (description, slot, buffer_slot) = match preparation {
+            Ok(facts) => facts,
+            Err(error) => return Err(Rejected { error, owned: read }),
+        };
+
+        let offset_bytes = match kind {
+            ReadChunkKind::Verify => read.verified_bytes,
+            ReadChunkKind::Stream => read.streamed_bytes,
+        };
+        let count_bytes =
+            usize::try_from((read.value.body_bytes() - offset_bytes).min(TRANSFER_BYTES as u64))
+                .expect("chunk length is bounded by the usize transfer-buffer capacity");
+        let work = ReadWork {
+            reader: read.reader,
+            request: description.request_id(),
+            entry: description.entry(),
+            kind: ReadKind::Chunk {
+                kind,
+                offset_bytes,
+                count_bytes,
+                buffer_slot,
+            },
+            is_cancelled: false,
+        };
+
+        let buffer = self.buffers[buffer_slot]
+            .take()
+            .expect("selected available buffer");
+        let id = self.prepare_operation(slot, Work::Read(work));
+        Ok(Job {
+            id,
+            payload: ReadOperation {
+                read,
+                execution: ReadExecution::Chunk { buffer, kind, offset_bytes, count_bytes },
+            },
+        })
     }
 }

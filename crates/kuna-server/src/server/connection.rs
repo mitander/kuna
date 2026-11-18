@@ -188,8 +188,19 @@ impl Connection {
 }
 
 impl Request {
-    /// Suspends socket progress while the driver owns the operation. Identities retain cancellation
-    /// responsibility, not descriptors. Publication uses no cancellable upload owner.
+    /// Starts reading headers on an already nonblocking socket.
+    /// The deadline is measured from server startup.
+    pub(super) fn new(socket: impl Into<Socket>, deadline_ms: u64) -> Self {
+        Self {
+            socket: socket.into(),
+            deadline_ms,
+            phase: Phase::Headers { used_bytes: 0 },
+        }
+    }
+
+    /// Replaces the current phase. Transfer any owned resources to the job or continuation first.
+    /// The pending phase retains cancellation identities, not descriptors. Publication uses no
+    /// cancellable upload owner.
     pub(super) fn wait(&mut self, operation: OperationId, request: PendingRequest) {
         self.phase = Phase::Pending { operation, request };
     }
@@ -198,16 +209,6 @@ impl Request {
         match self.phase {
             Phase::Pending { operation, .. } => Some(operation),
             _ => None,
-        }
-    }
-
-    /// Starts reading headers on an already nonblocking socket.
-    /// The deadline is measured from server startup.
-    pub(super) fn new(socket: impl Into<Socket>, deadline_ms: u64) -> Self {
-        Self {
-            socket: socket.into(),
-            deadline_ms,
-            phase: Phase::Headers { used_bytes: 0 },
         }
     }
 
@@ -246,6 +247,8 @@ impl Request {
     }
 
     /// Takes an idle read for a verification or streaming job. Other phases keep their resources.
+    /// Success leaves an empty header phase. Restore the read, transfer it to a job, or retire it
+    /// before another turn.
     pub(super) fn take_read(&mut self) -> Result<PinnedRead<File>, Error> {
         match mem::replace(&mut self.phase, Phase::Headers { used_bytes: 0 }) {
             Phase::Verify(read) => Ok(read),

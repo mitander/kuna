@@ -33,55 +33,6 @@ pub(super) enum Error {
     UnsupportedDepth,
 }
 
-/// Matches exact probe, fanout, collection and inspection paths without decoding aliases.
-/// Object fanout must match the key's first three digits. Inspection selectors must fit u32.
-pub(super) fn route(path: &str) -> Result<Route, Error> {
-    if path == "/_inspect" {
-        return Ok(Route::Inspection(0));
-    }
-    if let Some(slot) = path.strip_prefix("/_inspect?slot=") {
-        if slot.is_empty() || !slot.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(Error::InvalidPath);
-        }
-        return slot
-            .parse::<u32>()
-            .map(|slot| Route::Inspection(slot as usize))
-            .map_err(|_| Error::InvalidPath);
-    }
-
-    if path == "/rust-ci/v1/.sccache_check" {
-        return Ok(Route::Object(Key::Probe));
-    }
-    if matches!(path, "/" | "/rust-ci/" | "/rust-ci/v1/") {
-        return Ok(Route::Collection);
-    }
-
-    let suffix = path
-        .strip_prefix(PREFIX)
-        .ok_or(Error::InvalidPath)?
-        .as_bytes();
-    if matches!(suffix.len(), 2 | 4 | 6) {
-        for &[digit, separator] in suffix.as_chunks::<2>().0 {
-            if !(digit.is_ascii_digit() || (b'a'..=b'f').contains(&digit)) || separator != b'/' {
-                return Err(Error::InvalidPath);
-            }
-        }
-        return Ok(Route::Collection);
-    }
-
-    if suffix.len() != 70 || suffix[1] != b'/' || suffix[3] != b'/' || suffix[5] != b'/' {
-        return Err(Error::InvalidPath);
-    }
-
-    let key_bytes = &suffix[6..];
-    if key_bytes[0] != suffix[0] || key_bytes[1] != suffix[2] || key_bytes[2] != suffix[4] {
-        return Err(Error::InvalidPath);
-    }
-
-    let key = Key::object(key_bytes).ok_or(Error::InvalidPath)?;
-    Ok(Route::Object(key))
-}
-
 /// A case-sensitive method name. Recognizing it does not mean a route allows it.
 /// Unknown spellings are `Unsupported`. MKCOL is recognized, but the server rejects creation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -204,6 +155,55 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Head<'_>, Error> {
         target: parsed.path.ok_or(Error::InvalidHeaders)?,
         content_length,
     })
+}
+
+/// Matches exact probe, fanout, collection and inspection paths without decoding aliases.
+/// Object fanout must match the key's first three digits. Inspection selectors must fit u32.
+pub(super) fn route(path: &str) -> Result<Route, Error> {
+    if path == "/_inspect" {
+        return Ok(Route::Inspection(0));
+    }
+    if let Some(slot) = path.strip_prefix("/_inspect?slot=") {
+        if slot.is_empty() || !slot.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(Error::InvalidPath);
+        }
+        return slot
+            .parse::<u32>()
+            .map(|slot| Route::Inspection(slot as usize))
+            .map_err(|_| Error::InvalidPath);
+    }
+
+    if path == "/rust-ci/v1/.sccache_check" {
+        return Ok(Route::Object(Key::Probe));
+    }
+    if matches!(path, "/" | "/rust-ci/" | "/rust-ci/v1/") {
+        return Ok(Route::Collection);
+    }
+
+    let suffix = path
+        .strip_prefix(PREFIX)
+        .ok_or(Error::InvalidPath)?
+        .as_bytes();
+    if matches!(suffix.len(), 2 | 4 | 6) {
+        for &[digit, separator] in suffix.as_chunks::<2>().0 {
+            if !(digit.is_ascii_digit() || (b'a'..=b'f').contains(&digit)) || separator != b'/' {
+                return Err(Error::InvalidPath);
+            }
+        }
+        return Ok(Route::Collection);
+    }
+
+    if suffix.len() != 70 || suffix[1] != b'/' || suffix[3] != b'/' || suffix[5] != b'/' {
+        return Err(Error::InvalidPath);
+    }
+
+    let key_bytes = &suffix[6..];
+    if key_bytes[0] != suffix[0] || key_bytes[1] != suffix[2] || key_bytes[2] != suffix[4] {
+        return Err(Error::InvalidPath);
+    }
+
+    let key = Key::object(key_bytes).ok_or(Error::InvalidPath)?;
+    Ok(Route::Object(key))
 }
 
 fn trim_header_whitespace(mut bytes: &[u8]) -> &[u8] {

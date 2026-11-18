@@ -88,7 +88,6 @@ pub(super) fn audit_core_records(state: &Engine) -> Result<(), Error> {
     )
 }
 
-// Expected owners come from the driver's pending jobs/completions, never Engine's counters.
 #[cfg(test)]
 fn check_credits(capture: &EngineSnapshot, expected: [usize; 4]) -> Result<(), Error> {
     check_credits_with_lifecycles(capture, expected, [0; 4], MODEL_ENGINE_LIMITS)
@@ -103,6 +102,10 @@ fn check_owned_credits(
     check_credits_with_lifecycles(capture, writes, lifecycle, MODEL_ENGINE_LIMITS)
 }
 
+/// Checks credits and buffers against driver-owned work, not the captured counters.
+///
+/// Both arrays count work in phase order: preparing, queued, executing, awaiting application.
+/// Writes hold an operation credit and a transfer buffer each; lifecycle jobs hold only credits.
 pub(super) fn check_credits_with_lifecycles(
     capture: &EngineSnapshot,
     writes: [usize; 4],
@@ -129,6 +132,8 @@ pub(super) fn check_credits_with_lifecycles(
     )
 }
 
+/// Prepares and queues a write when no lifecycle work is pending.
+/// `other_queued` excludes the write being prepared.
 pub(super) fn issue_write(
     state: &mut Engine,
     upload: UploadId,
@@ -147,6 +152,10 @@ pub(super) fn issue_write(
     )
 }
 
+/// Prepares and queues a write, checking ownership at both phases.
+///
+/// Count only other writes in `other_queued`; all must be queued. Supply driver-owned lifecycle
+/// counts in the phase order of [`check_credits_with_lifecycles`].
 pub(super) fn issue_write_with_lifecycles(
     state: &mut Engine,
     upload: UploadId,
@@ -165,6 +174,7 @@ pub(super) fn issue_write_with_lifecycles(
         lifecycle,
         limits,
     )?;
+
     let queued = submit_job(state, job)?;
     check_credits_with_lifecycles(
         &state.operations(),
@@ -175,6 +185,8 @@ pub(super) fn issue_write_with_lifecycles(
     Ok(queued)
 }
 
+/// Completes a queued write when no lifecycle work is pending.
+/// `other_queued` excludes the write being completed.
 pub(super) fn complete_write(
     state: &mut Engine,
     job: WriteJob<ModelFile>,
@@ -191,6 +203,11 @@ pub(super) fn complete_write(
     )
 }
 
+/// Executes, notifies and applies a queued write, checking ownership at each phase.
+///
+/// Count only other writes in `other_queued`; all must be queued. Supply driver-owned lifecycle
+/// counts in the phase order of [`check_credits_with_lifecycles`]. `should_fail` selects the
+/// physical write outcome; the caller checks whether Engine delivered it to the request.
 pub(super) fn complete_write_with_lifecycles(
     state: &mut Engine,
     job: WriteJob<ModelFile>,
@@ -206,6 +223,7 @@ pub(super) fn complete_write_with_lifecycles(
         lifecycle,
         limits,
     )?;
+
     let completion = job.execute(|file, bytes| {
         if should_fail {
             Err(io::ErrorKind::StorageFull.into())
@@ -221,6 +239,7 @@ pub(super) fn complete_write_with_lifecycles(
         lifecycle,
         limits,
     )?;
+
     let applied = state
         .apply_write(completion)
         .map_err(|rejected| rejected.into_parts().0)?;
@@ -599,7 +618,7 @@ mod tests {
             let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
             publish(&mut state, key_for(0), 3, digest_for(1)).unwrap();
             let old = state.lookup(key_for(0)).unwrap();
-            let reader = open_model_read(&mut state, key_for(0)).unwrap().unwrap();
+            let old_reader = open_model_read(&mut state, key_for(0)).unwrap().unwrap();
 
             let upload = state.begin_upload(key_for(0), 4).unwrap();
             let private = setup(&mut state, upload).unwrap();
@@ -679,7 +698,7 @@ mod tests {
                 state.entry(visible).unwrap().value().digest(),
                 digest_for(namespace_version)
             );
-            assert_eq!(state.reader(reader.reader()).unwrap().entry(), old);
+            assert_eq!(state.reader(old_reader.reader()).unwrap().entry(), old);
             assert_eq!(state.inspect(0).stored_bytes, 103);
 
             if !succeeds {
@@ -688,25 +707,22 @@ mod tests {
                     .find(|entry| entry.state() == EntryState::Garbage)
                     .unwrap()
                     .id();
-                let job = state.prepare_cleanup(garbage).unwrap();
-                let job = submit_job(&mut state, job).unwrap();
-                state.executing(job.id()).unwrap();
-                let completion = job.cleanup(|_| false);
-                let succeeded = apply_cleanup(&mut state, completion).unwrap();
-                assert!(!succeeded);
+                cleanup_outcome(&mut state, garbage, false).unwrap();
                 assert_eq!(state.inspect(0).stored_bytes, 103);
 
                 let job = state.prepare_cleanup(garbage).unwrap();
                 let job = submit_job(&mut state, job).unwrap();
                 state.executing(job.id()).unwrap();
                 let completion = job.cleanup(|_| true);
+
                 assert!(state.finished(completion.receipt()).unwrap());
                 assert_eq!(state.inspect(0).stored_bytes, 103);
+
                 state.apply_cleanup(completion).unwrap();
                 assert_eq!(state.inspect(0).stored_bytes, 51);
             }
 
-            close_model_read(&mut state, reader).unwrap();
+            close_model_read(&mut state, old_reader).unwrap();
             assert_eq!(
                 state.inspect(0).stored_bytes,
                 if succeeds { 52 } else { 51 }
@@ -961,27 +977,28 @@ mod tests {
     fn sim_restart_between_publication_stages_admits_only_complete_values() {
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
         enum CrashStage {
-            Reserved,
-            BodyWritten,
+            SetupApplied,
+            WriteApplied,
             Sealed,
-            Renamed,
+            RenameExecuted,
             MetadataApplied,
         }
 
         for (crash_stage, expected_version) in [
-            (CrashStage::Reserved, 1),
-            (CrashStage::BodyWritten, 1),
+            (CrashStage::SetupApplied, 1),
+            (CrashStage::WriteApplied, 1),
             (CrashStage::Sealed, 1),
-            (CrashStage::Renamed, 2),
+            (CrashStage::RenameExecuted, 2),
             (CrashStage::MetadataApplied, 2),
         ] {
             let mut state = Engine::new(Config::standard(4096), MODEL_ENGINE_LIMITS).unwrap();
-            let mut disk_value = 1;
+            let mut physical_namespace_version = 1;
             publish(&mut state, key_for(0), 32, digest_for(1)).unwrap();
             let upload = state.begin_upload(key_for(0), 32).unwrap();
             let mut private = Some(setup(&mut state, upload).unwrap());
             let mut completion = None;
-            if crash_stage >= CrashStage::BodyWritten {
+
+            if crash_stage >= CrashStage::WriteApplied {
                 let job =
                     issue_write(&mut state, upload, private.take().unwrap(), &[0; 32], 0).unwrap();
                 let AppliedWrite { private: returned, delivered, .. } =
@@ -992,14 +1009,14 @@ mod tests {
             if crash_stage >= CrashStage::Sealed {
                 state.seal(upload, digest_for(2)).unwrap();
             }
-            if crash_stage >= CrashStage::Renamed {
+            if crash_stage >= CrashStage::RenameExecuted {
                 let job = state
                     .prepare_publication(upload, private.take().unwrap())
                     .unwrap();
                 let job = submit_job(&mut state, job).unwrap();
                 state.executing(job.id()).unwrap();
                 completion = Some(job.publish(|_, _, _| {
-                    disk_value = 2;
+                    physical_namespace_version = 2;
                     true
                 }));
             }
@@ -1011,8 +1028,11 @@ mod tests {
                 );
             }
 
+            // Reconstruct from the modeled namespace, not the discarded Engine or native files.
             state = Engine::new(Config::standard(4096), MODEL_ENGINE_LIMITS).unwrap();
-            publish(&mut state, key_for(0), 32, digest_for(disk_value)).unwrap();
+            let recovered_digest = digest_for(physical_namespace_version);
+            publish(&mut state, key_for(0), 32, recovered_digest).unwrap();
+
             assert_eq!(
                 state
                     .entry(state.lookup(key_for(0)).unwrap())

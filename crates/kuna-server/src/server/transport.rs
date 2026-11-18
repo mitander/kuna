@@ -28,6 +28,11 @@ impl Listener {
     /// Binds the selected endpoint without replacing any existing filesystem entry.
     /// Unix socket group ownership follows the provisioned runtime directory and must match it.
     /// Returns no sensitive paths in diagnostics. Group access is reserved for the trusted proxy.
+    ///
+    /// # Errors
+    ///
+    /// A failure after Unix bind can leave the newly created socket path behind. The module's
+    /// retirement-before-removal rule still applies; Kuna does not unlink the path on error.
     pub(super) fn bind(endpoint: &Endpoint) -> io::Result<Self> {
         let listener = match endpoint {
             Endpoint::Loopback(port) => Self::Tcp(TcpListener::bind((Ipv4Addr::LOCALHOST, *port))?),

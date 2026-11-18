@@ -4,23 +4,9 @@ use kuna_engine::{OpenResult, inspection::NamespaceOwner};
 
 use super::*;
 
-fn assert_owners(fixture: &Fixture, expected: &[NamespaceOwner]) {
-    let capture = fixture.server.engine.operations();
-    assert_eq!(
-        capture.namespace_owners.iter().flatten().count(),
-        expected.len()
-    );
-    for owner in expected {
-        assert!(capture.namespace_owners.contains(&Some(*owner)));
-    }
-    assert_eq!(capture.available, 8 - expected.len());
-    assert_eq!(capture.buffers_available, 8);
-}
-
-// Complete B's admission, private write, rename, verified read, close and eviction while A remains
-// held. Literal bytes, descriptor identity, pins and charges are observations, not success
-// counters. Running twice also reuses B's entry and operation slots while A retains its original
-// identity.
+/// Publishes `Key::Probe`, reads it with verification, then evicts it without displacing `held`.
+/// Start with `held` as the fixture's only namespace owner and `Key::Probe` unused. Successive
+/// calls can reuse the probe's entry and operation slots while `held` remains in place.
 pub(super) fn progress_other_key(fixture: &mut Fixture, held: NamespaceOwner) {
     assert_owners(fixture, &[held]);
     let before = fixture.server.engine.inspect(0);
@@ -93,6 +79,7 @@ pub(super) fn progress_other_key(fixture: &mut Fixture, held: NamespaceOwner) {
         fixture.server.engine.entry(entry).unwrap().reader_count(),
         1
     );
+
     let job = fixture.server.engine.prepare_verification(read).unwrap();
     let completion = fixture
         .execute_job(job, |job, _| {
@@ -107,6 +94,7 @@ pub(super) fn progress_other_key(fixture: &mut Fixture, held: NamespaceOwner) {
     assert_eq!(applied.outcome.failure(), None);
     let read = applied.read;
     assert!(read.is_verified());
+
     let job = fixture.server.engine.prepare_stream(read).unwrap();
     let completion = fixture
         .execute_job(job, |job, _| {
@@ -121,6 +109,7 @@ pub(super) fn progress_other_key(fixture: &mut Fixture, held: NamespaceOwner) {
         .unwrap();
     assert_eq!(&bytes, b"bravo");
     assert_eq!(applied.outcome.failure(), None);
+
     fixture.finish_read(applied.read);
     descriptor.assert_closed();
     assert_eq!(
@@ -154,6 +143,19 @@ pub(super) fn progress_other_key(fixture: &mut Fixture, held: NamespaceOwner) {
         (before.reserved_bytes, before.stored_bytes)
     );
     assert_owners(fixture, &[held]);
+}
+
+fn assert_owners(fixture: &Fixture, expected: &[NamespaceOwner]) {
+    let capture = fixture.server.engine.operations();
+    assert_eq!(
+        capture.namespace_owners.iter().flatten().count(),
+        expected.len()
+    );
+    for owner in expected {
+        assert!(capture.namespace_owners.contains(&Some(*owner)));
+    }
+    assert_eq!(capture.available, 8 - expected.len());
+    assert_eq!(capture.buffers_available, 8);
 }
 
 #[test]

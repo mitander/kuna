@@ -218,28 +218,9 @@ impl Phase {
 }
 
 impl Engine {
-    /// Scans at most operations_max records. A namespace operation retains its entry incarnation
-    /// until settlement, so no separate key table, conflict capacity or release lifecycle is
-    /// needed.
-    pub(super) fn has_namespace_conflict(&self, key: Key) -> bool {
-        self.operations.iter().any(|operation| {
-            let Some(work) = operation
-                .phase
-                .work()
-                .filter(|work| work.fences_namespace())
-            else {
-                return false;
-            };
-            self.core
-                .entry(work.entry())
-                .expect("pending namespace owner retains its entry")
-                .value()
-                .key()
-                == key
-        })
-    }
-
-    /// Offers an owned job without releasing its credit. Rejection restores Preparing for rollback.
+    /// Offers an owned job without releasing its credit. If the executor returns the offered job,
+    /// its credit goes back to Preparing. Validation errors return the job without changing the
+    /// operation record or calling the executor.
     /// The callback must retain the job or return that same job without executing it inline.
     /// Accepted publication becomes noncancellable before this method returns. A worker can start
     /// before the callback returns, but preparation already fences its key and the exclusive Engine
@@ -305,39 +286,61 @@ impl Engine {
         let Some(operation) = self.operation_mut(receipt.id) else {
             return Ok(false);
         };
-        match operation.phase {
-            Phase::Executing(work) => {
-                match (work, receipt.outcome) {
-                    (Work::Write(write), Outcome::Write(outcome)) => {
-                        let exceeds_offered = outcome.written_bytes > write.count_bytes;
-                        let incomplete_success =
-                            outcome.failure.is_none() && outcome.written_bytes != write.count_bytes;
-                        if exceeds_offered || incomplete_success {
-                            return Err(OperationError::Length);
-                        }
-                    }
-                    (Work::Lifecycle(_), Outcome::Lifecycle(_)) => {}
-                    (Work::Eviction(_), Outcome::Eviction(_)) => {}
-                    (Work::Close(_), Outcome::Close) => {}
-                    (Work::Read(read), Outcome::Read(outcome)) => {
-                        let count_bytes = match read.kind {
-                            crate::read::ReadKind::Open => 0,
-                            crate::read::ReadKind::Chunk { count_bytes, .. } => count_bytes,
-                        };
-                        if outcome.read_bytes > count_bytes
-                            || (outcome.failure.is_none() && outcome.read_bytes != count_bytes)
-                        {
-                            return Err(OperationError::Length);
-                        }
-                    }
-                    _ => return Err(OperationError::State),
+        let work = match operation.phase {
+            Phase::Executing(work) => work,
+            Phase::Free | Phase::AwaitingApplication(_, _) => return Ok(false),
+            Phase::Preparing(_) | Phase::Queued(_) => return Err(OperationError::State),
+        };
+
+        match (work, receipt.outcome) {
+            (Work::Write(write), Outcome::Write(outcome)) => {
+                let exceeds_offered = outcome.written_bytes > write.count_bytes;
+                let incomplete_success =
+                    outcome.failure.is_none() && outcome.written_bytes != write.count_bytes;
+                if exceeds_offered || incomplete_success {
+                    return Err(OperationError::Length);
                 }
-                operation.phase = Phase::AwaitingApplication(work, receipt.outcome);
-                Ok(true)
             }
-            Phase::Free | Phase::AwaitingApplication(_, _) => Ok(false),
-            Phase::Preparing(_) | Phase::Queued(_) => Err(OperationError::State),
+            (Work::Lifecycle(_), Outcome::Lifecycle(_)) => {}
+            (Work::Eviction(_), Outcome::Eviction(_)) => {}
+            (Work::Close(_), Outcome::Close) => {}
+            (Work::Read(read), Outcome::Read(outcome)) => {
+                let count_bytes = match read.kind {
+                    crate::read::ReadKind::Open => 0,
+                    crate::read::ReadKind::Chunk { count_bytes, .. } => count_bytes,
+                };
+                if outcome.read_bytes > count_bytes
+                    || (outcome.failure.is_none() && outcome.read_bytes != count_bytes)
+                {
+                    return Err(OperationError::Length);
+                }
+            }
+            _ => return Err(OperationError::State),
         }
+
+        operation.phase = Phase::AwaitingApplication(work, receipt.outcome);
+        Ok(true)
+    }
+
+    /// Scans at most operations_max records. A namespace operation retains its entry incarnation
+    /// until settlement, so no separate key table, conflict capacity or release lifecycle is
+    /// needed.
+    pub(super) fn has_namespace_conflict(&self, key: Key) -> bool {
+        self.operations.iter().any(|operation| {
+            let Some(work) = operation
+                .phase
+                .work()
+                .filter(|work| work.fences_namespace())
+            else {
+                return false;
+            };
+            self.core
+                .entry(work.entry())
+                .expect("pending namespace owner retains its entry")
+                .value()
+                .key()
+                == key
+        })
     }
 
     /// Finds an available nonretired credit without mutating the pool.

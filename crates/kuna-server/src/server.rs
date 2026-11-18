@@ -171,6 +171,7 @@ impl Server {
         self.executor.drain_wakeup().map_err(|_| Error::State)?;
         // Clearing a wake must be followed by an authoritative queue check before blocking.
         self.progress_jobs(connections)?;
+
         let wake = self.executor.wakeup_fd();
         let mut poll_fds: [PollFd<'_>; CONNECTION_COUNT + 5] =
             std::array::from_fn(|_| PollFd::new(listener, PollFlags::empty()));
@@ -181,7 +182,7 @@ impl Server {
                 poll_fds[CONNECTION_COUNT + 2 + slot] = fd;
             }
         }
-        let has_capacity = self.engine.operations().available > 0;
+        let has_operation_credit = self.engine.operations().available > 0;
         let mut has_ready_work = self.cleanup_remaining > 0;
         for (index, connection) in connections.iter().enumerate() {
             if let Some(request) = &connection.request {
@@ -191,7 +192,7 @@ impl Server {
                         Phase::Response(_) => PollFlags::OUT,
                         Phase::Send(download)
                             if download.output.sent_bytes < download.output.used_bytes
-                                || has_capacity =>
+                                || has_operation_credit =>
                         {
                             PollFlags::OUT
                         }
@@ -205,14 +206,14 @@ impl Server {
                         _ => PollFlags::empty(),
                     },
                 );
-                has_ready_work |= has_capacity
+                has_ready_work |= has_operation_credit
                     && matches!(
                         request.phase,
                         Phase::Verify(_)
                             | Phase::CreatingUpload(_)
                             | Phase::Upload(Upload { buffered_bytes: 1.., .. })
                     );
-                has_ready_work |= has_capacity
+                has_ready_work |= has_operation_credit
                     && matches!(&request.phase, Phase::Admitting(admission)
                         if self.engine.admission_owner().is_none()
                             || admission.pressure == self.engine.admission_owner()
@@ -227,6 +228,7 @@ impl Server {
                 POLL_IDLE_TIMEOUT_NS
             },
         };
+
         match poll(&mut poll_fds, Some(&timeout)) {
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => return Ok(()),
@@ -235,6 +237,7 @@ impl Server {
         let accept_ready = poll_fds[0].revents().contains(PollFlags::IN);
         let events: [PollFlags; CONNECTION_COUNT] =
             std::array::from_fn(|index| poll_fds[index + 1].revents());
+
         // Operator gets a bounded turn before data admission/connection work, even at zero credits.
         self.service_operator(connections)?;
         if accept_ready && !self.draining {
@@ -258,6 +261,7 @@ impl Server {
                 Err(_) => return Err(Error::Io),
             }
         }
+
         for index in 0..CONNECTION_COUNT {
             let Some(request) = &connections[index].request else {
                 continue;
@@ -273,6 +277,7 @@ impl Server {
             } else {
                 [None; CONNECTION_COUNT]
             };
+
             let connection = &mut connections[index];
             let flags = events[index];
             let action =
@@ -288,12 +293,14 @@ impl Server {
                         }
                     }
                 };
+
             if action == ConnectionAction::Close
                 || flags.contains(PollFlags::HUP) && !flags.contains(PollFlags::IN)
             {
                 self.close_connection(connection)?;
             }
         }
+
         self.progress_jobs(connections)?;
         self.maintenance()
     }
@@ -311,6 +318,9 @@ impl Server {
             self.cancel_unissued_publication(operation)?;
             self.cancel_unissued_admission(operation)?;
         }
+
+        // Pending publication has no request-owned cleanup: unissued work was rolled back above,
+        // while the driver continuation still owes settlement for accepted work.
         match request.phase.into_owner() {
             Owner::None => {}
             Owner::Admission(admission) => self

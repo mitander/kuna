@@ -2,10 +2,10 @@
 //!
 //! Credits and buffers remain unavailable through preparation, submission, execution and unapplied
 //! completion. Cancellation frees the request, not its physical work. Pending read-open,
-//! publication and eviction operations fence only their own key through physical result and
-//! metadata application. Their retained entry identities supply the keys, with at most one conflict
-//! per operation credit. This workspace API is not a cache SDK. There is no mutable Core escape
-//! hatch.
+//! publication and eviction operations fence only their own key until rollback or application.
+//! Private descriptor close also fences its key, subject to the ordering in [`Engine::prepare_close`].
+//! A read close retains its pin, not a namespace fence. There is at most one conflict per operation
+//! credit. This workspace API is not a cache SDK. There is no mutable Core escape hatch.
 //!
 //! Construct [`Engine`] before storage recovery or admission. Prepare an owned [`Job`], offer it
 //! through [`Engine::submit`]. Executors report start before returning the result. Apply that start
@@ -14,8 +14,9 @@
 //! and cleanup have distinct payloads with only their valid execution method. Publication owns its
 //! sealed file, while cleanup has no descriptor or file type. See [`Engine::prepare_setup`] for
 //! the complete upload usage model. The operation-specific apply method settles metadata and
-//! returns resources. A rejected submission instead returns the
-//! unissued job for retry or rollback. Dropping a job or completion does not roll back its credit
+//! returns resources. If the executor declines the offer, retain the returned job for retry or,
+//! where supported, rollback. Close jobs have no rollback path. Validation errors also return the
+//! job but do not make it valid to retry. Dropping a job or completion does not roll back its credit
 //! or settle its charge.
 //!
 //! Lifecycle owners carry targeted `#[must_use]` warnings for accidental discard, including after
@@ -324,6 +325,7 @@ mod tests {
         let before = engine.operations();
         assert!(catch_unwind(AssertUnwindSafe(|| engine.release_operation(id))).is_err());
         assert_eq!(engine.operations(), before);
+
         let job = engine
             .prepare_write(upload, PrivateFile::new(()), b"x")
             .unwrap();

@@ -23,6 +23,7 @@ pub(crate) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
         },
         MODEL_ENGINE_LIMITS,
     )?;
+
     let old = state.begin_upload(key_for(0), 10)?;
     let first = issue_write(
         &mut state,
@@ -33,6 +34,7 @@ pub(crate) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
     )?;
     let AppliedWrite { private, delivered, .. } = complete_write(&mut state, first, false, 0)?;
     require(delivered, "initial prefix accepted")?;
+
     let pending = issue_write(&mut state, old, private, &[0; 7], 0)?;
     let garbage = state.cancel_upload(old)?;
     let cancelled = state.inspect(0);
@@ -40,6 +42,7 @@ pub(crate) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
         cancelled.reserved_bytes == 0 && cancelled.stored_bytes == 58,
         "cancel retains physical charge",
     )?;
+
     let mut result = DebugResult {
         schema_version: 1,
         stage: stop_after,
@@ -96,6 +99,7 @@ pub(crate) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
     }
 
     cleanup(&mut state, garbage)?;
+
     let job = issue_write(
         &mut state,
         reused,
@@ -108,6 +112,7 @@ pub(crate) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
     require(delivered, "replacement write accepted")?;
     state.seal(reused, digest_for(1))?;
     finish_publication(&mut state, reused, settled)?;
+
     audit_core_records(&state)?;
     result.finished = state.inspect(0);
     Ok(result)
@@ -119,34 +124,34 @@ mod tests {
 
     use super::*;
 
+    #[derive(Serialize)]
+    struct Charges {
+        event_position: u64,
+        reserved_bytes: u64,
+        stored_bytes: u64,
+    }
+
+    #[derive(Serialize)]
+    struct Complete {
+        event_position: u64,
+        reserved_bytes: u64,
+        stored_bytes: u64,
+        stale_count: u64,
+    }
+
+    #[derive(Serialize)]
+    struct Semantic {
+        schema_version: u32,
+        cancelled: Charges,
+        reused_generation: u64,
+        stale_accepted: bool,
+        complete: Complete,
+    }
+
     #[test]
     fn sim_cancel_inspect_stale_completion_and_exact_replay() {
         let first = debug_flow(DebugStage::Complete).unwrap();
         assert_eq!(first, debug_flow(DebugStage::Complete).unwrap());
-
-        #[derive(Serialize)]
-        struct Charges {
-            event_position: u64,
-            reserved_bytes: u64,
-            stored_bytes: u64,
-        }
-
-        #[derive(Serialize)]
-        struct Complete {
-            event_position: u64,
-            reserved_bytes: u64,
-            stored_bytes: u64,
-            stale_count: u64,
-        }
-
-        #[derive(Serialize)]
-        struct Semantic {
-            schema_version: u32,
-            cancelled: Charges,
-            reused_generation: u64,
-            stale_accepted: bool,
-            complete: Complete,
-        }
 
         let semantic = Semantic {
             schema_version: 1,

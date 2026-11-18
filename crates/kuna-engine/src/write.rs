@@ -195,58 +195,6 @@ impl Engine {
         }
     }
 
-    fn prepare_write_resources(
-        &mut self,
-        upload: UploadId,
-        bytes: &[u8],
-    ) -> Result<(OperationId, Box<[u8]>), OperationError> {
-        let description = self
-            .core
-            .upload(upload)
-            .ok_or(OperationError::Core(Failure::Stale))?;
-        if description.state() != UploadState::Receiving {
-            return Err(OperationError::Core(Failure::State));
-        }
-        if self.has_pending_entry(description.entry()) {
-            return Err(OperationError::State);
-        }
-        let value = self
-            .core
-            .entry(description.entry())
-            .ok_or(OperationError::State)?
-            .value();
-        if bytes.len() > TRANSFER_BYTES {
-            return Err(OperationError::Length);
-        }
-        let remaining_body_bytes = value.body_bytes() - description.written_bytes();
-        if bytes.len() as u64 > remaining_body_bytes {
-            return Err(OperationError::Length);
-        }
-
-        let slot = self.available_operation()?;
-        let buffer_slot = self
-            .buffers
-            .iter()
-            .position(Option::is_some)
-            .ok_or(OperationError::BuffersFull)?;
-        let mut buffer = self.buffers[buffer_slot]
-            .take()
-            .expect("selected an available buffer");
-        buffer[..bytes.len()].copy_from_slice(bytes);
-        let id = self.prepare_operation(
-            slot,
-            Work::Write(Write {
-                upload,
-                request: description.request_id(),
-                entry: description.entry(),
-                offset_bytes: description.written_bytes(),
-                count_bytes: bytes.len(),
-                buffer_slot,
-            }),
-        );
-        Ok((id, buffer))
-    }
-
     /// Retires an unsubmitted/rejected write, returning its file and digest without applying bytes.
     /// Only a Preparing job from this Engine can roll back. Rejection returns the job unchanged.
     #[expect(
@@ -306,5 +254,58 @@ impl Engine {
             outcome,
             delivered,
         })
+    }
+
+    fn prepare_write_resources(
+        &mut self,
+        upload: UploadId,
+        bytes: &[u8],
+    ) -> Result<(OperationId, Box<[u8]>), OperationError> {
+        let description = self
+            .core
+            .upload(upload)
+            .ok_or(OperationError::Core(Failure::Stale))?;
+        if description.state() != UploadState::Receiving {
+            return Err(OperationError::Core(Failure::State));
+        }
+        if self.has_pending_entry(description.entry()) {
+            return Err(OperationError::State);
+        }
+        let value = self
+            .core
+            .entry(description.entry())
+            .ok_or(OperationError::State)?
+            .value();
+        if bytes.len() > TRANSFER_BYTES {
+            return Err(OperationError::Length);
+        }
+        let remaining_body_bytes = value.body_bytes() - description.written_bytes();
+        if bytes.len() as u64 > remaining_body_bytes {
+            return Err(OperationError::Length);
+        }
+
+        let slot = self.available_operation()?;
+        let buffer_slot = self
+            .buffers
+            .iter()
+            .position(Option::is_some)
+            .ok_or(OperationError::BuffersFull)?;
+
+        let mut buffer = self.buffers[buffer_slot]
+            .take()
+            .expect("selected an available buffer");
+        buffer[..bytes.len()].copy_from_slice(bytes);
+        let id = self.prepare_operation(
+            slot,
+            Work::Write(Write {
+                upload,
+                request: description.request_id(),
+                entry: description.entry(),
+                offset_bytes: description.written_bytes(),
+                count_bytes: bytes.len(),
+                buffer_slot,
+            }),
+        );
+        Ok((id, buffer))
     }
 }

@@ -1,7 +1,7 @@
 //! Scheduler version 6 operation inventory, selection policy and deterministic random stream.
 //!
-//! Selection consumes unconditional draws only. History owns conditional draws inside the selected
-//! operation, so an ineligible operation cannot change the random inputs of later events.
+//! Selection consumes five unconditional draws per event. The selected branch in History
+//! determines whether any additional draws occur.
 
 use super::{KEY_COUNT, PENDING_UPLOADS_MAX, PINNED_READS_MAX};
 
@@ -9,8 +9,7 @@ const HOT_KEY_COUNT: usize = 2;
 pub(super) const WORKLOAD_WINDOW_EVENTS: u32 = 512;
 pub(super) const FAULT_WINDOW_EVENTS: u32 = 128;
 
-// This order fixes both scheduler choices and coverage bits. Renaming an operation must not
-// change the RNG draw count or the histories selected by scheduler version 6.
+// Declaration order fixes the coverage bits, independently of the draw order in `ALL`.
 #[derive(Clone, Copy)]
 pub(super) enum Operation {
     BeginUpload,
@@ -34,6 +33,7 @@ pub(super) enum Operation {
 }
 
 impl Operation {
+    // This array maps version 6 operation draws to operations.
     const ALL: [Self; 18] = [
         Self::BeginUpload,
         Self::IssueWrite,
@@ -60,8 +60,7 @@ impl Operation {
     }
 }
 
-// Indices select fixture records, not Core pool slots. Operation-specific random inputs are not
-// sampled here: an ineligible upload or a different operation must not consume those draws.
+// Indices select fixture records, not Core pool slots.
 pub(super) struct Selection {
     pub(super) event_index: u32,
     pub(super) key_index: usize,
@@ -72,6 +71,8 @@ pub(super) struct Selection {
 }
 
 impl Selection {
+    /// Always draws the key, hot-key bias, upload index, read index and operation, in that order.
+    /// The healthy-window remap uses the operation already drawn.
     pub(super) fn choose(random: &mut Random, event_index: u32) -> Self {
         let mut key_index = random.below(KEY_COUNT as u64);
         if random.below(2) == 1 {
@@ -90,6 +91,7 @@ impl Selection {
         {
             operation = Operation::CompleteIo;
         }
+
         Self {
             event_index,
             key_index,

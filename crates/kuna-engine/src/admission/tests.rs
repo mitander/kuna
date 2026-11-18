@@ -217,6 +217,7 @@ fn unit_pressure_admission_reclaims_multiple_values_without_losing_capacity_to_c
             assert_eq!(value.key(), key(index));
             true
         });
+
         assert_eq!(engine.inspect(0).stored_bytes, stored_before);
         assert_eq!(
             engine.operations().pressure_admission.unwrap().pending,
@@ -233,11 +234,13 @@ fn unit_pressure_admission_reclaims_multiple_values_without_losing_capacity_to_c
         assert_eq!(engine.begin_upload(key(7), 0), Err(Failure::Busy));
         assert_eq!(engine.operations().available, 7);
         assert_eq!(engine.operations().buffers_available, 8);
+
         engine.finished(completion.receipt()).unwrap();
         assert!(engine.apply_eviction(completion).unwrap());
         assert_eq!(engine.inspect(0).stored_bytes, stored_after);
         assert_eq!(engine.admission_owner(), Some(owner));
     }
+
     let AdmissionProgress::Reserved(upload) = engine.progress_admission(owner, 1).unwrap() else {
         panic!("three victims must permit the full reservation")
     };
@@ -335,14 +338,17 @@ fn unit_cancelled_and_unknown_pressure_evictions_retain_the_owner_until_settleme
         let job = victim(&mut engine, owner, 1);
         let job = issue(&mut engine, job);
         let completion = job.evict(|_| known_outcome.unwrap_or(true));
+
         engine.cancel_admission(owner).unwrap();
         assert!(engine.operations().pressure_admission.unwrap().is_cancelled);
         assert_eq!(engine.admission_owner(), Some(owner));
         assert_eq!(engine.begin_upload(key(7), 0), Err(Failure::Busy));
         assert_eq!(engine.inspect(0).stored_bytes, 294);
+
         if let Some(succeeded) = known_outcome {
             engine.finished(completion.receipt()).unwrap();
             assert_eq!(engine.admission_owner(), Some(owner));
+
             assert_eq!(engine.apply_eviction(completion).unwrap(), succeeded);
             assert!(engine.admission_owner().is_none());
             assert_eq!(
@@ -351,6 +357,7 @@ fn unit_cancelled_and_unknown_pressure_evictions_retain_the_owner_until_settleme
             );
             assert_eq!(engine.operations().available, 8);
         } else {
+            // The simulated unlink succeeded, but Engine never receives its completion.
             let _undelivered = completion;
             assert_eq!(engine.admission_owner(), Some(owner));
             assert_eq!(engine.operations().available, 7);

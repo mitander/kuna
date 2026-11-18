@@ -21,6 +21,137 @@ const ADMISSION_SCAN_MAX: usize = 16;
 const COLLECTION_BODY_BYTES_MAX: u64 = 1024;
 
 impl Server {
+    /// Advances one bounded request turn. Polling owns deadlines, disconnects and final closure.
+    /// Pending phases advance only when the job driver applies a result.
+    pub(super) fn step_connection(
+        &mut self,
+        connection: &mut Connection,
+        events: PollFlags,
+        views: &[Option<ConnectionView>; CONNECTION_COUNT],
+    ) -> Result<ConnectionAction, Error> {
+        self.event_position = self.event_position.saturating_add(1);
+        let request = connection.request.as_mut().ok_or(Error::State)?;
+        let buffer = &mut connection.buffer;
+        match &mut request.phase {
+            Phase::Headers { used_bytes } => {
+                if !events.contains(PollFlags::IN) {
+                    return Ok(ConnectionAction::KeepOpen);
+                }
+                let Some(count) = receive(
+                    &request.socket,
+                    &mut connection.request_prefix[*used_bytes..],
+                )?
+                else {
+                    return Ok(ConnectionAction::KeepOpen);
+                };
+                if count == 0 {
+                    return Ok(ConnectionAction::Close);
+                }
+
+                *used_bytes += count;
+                let received = &connection.request_prefix[..*used_bytes];
+                if let Some(head_bytes) = protocol::complete_head_bytes(received) {
+                    self.handle_request(request, received, head_bytes, buffer, views)?;
+                } else if *used_bytes == HEADER_BYTES_MAX {
+                    request.respond(buffer, response::HEAD_TOO_LARGE)?;
+                }
+            }
+            Phase::Admitting(_) => self.continue_admission(request, buffer)?,
+            Phase::OpeningRead(key) => {
+                let key = *key;
+                self.begin_read(request, buffer, key)?;
+            }
+            Phase::CreatingUpload(_) => self.create_upload(request)?,
+            Phase::Upload(upload) => {
+                if upload.written_bytes == upload.body_bytes {
+                    self.publish_upload(request)?;
+                } else if upload.buffered_bytes > 0 {
+                    let count = upload.buffered_bytes;
+                    self.write_upload_chunk(request, buffer, count)?;
+                } else if events.contains(PollFlags::IN) {
+                    let wanted = usize::try_from(
+                        (upload.body_bytes - upload.written_bytes).min(TRANSFER_BYTES as u64),
+                    )
+                    .expect("receive length is bounded by the usize transfer-buffer capacity");
+                    let Some(count) = receive(&request.socket, &mut buffer[..wanted])? else {
+                        return Ok(ConnectionAction::KeepOpen);
+                    };
+                    if count == 0 {
+                        return Ok(ConnectionAction::Close);
+                    }
+                    self.write_upload_chunk(request, buffer, count)?;
+                }
+            }
+            Phase::Verify(_) => {
+                let read = request.take_read()?;
+                let verified_bytes = read.verified_bytes();
+                let reader = read.reader();
+                let job = match self.engine.prepare_verification(read) {
+                    Ok(job) => job,
+                    Err(rejected) => {
+                        let (error, read) = rejected.into_parts();
+                        request.phase = Phase::Verify(read);
+                        return if pressure(error) {
+                            Ok(ConnectionAction::KeepOpen)
+                        } else {
+                            Err(operation_error(error))
+                        };
+                    }
+                };
+                request.wait(
+                    job.id(),
+                    PendingRequest::Verification { reader, verified_bytes },
+                );
+                self.enqueue(DiskJob::Read(job), Continuation::Verify)?;
+            }
+            Phase::Send(download) => {
+                if !events.contains(PollFlags::OUT) {
+                    return Ok(ConnectionAction::KeepOpen);
+                }
+                if download.output.sent_bytes < download.output.used_bytes {
+                    return send(&request.socket, buffer, &mut download.output);
+                }
+                if download.read.streamed_bytes() == download.read.body_bytes() {
+                    return Ok(ConnectionAction::Close);
+                }
+                let read = request.take_read()?;
+                let streamed_bytes = read.streamed_bytes();
+                let reader = read.reader();
+                let job = match self.engine.prepare_stream(read) {
+                    Ok(job) => job,
+                    Err(rejected) => {
+                        let (error, read) = rejected.into_parts();
+                        request.phase = Phase::Send(Download {
+                            read,
+                            output: Output { used_bytes: 0, sent_bytes: 0 },
+                        });
+                        return if pressure(error) {
+                            Ok(ConnectionAction::KeepOpen)
+                        } else {
+                            Err(operation_error(error))
+                        };
+                    }
+                };
+                request.wait(
+                    job.id(),
+                    PendingRequest::Streaming { reader, streamed_bytes },
+                );
+                self.enqueue(DiskJob::Read(job), Continuation::Stream)?;
+            }
+            Phase::Response(response) => {
+                if !events.contains(PollFlags::OUT) {
+                    return Ok(ConnectionAction::KeepOpen);
+                }
+                if response.output.sent_bytes == response.output.used_bytes {
+                    return Ok(ConnectionAction::Close);
+                }
+                return send(&request.socket, buffer, &mut response.output);
+            }
+            Phase::Pending { .. } => {}
+        }
+        Ok(ConnectionAction::KeepOpen)
+    }
+
     fn handle_request(
         &mut self,
         request: &mut Request,
@@ -38,6 +169,7 @@ impl Server {
             Err(_) => return request.respond(buffer, response::NOT_FOUND),
         };
         let body_bytes = head.content_length.unwrap_or(0);
+
         match route {
             Route::Inspection(slot) => {
                 if head.method != Method::Get || body_bytes != 0 {
@@ -60,12 +192,14 @@ impl Server {
                 if body_bytes > HEADER_BYTES_MAX - head_bytes {
                     return request.respond(buffer, response::HEAD_TOO_LARGE);
                 }
+
                 if received.len() - head_bytes < body_bytes {
                     return Ok(());
                 }
                 if head.method != Method::Propfind {
                     return request.respond(buffer, response::METHOD_NOT_ALLOWED);
                 }
+
                 let mut output = [0; response::COLLECTION_BYTES_MAX];
                 let message = response::collection(&mut output, head.target)?;
                 request.respond(buffer, message)
@@ -197,9 +331,8 @@ impl Server {
             Ok(Some(job)) => job,
             Ok(None) => return request.respond(buffer, response::OBJECT_NOT_FOUND),
             Err(OperationError::Core(Failure::Busy)) => {
-                // Even two startup-probe GETs can overlap a key's open fence. Keep the existing
-                // slot and deadline until settlement permits preparation, without claiming a pin
-                // or credit. Worker wakes and the bounded idle poll drive another attempt.
+                // Keep this slot and deadline while the same-key fence settles, without taking
+                // a pin or operation credit.
                 request.phase = Phase::OpeningRead(key);
                 return Ok(());
             }
@@ -284,135 +417,6 @@ impl Server {
                 written_bytes: upload.written_bytes,
             },
         )
-    }
-
-    /// Advances one bounded request turn. Polling owns deadlines, disconnects and final closure.
-    pub(super) fn step_connection(
-        &mut self,
-        connection: &mut Connection,
-        events: PollFlags,
-        views: &[Option<ConnectionView>; CONNECTION_COUNT],
-    ) -> Result<ConnectionAction, Error> {
-        self.event_position = self.event_position.saturating_add(1);
-        let request = connection.request.as_mut().ok_or(Error::State)?;
-        let buffer = &mut connection.buffer;
-        match &mut request.phase {
-            Phase::Headers { used_bytes } => {
-                if !events.contains(PollFlags::IN) {
-                    return Ok(ConnectionAction::KeepOpen);
-                }
-                let Some(count) = receive(
-                    &request.socket,
-                    &mut connection.request_prefix[*used_bytes..],
-                )?
-                else {
-                    return Ok(ConnectionAction::KeepOpen);
-                };
-                if count == 0 {
-                    return Ok(ConnectionAction::Close);
-                }
-                *used_bytes += count;
-                let received = &connection.request_prefix[..*used_bytes];
-                if let Some(head_bytes) = protocol::complete_head_bytes(received) {
-                    self.handle_request(request, received, head_bytes, buffer, views)?;
-                } else if *used_bytes == HEADER_BYTES_MAX {
-                    request.respond(buffer, response::HEAD_TOO_LARGE)?;
-                }
-            }
-            Phase::Admitting(_) => self.continue_admission(request, buffer)?,
-            Phase::OpeningRead(key) => {
-                let key = *key;
-                self.begin_read(request, buffer, key)?;
-            }
-            Phase::CreatingUpload(_) => self.create_upload(request)?,
-            Phase::Upload(upload) => {
-                if upload.written_bytes == upload.body_bytes {
-                    self.publish_upload(request)?;
-                } else if upload.buffered_bytes > 0 {
-                    let count = upload.buffered_bytes;
-                    self.write_upload_chunk(request, buffer, count)?;
-                } else if events.contains(PollFlags::IN) {
-                    let wanted = usize::try_from(
-                        (upload.body_bytes - upload.written_bytes).min(TRANSFER_BYTES as u64),
-                    )
-                    .expect("receive length is bounded by the usize transfer-buffer capacity");
-                    let Some(count) = receive(&request.socket, &mut buffer[..wanted])? else {
-                        return Ok(ConnectionAction::KeepOpen);
-                    };
-                    if count == 0 {
-                        return Ok(ConnectionAction::Close);
-                    }
-                    self.write_upload_chunk(request, buffer, count)?;
-                }
-            }
-            Phase::Verify(_) => {
-                let read = request.take_read()?;
-                let verified_bytes = read.verified_bytes();
-                let reader = read.reader();
-                let job = match self.engine.prepare_verification(read) {
-                    Ok(job) => job,
-                    Err(rejected) => {
-                        let (error, read) = rejected.into_parts();
-                        request.phase = Phase::Verify(read);
-                        return if pressure(error) {
-                            Ok(ConnectionAction::KeepOpen)
-                        } else {
-                            Err(operation_error(error))
-                        };
-                    }
-                };
-                request.wait(
-                    job.id(),
-                    PendingRequest::Verification { reader, verified_bytes },
-                );
-                self.enqueue(DiskJob::Read(job), Continuation::Verify)?;
-            }
-            Phase::Send(download) => {
-                if !events.contains(PollFlags::OUT) {
-                    return Ok(ConnectionAction::KeepOpen);
-                }
-                if download.output.sent_bytes < download.output.used_bytes {
-                    return send(&request.socket, buffer, &mut download.output);
-                }
-                if download.read.streamed_bytes() == download.read.body_bytes() {
-                    return Ok(ConnectionAction::Close);
-                }
-                let read = request.take_read()?;
-                let streamed_bytes = read.streamed_bytes();
-                let reader = read.reader();
-                let job = match self.engine.prepare_stream(read) {
-                    Ok(job) => job,
-                    Err(rejected) => {
-                        let (error, read) = rejected.into_parts();
-                        request.phase = Phase::Send(Download {
-                            read,
-                            output: Output { used_bytes: 0, sent_bytes: 0 },
-                        });
-                        return if pressure(error) {
-                            Ok(ConnectionAction::KeepOpen)
-                        } else {
-                            Err(operation_error(error))
-                        };
-                    }
-                };
-                request.wait(
-                    job.id(),
-                    PendingRequest::Streaming { reader, streamed_bytes },
-                );
-                self.enqueue(DiskJob::Read(job), Continuation::Stream)?;
-            }
-            Phase::Response(response) => {
-                if !events.contains(PollFlags::OUT) {
-                    return Ok(ConnectionAction::KeepOpen);
-                }
-                if response.output.sent_bytes == response.output.used_bytes {
-                    return Ok(ConnectionAction::Close);
-                }
-                return send(&request.socket, buffer, &mut response.output);
-            }
-            Phase::Pending { .. } => {}
-        }
-        Ok(ConnectionAction::KeepOpen)
     }
 }
 

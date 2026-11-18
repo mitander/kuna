@@ -66,6 +66,21 @@ pub(super) struct Operator {
     rejected_count: u64,
 }
 
+impl Server {
+    pub(super) fn service_operator(
+        &mut self,
+        connections: &[Connection; CONNECTION_COUNT],
+    ) -> Result<(), Error> {
+        let Some(mut operator) = self.operator.take() else {
+            return Ok(());
+        };
+        let views = std::array::from_fn(|slot| self.connection_view(slot, &connections[slot]));
+        let result = operator.turn(self, &views);
+        self.operator = Some(operator);
+        result
+    }
+}
+
 impl Operator {
     /// Binds a trusted-proxy Unix endpoint with the same directory/group checks as the data socket.
     /// Allocates two fixed input/output pairs once. Existing paths are never replaced.
@@ -131,6 +146,9 @@ impl Operator {
                 connection.request = None;
             }
         }
+
+        // Operator descriptors wake the serving poll, but this turn samples readiness after
+        // expiry. During drain there is no serving poll.
         let mut fds = self.poll_fds();
         match poll(&mut fds, Some(&Timespec { tv_sec: 0, tv_nsec: 0 })) {
             Ok(_) => {}
@@ -140,6 +158,7 @@ impl Operator {
         let accept = fds[0].revents().contains(PollFlags::IN);
         let events: [PollFlags; CONNECTIONS_MAX] =
             std::array::from_fn(|index| fds[index + 1].revents());
+
         if accept {
             match self.listener.accept() {
                 Ok(socket) => {
@@ -162,6 +181,7 @@ impl Operator {
                 Err(_) => return Err(Error::Io),
             }
         }
+
         let operator = self.view();
         for (connection, events) in self.connections.iter_mut().zip(events) {
             if connection.request.is_none() {
@@ -201,39 +221,40 @@ impl Operator {
                 if count == 0 {
                     return Ok(ConnectionAction::Close);
                 }
+
                 *used_bytes += count;
                 let received = &connection.request_prefix[..*used_bytes];
                 if let Some(head_bytes) = protocol::complete_head_bytes(received) {
-                    let response = match protocol::parse(&received[..head_bytes]) {
-                        Err(_) => Some(response::INVALID_REQUEST),
+                    let inspection = match protocol::parse(&received[..head_bytes]) {
+                        Err(_) => Err(response::INVALID_REQUEST),
                         Ok(head) => match protocol::route(head.target) {
                             Ok(Route::Inspection(slot)) => {
                                 if head.method != Method::Get
                                     || head.content_length.unwrap_or(0) != 0
                                 {
-                                    Some(response::METHOD_NOT_ALLOWED)
+                                    Err(response::METHOD_NOT_ALLOWED)
                                 } else if received.len() != head_bytes {
-                                    Some(response::INVALID_BODY)
+                                    Err(response::INVALID_BODY)
                                 } else {
-                                    let mut capture = [0; CAPTURE_BYTES_MAX];
-                                    let body = server.encode_inspection(
-                                        &mut capture,
-                                        slot,
-                                        views,
-                                        Some(operator),
-                                    )?;
-                                    request.respond(
-                                        &mut connection.buffer,
-                                        response::inspection(body),
-                                    )?;
-                                    None
+                                    Ok(slot)
                                 }
                             }
-                            _ => Some(response::NOT_FOUND),
+                            _ => Err(response::NOT_FOUND),
                         },
                     };
-                    if let Some(message) = response {
-                        request.respond(&mut connection.buffer, message)?;
+
+                    match inspection {
+                        Ok(slot) => {
+                            let mut capture = [0; CAPTURE_BYTES_MAX];
+                            let body = server.encode_inspection(
+                                &mut capture,
+                                slot,
+                                views,
+                                Some(operator),
+                            )?;
+                            request.respond(&mut connection.buffer, response::inspection(body))?;
+                        }
+                        Err(message) => request.respond(&mut connection.buffer, message)?,
                     }
                 } else if *used_bytes == HEADER_BYTES_MAX {
                     request.respond(&mut connection.buffer, response::HEAD_TOO_LARGE)?;
@@ -248,20 +269,5 @@ impl Operator {
             OperatorPhase::Headers { .. } | OperatorPhase::Response(_) => {}
         }
         Ok(ConnectionAction::KeepOpen)
-    }
-}
-
-impl Server {
-    pub(super) fn service_operator(
-        &mut self,
-        connections: &[Connection; CONNECTION_COUNT],
-    ) -> Result<(), Error> {
-        let Some(mut operator) = self.operator.take() else {
-            return Ok(());
-        };
-        let views = std::array::from_fn(|slot| self.connection_view(slot, &connections[slot]));
-        let result = operator.turn(self, &views);
-        self.operator = Some(operator);
-        result
     }
 }

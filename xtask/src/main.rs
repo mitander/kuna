@@ -15,6 +15,18 @@ use std::{
     process::{Command, ExitCode},
 };
 
+const BUILD_BINARY_ARGUMENTS: [&str; 9] = [
+    "build",
+    "--offline",
+    "--locked",
+    "--release",
+    "--package",
+    "kuna-server",
+    "--bin",
+    "kuna",
+    "--message-format=json-render-diagnostics",
+];
+
 enum FormatMode {
     Write,
     Check,
@@ -66,55 +78,10 @@ fn execute() -> Result<(), String> {
             run(Command::new(&tools.ruff).args(["check", "tests"]))?;
             tools.check_python_types()
         }
-        "ci" => {
-            format(FormatMode::Check)?;
-            tools::Tools::local().check_python_types()?;
-            // Cargo 1.100's build.warnings=deny does not fail raw JSON diagnostic runs. Keep
-            // compiler warning denial so the gate remains strict regardless of output format.
-            cargo(&[
-                "clippy",
-                "--offline",
-                "--locked",
-                "--workspace",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ])?;
-            check_documentation()?;
-            run(Command::new("python3")
-                .args(["-m", "unittest", "discover", "-s", "tests/offline", "-t", "tests"])
-                .env("PYTHONDONTWRITEBYTECODE", "1"))?;
-            cargo(&["test", "--offline", "--locked", "--workspace"])?;
-            build_binary().map(|_| ())
-        }
+        "ci" => check_ci(),
         "unit" => cargo(&["test", "--offline", "--locked", "--workspace", "unit_"]),
         "sim" => cargo(&["test", "--offline", "--locked", "--package", "kuna-server", "sim_"]),
-        "native" => {
-            let binary = build_binary()?;
-            run(Command::new("python3")
-                .args(["tests/test_server.py", "--binary"])
-                .arg(binary)
-                .env("PYTHONDONTWRITEBYTECODE", "1"))?;
-            cargo(&[
-                "test",
-                "--offline",
-                "--locked",
-                "--release",
-                "--package",
-                "kuna-server",
-                "native_",
-                "--",
-                "--ignored",
-                // This worker fixture also has an explicitly selected TLS/authentication lane.
-                "--skip",
-                "protected_operator_diagnosis",
-            ])?;
-            run(Command::new("python3")
-                .args(["-m", "unittest", "discover", "-s", "tests", "-p", "test_trace_proxy.py"])
-                .env("PYTHONDONTWRITEBYTECODE", "1"))?;
-            Ok(())
-        }
+        "native" => check_native(),
         "explore" => {
             let mut command = Command::new("cargo");
             command.args([
@@ -165,6 +132,59 @@ fn execute() -> Result<(), String> {
         }
         _ => Err(format!("unknown lane: {lane}")),
     }
+}
+
+fn check_ci() -> Result<(), String> {
+    format(FormatMode::Check)?;
+    tools::Tools::local().check_python_types()?;
+
+    // Cargo 1.100's build.warnings=deny does not fail raw JSON diagnostic runs. Keep
+    // compiler warning denial so the gate remains strict regardless of output format.
+    cargo(&[
+        "clippy",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+    ])?;
+    check_documentation()?;
+
+    run(Command::new("python3")
+        .args(["-m", "unittest", "discover", "-s", "tests/offline", "-t", "tests"])
+        .env("PYTHONDONTWRITEBYTECODE", "1"))?;
+    cargo(&["test", "--offline", "--locked", "--workspace"])?;
+
+    build_binary().map(|_| ())
+}
+
+fn check_native() -> Result<(), String> {
+    let binary = build_binary()?;
+
+    run(Command::new("python3")
+        .args(["tests/test_server.py", "--binary"])
+        .arg(binary)
+        .env("PYTHONDONTWRITEBYTECODE", "1"))?;
+    cargo(&[
+        "test",
+        "--offline",
+        "--locked",
+        "--release",
+        "--package",
+        "kuna-server",
+        "native_",
+        "--",
+        "--ignored",
+        // This worker fixture also has an explicitly selected TLS/authentication lane.
+        "--skip",
+        "protected_operator_diagnosis",
+    ])?;
+    run(Command::new("python3")
+        .args(["-m", "unittest", "discover", "-s", "tests", "-p", "test_trace_proxy.py"])
+        .env("PYTHONDONTWRITEBYTECODE", "1"))?;
+    Ok(())
 }
 
 fn mutation_command(tool: &Path, arguments: &[String]) -> Command {
@@ -253,20 +273,15 @@ fn build_binary() -> Result<PathBuf, String> {
     build_binary_with(Command::new("cargo"), None)
 }
 
+/// Runs Cargo with the shared build arguments appended to the caller's command.
+/// If a log path is supplied, writes captured stderr before checking Cargo's exit status.
+/// A log-write failure stops the operation. Writes `.build/binary-path` only after a successful
+/// build reports exactly one Kuna executable.
 fn build_binary_with(mut command: Command, log: Option<&Path>) -> Result<PathBuf, String> {
-    command.args([
-        "build",
-        "--offline",
-        "--locked",
-        "--release",
-        "--package",
-        "kuna-server",
-        "--bin",
-        "kuna",
-        "--message-format=json-render-diagnostics",
-    ]);
+    command.args(BUILD_BINARY_ARGUMENTS);
     eprintln!("+ {command:?}");
     let output = command.output().map_err(|error| error.to_string())?;
+
     if let Some(path) = log {
         std::fs::write(path, &output.stderr).map_err(|error| error.to_string())?;
     }
@@ -276,13 +291,13 @@ fn build_binary_with(mut command: Command, log: Option<&Path>) -> Result<PathBuf
             String::from_utf8_lossy(&output.stderr)
         ));
     }
+
     let messages = std::str::from_utf8(&output.stdout).map_err(|error| error.to_string())?;
     let binary = parse_kuna_executable(messages)?;
 
     std::fs::create_dir_all(".build").map_err(|error| error.to_string())?;
     std::fs::write(".build/binary-path", format!("{}\n", binary.display()))
         .map_err(|error| error.to_string())?;
-
     Ok(binary)
 }
 

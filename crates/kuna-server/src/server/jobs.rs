@@ -14,17 +14,10 @@ use super::{
 };
 use crate::executor::{Event, Returned, work::DiskCompletion};
 
-// Rejected file-bearing results must not be dropped on the owner while translating an invariant
-// into an ordinary error. Production's failure domain is the process, before any owner unwinding.
-fn checked<T, E>(result: Result<T, E>) -> T {
-    match result {
-        Ok(value) => value,
-        Err(_retained) => fatal_invariant(),
-    }
-}
-
 pub(super) struct Pending {
     id: OperationId,
+    // Some retains an unissued job for retry or rollback. None means the executor accepted it;
+    // the continuation stays here until its outcome is applied.
     job: Option<DiskJob>,
     continuation: Continuation,
 }
@@ -46,6 +39,8 @@ pub(super) enum Continuation {
 }
 
 impl Server {
+    /// Takes a prepared job and its continuation, then attempts nonblocking submission. A full
+    /// queue leaves the job here for retry; even an error does not return ownership to the caller.
     pub(super) fn enqueue(
         &mut self,
         job: DiskJob,
@@ -63,24 +58,6 @@ impl Server {
             .unwrap_or_else(|| fatal_invariant());
         *slot = Some(pending);
         self.submit_pending()
-    }
-
-    fn submit_pending(&mut self) -> Result<(), Error> {
-        let executor = &mut self.executor;
-        for pending in self.pending.iter_mut().flatten() {
-            let Some(job) = pending.job.take() else {
-                continue;
-            };
-            match job.submit(&mut self.engine, executor) {
-                Ok(_) => {}
-                Err((OperationError::Submission, job)) => pending.job = Some(job),
-                Err((_, job)) => {
-                    pending.job = Some(job);
-                    return Err(Error::State);
-                }
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn progress_jobs(
@@ -105,6 +82,7 @@ impl Server {
                     if !checked(self.engine.finished(returned.receipt())) {
                         fatal_invariant();
                     }
+
                     let connection_index = connections.iter().position(|connection| {
                         connection
                             .request
@@ -118,6 +96,7 @@ impl Server {
                             .as_mut()
                             .map(|request| (request, connection.buffer.as_mut()))
                     });
+
                     if let Err(failure) = self.apply_return(pending.continuation, returned, current)
                     {
                         if matches!(failure, Error::Core(_) | Error::State) {
@@ -131,10 +110,81 @@ impl Server {
                 }
             }
         }
+
         self.schedule_closes()?;
         self.submit_pending()?;
         if self.executor.failure().is_some() {
             return Err(Error::State);
+        }
+        Ok(())
+    }
+
+    /// Stops data admission, settles known work, and joins workers while servicing inspection.
+    /// This is a returning-I/O drain, not a timed shutdown: it waits for issued calls to return
+    /// and garbage cleanup to succeed.
+    pub(super) fn drain(&mut self, connections: &mut [Connection; CONNECTION_COUNT]) {
+        self.draining = true;
+        // An unknown result or broken coordination cannot be repaired by request-level cleanup.
+        if self.executor.failure().is_some() {
+            fatal_invariant();
+        }
+
+        for connection in connections.iter_mut() {
+            if self.close_connection(connection).is_err() {
+                fatal_invariant();
+            }
+        }
+
+        loop {
+            // A broken operator listener cannot prevent physical settlement. Its peers then see
+            // unavailability rather than a misleading successful drain observation.
+            if self.service_operator(connections).is_err() {
+                self.operator = None;
+            }
+            if self.progress_jobs(connections).is_err() || self.maintenance().is_err() {
+                fatal_invariant();
+            }
+
+            let is_settled = self.pending.iter().all(Option::is_none)
+                && self.engine.admission_owner().is_none()
+                && !self.has_close_debt()
+                && self
+                    .engine
+                    .entries()
+                    .all(|entry| entry.state() != EntryState::Garbage);
+            if is_settled {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        self.executor.stop();
+        loop {
+            if self.service_operator(connections).is_err() {
+                self.operator = None;
+            }
+            match self.executor.join_if_drained() {
+                Ok(true) => break,
+                Ok(false) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                Err(_) => fatal_invariant(),
+            }
+        }
+    }
+
+    fn submit_pending(&mut self) -> Result<(), Error> {
+        let executor = &mut self.executor;
+        for pending in self.pending.iter_mut().flatten() {
+            let Some(job) = pending.job.take() else {
+                continue;
+            };
+            match job.submit(&mut self.engine, executor) {
+                Ok(_) => {}
+                Err((OperationError::Submission, job)) => pending.job = Some(job),
+                Err((_, job)) => {
+                    pending.job = Some(job);
+                    return Err(Error::State);
+                }
+            }
         }
         Ok(())
     }
@@ -185,23 +235,26 @@ impl Server {
                 let Some((request, _)) = current else {
                     return self.retire(Closing::Private(start.entry, applied.private));
                 };
+
+                let file = applied.private;
+                let written_bytes = start.written_bytes + applied.outcome.written_bytes() as u64;
                 request.phase = Phase::Upload(Upload {
                     id: start.id,
                     entry: start.entry,
-                    file: applied.private,
+                    file,
                     body_bytes: start.body_bytes,
-                    written_bytes: start.written_bytes + applied.outcome.written_bytes() as u64,
+                    written_bytes,
                     buffered_bytes: 0,
                 });
+
                 if !applied.delivered {
                     return Err(Error::State);
                 }
                 if applied.outcome.failure().is_some() {
                     return Err(Error::Io);
                 }
-                if let Phase::Upload(upload) = &request.phase
-                    && upload.written_bytes == upload.body_bytes
-                {
+
+                if written_bytes == start.body_bytes {
                     self.publish_upload(request)?;
                 }
                 Ok(())
@@ -240,6 +293,7 @@ impl Server {
                 let Some((request, buffer)) = current else {
                     return self.retire(Closing::Read(read));
                 };
+
                 let failure = applied.outcome.failure();
                 if matches!(kind, Continuation::Stream) {
                     request.phase = Phase::Send(Download {
@@ -251,9 +305,11 @@ impl Server {
                     });
                     return failure.map_or(Ok(()), |failure| Err(read_error(failure)));
                 }
+
                 let is_verified = read.is_verified();
                 let body_bytes = read.body_bytes();
                 request.phase = Phase::Verify(read);
+
                 if let Some(failure) = failure {
                     self.record_io_failure(read_error(failure));
                     let message = match failure {
@@ -264,6 +320,7 @@ impl Server {
                     };
                     return request.respond(buffer, message);
                 }
+
                 if is_verified {
                     let used_bytes = response::encode_download_head(buffer, body_bytes)?;
                     request.start_send(Output { used_bytes, sent_bytes: 0 })?;
@@ -444,50 +501,13 @@ impl Server {
     pub(super) fn has_close_debt(&self) -> bool {
         self.closing.iter().any(Option::is_some)
     }
+}
 
-    pub(super) fn drain(&mut self, connections: &mut [Connection; CONNECTION_COUNT]) {
-        // Stop data admission. The bounded read-only operator lane remains available while draining.
-        self.draining = true;
-        // An unknown result or broken coordination cannot be repaired by request-level cleanup.
-        if self.executor.failure().is_some() {
-            fatal_invariant();
-        }
-        for connection in connections.iter_mut() {
-            if self.close_connection(connection).is_err() {
-                fatal_invariant();
-            }
-        }
-        loop {
-            // A broken operator listener cannot prevent physical settlement. Its peers then see
-            // unavailability rather than a misleading successful drain observation.
-            if self.service_operator(connections).is_err() {
-                self.operator = None;
-            }
-            if self.progress_jobs(connections).is_err() || self.maintenance().is_err() {
-                fatal_invariant();
-            }
-            if self.pending.iter().all(Option::is_none)
-                && self.engine.admission_owner().is_none()
-                && !self.has_close_debt()
-                && self
-                    .engine
-                    .entries()
-                    .all(|entry| entry.state() != EntryState::Garbage)
-            {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        self.executor.stop();
-        loop {
-            if self.service_operator(connections).is_err() {
-                self.operator = None;
-            }
-            match self.executor.join_if_drained() {
-                Ok(true) => break,
-                Ok(false) => std::thread::sleep(std::time::Duration::from_millis(1)),
-                Err(_) => fatal_invariant(),
-            }
-        }
+// Rejected file-bearing results must not be dropped on the owner while translating an invariant
+// into an ordinary error. Production's failure domain is the process, before any owner unwinding.
+fn checked<T, E>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(_retained) => fatal_invariant(),
     }
 }

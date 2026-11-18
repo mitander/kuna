@@ -92,6 +92,9 @@ impl DiskExecutor {
         }
     }
 
+    /// Returns the next event. With no queued events, the controlled backend executes one queued
+    /// job inline before returning `Started`, so receiving it is not a chance to intervene before
+    /// I/O. The driver still receives `Started` before `Completed` and applies both to Engine.
     pub(crate) fn try_next(&mut self) -> Result<Option<Event>, Error> {
         match &mut self.backend {
             Backend::Native(executor) => executor.try_next(),
@@ -104,6 +107,7 @@ impl DiskExecutor {
                         .events
                         .push_back(Event::Completed(issued.job.execute(issued.store)));
                 }
+
                 let event = executor.events.pop_front();
                 if event.is_some() {
                     executor.returns_reserved -= 1;

@@ -17,7 +17,6 @@ fn main() {
 
     let compiler_version =
         String::from_utf8(compiler_output.stdout).expect("compiler identity is UTF-8");
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let toolchain_channel = include_str!("../../rust-toolchain.toml")
         .lines()
         .find_map(|line| {
@@ -30,6 +29,7 @@ fn main() {
         "use rust-toolchain.toml's exact compiler"
     );
 
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut source_paths = Vec::new();
     for entry in fs::read_dir(workspace_root.join("crates")).expect("enumerate product packages") {
         let package_directory = entry.expect("read product package").path();
@@ -64,15 +64,14 @@ fn main() {
         "cargo:rerun-if-changed={}",
         workspace_root.join("crates").display()
     );
+    // In sorted path order, hash each workspace-relative path and its contents, each NUL-terminated.
     let mut source_identity = Sha256::new();
-    for path in source_paths {
-        println!(
-            "cargo:rerun-if-changed={}",
-            workspace_root.join(&path).display()
-        );
-        source_identity.update(path.to_str().expect("source paths are UTF-8"));
+    for relative_path in source_paths {
+        let source_path = workspace_root.join(&relative_path);
+        println!("cargo:rerun-if-changed={}", source_path.display());
+        source_identity.update(relative_path.to_str().expect("source paths are UTF-8"));
         source_identity.update([0]);
-        source_identity.update(fs::read(workspace_root.join(&path)).expect("read source identity"));
+        source_identity.update(fs::read(source_path).expect("read source identity"));
         source_identity.update([0]);
     }
 

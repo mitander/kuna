@@ -55,7 +55,8 @@ fn native_operator_retires_physically_blocked_output_at_its_absolute_deadline() 
 
     // Construct a maximum bounded response at its actual owner. This test controls only transport
     // setup, not metadata or the scheduler. Literal body size is independent of capture encoding.
-    let mut request = OperatorRequest::new(producer, server.now_ms() + 1000);
+    let owner_deadline_ms = server.now_ms() + 1000;
+    let mut request = OperatorRequest::new(producer, owner_deadline_ms);
     request
         .respond(
             &mut operator.connections[0].buffer,
@@ -68,9 +69,10 @@ fn native_operator_retires_physically_blocked_output_at_its_absolute_deadline() 
     let total_bytes = output.used_bytes;
     operator.connections[0].request = Some(request);
     server.operator = Some(operator);
+
     let core_before = server.engine.inspect(0);
     let operations_before = server.engine.operations();
-    let started = Instant::now();
+    let poll_started_at = Instant::now();
     loop {
         server.poll_turn(&listener, &mut connections).unwrap();
         let operator = server.operator.as_ref().unwrap();
@@ -91,7 +93,7 @@ fn native_operator_retires_physically_blocked_output_at_its_absolute_deadline() 
             );
             break;
         }
-        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(poll_started_at.elapsed() < Duration::from_millis(500));
     }
 
     // Kernel output really is blocked, yet the production poll loop still services a data peer.
@@ -111,14 +113,15 @@ fn native_operator_retires_physically_blocked_output_at_its_absolute_deadline() 
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => panic!("data response failed: {error}"),
         }
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(poll_started_at.elapsed() < Duration::from_secs(1));
     }
     assert!(data_bytes.starts_with(b"HTTP/1.1 207 "));
+
     while server.operator.as_ref().unwrap().connections[0]
         .request
         .is_some()
     {
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(poll_started_at.elapsed() < Duration::from_secs(2));
         server.poll_turn(&listener, &mut connections).unwrap();
     }
     let mut received = Vec::new();

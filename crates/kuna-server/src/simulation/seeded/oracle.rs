@@ -11,8 +11,8 @@ use kuna_engine::{
 
 use super::super::operations::check_credits_with_lifecycles;
 use super::{
-    CloseIntent, EXPECTED_ENVELOPE_BYTES, Error, Model, PendingIo, Phase, PublicationStage,
-    SEEDED_ENGINE_LIMITS, SIGNATURE_PRIME, key_for, require, value_digest,
+    CloseIntent, EXPECTED_ENVELOPE_BYTES, Error, Model, PendingIo, Phase, SEEDED_ENGINE_LIMITS,
+    SIGNATURE_PRIME, key_for, require, value_digest,
 };
 
 impl Model {
@@ -30,53 +30,54 @@ impl Model {
                     .count(),
             "upload/model bijection",
         )?;
-        for private in self.pending.iter().flatten() {
+        for request in self.pending.iter().flatten() {
             let entry = state
-                .entry(private.entry)
+                .entry(request.entry)
                 .ok_or(Error::Check("missing owned entry"))?;
-            let expected_state = if private.phase == Phase::Cancelled {
+            let expected_state = if request.phase == Phase::Cancelled {
                 kuna_core::EntryState::Garbage
             } else {
                 kuna_core::EntryState::Private
             };
             require(
                 entry.state() == expected_state
-                    && entry.value().key() == key_for(private.key_index)
-                    && entry.value().body_bytes() == private.value.body_bytes,
+                    && entry.value().key() == key_for(request.key_index)
+                    && entry.value().body_bytes() == request.value.body_bytes,
                 "owned entry identity",
             )?;
-            if private.phase == Phase::Cancelled {
+
+            if request.phase == Phase::Cancelled {
                 require(
-                    state.upload(private.upload).is_none(),
+                    state.upload(request.upload).is_none(),
                     "cancelled request retains upload slot",
                 )?;
-                stored_bytes += private.value.body_bytes + EXPECTED_ENVELOPE_BYTES;
+                stored_bytes += request.value.body_bytes + EXPECTED_ENVELOPE_BYTES;
             } else {
                 let upload = state
-                    .upload(private.upload)
+                    .upload(request.upload)
                     .ok_or(Error::Check("missing upload owner"))?;
                 let value = state
-                    .entry(private.entry)
+                    .entry(request.entry)
                     .ok_or(Error::Check("missing private entry"))?
                     .value();
-                let expected_phase = match private.phase {
+                let expected_phase = match request.phase {
                     Phase::Writing => kuna_core::UploadState::Receiving,
                     Phase::Sealed => kuna_core::UploadState::Ready,
                     Phase::Publishing => kuna_core::UploadState::Publishing,
                     Phase::Cancelled => unreachable!("cancelled requests have no upload"),
                 };
                 require(
-                    upload.entry() == private.entry
-                        && upload.written_bytes() == private.written_bytes
+                    upload.entry() == request.entry
+                        && upload.written_bytes() == request.written_bytes
                         && upload.state() == expected_phase,
                     "private operation correspondence",
                 )?;
                 require(
-                    value.body_bytes() == private.value.body_bytes
-                        && value.key() == key_for(private.key_index),
+                    value.body_bytes() == request.value.body_bytes
+                        && value.key() == key_for(request.key_index),
                     "private value correspondence",
                 )?;
-                reserved_bytes += private.value.body_bytes + EXPECTED_ENVELOPE_BYTES;
+                reserved_bytes += request.value.body_bytes + EXPECTED_ENVELOPE_BYTES;
             }
         }
 
@@ -87,21 +88,24 @@ impl Model {
                 u8::try_from(index).expect("model key indices are below eight"),
             ));
             require(expected.is_some() == found.is_some(), "lookup presence")?;
-            let mut observed_digest = [0; 32];
-            if let Some(value) = expected {
+            let signature_digest = if let Some(value) = expected {
                 let observed = state
                     .entry(found.ok_or(Error::Check("missing live entry"))?)
                     .ok_or(Error::Check("stale live entry"))?
                     .value();
+                let expected_digest = value_digest(*value);
                 require(
-                    observed.digest() == value_digest(*value)
+                    observed.digest() == expected_digest
                         && observed.body_bytes() == value.body_bytes,
                     "lookup value",
                 )?;
                 stored_bytes += value.body_bytes + EXPECTED_ENVELOPE_BYTES;
-                observed_digest = value_digest(*value);
-            }
-            for byte in observed_digest {
+                expected_digest
+            } else {
+                [0; 32]
+            };
+
+            for byte in signature_digest {
                 *signature = (*signature ^ u64::from(byte)).wrapping_mul(SIGNATURE_PRIME);
             }
         }
@@ -142,6 +146,75 @@ impl Model {
             "model reservation sum",
         )?;
         require(stored_bytes == capture.stored_bytes, "model storage sum")
+    }
+
+    pub(super) fn check_operations(&self, capture: &EngineSnapshot) -> Result<(), Error> {
+        self.check_credits(capture)?;
+        self.check_namespace(capture)?;
+
+        let mut count = 0;
+        for request in self.pending.iter().flatten() {
+            let Some(io) = request.pending_io else {
+                continue;
+            };
+            count += 1;
+            let (id, phase, kind, offset, bytes) = match io {
+                PendingIo::Write { operation, count_bytes } => (
+                    operation,
+                    OperationPhase::Queued,
+                    None,
+                    request.written_bytes,
+                    usize::try_from(count_bytes)
+                        .expect("modeled write chunks are at most 17 bytes"),
+                ),
+                PendingIo::Publish { operation, stage } => {
+                    (operation, stage.phase(), Some(OperationKind::Publish), 0, 0)
+                }
+            };
+            let view = capture
+                .operations
+                .iter()
+                .flatten()
+                .find(|view| view.operation == id)
+                .ok_or(Error::Check("missing operation identity"))?;
+            require(
+                view.entry == request.entry
+                    && view.upload == Some(request.upload)
+                    && view.phase == phase
+                    && view.kind == kind
+                    && view.offset_bytes == offset
+                    && view.count_bytes == bytes,
+                "pending operation identity",
+            )?;
+        }
+
+        for pin in self.pinned.iter().flatten() {
+            let Some((operation, phase)) = pin.close.and_then(CloseIntent::operation) else {
+                continue;
+            };
+            count += 1;
+            let view = capture
+                .operations
+                .iter()
+                .flatten()
+                .find(|view| view.operation == operation)
+                .ok_or(Error::Check("missing close operation"))?;
+            require(
+                view.entry == pin.entry
+                    && view.reader == Some(pin.reader)
+                    && view.upload.is_none()
+                    && view.request.is_none()
+                    && view.kind == Some(OperationKind::Close)
+                    && view.phase == phase
+                    && view.offset_bytes == 0
+                    && view.count_bytes == 0,
+                "close operation identity",
+            )?;
+        }
+        require(
+            capture.operations.iter().flatten().count() == count,
+            "extra operation identity",
+        )
     }
 
     pub(super) fn check_pins(&self, capture: &CoreSnapshot) -> Result<(), Error> {
@@ -189,59 +262,7 @@ impl Model {
         Ok(())
     }
 
-    pub(super) fn queued_writes(&self) -> usize {
-        self.pending
-            .iter()
-            .flatten()
-            .filter(|request| matches!(request.pending_io, Some(PendingIo::Write { .. })))
-            .count()
-    }
-
-    fn publication_phases(&self) -> [usize; 4] {
-        let mut phases = [0; 4];
-        for request in self.pending.iter().flatten() {
-            if let Some(PendingIo::Publish { stage, .. }) = request.pending_io {
-                let index = match stage {
-                    PublicationStage::Queued => 1,
-                    PublicationStage::Executed { .. } => 2,
-                    PublicationStage::Notified { .. } => 3,
-                };
-                phases[index] += 1;
-            }
-        }
-        phases
-    }
-
-    pub(super) fn lifecycle_phases(&self) -> [usize; 4] {
-        let mut phases = self.publication_phases();
-        for pin in self.pinned.iter().flatten() {
-            if let Some((_, phase)) = pin.close.and_then(CloseIntent::operation) {
-                phases[match phase {
-                    OperationPhase::Preparing => 0,
-                    OperationPhase::Queued => 1,
-                    OperationPhase::Executing => 2,
-                    OperationPhase::AwaitingApplication => 3,
-                }] += 1;
-            }
-        }
-        phases
-    }
-
-    pub(super) fn has_credit(&self) -> bool {
-        self.queued_writes() + self.lifecycle_phases().iter().sum::<usize>()
-            < SEEDED_ENGINE_LIMITS.operations_max
-    }
-
-    pub(super) fn is_fenced(&self, key_index: usize) -> bool {
-        self.pending.iter().flatten().any(|request| {
-            request.key_index as usize == key_index
-                && matches!(request.pending_io, Some(PendingIo::Publish { .. }))
-        })
-    }
-
     pub(super) fn check_credits(&self, capture: &EngineSnapshot) -> Result<(), Error> {
-        // Intent and the scheduler's actions supply expectations, never execution inventory or
-        // inspection counts. Physical completion still owns an Executing credit until notified.
         check_credits_with_lifecycles(
             capture,
             [0, self.queued_writes(), 0, 0],
@@ -274,70 +295,48 @@ impl Model {
         )
     }
 
-    pub(super) fn check_operations(&self, capture: &EngineSnapshot) -> Result<(), Error> {
-        self.check_credits(capture)?;
-        self.check_namespace(capture)?;
-        let mut count = 0;
+    pub(super) fn queued_writes(&self) -> usize {
+        self.pending
+            .iter()
+            .flatten()
+            .filter(|request| matches!(request.pending_io, Some(PendingIo::Write { .. })))
+            .count()
+    }
+
+    /// Counts credits from modeled publication and close intents in Preparing, Queued, Executing
+    /// and AwaitingApplication order. Physical completion still holds an Executing credit until
+    /// notification.
+    pub(super) fn lifecycle_phases(&self) -> [usize; 4] {
+        let phase_index = |phase| match phase {
+            OperationPhase::Preparing => 0,
+            OperationPhase::Queued => 1,
+            OperationPhase::Executing => 2,
+            OperationPhase::AwaitingApplication => 3,
+        };
+
+        let mut phases = [0; 4];
         for request in self.pending.iter().flatten() {
-            let Some(io) = request.pending_io else {
-                continue;
-            };
-            count += 1;
-            let (id, phase, kind, offset, bytes) = match io {
-                PendingIo::Write { operation, count_bytes } => (
-                    operation,
-                    OperationPhase::Queued,
-                    None,
-                    request.written_bytes,
-                    usize::try_from(count_bytes)
-                        .expect("modeled write chunks are at most 17 bytes"),
-                ),
-                PendingIo::Publish { operation, stage } => {
-                    (operation, stage.phase(), Some(OperationKind::Publish), 0, 0)
-                }
-            };
-            let view = capture
-                .operations
-                .iter()
-                .flatten()
-                .find(|view| view.operation == id)
-                .ok_or(Error::Check("missing operation identity"))?;
-            require(
-                view.entry == request.entry
-                    && view.upload == Some(request.upload)
-                    && view.phase == phase
-                    && view.kind == kind
-                    && view.offset_bytes == offset
-                    && view.count_bytes == bytes,
-                "pending operation identity",
-            )?;
+            if let Some(PendingIo::Publish { stage, .. }) = request.pending_io {
+                phases[phase_index(stage.phase())] += 1;
+            }
         }
         for pin in self.pinned.iter().flatten() {
-            let Some((operation, phase)) = pin.close.and_then(CloseIntent::operation) else {
-                continue;
-            };
-            count += 1;
-            let view = capture
-                .operations
-                .iter()
-                .flatten()
-                .find(|view| view.operation == operation)
-                .ok_or(Error::Check("missing close operation"))?;
-            require(
-                view.entry == pin.entry
-                    && view.reader == Some(pin.reader)
-                    && view.upload.is_none()
-                    && view.request.is_none()
-                    && view.kind == Some(OperationKind::Close)
-                    && view.phase == phase
-                    && view.offset_bytes == 0
-                    && view.count_bytes == 0,
-                "close operation identity",
-            )?;
+            if let Some((_, phase)) = pin.close.and_then(CloseIntent::operation) {
+                phases[phase_index(phase)] += 1;
+            }
         }
-        require(
-            capture.operations.iter().flatten().count() == count,
-            "extra operation identity",
-        )
+        phases
+    }
+
+    pub(super) fn has_credit(&self) -> bool {
+        self.queued_writes() + self.lifecycle_phases().iter().sum::<usize>()
+            < SEEDED_ENGINE_LIMITS.operations_max
+    }
+
+    pub(super) fn is_fenced(&self, key_index: usize) -> bool {
+        self.pending.iter().flatten().any(|request| {
+            request.key_index as usize == key_index
+                && matches!(request.pending_io, Some(PendingIo::Publish { .. }))
+        })
     }
 }

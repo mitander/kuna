@@ -41,36 +41,38 @@ const INITIAL_BODY_BYTES: u64 = 32;
 const WRITE_CHUNK_BYTES_MAX: usize = 17;
 const UPLOAD_BODY_BYTES_MAX: u64 = 64;
 
-// No arrivals, restart or failing I/O are allowed in the settlement tail. Each scheduled attempt
-// consumes an event, including unsuccessful attempts, so a stuck obligation exhausts the budget.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "The constant assertion checks the complete allowance before casting"
 )]
 const SETTLEMENT_EVENT_ALLOWANCE: u32 = {
     let write_chunks_max = UPLOAD_BODY_BYTES_MAX.div_ceil(WRITE_CHUNK_BYTES_MAX as u64);
-    // Issue and return each chunk.
-    let write_events_max = 2 * write_chunks_max;
-    // Seal, prepare, execute, notify and apply.
-    let publication_events = 5;
+    let write_events_per_chunk = 2; // Issue and return.
+    let publication_events = 5; // Seal, prepare, execute, notify and apply.
     let cleanup_events = 1;
-    let upload_events_max = write_events_max + publication_events + cleanup_events;
+    let upload_events_max =
+        write_chunks_max * write_events_per_chunk + publication_events + cleanup_events;
+    let close_events_per_reader = 4; // Prepare, execute, notify and apply.
 
-    // Each reader needs prepare, execute, notify and apply. A sweep visits each upload and
-    // reader once. With returning successful I/O, at least one obligation advances per sweep:
-    // a full pool has issued work to return, and a held close always advances without a new credit.
-    // Count every unsuccessful pressure/fence retry too, using the full sweep width as the bound.
-    let close_readers = 4 * PINNED_READS_MAX as u64;
-    let drain_uploads = PENDING_UPLOADS_MAX as u64 * upload_events_max;
-    let settle_sweeps =
-        (PENDING_UPLOADS_MAX + PINNED_READS_MAX) as u64 * (drain_uploads + close_readers);
-    // Allow an admission attempt and a victim scan for each entry, plus the successful retry.
-    let admit_fresh_upload = 2 * (MODEL_CONFIG.entries_max as u64 + 1);
-    let publish_fresh_upload = upload_events_max;
-    let read_and_close_fresh_value = 5;
+    // Each drain sweep visits every obligation without new arrivals or restarts. With returning,
+    // successful I/O, a credit holder can advance without another credit; with no holders, no
+    // credit pressure or fence can block the next step. So at least one step advances per sweep.
+    let drain_advances_max = PENDING_UPLOADS_MAX as u64 * upload_events_max
+        + PINNED_READS_MAX as u64 * close_events_per_reader;
+    // Pressure and fence retries consume events too, so charge the full width for every sweep.
+    let attempts_per_sweep_max = (PENDING_UPLOADS_MAX + PINNED_READS_MAX) as u64;
+    let drain_events_max = drain_advances_max * attempts_per_sweep_max;
 
-    let events =
-        settle_sweeps + admit_fresh_upload + publish_fresh_upload + read_and_close_fresh_value;
+    // After the drain, any live entry is an eligible victim. Budget an admission attempt and a
+    // victim scan per entry, plus the final admission padded with a scan it won't need.
+    let admission_and_eviction_events_max = 2 * (MODEL_CONFIG.entries_max as u64 + 1);
+    let fresh_upload_events_max = upload_events_max;
+    let fresh_read_and_close_events = 1 + close_events_per_reader;
+
+    let events = drain_events_max
+        + admission_and_eviction_events_max
+        + fresh_upload_events_max
+        + fresh_read_and_close_events;
     assert!(events <= u32::MAX as u64);
     events as u32
 };
@@ -260,6 +262,30 @@ struct History {
     suppressed_close_attempts: u32,
 }
 
+/// Runs a bounded event prefix from two specified complete values, checking independent value and
+/// resource observations against production Engine and Core after each event. Flushes a
+/// reproduction record to stderr before execution, including in tests. Requires a bounded fair
+/// settlement tail and fresh admission/read after the prefix. Prefix signature and coverage exclude
+/// that tail. Does not establish progress under permanently stalled or unknown I/O.
+pub(crate) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
+    require(event_count <= EVENT_COUNT_MAX, "event prefix exceeds bound")?;
+    reproduction::before(seed, event_count, || run_events(seed, event_count))
+        .map_err(Error::Reproduction)?
+}
+
+fn run_events(seed: u64, event_count: u32) -> Result<RunResult, Error> {
+    let mut history = History::new(seed, event_count)?;
+    let mut random = Random(seed);
+    for event_index in 0..event_count {
+        history.advance(&mut random, event_index)?;
+    }
+
+    // Snapshot before the tail so recovery cannot count toward exploration coverage.
+    let prefix = history.result.clone();
+    let settlement_events = history.settle()?;
+    Ok(RunResult { settlement_events, ..prefix })
+}
+
 impl History {
     fn new(seed: u64, event_count: u32) -> Result<Self, Error> {
         let mut execution = Execution::new()?;
@@ -310,10 +336,9 @@ impl History {
         result
     }
 
-    // Coverage records exercised branches, not just successful physical work. In particular, a
-    // fenced publication attempt is covered while rejected read-open work is not.
     fn step(&mut self, selection: &Selection, random: &mut Random) -> Result<(), Error> {
-        let held_key = self.model.pending.iter().flatten().find_map(|request| {
+        // Sample overlap facts before dispatch can release an owner or consume a credit.
+        let held_publication_key = self.model.pending.iter().flatten().find_map(|request| {
             matches!(
                 request.pending_io,
                 Some(PendingIo::Publish {
@@ -323,7 +348,7 @@ impl History {
             )
             .then_some(request.key_index)
         });
-        let closing_key = self.model.pinned.iter().flatten().find_map(|pin| {
+        let held_close_key = self.model.pinned.iter().flatten().find_map(|pin| {
             pin.close
                 .and_then(CloseIntent::operation)
                 .map(|_| pin.key_index)
@@ -344,6 +369,7 @@ impl History {
             }
             _ => None,
         };
+
         let was_exercised = match selection.operation {
             Operation::BeginUpload => self.begin_upload(selection, random)?,
             Operation::IssueWrite => self.issue_write(selection.upload_index)?,
@@ -375,9 +401,12 @@ impl History {
                 true
             }
         };
+
+        // Exercised does not mean successful: a rejected publication start can count, while a
+        // rejected read-open does not.
         if was_exercised {
             if had_spare_credit
-                && closing_key
+                && held_close_key
                     .zip(selected_key)
                     .is_some_and(|(held, selected)| held != selected)
             {
@@ -386,7 +415,7 @@ impl History {
                     .unrelated_work_while_close_held += 1;
             }
             self.result.coverage |= selection.operation.coverage_bit();
-            if held_key
+            if held_publication_key
                 .zip(selected_key)
                 .is_some_and(|(held, selected)| held != selected)
             {
@@ -733,28 +762,29 @@ impl History {
             self.result.semantic_coverage.failed_publication += 1;
             self.execute_publication(index, false)?;
             return Ok(true);
-        } else {
-            if request.phase == Phase::Writing && request.written_bytes > 0 {
-                self.result.semantic_coverage.failed_write_after_partial += 1;
-            }
-            let job = self.execution.uploads[index]
-                .write
-                .take()
-                .ok_or(Error::Check("missing failed job"))?;
-            let other_queued = self.model.queued_writes() - 1;
-            let lifecycles = self.model.lifecycle_phases();
-            let AppliedWrite { private: returned, delivered, .. } = complete_write_with_lifecycles(
-                &mut self.execution.state,
-                job,
-                true,
-                other_queued,
-                lifecycles,
-                SEEDED_ENGINE_LIMITS,
-            )?;
-            require(delivered, "failed prefix belongs to active upload")?;
-            self.execution.uploads[index].private = Some(returned);
-            self.execution.state.cancel_upload(request.upload)?;
         }
+
+        if request.phase == Phase::Writing && request.written_bytes > 0 {
+            self.result.semantic_coverage.failed_write_after_partial += 1;
+        }
+        let job = self.execution.uploads[index]
+            .write
+            .take()
+            .ok_or(Error::Check("missing failed job"))?;
+        let other_queued = self.model.queued_writes() - 1;
+        let lifecycles = self.model.lifecycle_phases();
+        let AppliedWrite { private: returned, delivered, .. } = complete_write_with_lifecycles(
+            &mut self.execution.state,
+            job,
+            true,
+            other_queued,
+            lifecycles,
+            SEEDED_ENGINE_LIMITS,
+        )?;
+        require(delivered, "failed prefix belongs to active upload")?;
+        self.execution.uploads[index].private = Some(returned);
+
+        self.execution.state.cancel_upload(request.upload)?;
         request.phase = Phase::Cancelled;
         request.pending_io = None;
         self.model.pending[index] = Some(request);
@@ -1146,14 +1176,47 @@ impl History {
         Ok(true)
     }
 
-    fn settlement_event(&mut self, selection: &Selection, events: &mut u32) -> Result<(), Error> {
-        require(
-            *events < SETTLEMENT_EVENT_ALLOWANCE,
-            "settlement event allowance exhausted",
+    fn settle(&mut self) -> Result<u32, Error> {
+        let mut events = 0;
+        self.settle_pending(&mut events)?;
+        self.check_settled()?;
+
+        // Full metadata or byte pressure is legitimate after settlement. Supply bounded, successful
+        // eviction until a fresh admission fits. This is progress evidence, not an eviction policy.
+        let selection = Selection {
+            event_index: self.result.events,
+            key_index: KEY_COUNT - 1,
+            upload_index: 0,
+            read_index: 0,
+            operation: Operation::BeginUpload,
+            is_healthy_window: true,
+        };
+        while self.model.pending[0].is_none() {
+            self.settlement_event(&selection, &mut events)?;
+            if self.model.pending[0].is_none() {
+                self.settlement_event(
+                    &Selection { operation: Operation::Evict, ..selection },
+                    &mut events,
+                )?;
+            }
+        }
+        self.settle_pending(&mut events)?;
+        self.check_settled()?;
+
+        self.settlement_event(
+            &Selection {
+                operation: Operation::BeginRead,
+                ..selection
+            },
+            &mut events,
         )?;
-        *events += 1;
-        self.step(selection, &mut Random(0))?;
-        self.check()
+        require(
+            self.model.pinned[0].is_some(),
+            "fresh published value unreadable",
+        )?;
+        self.settle_pending(&mut events)?;
+        self.check_settled()?;
+        Ok(events)
     }
 
     fn settle_pending(&mut self, events: &mut u32) -> Result<(), Error> {
@@ -1252,47 +1315,14 @@ impl History {
         )
     }
 
-    fn settle(&mut self) -> Result<u32, Error> {
-        let mut events = 0;
-        let mut selection = Selection {
-            event_index: self.result.events,
-            key_index: KEY_COUNT - 1,
-            upload_index: 0,
-            read_index: 0,
-            operation: Operation::EndRead,
-            is_healthy_window: true,
-        };
-        self.settle_pending(&mut events)?;
-        self.check_settled()?;
-
-        // Full metadata or byte pressure is legitimate after settlement. Supply bounded, successful
-        // eviction until a fresh admission fits. This is progress evidence, not an eviction policy.
-        selection.operation = Operation::BeginUpload;
-        while self.model.pending[0].is_none() {
-            self.settlement_event(&selection, &mut events)?;
-            if self.model.pending[0].is_none() {
-                self.settlement_event(
-                    &Selection { operation: Operation::Evict, ..selection },
-                    &mut events,
-                )?;
-            }
-        }
-        self.settle_pending(&mut events)?;
-        self.check_settled()?;
-        self.settlement_event(
-            &Selection {
-                operation: Operation::BeginRead,
-                ..selection
-            },
-            &mut events,
-        )?;
+    fn settlement_event(&mut self, selection: &Selection, events: &mut u32) -> Result<(), Error> {
         require(
-            self.model.pinned[0].is_some(),
-            "fresh published value unreadable",
+            *events < SETTLEMENT_EVENT_ALLOWANCE,
+            "settlement event allowance exhausted",
         )?;
-        self.settle_pending(&mut events)?;
-        self.check_settled()?;
-        Ok(events)
+        *events += 1;
+        self.step(selection, &mut Random(0))?;
+        self.check()
     }
 
     fn check(&mut self) -> Result<(), Error> {
@@ -1371,30 +1401,6 @@ fn value_digest(value: Value) -> Digest {
     let version_bytes = value.version.to_le_bytes();
     digest[..version_bytes.len()].copy_from_slice(&version_bytes);
     digest
-}
-
-/// Runs a bounded event prefix from two specified complete values, checking independent value and
-/// resource observations against production Engine and Core after each event. Flushes a
-/// reproduction record to stderr before execution, including in tests. Requires a bounded fair
-/// settlement tail and fresh admission/read after the prefix. Prefix signature and coverage exclude
-/// that tail. Does not establish progress under permanently stalled or unknown I/O.
-pub(crate) fn run(seed: u64, event_count: u32) -> Result<RunResult, Error> {
-    require(event_count <= EVENT_COUNT_MAX, "event prefix exceeds bound")?;
-    reproduction::before(seed, event_count, || run_events(seed, event_count))
-        .map_err(Error::Reproduction)?
-}
-
-fn run_events(seed: u64, event_count: u32) -> Result<RunResult, Error> {
-    let mut history = History::new(seed, event_count)?;
-    let mut random = Random(seed);
-    for event_index in 0..event_count {
-        history.advance(&mut random, event_index)?;
-    }
-    // Prefix signatures and exploration coverage exclude the fair tail. Report its work separately,
-    // so a successful recovery cannot masquerade as random fault-window or overlap coverage.
-    let prefix = history.result.clone();
-    let settlement_events = history.settle()?;
-    Ok(RunResult { settlement_events, ..prefix })
 }
 
 #[cfg(test)]
@@ -1753,8 +1759,13 @@ mod tests {
 
     #[test]
     fn sim_generated_close_observers_reject_early_release_and_wrong_incarnations() {
-        // Rows are prepared, physically closed, and notified. Columns are early pin, early credit,
-        // wrong owner, stale incarnation and spurious buffer. Counts exclude the recovery tail.
+        const EARLY_PIN_RELEASE: usize = 0;
+        const EARLY_CREDIT_RELEASE: usize = 1;
+        const WRONG_CLOSE_OWNER: usize = 2;
+        const STALE_READER: usize = 3;
+        const SPURIOUS_BUFFER: usize = 4;
+
+        // Counts are grouped by close phase and exclude the recovery tail.
         let mut reached = [[0; 5]; 3];
         let mut rejected = [[0; 5]; 3];
         for seed in 0..32 {
@@ -1777,6 +1788,7 @@ mod tests {
                         };
                         let core = history.execution.state.inspect(0);
                         let capture = history.execution.state.operations();
+
                         let mut released_pin = core;
                         let reader = released_pin
                             .readers
@@ -1786,12 +1798,12 @@ mod tests {
                             })
                             .unwrap();
                         *reader = None;
-                        reached[stage][0] += 1;
+                        reached[stage][EARLY_PIN_RELEASE] += 1;
                         assert!(
                             history.model.check_pins(&released_pin).is_err(),
                             "seed {seed}, event {event}, phase {phase:?}: early pin release accepted"
                         );
-                        rejected[stage][0] += 1;
+                        rejected[stage][EARLY_PIN_RELEASE] += 1;
 
                         let mut released_credit = capture;
                         released_credit.available += 1;
@@ -1803,7 +1815,7 @@ mod tests {
                             }
                             OperationPhase::Queued => unreachable!(),
                         }
-                        reached[stage][1] += 1;
+                        reached[stage][EARLY_CREDIT_RELEASE] += 1;
                         assert!(
                             matches!(
                                 history.model.check_credits(&released_credit),
@@ -1811,7 +1823,7 @@ mod tests {
                             ),
                             "seed {seed}, event {event}, phase {phase:?}: early credit release accepted"
                         );
-                        rejected[stage][1] += 1;
+                        rejected[stage][EARLY_CREDIT_RELEASE] += 1;
 
                         let mut wrong_owner = capture;
                         let view = wrong_owner
@@ -1821,7 +1833,7 @@ mod tests {
                             .find(|view| view.operation == operation)
                             .unwrap();
                         view.reader = None;
-                        reached[stage][2] += 1;
+                        reached[stage][WRONG_CLOSE_OWNER] += 1;
                         assert!(
                             matches!(
                                 history.model.check_operations(&wrong_owner),
@@ -1829,7 +1841,7 @@ mod tests {
                             ),
                             "seed {seed}, event {event}, phase {phase:?}: wrong close owner accepted"
                         );
-                        rejected[stage][2] += 1;
+                        rejected[stage][WRONG_CLOSE_OWNER] += 1;
 
                         if let Some(&stale) = earlier_readers
                             .iter()
@@ -1843,7 +1855,7 @@ mod tests {
                                 .find(|view| view.operation == operation)
                                 .unwrap();
                             view.reader = Some(stale);
-                            reached[stage][3] += 1;
+                            reached[stage][STALE_READER] += 1;
                             assert!(
                                 matches!(
                                     history.model.check_operations(&wrong_incarnation),
@@ -1851,12 +1863,13 @@ mod tests {
                                 ),
                                 "seed {seed}, event {event}, phase {phase:?}: stale close incarnation accepted"
                             );
-                            rejected[stage][3] += 1;
+                            rejected[stage][STALE_READER] += 1;
                         }
+
                         let mut buffered = capture;
                         if buffered.buffers_available > 0 {
                             buffered.buffers_available -= 1;
-                            reached[stage][4] += 1;
+                            reached[stage][SPURIOUS_BUFFER] += 1;
                             assert!(
                                 matches!(
                                     history.model.check_credits(&buffered),
@@ -1864,7 +1877,7 @@ mod tests {
                                 ),
                                 "seed {seed}, event {event}, phase {phase:?}: spurious close buffer accepted"
                             );
-                            rejected[stage][4] += 1;
+                            rejected[stage][SPURIOUS_BUFFER] += 1;
                         }
                     }
                     for pin in history.model.pinned.iter().flatten() {
@@ -2048,6 +2061,7 @@ mod tests {
             assert_eq!(initial.healthy_published_count, 0);
             let first = run(seed, 1000).unwrap_or_else(|error| panic!("seed {seed}: {error}"));
             assert_eq!(first, run(seed, 1000).unwrap());
+            // Fixed regression ceiling, independent of the runtime guard.
             assert!(
                 (1..=413).contains(&first.settlement_events),
                 "seed {seed}: settlement budget"

@@ -15,7 +15,7 @@ impl Core {
     /// The adapter must cancel an admitted upload if private-file setup fails.
     pub fn begin_upload(&mut self, key: Key, body_bytes: u64) -> Result<UploadId, Failure> {
         self.advance();
-        if let Err(failure) = self.check_upload_key(key, body_bytes) {
+        if let Err(failure) = self.check_upload_size_and_conflict(key, body_bytes) {
             return Err(self.reject(failure));
         }
 
@@ -64,12 +64,12 @@ impl Core {
         })
     }
 
-    /// Checks the resources that eviction cannot supply before an admission starts reclaiming.
-    /// This does not reserve anything or require free entry/byte capacity. The coordinator must
-    /// exclude competing admissions until begin_upload claims the complete reservation. Failure
-    /// leaves metadata and diagnostics unchanged.
+    /// Checks admission conditions eviction cannot fix. Call after [`Self::begin_upload`] rejects
+    /// for byte or entry pressure, before starting reclamation. This read-only check neither
+    /// reserves resources nor guarantees a retry will fit. The coordinator must exclude competing
+    /// admissions during reclamation until the full reservation is claimed or the attempt ends.
     pub fn check_reclamation(&self, key: Key, body_bytes: u64) -> Result<(), Failure> {
-        self.check_upload_key(key, body_bytes)?;
+        self.check_upload_size_and_conflict(key, body_bytes)?;
         if !self.config().upload_fits_empty_store(body_bytes) {
             return Err(Failure::Capacity);
         }
@@ -80,26 +80,6 @@ impl Core {
             return Err(Failure::Exhausted);
         }
         Ok(())
-    }
-
-    fn check_upload_key(&self, key: Key, body_bytes: u64) -> Result<(), Failure> {
-        if body_bytes > OBJECT_BYTES_MAX {
-            return Err(Failure::Oversize);
-        }
-        if self
-            .entries
-            .iter()
-            .any(|entry| entry.state == EntryState::Private && entry.key == key)
-        {
-            return Err(Failure::Busy);
-        }
-        Ok(())
-    }
-
-    fn available_upload(&self) -> Option<usize> {
-        self.uploads
-            .iter()
-            .position(|upload| upload.state == UploadState::Free && upload.generation != u64::MAX)
     }
 
     /// Records a successful write prefix at the expected body offset, even if a later write failed.
@@ -226,7 +206,7 @@ impl Core {
             return Err(Failure::Stale);
         }
 
-        self.release_entry(handle.slot);
+        self.release_stored_entry(handle.slot);
         Ok(())
     }
 
@@ -281,7 +261,7 @@ impl Core {
         entry.reader_count -= 1;
         self.readers[handle.slot].is_active = false;
         if entry.state == EntryState::Retired && entry.reader_count == 0 {
-            self.release_entry(entry_slot);
+            self.release_stored_entry(entry_slot);
         }
         Ok(())
     }
@@ -324,6 +304,26 @@ impl Core {
         Ok(())
     }
 
+    fn check_upload_size_and_conflict(&self, key: Key, body_bytes: u64) -> Result<(), Failure> {
+        if body_bytes > OBJECT_BYTES_MAX {
+            return Err(Failure::Oversize);
+        }
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.state == EntryState::Private && entry.key == key)
+        {
+            return Err(Failure::Busy);
+        }
+        Ok(())
+    }
+
+    fn available_upload(&self) -> Option<usize> {
+        self.uploads
+            .iter()
+            .position(|upload| upload.state == UploadState::Free && upload.generation != u64::MAX)
+    }
+
     fn next_request_id(&mut self) -> Result<RequestId, Failure> {
         if self.request_sequence == u64::MAX {
             return Err(self.reject(Failure::Exhausted));
@@ -362,6 +362,7 @@ impl Core {
         self.newest = Some(slot);
     }
 
+    /// Retires an already-validated live entry after its pathname has been unlinked or replaced.
     fn retire(&mut self, handle: EntryId) {
         let slot = handle.slot;
         let older = self.entries[slot].older.take();
@@ -382,11 +383,13 @@ impl Core {
 
         self.entries[slot].state = EntryState::Retired;
         if self.entries[slot].reader_count == 0 {
-            self.release_entry(slot);
+            self.release_stored_entry(slot);
         }
     }
 
-    fn release_entry(&mut self, slot: usize) {
+    /// The slot must hold an unlinked retired entry with no pins, or a garbage entry whose
+    /// physical cleanup is settled.
+    fn release_stored_entry(&mut self, slot: usize) {
         self.stored_bytes -= self.entries[slot].body_bytes + ENVELOPE_BYTES;
         self.entries[slot].state = EntryState::Free;
     }

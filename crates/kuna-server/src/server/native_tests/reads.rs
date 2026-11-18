@@ -7,25 +7,26 @@ use super::*;
 fn native_owned_read_keeps_open_fence_and_cancelled_verification_descriptor_until_application() {
     let mut fixture = Fixture::new(4096);
     let old_entry = fixture.put(b"old");
-    let job = fixture.server.engine.prepare_read(key()).unwrap().unwrap();
-    let reader = job.reader();
-    let job = issue_job(&mut fixture.server.engine, job);
+    let open_job = fixture.server.engine.prepare_read(key()).unwrap().unwrap();
+    let reader = open_job.reader();
+    let open_job = issue_job(&mut fixture.server.engine, open_job);
 
-    let completion = job.open(|value| fixture.server.storage.open_value(value));
+    let open_completion = open_job.open(|value| fixture.server.storage.open_value(value));
     fixture.assert_namespace_fenced();
     assert_eq!(fixture.server.engine.operations().available, 7);
     assert_eq!(fixture.server.engine.operations().buffers_available, 8);
+
     fixture
         .server
         .engine
-        .finished(completion.receipt())
+        .finished(open_completion.receipt())
         .unwrap();
     fixture.assert_namespace_fenced();
 
     let read = fixture
         .server
         .engine
-        .apply_read(completion, &mut [])
+        .apply_read(open_completion, &mut [])
         .unwrap()
         .read;
     let original = read.file().unwrap().metadata().unwrap();
@@ -40,13 +41,18 @@ fn native_owned_read_keeps_open_fence_and_cancelled_verification_descriptor_unti
     descriptor.assert_open();
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 103);
 
-    let job = fixture.server.engine.prepare_verification(read).unwrap();
-    let job = issue_job(&mut fixture.server.engine, job);
-    let completion =
-        job.read(|file, bytes, offset_bytes| files::read_at(file, bytes, offset_bytes));
-    let receipt = completion.receipt();
+    let verification_job = fixture.server.engine.prepare_verification(read).unwrap();
+    let verification_job = issue_job(&mut fixture.server.engine, verification_job);
+    let verification_completion = verification_job
+        .read(|file, bytes, offset_bytes| files::read_at(file, bytes, offset_bytes));
+    let verification_receipt = verification_completion.receipt();
+
     fixture.server.engine.cancel_read(reader).unwrap();
-    fixture.server.engine.finished(receipt).unwrap();
+    fixture
+        .server
+        .engine
+        .finished(verification_receipt)
+        .unwrap();
     descriptor.assert_open();
     assert_eq!(
         fixture
@@ -62,7 +68,7 @@ fn native_owned_read_keeps_open_fence_and_cancelled_verification_descriptor_unti
     let applied = fixture
         .server
         .engine
-        .apply_read(completion, &mut [])
+        .apply_read(verification_completion, &mut [])
         .unwrap();
     let read = applied.read;
     descriptor.assert_open();
@@ -70,14 +76,15 @@ fn native_owned_read_keeps_open_fence_and_cancelled_verification_descriptor_unti
     assert_eq!(fixture.server.engine.operations().available, 8);
     assert_eq!(applied.outcome.read_bytes(), 3);
     assert_eq!(applied.outcome.failure(), None);
-    let job = fixture
+
+    let close_job = fixture
         .server
         .engine
         .prepare_close(Closing::Read(read))
         .unwrap()
         .unwrap();
-    let job = issue_job(&mut fixture.server.engine, job);
-    let completion = job.close();
+    let close_job = issue_job(&mut fixture.server.engine, close_job);
+    let close_completion = close_job.close();
     descriptor.assert_closed();
     assert_eq!(
         fixture
@@ -90,10 +97,11 @@ fn native_owned_read_keeps_open_fence_and_cancelled_verification_descriptor_unti
     );
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 103);
     assert_eq!(fixture.server.engine.operations().available, 7);
+
     fixture
         .server
         .engine
-        .finished(completion.receipt())
+        .finished(close_completion.receipt())
         .unwrap();
     assert_eq!(
         fixture
@@ -106,11 +114,19 @@ fn native_owned_read_keeps_open_fence_and_cancelled_verification_descriptor_unti
     );
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 103);
     assert_eq!(fixture.server.engine.operations().available, 7);
-    fixture.server.engine.apply_close(completion).unwrap();
+
+    fixture.server.engine.apply_close(close_completion).unwrap();
     assert!(fixture.server.engine.entry(old_entry).is_none());
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 52);
     assert_eq!(fixture.server.engine.operations().buffers_available, 8);
-    assert!(!fixture.server.engine.finished(receipt).unwrap());
+    assert!(
+        !fixture
+            .server
+            .engine
+            .finished(verification_receipt)
+            .unwrap()
+    );
+
     fixture.put(b"healthy");
 }
 

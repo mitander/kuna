@@ -768,23 +768,28 @@ fn native_worker_drain_waits_for_owned_io_then_settles_closes_and_joins() {
         after_started: Some(Arc::new(move |_| held.hold())),
         ..Controls::default()
     });
-    let _release = Release(Arc::clone(&gate));
+    let release = Release(Arc::clone(&gate));
     let operator_path = operator::enable(&mut poller);
     let peer = poller.request("PUT", b'a', 100, b"part");
     poller.until(|_| gate.entered());
     drop(peer);
+
     let path = poller.fixture.directory.0.clone();
     let (done, received) = std::sync::mpsc::sync_channel(1);
     std::thread::scope(|scope| {
+        // Release held I/O on assertion failure before the scope joins the drain thread.
+        let _release = release;
         scope.spawn(|| {
             poller.fixture.server.drain(&mut poller.connections);
             done.send(()).unwrap();
         });
+
         assert_eq!(
             received.recv_timeout(Duration::from_millis(30)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         );
         assert!(matches!(Files::open(&path), Err(files::Error::Io)));
+
         let mut operator = std::os::unix::net::UnixStream::connect(&operator_path).unwrap();
         operator
             .set_read_timeout(Some(Duration::from_secs(1)))
@@ -800,9 +805,11 @@ fn native_worker_drain_waits_for_owned_io_then_settles_closes_and_joins() {
         assert_eq!(view["readiness"], "draining");
         assert_eq!(view["data_admission_open"], false);
         assert_eq!(view["engine"]["available"], 7);
+
         gate.release();
         received.recv_timeout(WAIT).unwrap();
     });
+
     assert_eq!(poller.settled(0), Ok(()));
     assert!(poller.fixture.server.executor.join_if_drained().unwrap());
     assert_eq!(fs::read_dir(path).unwrap().count(), 2);
@@ -817,78 +824,8 @@ fn native_worker_fatal_policy_ends_process_before_owner_unwind() {
     };
 
     if let Ok(mode) = std::env::var("KUNA_NATIVE_FATAL_MODE") {
-        let marker = PathBuf::from(std::env::var_os("KUNA_NATIVE_FATAL_MARKER").unwrap());
-        struct UnwindMarker(PathBuf);
-        impl Drop for UnwindMarker {
-            fn drop(&mut self) {
-                fs::write(&self.0, b"unwound").unwrap();
-            }
-        }
-        let _unwind = UnwindMarker(marker.with_extension("unwound"));
-        let gate = Arc::new(Gate::default());
-        let held = Arc::clone(&gate);
-        let worker_marker = marker.clone();
-        let worker_panic = mode == "worker";
-        let calls = Arc::new(AtomicUsize::new(0));
-        let executed = Arc::clone(&calls);
-        let store = PathBuf::from(std::env::var_os("KUNA_NATIVE_FATAL_STORE").unwrap());
-        fs::create_dir(&store).unwrap();
-        let fixture = Fixture::in_directory(4096, OwnedDirectory(store));
-        let controls = if mode == "teardown" {
-            Controls::default()
-        } else {
-            Controls {
-                after_execute: Some(Arc::new(move |_| {
-                    if executed.fetch_add(1, Ordering::Relaxed) == if worker_panic { 2 } else { 0 }
-                    {
-                        fs::write(&worker_marker, b"filesystem owner reached").unwrap();
-                        if worker_panic {
-                            panic!("injected worker panic after publication");
-                        }
-                        held.hold();
-                    }
-                })),
-                ..Controls::default()
-            }
-        };
-        let mut poller = PollFixture::start(fixture, controls);
-        if mode == "teardown" {
-            let engine = &mut poller.fixture.server.engine;
-            let upload = engine.begin_upload(key(), 0).unwrap();
-            let entry = engine.upload(upload).unwrap().entry();
-            engine.cancel_upload(upload).unwrap();
-            let (mut connection, _peer) = connected_pair();
-            connection.request.as_mut().unwrap().phase = Phase::CreatingUpload(UploadStart {
-                id: upload,
-                entry,
-                body_bytes: 0,
-                written_bytes: 0,
-                buffered_bytes: 0,
-            });
-            poller.connections[0] = connection;
-            fs::write(&marker, b"filesystem owner reached").unwrap();
-            // Normal teardown must surface the stale-owner close error. Do not install the fatal
-            // panic hook here: an unrelated assertion panic must not look like the expected abort.
-            drop(poller);
-            return;
-        }
-        install_fatal_hook();
-        let _peer = poller.request("PUT", b'a', 3, b"old");
-        if worker_panic {
-            loop {
-                if poller
-                    .fixture
-                    .server
-                    .poll_turn(&poller.listener, &mut poller.connections)
-                    .is_err()
-                {
-                    poller.fixture.server.drain(&mut poller.connections);
-                    panic!("unknown worker outcome must not return to serving");
-                }
-            }
-        }
-        poller.until(|_| gate.entered());
-        panic!("injected owner invariant with surviving filesystem owner");
+        run_fatal_child(&mode);
+        return;
     }
 
     let directory = OwnedDirectory::new();
@@ -901,6 +838,7 @@ fn native_worker_fatal_policy_ends_process_before_owner_unwind() {
             .env("KUNA_NATIVE_FATAL_MARKER", &marker)
             .env("KUNA_NATIVE_FATAL_STORE", &store)
             .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+
         let deadline = Instant::now() + WAIT;
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -913,6 +851,7 @@ fn native_worker_fatal_policy_ends_process_before_owner_unwind() {
             }
             std::thread::sleep(Duration::from_millis(5));
         };
+
         assert_eq!(
             status.signal(),
             Some(6),
@@ -920,9 +859,89 @@ fn native_worker_fatal_policy_ends_process_before_owner_unwind() {
         );
         assert_eq!(fs::read(&marker).unwrap(), b"filesystem owner reached");
         assert!(!marker.with_extension("unwound").exists());
+
         // Process termination retires every filesystem owner. Reclaiming this disposable lock is
         // legal now, unlike an owner-thread unwind while workers survive.
         let reopened = Files::open(&store).unwrap();
         drop(reopened);
     }
+}
+
+fn run_fatal_child(mode: &str) {
+    let marker = PathBuf::from(std::env::var_os("KUNA_NATIVE_FATAL_MARKER").unwrap());
+    struct UnwindMarker(PathBuf);
+    impl Drop for UnwindMarker {
+        fn drop(&mut self) {
+            fs::write(&self.0, b"unwound").unwrap();
+        }
+    }
+    let _unwind = UnwindMarker(marker.with_extension("unwound"));
+
+    let gate = Arc::new(Gate::default());
+    let held = Arc::clone(&gate);
+    let worker_marker = marker.clone();
+    let worker_panic = mode == "worker";
+    // The PUT runs setup, body write, then publication. Hold setup or panic after publication.
+    let trigger_operation_index = if worker_panic { 2 } else { 0 };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let executed = Arc::clone(&calls);
+    let store = PathBuf::from(std::env::var_os("KUNA_NATIVE_FATAL_STORE").unwrap());
+    fs::create_dir(&store).unwrap();
+    let fixture = Fixture::in_directory(4096, OwnedDirectory(store));
+    let controls = if mode == "teardown" {
+        Controls::default()
+    } else {
+        Controls {
+            after_execute: Some(Arc::new(move |_| {
+                if executed.fetch_add(1, Ordering::Relaxed) == trigger_operation_index {
+                    fs::write(&worker_marker, b"filesystem owner reached").unwrap();
+                    if worker_panic {
+                        panic!("injected worker panic after publication");
+                    }
+                    held.hold();
+                }
+            })),
+            ..Controls::default()
+        }
+    };
+    let mut poller = PollFixture::start(fixture, controls);
+
+    if mode == "teardown" {
+        let engine = &mut poller.fixture.server.engine;
+        let upload = engine.begin_upload(key(), 0).unwrap();
+        let entry = engine.upload(upload).unwrap().entry();
+        engine.cancel_upload(upload).unwrap();
+        let (mut connection, _peer) = connected_pair();
+        connection.request.as_mut().unwrap().phase = Phase::CreatingUpload(UploadStart {
+            id: upload,
+            entry,
+            body_bytes: 0,
+            written_bytes: 0,
+            buffered_bytes: 0,
+        });
+        poller.connections[0] = connection;
+        fs::write(&marker, b"filesystem owner reached").unwrap();
+        // Normal teardown must surface the stale-owner close error. Do not install the fatal
+        // panic hook here: an unrelated assertion panic must not look like the expected abort.
+        drop(poller);
+        return;
+    }
+
+    install_fatal_hook();
+    let _peer = poller.request("PUT", b'a', 3, b"old");
+    if worker_panic {
+        loop {
+            if poller
+                .fixture
+                .server
+                .poll_turn(&poller.listener, &mut poller.connections)
+                .is_err()
+            {
+                poller.fixture.server.drain(&mut poller.connections);
+                panic!("unknown worker outcome must not return to serving");
+            }
+        }
+    }
+    poller.until(|_| gate.entered());
+    panic!("injected owner invariant with surviving filesystem owner");
 }

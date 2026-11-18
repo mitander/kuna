@@ -78,11 +78,11 @@ impl Engine {
     /// Rejects pending entry work with [`Failure::Busy`]. The caller supplies the digest of the
     /// actual written bytes. This method checks progress and phase but does not hash or publish.
     pub fn seal(&mut self, upload: UploadId, digest: Digest) -> Result<(), Failure> {
-        let has_pending_write = self
+        let has_pending_entry_work = self
             .core
             .upload(upload)
             .is_some_and(|description| self.has_pending_entry(description.entry()));
-        if has_pending_write {
+        if has_pending_entry_work {
             return Err(Failure::Busy);
         }
 

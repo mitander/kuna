@@ -196,92 +196,6 @@ impl Executor {
         Self::start_inner(engine, store, settings, controls)
     }
 
-    fn start_inner(
-        engine: &Engine,
-        store: Arc<Files>,
-        settings: Settings,
-        #[cfg(test)] controls: Controls,
-    ) -> Result<Self, Error> {
-        let capture = engine.operations();
-        let operations_max = capture.operations_max;
-        settings.validate(operations_max)?;
-        if capture.available + capture.retired != operations_max
-            || engine.admission_owner().is_some()
-            || engine.uploads().next().is_some()
-            || engine.readers().next().is_some()
-        {
-            return Err(Error::Settings);
-        }
-
-        let returns_max = operations_max * 2;
-        let mut workers = Vec::new();
-        workers
-            .try_reserve_exact(settings.workers_max)
-            .map_err(|_| Error::Allocation)?;
-        let (sender, receiver) = mpsc::sync_channel(settings.queue_max);
-        let jobs = Arc::new(Mutex::new(receiver));
-        let (events, outcomes) = mpsc::sync_channel(returns_max);
-        let (wake_reader, writer) = UnixStream::pair().map_err(|_| Error::Startup)?;
-        wake_reader
-            .set_nonblocking(true)
-            .map_err(|_| Error::Startup)?;
-        writer.set_nonblocking(true).map_err(|_| Error::Startup)?;
-        let wake = Arc::new(Wake {
-            writer,
-            health: Arc::new(Health::default()),
-            #[cfg(test)]
-            suppress: controls.suppress_wake,
-        });
-
-        for index in 0..settings.workers_max {
-            let worker = Worker {
-                jobs: Arc::clone(&jobs),
-                events: events.clone(),
-                wake: Arc::clone(&wake),
-                #[cfg(test)]
-                controls: controls.clone(),
-            };
-            let builder = thread::Builder::new()
-                .name(format!("kuna-disk-{index}"))
-                .stack_size(settings.stack_bytes);
-            #[cfg(test)]
-            let should_fail = controls.fail_spawn_at == Some(index);
-            #[cfg(not(test))]
-            let should_fail = false;
-            let started = if should_fail {
-                Err(io::Error::from(io::ErrorKind::Other))
-            } else {
-                builder.spawn(move || worker.run())
-            };
-            match started {
-                Ok(handle) => workers.push(handle),
-                Err(_) => {
-                    // No admission has occurred. Disconnect recv before joining idle workers.
-                    drop(sender);
-                    for handle in workers {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "Join every idle worker and preserve the original startup failure even if one panicked"
-                        )]
-                        let _ = handle.join();
-                    }
-                    return Err(Error::Startup);
-                }
-            }
-        }
-        drop(events);
-        Ok(Self {
-            jobs: Some(sender),
-            events: outcomes,
-            workers,
-            wake_reader,
-            wake,
-            returns_max,
-            returns_reserved: 0,
-            store,
-        })
-    }
-
     /// Nonblocking offer, called only by Engine::submit for this Engine's concrete job. Acceptance
     /// reserves both return records before enqueue. Rejection performs no I/O and returns the job.
     #[expect(
@@ -407,6 +321,92 @@ impl Executor {
             None => Ok(true),
         }
     }
+
+    fn start_inner(
+        engine: &Engine,
+        store: Arc<Files>,
+        settings: Settings,
+        #[cfg(test)] controls: Controls,
+    ) -> Result<Self, Error> {
+        let capture = engine.operations();
+        let operations_max = capture.operations_max;
+        settings.validate(operations_max)?;
+        if capture.available + capture.retired != operations_max
+            || engine.admission_owner().is_some()
+            || engine.uploads().next().is_some()
+            || engine.readers().next().is_some()
+        {
+            return Err(Error::Settings);
+        }
+
+        let returns_max = operations_max * 2;
+        let mut workers = Vec::new();
+        workers
+            .try_reserve_exact(settings.workers_max)
+            .map_err(|_| Error::Allocation)?;
+        let (sender, receiver) = mpsc::sync_channel(settings.queue_max);
+        let jobs = Arc::new(Mutex::new(receiver));
+        let (events, outcomes) = mpsc::sync_channel(returns_max);
+        let (wake_reader, writer) = UnixStream::pair().map_err(|_| Error::Startup)?;
+        wake_reader
+            .set_nonblocking(true)
+            .map_err(|_| Error::Startup)?;
+        writer.set_nonblocking(true).map_err(|_| Error::Startup)?;
+        let wake = Arc::new(Wake {
+            writer,
+            health: Arc::new(Health::default()),
+            #[cfg(test)]
+            suppress: controls.suppress_wake,
+        });
+
+        for index in 0..settings.workers_max {
+            let worker = Worker {
+                jobs: Arc::clone(&jobs),
+                events: events.clone(),
+                wake: Arc::clone(&wake),
+                #[cfg(test)]
+                controls: controls.clone(),
+            };
+            let builder = thread::Builder::new()
+                .name(format!("kuna-disk-{index}"))
+                .stack_size(settings.stack_bytes);
+            #[cfg(test)]
+            let should_fail = controls.fail_spawn_at == Some(index);
+            #[cfg(not(test))]
+            let should_fail = false;
+            let started = if should_fail {
+                Err(io::Error::from(io::ErrorKind::Other))
+            } else {
+                builder.spawn(move || worker.run())
+            };
+            match started {
+                Ok(handle) => workers.push(handle),
+                Err(_) => {
+                    // No admission has occurred. Disconnect recv before joining idle workers.
+                    drop(sender);
+                    for handle in workers {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "Join every idle worker and preserve the original startup failure even if one panicked"
+                        )]
+                        let _ = handle.join();
+                    }
+                    return Err(Error::Startup);
+                }
+            }
+        }
+        drop(events);
+        Ok(Self {
+            jobs: Some(sender),
+            events: outcomes,
+            workers,
+            wake_reader,
+            wake,
+            returns_max,
+            returns_reserved: 0,
+            store,
+        })
+    }
 }
 
 impl Wake {
@@ -453,19 +453,21 @@ impl Worker {
     }
 
     fn run(self) {
-        // Keep this one-purpose cleanup local rather than giving it a bespoke Drop type.
-        // The guard outlives loop locals and notifies before self drops its queues and store leases.
+        // Notify the owner even if the worker exits without sending an event. Send the exit wake
+        // before the worker drops its queue references.
         let _exit = DropGuard::new(Arc::clone(&self.wake), |wake| {
             if thread::panicking() {
                 wake.health.worker_failed.store(true, Ordering::Release);
             }
             wake.notify();
         });
+
         loop {
             #[cfg(test)]
             if let Some(hook) = &self.controls.before_dequeue {
                 hook();
             }
+
             // Only dequeue is serialized. The receiver guard is dropped before notification/I/O.
             let received = self
                 .jobs
@@ -476,29 +478,34 @@ impl Worker {
                 Ok(issued) => issued,
                 Err(_) => break,
             };
+
             let id = issued.job.id();
             if !self.send(Event::Started(id)) {
                 break;
             }
-            // The worker has no metadata authority to repair a panic. Contain unwinding only to
-            // report Unknown and retire this worker, never to resume serving or retry its effect.
+
+            // A panic leaves the physical outcome unknown. Contain unwinding only to report
+            // Unknown and retire the worker, not to retry, report failed I/O, or settle Engine work.
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 #[cfg(test)]
                 let _faults = self.controls.faults.as_ref().map(|faults| {
                     let current = *faults.lock().expect("test fault settings remain usable");
                     crate::files::faults::install(current)
                 });
+
                 #[cfg(test)]
                 if let Some(hook) = &self.controls.after_started {
                     hook(id);
                 }
                 let returned = issued.job.execute(issued.store);
+
                 #[cfg(test)]
                 if let Some(hook) = &self.controls.after_execute {
                     hook(id);
                 }
                 returned
             }));
+
             match outcome {
                 Ok(returned) => {
                     if !self.send(Event::Completed(returned)) {

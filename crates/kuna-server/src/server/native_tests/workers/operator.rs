@@ -251,6 +251,7 @@ fn native_operator_refuses_data_routes_and_retires_stalled_peers_without_blockin
     ] {
         assert!(response(&mut poller, request(&path, target)).starts_with(b"HTTP/1.1 404 "));
     }
+
     let mut slow = UnixStream::connect(&path).unwrap();
     slow.write_all(b"GET /").unwrap();
     slow.set_nonblocking(true).unwrap();
@@ -265,8 +266,6 @@ fn native_operator_refuses_data_routes_and_retires_stalled_peers_without_blockin
             == 1
     });
     assert_eq!(capture(&mut poller, &path)["readiness"], "ready");
-    // One incomplete input and one consumer that never reads cannot borrow data capacity. An
-    // overflow peer is closed instead of allocating a third slot. Output remains at most one page.
     let mut unread = request(&path, "/_inspect");
     poller.until(|p| {
         p.fixture
@@ -295,8 +294,10 @@ fn native_operator_refuses_data_routes_and_retires_stalled_peers_without_blockin
         other => panic!("overflow peer was not closed: {other:?}"),
     }
     assert_eq!(poller.fixture.server.engine.inspect(0), core_before);
+
     let put = poller.request("PUT", b'a', 7, b"healthy");
     assert!(poller.response(put).starts_with(b"HTTP/1.1 201 "));
+
     // No new traffic is needed to expire the stalled operator's absolute deadline.
     poller.until(|p| {
         p.fixture
@@ -309,9 +310,11 @@ fn native_operator_refuses_data_routes_and_retires_stalled_peers_without_blockin
             == 0
     });
     assert_eq!(slow.read(&mut [0]).unwrap(), 0);
+
     let mut output = Vec::new();
     unread.read_to_end(&mut output).unwrap();
     assert!(output.starts_with(b"HTTP/1.1 200 "));
+    // The full response is bounded by the capture size plus 1 KiB for HTTP framing.
     assert!(output.len() <= CAPTURE_BYTES_MAX + 1024);
     poller.until(|p| p.settled(55).is_ok());
 }

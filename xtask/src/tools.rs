@@ -221,35 +221,6 @@ impl Tools {
     }
 }
 
-fn check_node() -> Result<(), String> {
-    let version = capture_stdout(Command::new("node").arg("--version")).map_err(|error| {
-        format!("{error}\nInstall Node.js 22+ before running contributor checks.")
-    })?;
-    let major = version
-        .strip_prefix('v')
-        .and_then(|value| value.split('.').next())
-        .and_then(|value| value.parse::<u32>().ok());
-    if major.is_none_or(|major| major < 22) {
-        return Err(format!("Node.js 22+ required, found {version}."));
-    }
-    Ok(())
-}
-
-fn rustup_without_auto_install() -> Command {
-    let mut command = Command::new("rustup");
-
-    // Rustup 1.29 defaults to installing missing toolchains, even during `which`.
-    command.env("RUSTUP_AUTO_INSTALL", "0");
-    command
-}
-
-fn host_tools(architecture: &str, operating_system: &str) -> Result<&'static HostTools, String> {
-    HOST_TOOLS
-        .iter()
-        .find(|host| host.architecture == architecture && host.operating_system == operating_system)
-        .ok_or_else(|| format!("no pinned tools for {architecture}-{operating_system}"))
-}
-
 /// Downloads and installs Rust components and checksum-pinned contributor tools.
 /// A failure can leave tools already installed. Does not fetch Cargo dependencies, change shell
 /// configuration or change the default toolchain. Only the explicit setup command calls this.
@@ -319,16 +290,9 @@ pub(super) fn setup() -> Result<(), String> {
             digest,
         )?;
     }
+
     tools.check()?;
-
     tools.dprint("output-file-paths")
-}
-
-fn coverage_supported() -> Result<(), String> {
-    if env::consts::OS != "linux" {
-        return Err("coverage currently requires Linux".into());
-    }
-    Ok(())
 }
 
 /// Installs optional Linux coverage tools without preparing ordinary formatter or lint tools.
@@ -338,8 +302,10 @@ pub(super) fn setup_coverage() -> Result<(), String> {
     let host = host_tools(env::consts::ARCH, env::consts::OS)?;
     let target = host.target;
     let tools = Tools::local();
+
     fs::create_dir_all(tools.root.join("bin")).map_err(|error| error.to_string())?;
     run(Command::new("rustup").args(["component", "add", "llvm-tools-preview"]))?;
+
     let llvm_cov_archive = tools.root.join("cargo-llvm-cov.tar.gz");
     download_verified(
         &format!(
@@ -354,12 +320,14 @@ pub(super) fn setup_coverage() -> Result<(), String> {
         .arg("-C")
         .arg(tools.root.join("bin"))
         .arg("cargo-llvm-cov"))?;
+
     let coverage_archive = tools.root.join("coverage.whl");
     download_verified(COVERAGE_URL, &coverage_archive, COVERAGE_SHA256)?;
     run(Command::new("python3")
         .args(["-m", "zipfile", "-e"])
         .arg(&coverage_archive)
         .arg(tools.root.join("coverage")))?;
+
     tools.check_coverage()
 }
 
@@ -372,7 +340,44 @@ pub(super) fn setup_mutants() -> Result<(), String> {
         .args(["install", "--locked", "--version", MUTANTS_VERSION, "--root"])
         .arg(&tools.root)
         .arg("cargo-mutants"))?;
+
     tools.mutants().map(|_| ())
+}
+
+fn check_node() -> Result<(), String> {
+    let version = capture_stdout(Command::new("node").arg("--version")).map_err(|error| {
+        format!("{error}\nInstall Node.js 22+ before running contributor checks.")
+    })?;
+    let major = version
+        .strip_prefix('v')
+        .and_then(|value| value.split('.').next())
+        .and_then(|value| value.parse::<u32>().ok());
+    if major.is_none_or(|major| major < 22) {
+        return Err(format!("Node.js 22+ required, found {version}."));
+    }
+    Ok(())
+}
+
+fn rustup_without_auto_install() -> Command {
+    let mut command = Command::new("rustup");
+
+    // Rustup 1.29 defaults to installing missing toolchains, even during `which`.
+    command.env("RUSTUP_AUTO_INSTALL", "0");
+    command
+}
+
+fn host_tools(architecture: &str, operating_system: &str) -> Result<&'static HostTools, String> {
+    HOST_TOOLS
+        .iter()
+        .find(|host| host.architecture == architecture && host.operating_system == operating_system)
+        .ok_or_else(|| format!("no pinned tools for {architecture}-{operating_system}"))
+}
+
+fn coverage_supported() -> Result<(), String> {
+    if env::consts::OS != "linux" {
+        return Err("coverage currently requires Linux".into());
+    }
+    Ok(())
 }
 
 fn download_verified(url: &str, path: &Path, digest: &str) -> Result<(), String> {
@@ -435,10 +440,6 @@ mod tests {
                 "./.dev-tools/plugins/toml-0.9.0.wasm",
             ])
         );
-        assert_eq!(
-            rustup_without_auto_install().get_envs().collect::<Vec<_>>(),
-            vec![("RUSTUP_AUTO_INSTALL".as_ref(), Some("0".as_ref()))]
-        );
     }
 
     #[test]
@@ -469,6 +470,14 @@ mod tests {
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
             vec![Path::new(".dev-tools/pyright/index.js").as_os_str()]
+        );
+    }
+
+    #[test]
+    fn unit_rustup_probe_disables_auto_install() {
+        assert_eq!(
+            rustup_without_auto_install().get_envs().collect::<Vec<_>>(),
+            vec![("RUSTUP_AUTO_INSTALL".as_ref(), Some("0".as_ref()))]
         );
     }
 

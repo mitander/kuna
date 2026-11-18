@@ -78,6 +78,28 @@ fn complete_read_chunk(
     applied
 }
 
+/// Installs `abc` and returns the target job prepared but not submitted.
+fn prepare_abc_read_at_stage(state: &mut Engine, stage: ReadStage) -> ReadJob<ModelFile> {
+    state.recover_value(key_for(0), 3, ABC_DIGEST).unwrap();
+
+    match stage {
+        ReadStage::Open => state.prepare_read(key_for(0)).unwrap().unwrap(),
+        ReadStage::Verification => {
+            let read = open_abc_read(state);
+            state.prepare_verification(read).unwrap()
+        }
+        ReadStage::Streaming => {
+            let read = open_abc_read(state);
+            let job = state.prepare_verification(read).unwrap();
+            let applied = complete_read_chunk(state, job, &mut []);
+            assert_eq!(applied.outcome.failure(), None);
+            let read = applied.read;
+            assert!(read.is_verified());
+            state.prepare_stream(read).unwrap()
+        }
+    }
+}
+
 fn replace_abc_value(state: &mut Engine) {
     let upload = state.begin_upload(key_for(0), 1).unwrap();
     let private = setup(state, upload).unwrap();
@@ -129,26 +151,7 @@ fn sim_read_cancellation_in_every_pending_phase_settles_without_delivery() {
             CancellationPhase::AwaitingApplication,
         ] {
             let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
-            state.recover_value(key_for(0), 3, ABC_DIGEST).unwrap();
-            let job = match stage {
-                ReadStage::Open => state
-                    .prepare_read::<ModelFile>(key_for(0))
-                    .unwrap()
-                    .unwrap(),
-                ReadStage::Verification => {
-                    let read = open_abc_read(&mut state);
-                    state.prepare_verification(read).unwrap()
-                }
-                ReadStage::Streaming => {
-                    let read = open_abc_read(&mut state);
-                    let job = state.prepare_verification(read).unwrap();
-                    let applied = complete_read_chunk(&mut state, job, &mut []);
-                    assert_eq!(applied.outcome.failure(), None);
-                    let read = applied.read;
-                    assert!(read.is_verified());
-                    state.prepare_stream(read).unwrap()
-                }
-            };
+            let job = prepare_abc_read_at_stage(&mut state, stage);
             let reader = job.reader();
             let old_entry = state.reader(reader).unwrap().entry();
             let is_opening = stage == ReadStage::Open;
@@ -212,6 +215,7 @@ fn sim_read_cancellation_in_every_pending_phase_settles_without_delivery() {
                 state.inspect(0).stored_bytes,
                 if is_opening { 51 } else { 100 }
             );
+
             let job = state.prepare_close(Closing::Read(read)).unwrap().unwrap();
             check_read_owners(&state.operations(), [1, 0, 0, 0], 0, false).unwrap();
             let job = submit_job(&mut state, job).unwrap();
@@ -223,9 +227,11 @@ fn sim_read_cancellation_in_every_pending_phase_settles_without_delivery() {
                 state.inspect(0).stored_bytes,
                 if is_opening { 51 } else { 100 }
             );
+
             state.finished(completion.receipt()).unwrap();
             check_read_owners(&state.operations(), [0, 0, 0, 1], 0, false).unwrap();
             assert!(state.reader(reader).is_some());
+
             state.apply_close(completion).unwrap();
             assert!(state.reader(reader).is_none());
             assert_eq!(
@@ -252,25 +258,10 @@ fn sim_cancelled_read_rollback_preserves_descriptor_through_close_rejections() {
     for stage in [ReadStage::Open, ReadStage::Verification, ReadStage::Streaming] {
         let mut state =
             Engine::new(MODEL_CONFIG, Limits { operations_max: 1, buffers_max: 1 }).unwrap();
-        state.recover_value(key_for(0), 3, ABC_DIGEST).unwrap();
-        let job = match stage {
-            ReadStage::Open => state
-                .prepare_read::<ModelFile>(key_for(0))
-                .unwrap()
-                .unwrap(),
-            ReadStage::Verification => {
-                let read = open_abc_read(&mut state);
-                state.prepare_verification(read).unwrap()
-            }
-            ReadStage::Streaming => {
-                let read = open_abc_read(&mut state);
-                let job = state.prepare_verification(read).unwrap();
-                let read = complete_read_chunk(&mut state, job, &mut []).read;
-                state.prepare_stream(read).unwrap()
-            }
-        };
+        let job = prepare_abc_read_at_stage(&mut state, stage);
         let reader = job.reader();
         let entry = state.reader(reader).unwrap().entry();
+
         state.cancel_read(reader).unwrap();
         let (_, job) = state
             .submit(job, Submission::Rejected)
@@ -324,16 +315,19 @@ fn sim_cancelled_read_rollback_preserves_descriptor_through_close_rejections() {
         assert_eq!(state.operations().preparing, 1);
         assert_eq!(state.operations().available, 0);
         assert_eq!(state.entry(entry).unwrap().reader_count(), 1);
+
         let job = submit_job(&mut state, job).unwrap();
         state.executing(job.id()).unwrap();
         let completion = job.close();
         assert_eq!(state.entry(entry).unwrap().reader_count(), 1);
         assert_eq!(state.inspect(0).stored_bytes, 100);
         assert_eq!(state.operations().available, 0);
+
         state.finished(completion.receipt()).unwrap();
         assert_eq!(state.entry(entry).unwrap().reader_count(), 1);
         assert_eq!(state.inspect(0).stored_bytes, 100);
         assert_eq!(state.operations().available, 0);
+
         state.apply_close(completion).unwrap();
         assert!(state.reader(reader).is_none());
         assert!(state.entry(entry).is_none());

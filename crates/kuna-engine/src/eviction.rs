@@ -75,30 +75,6 @@ impl Engine {
         }
     }
 
-    // The caller owns the traversal and has checked the operation slot is available.
-    pub(super) fn prepare_next_eviction(
-        &mut self,
-        slot: usize,
-    ) -> Result<Option<EvictionJob>, Failure> {
-        let Some(entry) = self.core.next_eviction_entry() else {
-            return Ok(None);
-        };
-        if entry.reader_count() != 0 {
-            return Ok(None);
-        }
-        let value = entry.value();
-        if self.has_namespace_conflict(value.key()) {
-            return Err(Failure::Busy);
-        }
-
-        let record = Eviction { entry: entry.id(), value };
-        let id = self.prepare_operation(slot, Work::Eviction(record));
-        Ok(Some(Job {
-            id,
-            payload: EvictionOperation { record },
-        }))
-    }
-
     /// Releases unissued eviction credit/fence without discarding a value or changing its charge.
     #[expect(
         clippy::result_large_err,
@@ -109,6 +85,7 @@ impl Engine {
             return Err(Rejected { error: OperationError::State, owned: job });
         }
 
+        // No unlink ran, so an uncancelled pressure attempt may continue.
         self.settle_admission_eviction(job.id, true);
         self.release_operation(job.id);
         Ok(())
@@ -143,5 +120,29 @@ impl Engine {
         self.settle_admission_eviction(completion.job.id, succeeded);
         self.release_operation(completion.job.id);
         Ok(succeeded)
+    }
+
+    // The caller owns the traversal and has checked the operation slot is available.
+    pub(super) fn prepare_next_eviction(
+        &mut self,
+        slot: usize,
+    ) -> Result<Option<EvictionJob>, Failure> {
+        let Some(entry) = self.core.next_eviction_entry() else {
+            return Ok(None);
+        };
+        if entry.reader_count() != 0 {
+            return Ok(None);
+        }
+        let value = entry.value();
+        if self.has_namespace_conflict(value.key()) {
+            return Err(Failure::Busy);
+        }
+
+        let record = Eviction { entry: entry.id(), value };
+        let id = self.prepare_operation(slot, Work::Eviction(record));
+        Ok(Some(Job {
+            id,
+            payload: EvictionOperation { record },
+        }))
     }
 }

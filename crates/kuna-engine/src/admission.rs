@@ -113,7 +113,7 @@ impl Engine {
         }
 
         // Do not repeat Core's linear admission scans while the known byte deficit remains.
-        let failure = if !self.core.upload_fits_available_bytes(admission.body_bytes) {
+        let reservation_failure = if !self.core.upload_fits_available_bytes(admission.body_bytes) {
             Failure::Capacity
         } else {
             match self.core.begin_upload(admission.key, admission.body_bytes) {
@@ -128,13 +128,14 @@ impl Engine {
                 }
             }
         };
+
         if admission.scan_remaining == 0 || !self.core.eviction_scan_has_more() {
             self.admission = None;
-            return Err(OperationError::Core(failure));
+            return Err(OperationError::Core(reservation_failure));
         }
+        let slot = self.available_operation()?;
 
         // A pinned or fenced publication still consumes one visit, but credit pressure does not.
-        let slot = self.available_operation()?;
         for _ in 0..scan_max.min(admission.scan_remaining) {
             if !self.core.eviction_scan_has_more() {
                 break;
@@ -155,11 +156,12 @@ impl Engine {
                 Err(error) => return Err(OperationError::Core(error)),
             }
         }
+
         if self.admission.expect("validated admission").scan_remaining == 0
             || !self.core.eviction_scan_has_more()
         {
             self.admission = None;
-            Err(OperationError::Core(failure))
+            Err(OperationError::Core(reservation_failure))
         } else {
             Ok(AdmissionProgress::Continue)
         }
@@ -186,14 +188,14 @@ impl Engine {
     /// Called only after the selected operation has rolled back or applied its physical result.
     /// A failed unlink ends the attempt without spending another victim. Unknown outcomes never
     /// reach this path, retaining the pressure owner as well as the operation's fence and credit.
-    pub(super) fn settle_admission_eviction(&mut self, id: OperationId, succeeded: bool) {
+    pub(super) fn settle_admission_eviction(&mut self, id: OperationId, can_continue: bool) {
         if let Some(admission) = self
             .admission
             .as_mut()
             .filter(|admission| admission.pending == Some(id))
         {
             admission.pending = None;
-            if admission.is_cancelled || !succeeded {
+            if admission.is_cancelled || !can_continue {
                 self.admission = None;
             }
         }

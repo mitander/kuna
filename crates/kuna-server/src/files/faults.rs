@@ -69,12 +69,14 @@ pub(crate) fn take_initial_envelope_prefix() -> Option<usize> {
     prefix
 }
 
-/// Returns the remaining successful private-body prefix, or None for unchanged writes.
+/// Returns the remaining private-body allowance, or `None` for unchanged writes. The adapter
+/// caps each offered slice to this allowance and fails without writing when it reaches zero.
 pub(crate) fn private_write_remaining() -> Option<usize> {
     ACTIVE.get().private_write_bytes_before_failure
 }
 
-/// Counts actual successful bytes toward this test thread's injected body-write failure.
+/// Debits only the count actually written from the capped slice, which cannot exceed the
+/// remaining allowance. The budget persists across writes until the fault guard drops.
 pub(crate) fn private_write_completed(written_bytes: usize) {
     let mut faults = ACTIVE.get();
     if let Some(remaining) = &mut faults.private_write_bytes_before_failure {

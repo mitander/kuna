@@ -41,13 +41,14 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
         )
         .unwrap();
         seed(&mut fixture);
-        let held = Arc::new(Gate::default());
-        let gate = Arc::clone(&held);
-        let after = Arc::new(Gate::default());
-        let after_gate = Arc::clone(&after);
-        let target = Arc::new(Mutex::new(None));
-        let started_target = Arc::clone(&target);
-        let completed_target = Arc::clone(&target);
+
+        let before_unlink = Arc::new(Gate::default());
+        let started_gate = Arc::clone(&before_unlink);
+        let before_return = Arc::new(Gate::default());
+        let return_gate = Arc::clone(&before_return);
+        let unlink_id = Arc::new(Mutex::new(None));
+        let started_unlink_id = Arc::clone(&unlink_id);
+        let return_unlink_id = Arc::clone(&unlink_id);
         let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_armed = Arc::clone(&armed);
         let mut poller = PollFixture::start(
@@ -55,21 +56,22 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
             Controls {
                 after_started: Some(Arc::new(move |id| {
                     if worker_armed.swap(false, Ordering::AcqRel) {
-                        *started_target.lock().unwrap() = Some(id);
-                        gate.hold();
+                        *started_unlink_id.lock().unwrap() = Some(id);
+                        started_gate.hold();
                     }
                 })),
                 after_execute: Some(Arc::new(move |id| {
-                    if *completed_target.lock().unwrap() == Some(id) {
-                        after_gate.hold();
+                    if *return_unlink_id.lock().unwrap() == Some(id) {
+                        return_gate.hold();
                     }
                 })),
                 ..Controls::default()
             },
         );
         let operator_path = operator::enable(&mut poller);
-        let _release = Release(Arc::clone(&held));
-        let _release_after = Release(Arc::clone(&after));
+        let _release_before_unlink = Release(Arc::clone(&before_unlink));
+        let _release_before_return = Release(Arc::clone(&before_return));
+
         let mut sender = poller.request("PUT", b'e', 50, b"keep");
         poller.until(|poller| {
             poller.connections.iter().any(|connection| {
@@ -79,12 +81,13 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
         });
         // Four 49-byte complete values plus one 98-byte full reservation fill 294 bytes.
         poller.fixture.assert_charges(98, 196);
+
         armed.store(true, Ordering::Release);
         let payload = [b'f'; 98];
         let incoming = poller.request("PUT", b'f', 98, if cancelled { b"part" } else { &payload });
-        poller.until(|_| held.entered());
-        let owner = poller.fixture.server.engine.admission_owner().unwrap();
-        let pending = poller
+        poller.until(|_| before_unlink.entered());
+        let pressure_owner = poller.fixture.server.engine.admission_owner().unwrap();
+        let pending_unlink = poller
             .fixture
             .server
             .engine
@@ -92,7 +95,7 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
             .pressure_admission
             .unwrap()
             .pending;
-        assert!(pending.is_some());
+        assert!(pending_unlink.is_some());
         let view = operator::capture(&mut poller, &operator_path);
         assert!(!view["engine"]["pressure_admission"].is_null());
         assert!(
@@ -112,6 +115,7 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
         sender.set_nonblocking(true).unwrap();
         assert!(poller.response(sender).starts_with(b"HTTP/1.1 201 "));
         poller.fixture.assert_charges(0, 294);
+
         let incoming = if cancelled {
             drop(incoming);
             poller.until(|poller| {
@@ -128,12 +132,16 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
         } else {
             Some(incoming)
         };
+
         let competitor = poller.request("PUT", b'0', 1, b"g");
         poller.until(|poller| poller.connections.iter().any(|connection| {
             matches!(connection.request.as_ref().map(|request| &request.phase),
                 Some(Phase::Admitting(admission)) if admission.key == object(b'0') && admission.pressure.is_none())
         }));
-        assert_eq!(poller.fixture.server.engine.admission_owner(), Some(owner));
+        assert_eq!(
+            poller.fixture.server.engine.admission_owner(),
+            Some(pressure_owner)
+        );
         assert_eq!(
             poller
                 .fixture
@@ -143,18 +151,22 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
                 .pressure_admission
                 .unwrap()
                 .pending,
-            pending
+            pending_unlink
         );
         assert!(!poller.fixture.directory.0.join("0".repeat(64)).exists());
-        assert!(!*held.released.lock().unwrap());
-        held.release();
+        assert!(!*before_unlink.released.lock().unwrap());
+
+        before_unlink.release();
         poller.until(|poller| {
-            after.entered() && poller.fixture.server.engine.operations().available == 7
+            before_return.entered() && poller.fixture.server.engine.operations().available == 7
         });
         // Physical absence is not available capacity. The return is still held on its worker.
         assert!(!poller.fixture.directory.0.join("a".repeat(64)).exists());
         poller.fixture.assert_charges(0, 294);
-        assert_eq!(poller.fixture.server.engine.admission_owner(), Some(owner));
+        assert_eq!(
+            poller.fixture.server.engine.admission_owner(),
+            Some(pressure_owner)
+        );
         assert_eq!(
             poller
                 .fixture
@@ -164,10 +176,10 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
                 .pressure_admission
                 .unwrap()
                 .pending,
-            pending
+            pending_unlink
         );
         assert!(!poller.fixture.directory.0.join("0".repeat(64)).exists());
-        after.release();
+        before_return.release();
 
         if let Some(incoming) = incoming {
             assert!(poller.response(incoming).starts_with(b"HTTP/1.1 201 "));
@@ -182,6 +194,7 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
         }
         assert!(poller.response(competitor).starts_with(b"HTTP/1.1 201 "));
         poller.until(|poller| poller.settled(if cancelled { 294 } else { 293 }).is_ok());
+
         let complete: Vec<_> = fs::read_dir(&poller.fixture.directory.0)
             .unwrap()
             .map(|entry| entry.unwrap().path())

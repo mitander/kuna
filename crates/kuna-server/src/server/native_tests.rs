@@ -137,6 +137,7 @@ impl Fixture {
         }
     }
 
+    /// Begins an upload, then routes controlled results and drives available admission turns.
     fn begin_upload(
         &mut self,
         connection: &mut Connection,
@@ -150,9 +151,10 @@ impl Fixture {
             body_bytes,
             initial_body,
         )?;
-        self.complete(connection)
+        self.progress_connection(connection)
     }
 
+    /// Begins a read and routes controlled executor results before returning.
     fn begin_read(&mut self, connection: &mut Connection) {
         self.server
             .begin_read(
@@ -161,10 +163,47 @@ impl Fixture {
                 key(),
             )
             .unwrap();
-        self.complete(connection).unwrap();
+        self.progress_connection(connection).unwrap();
     }
 
-    fn complete(&mut self, connection: &mut Connection) -> Result<(), Error> {
+    /// Steps the connection, then routes controlled results and drives available admission turns.
+    fn step_connection(
+        &mut self,
+        connection: &mut Connection,
+        events: PollFlags,
+        views: &[Option<ConnectionView>; CONNECTION_COUNT],
+    ) -> Result<ConnectionAction, Error> {
+        let action = self.server.step_connection(connection, events, views)?;
+        self.progress_connection(connection)?;
+        Ok(action)
+    }
+
+    /// Closes the request, then drives controlled progress for pending work.
+    fn close_connection(&mut self, connection: &mut Connection) -> Result<(), Error> {
+        self.server.close_connection(connection)?;
+        self.progress_connection(connection)
+    }
+
+    /// Attempts to submit the upload chunk, then drives bounded controlled progress.
+    /// The chunk can remain buffered when no operation credit or transfer buffer is available.
+    fn write_upload_chunk(
+        &mut self,
+        connection: &mut Connection,
+        count_bytes: usize,
+    ) -> Result<(), Error> {
+        self.server.write_upload_chunk(
+            connection.request.as_mut().unwrap(),
+            &mut connection.buffer,
+            count_bytes,
+        )?;
+        self.progress_connection(connection)
+    }
+
+    /// Routes controlled executor results and drives bounded admission turns, not full settlement.
+    /// Use the server methods directly when a test needs to observe queued work before routing.
+    ///
+    /// Slot zero must have no request. The two connections are swapped back even on `Err`.
+    fn progress_connection(&mut self, connection: &mut Connection) -> Result<(), Error> {
         assert!(self.connections[0].request.is_none());
         std::mem::swap(&mut self.connections[0], connection);
         let result = (|| {
@@ -195,43 +234,13 @@ impl Fixture {
         result
     }
 
-    fn step_connection(
-        &mut self,
-        connection: &mut Connection,
-        events: PollFlags,
-        views: &[Option<ConnectionView>; CONNECTION_COUNT],
-    ) -> Result<ConnectionAction, Error> {
-        let action = self.server.step_connection(connection, events, views)?;
-        self.complete(connection)?;
-        Ok(action)
-    }
-
-    fn close_connection(&mut self, connection: &mut Connection) -> Result<(), Error> {
-        self.server.close_connection(connection)?;
-        self.complete(connection)
-    }
-
     fn cleanup_step(&mut self) -> Result<(), Error> {
         self.server.cleanup_remaining = self.server.engine.config().entries_max;
         self.server.cleanup_step()?;
         self.server.progress_jobs(&mut self.connections)
     }
 
-    fn write_upload_chunk(
-        &mut self,
-        connection: &mut Connection,
-        count_bytes: usize,
-    ) -> Result<(), Error> {
-        self.server.write_upload_chunk(
-            connection.request.as_mut().unwrap(),
-            &mut connection.buffer,
-            count_bytes,
-        )?;
-        self.complete(connection)
-    }
-
     // Direct Engine/adapter histories control execution, notification and application explicitly.
-    // HTTP phase tests instead use complete(), which routes the executor events in production code.
     fn execute_job<P, R>(
         &mut self,
         job: Job<P>,
@@ -1086,17 +1095,18 @@ fn native_owned_setup_and_unlink_retain_descriptors_and_charges_until_applicatio
     let mut fixture = Fixture::new(4096);
     let upload = fixture.server.engine.begin_upload(key(), 8).unwrap();
     let entry = fixture.server.engine.upload(upload).unwrap().entry();
-    let job = fixture
+    let setup_job = fixture
         .server
         .engine
         .prepare_setup::<std::fs::File>(upload)
         .unwrap();
-    let job = issue_job(&mut fixture.server.engine, job);
+    let setup_job = issue_job(&mut fixture.server.engine, setup_job);
+
     let _fault = faults::install(Faults {
         initial_envelope_prefix_bytes: Some(7),
         ..Faults::default()
     });
-    let completion = job.setup(|entry| {
+    let setup_completion = setup_job.setup(|entry| {
         let mut file = PrivateFile::new(fixture.server.storage.create(entry).unwrap());
         match files::write_initial_envelope(file.file_mut()) {
             Ok(()) => SetupResult::Created(file),
@@ -1105,46 +1115,59 @@ fn native_owned_setup_and_unlink_retain_descriptors_and_charges_until_applicatio
     });
     let path = fixture.private_path(entry);
     assert_eq!(fs::metadata(&path).unwrap().len(), 7);
+
     fixture.server.engine.cancel_upload(upload).unwrap();
     let replacement = fixture.server.engine.begin_upload(Key::Probe, 4).unwrap();
     assert_eq!(replacement.slot(), upload.slot());
     fixture.cleanup_step().unwrap();
     assert!(path.exists());
+
     assert!(
         fixture
             .server
             .engine
-            .finished(completion.receipt())
+            .finished(setup_completion.receipt())
             .unwrap()
     );
     assert_eq!(fixture.server.engine.operations().awaiting_application, 1);
+
     let AppliedUpload {
         private: file,
         succeeded: success,
         delivered,
-    } = fixture.server.engine.apply_setup(completion).unwrap();
+    } = fixture.server.engine.apply_setup(setup_completion).unwrap();
     assert!(!success && !delivered);
+
     let file = file.unwrap();
     let held = file.file().metadata().unwrap();
     let named = fs::metadata(&path).unwrap();
     assert_eq!((held.dev(), held.ino()), (named.dev(), named.ino()));
     assert_eq!(held.len(), 7);
     drop(file);
-    let job = fixture.server.engine.prepare_cleanup(entry).unwrap();
-    let job = issue_job(&mut fixture.server.engine, job);
-    let completion = job.cleanup(|entry| fixture.server.storage.remove_private(entry).is_ok());
+
+    let unlink_job = fixture.server.engine.prepare_cleanup(entry).unwrap();
+    let unlink_job = issue_job(&mut fixture.server.engine, unlink_job);
+    let unlink_completion =
+        unlink_job.cleanup(|entry| fixture.server.storage.remove_private(entry).is_ok());
     assert!(!path.exists());
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 56);
+
     assert!(
         fixture
             .server
             .engine
-            .finished(completion.receipt())
+            .finished(unlink_completion.receipt())
             .unwrap()
     );
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 56);
-    fixture.server.engine.apply_cleanup(completion).unwrap();
+
+    fixture
+        .server
+        .engine
+        .apply_cleanup(unlink_completion)
+        .unwrap();
     assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 0);
+
     fixture.server.engine.cancel_upload(replacement).unwrap();
     fixture.cleanup_step().unwrap();
     fixture.put(b"healthy");

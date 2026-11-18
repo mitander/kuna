@@ -304,87 +304,6 @@ impl std::fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Entry {
-    generation: u64,
-    state: EntryState,
-    key: Key,
-    body_bytes: u64,
-    digest: Digest,
-    reader_count: u32,
-    older: Option<usize>,
-    newer: Option<usize>,
-}
-
-impl Entry {
-    fn describe(self, slot: usize) -> EntryDescription {
-        EntryDescription {
-            id: EntryId { slot, generation: self.generation },
-            state: self.state,
-            value: Value {
-                key: self.key,
-                body_bytes: self.body_bytes,
-                digest: self.digest,
-            },
-            reader_count: self.reader_count,
-        }
-    }
-}
-
-impl Default for Entry {
-    fn default() -> Self {
-        Self {
-            generation: 0,
-            state: EntryState::Free,
-            key: Key::Probe,
-            body_bytes: 0,
-            digest: [0; 32],
-            reader_count: 0,
-            older: None,
-            newer: None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct Upload {
-    generation: u64,
-    state: UploadState,
-    request_id: RequestId,
-    entry: EntryId,
-    written_bytes: u64,
-}
-
-impl Upload {
-    fn describe(self, slot: usize) -> UploadDescription {
-        UploadDescription {
-            id: UploadId { slot, generation: self.generation },
-            request_id: self.request_id,
-            state: self.state,
-            entry: self.entry,
-            written_bytes: self.written_bytes,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct Reader {
-    generation: u64,
-    is_active: bool,
-    request_id: RequestId,
-    entry: EntryId,
-}
-
-impl Reader {
-    fn describe(self, slot: usize) -> ReaderDescription {
-        ReaderDescription {
-            id: ReaderId { slot, generation: self.generation },
-            entry: self.entry,
-            request_id: self.request_id,
-        }
-    }
-}
-
 /// Pool capacities and logical byte budget, checked by [`Config::pool_bytes`] and [`Core::new`].
 /// Capacities must be nonzero, fit u32 and have representable allocation layouts.
 /// The byte budget must fit at least one envelope.
@@ -532,6 +451,16 @@ impl Core {
             .map(|(slot, upload)| upload.describe(slot))
     }
 
+    /// Copies the active upload's description. Revalidate it after another owner transition.
+    pub fn upload(&self, handle: UploadId) -> Option<UploadDescription> {
+        self.uploads
+            .get(handle.slot)
+            .filter(|upload| {
+                upload.state != UploadState::Free && upload.generation == handle.generation
+            })
+            .map(|upload| upload.describe(handle.slot))
+    }
+
     /// Returns at most `readers_max` active pin descriptions. Each includes its reader identity.
     pub fn readers(&self) -> impl Iterator<Item = ReaderDescription> + '_ {
         self.readers
@@ -567,15 +496,86 @@ impl Core {
                 charge <= self.disk_bytes_max - self.reserved_bytes - self.stored_bytes
             })
     }
+}
 
-    /// Copies the active upload's description. Revalidate it after another owner transition.
-    pub fn upload(&self, handle: UploadId) -> Option<UploadDescription> {
-        self.uploads
-            .get(handle.slot)
-            .filter(|upload| {
-                upload.state != UploadState::Free && upload.generation == handle.generation
-            })
-            .map(|upload| upload.describe(handle.slot))
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Entry {
+    generation: u64,
+    state: EntryState,
+    key: Key,
+    body_bytes: u64,
+    digest: Digest,
+    reader_count: u32,
+    older: Option<usize>,
+    newer: Option<usize>,
+}
+
+impl Entry {
+    fn describe(self, slot: usize) -> EntryDescription {
+        EntryDescription {
+            id: EntryId { slot, generation: self.generation },
+            state: self.state,
+            value: Value {
+                key: self.key,
+                body_bytes: self.body_bytes,
+                digest: self.digest,
+            },
+            reader_count: self.reader_count,
+        }
+    }
+}
+
+impl Default for Entry {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            state: EntryState::Free,
+            key: Key::Probe,
+            body_bytes: 0,
+            digest: [0; 32],
+            reader_count: 0,
+            older: None,
+            newer: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Upload {
+    generation: u64,
+    state: UploadState,
+    request_id: RequestId,
+    entry: EntryId,
+    written_bytes: u64,
+}
+
+impl Upload {
+    fn describe(self, slot: usize) -> UploadDescription {
+        UploadDescription {
+            id: UploadId { slot, generation: self.generation },
+            request_id: self.request_id,
+            state: self.state,
+            entry: self.entry,
+            written_bytes: self.written_bytes,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Reader {
+    generation: u64,
+    is_active: bool,
+    request_id: RequestId,
+    entry: EntryId,
+}
+
+impl Reader {
+    fn describe(self, slot: usize) -> ReaderDescription {
+        ReaderDescription {
+            id: ReaderId { slot, generation: self.generation },
+            entry: self.entry,
+            request_id: self.request_id,
+        }
     }
 }
 
@@ -866,6 +866,7 @@ mod tests {
             assert_eq!(publication.id(), state.lookup(key(index)).unwrap());
         }
         assert!(state.next_eviction_entry().is_none());
+
         state.start_eviction_scan();
         for index in [0, 2, 1, 3] {
             let publication = state.next_eviction_entry().unwrap();
@@ -874,6 +875,7 @@ mod tests {
         }
         assert!(!state.eviction_scan_has_more());
         assert_eq!(state.inspect(0).stored_bytes, 0);
+
         publish_one_byte(&mut state, key(4));
         state.start_eviction_scan();
         assert_eq!(state.next_eviction_entry().unwrap().value().key(), key(4));

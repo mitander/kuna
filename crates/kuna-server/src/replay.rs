@@ -75,13 +75,16 @@ pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
         debug_stage,
     };
 
-    let result = simulation::run(seed, events)
-        .and_then(|result| simulation::debug_flow(debug_stage).map(|debug| (result, debug)));
-    let capture = match result {
-        Ok((result, debug)) => Capture {
+    let runs = simulation::run(seed, events).and_then(|seeded| {
+        let debug = simulation::debug_flow(debug_stage)?;
+        Ok((seeded, debug))
+    });
+
+    let capture = match runs {
+        Ok((seeded, debug)) => Capture {
             status: RunStatus::Passed,
             bookmark: &bookmark,
-            simulation: Some(result),
+            simulation: Some(seeded),
             debug: Some(debug),
             failure: None,
         },

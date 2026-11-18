@@ -38,7 +38,8 @@ pub enum NamespaceOwner {
     ReadOpen(OperationId),
     /// A selected victim whose unlink result has not been applied.
     Eviction(OperationId),
-    /// Descriptor closure retains same-key exclusion until its settlement is applied.
+    /// A private descriptor close fences its key under the ordering required by
+    /// [`Engine::prepare_close`]. A read close retains its pin without fencing the key.
     Close(OperationId),
 }
 

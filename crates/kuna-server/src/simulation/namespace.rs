@@ -99,8 +99,9 @@ fn sim_cancelled_open_orders_same_key_publication_while_another_publication_appl
     let open_id = open.id();
     let open = submit_job(&mut state, open).unwrap();
     state.executing(open_id).unwrap();
-    let completion_a = open.open(|_| OpenResult::Opened(ModelFile::new(b"aaa".to_vec())));
+    let open_result_a = open.open(|_| OpenResult::Opened(ModelFile::new(b"aaa".to_vec())));
     state.cancel_read(reader).unwrap();
+
     let (error, private_a) = state
         .prepare_publication(upload_a, private_a)
         .err()
@@ -119,7 +120,7 @@ fn sim_cancelled_open_orders_same_key_publication_while_another_publication_appl
     let publication_id = publication.id();
     let publication = submit_job(&mut state, publication).unwrap();
     state.executing(publication_id).unwrap();
-    let completion_b = publication.publish(|file, _, value| {
+    let publication_result_b = publication.publish(|file, _, value| {
         assert_eq!(value.key(), key_for(1));
         assert_eq!(file.get_ref(), b"bbb");
         true
@@ -138,8 +139,9 @@ fn sim_cancelled_open_orders_same_key_publication_while_another_publication_appl
     forged.namespace_owners[1] = Some(NamespaceOwner::ReadOpen(publication_id));
     assert!(check_conflicts(&forged, &owners).is_err());
 
-    state.finished(completion_b.receipt()).unwrap();
-    drop(state.apply_publication(completion_b).unwrap().private);
+    state.finished(publication_result_b.receipt()).unwrap();
+    let applied_b = state.apply_publication(publication_result_b).unwrap();
+    drop(applied_b.private);
     check_conflicts(&state.operations(), &[NamespaceOwner::ReadOpen(open_id)]).unwrap();
     assert_eq!(
         (
@@ -153,12 +155,14 @@ fn sim_cancelled_open_orders_same_key_publication_while_another_publication_appl
         .unwrap()
         .unwrap();
     state.rollback_read(read_b).unwrap();
+
     // Applying cancelled A releases its conflict, not its pin. Close application releases the pin.
-    state.finished(completion_a.receipt()).unwrap();
-    let read = state.apply_read(completion_a, &mut []).unwrap().read;
+    state.finished(open_result_a.receipt()).unwrap();
+    let read = state.apply_read(open_result_a, &mut []).unwrap().read;
     assert_eq!(state.entry(old_a).unwrap().reader_count(), 1);
     super::operations::close_model_read(&mut state, read).unwrap();
     assert_eq!(state.entry(old_a).unwrap().reader_count(), 0);
+
     let publication = state.prepare_publication(upload_a, private_a).unwrap();
     let (_, publication) = state
         .submit(publication, Submission::Rejected)
@@ -210,16 +214,19 @@ fn sim_victim_selection_skips_pending_keys_and_unknown_outcomes_retain_only_thei
 
     let publication = submit_job(&mut state, publication).unwrap();
     state.executing(publication_id).unwrap();
-    let unknown_publication = publication.publish(|_, _, _| true);
+    let unknown_publication_a = publication.publish(|_, _, _| true);
     let unlink_b = submit_job(&mut state, unlink_b).unwrap();
     state.executing(unlink_b_id).unwrap();
-    let unknown_unlink = unlink_b.evict(|value| {
+    let unknown_unlink_b = unlink_b.evict(|value| {
         assert_eq!(value.key(), key_for(1));
         true
     });
+
     // Losing a result is not observed failure, even though these fixtures know the physical effect.
-    drop((unknown_publication, unknown_unlink));
-    check_conflicts(&state.operations(), &owners[..2]).unwrap();
+    drop((unknown_publication_a, unknown_unlink_b));
+    let retained_owners =
+        [NamespaceOwner::Publication(publication_id), NamespaceOwner::Eviction(unlink_b_id)];
+    check_conflicts(&state.operations(), &retained_owners).unwrap();
     assert_eq!(
         (
             state.inspect(0).reserved_bytes,
@@ -250,7 +257,7 @@ fn sim_victim_selection_skips_pending_keys_and_unknown_outcomes_retain_only_thei
     assert!(state.entry(entry_c).is_none());
     assert_eq!(state.inspect(0).stored_bytes, 102);
     assert_eq!(state.operations().available, 2);
-    check_conflicts(&state.operations(), &owners[..2]).unwrap();
+    check_conflicts(&state.operations(), &retained_owners).unwrap();
     audit_core_records(&state).unwrap();
 }
 

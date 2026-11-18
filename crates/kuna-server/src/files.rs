@@ -138,7 +138,8 @@ pub(super) fn write_private(file: &mut File, bytes: &[u8]) -> io::Result<usize> 
 }
 
 /// Validates the envelope and regular-file length without moving the descriptor's cursor.
-/// This does not hash the body. Serving and recovery must verify its bytes independently.
+/// An incomplete envelope is corruption, not an I/O failure. This does not hash the body;
+/// serving and recovery must verify its bytes independently.
 pub(super) fn read_envelope(file: &File) -> Result<Envelope, Error> {
     #[cfg(test)]
     if faults::should_fail_envelope_read() {
@@ -176,52 +177,6 @@ pub(super) fn read_envelope(file: &File) -> Result<Envelope, Error> {
     Ok(Envelope { body_bytes, digest })
 }
 
-fn key_name(key: Key, buffer: &mut [u8; KEY_NAME_BYTES]) -> Result<&CStr, Error> {
-    match key {
-        Key::Probe => Ok(PROBE_NAME),
-        Key::Object(key) => {
-            let key_bytes = key.bytes();
-            buffer[..key_bytes.len()].copy_from_slice(&key_bytes);
-            buffer[key_bytes.len()] = 0;
-            CStr::from_bytes_with_nul(buffer).map_err(|_| Error::DirectoryNotOwned)
-        }
-    }
-}
-
-fn private_name(
-    slot: usize,
-    generation: u64,
-    buffer: &mut [u8; PRIVATE_NAME_BYTES_MAX],
-) -> Result<&CStr, Error> {
-    let mut output = Cursor::new(&mut buffer[..]);
-    write!(output, "{PRIVATE_NAME_PREFIX}{slot}-{generation}\0")?;
-    let used_bytes = usize::try_from(output.position())
-        .expect("successful private-name encoding stays within the supplied slice");
-    CStr::from_bytes_with_nul(&buffer[..used_bytes]).map_err(|_| Error::Io)
-}
-
-// The prefix alone doesn't make a file ours. Recovery may delete only names this adapter can
-// generate. Unknown names must survive a failed startup unchanged.
-fn private_name_parts(name: &[u8]) -> Option<(u32, u64)> {
-    let suffix = std::str::from_utf8(name.strip_prefix(PRIVATE_NAME_PREFIX.as_bytes())?).ok()?;
-    let (slot, generation) = suffix.split_once('-')?;
-    for number in [slot, generation] {
-        if number.is_empty()
-            || !number.bytes().all(|byte| byte.is_ascii_digit())
-            || (number.len() > 1 && number.starts_with('0'))
-        {
-            return None;
-        }
-    }
-
-    let slot = slot.parse::<u32>().ok()?;
-    let generation = generation.parse::<u64>().ok()?;
-    if generation == 0 {
-        return None;
-    }
-    Some((slot, generation))
-}
-
 /// Keeps the protected directory open and exclusively locked until dropped.
 /// These methods don't serialize callers or apply Core transitions. The metadata owner does that.
 pub(super) struct Files {
@@ -241,52 +196,6 @@ impl Files {
     /// Ancestors and ACLs must also be provisioned so untrusted users cannot replace or access it.
     pub(super) fn open_private(path: &Path) -> Result<Self, Error> {
         Self::open_checked(path, true)
-    }
-
-    fn open_checked(path: &Path, require_private: bool) -> Result<Self, Error> {
-        let root = File::from(fs::open(
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
-        if require_private {
-            let metadata = root.metadata()?;
-            if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0
-            {
-                return Err(Error::DirectoryNotOwned);
-            }
-        }
-        fs::flock(&root, FlockOperation::NonBlockingLockExclusive)?;
-
-        match fs::openat(&root, MARKER, READ_FLAGS, Mode::empty()) {
-            Ok(marker) => {
-                if !File::from(marker).metadata()?.is_file() {
-                    return Err(Error::DirectoryNotOwned);
-                }
-            }
-            Err(rustix::io::Errno::NOENT) => {
-                for entry in directory_records(&root)? {
-                    let entry = entry?;
-                    if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
-                        return Err(Error::DirectoryNotOwned);
-                    }
-                }
-
-                let marker = fs::openat(
-                    &root,
-                    MARKER,
-                    OFlags::WRONLY
-                        | OFlags::CREATE
-                        | OFlags::EXCL
-                        | OFlags::NOFOLLOW
-                        | OFlags::CLOEXEC,
-                    Mode::RUSR | Mode::WUSR,
-                )?;
-                drop(marker);
-            }
-            Err(error) => return Err(error.into()),
-        }
-        Ok(Self { root })
     }
 
     /// Creates a private file for an admitted entry and returns ownership of the open file.
@@ -447,6 +356,8 @@ impl Files {
                 Key::object(name_bytes).ok_or(Error::DirectoryNotOwned)?
             };
 
+            // Any open failure stops recovery, including Corrupt for a non-regular file.
+            // Only verification can authorize eviction on the grounds of corruption.
             let file = self.open_read(key)?;
             let envelope = match verify_stored_value(&file, &mut buffer) {
                 Ok(envelope) => envelope,
@@ -468,10 +379,102 @@ impl Files {
         }
         Ok(())
     }
+
+    fn open_checked(path: &Path, require_private: bool) -> Result<Self, Error> {
+        let root = File::from(fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        if require_private {
+            let metadata = root.metadata()?;
+            if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0
+            {
+                return Err(Error::DirectoryNotOwned);
+            }
+        }
+        fs::flock(&root, FlockOperation::NonBlockingLockExclusive)?;
+
+        match fs::openat(&root, MARKER, READ_FLAGS, Mode::empty()) {
+            Ok(marker) => {
+                if !File::from(marker).metadata()?.is_file() {
+                    return Err(Error::DirectoryNotOwned);
+                }
+            }
+            Err(rustix::io::Errno::NOENT) => {
+                for entry in directory_records(&root)? {
+                    let entry = entry?;
+                    if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+                        return Err(Error::DirectoryNotOwned);
+                    }
+                }
+
+                let marker = fs::openat(
+                    &root,
+                    MARKER,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::RUSR | Mode::WUSR,
+                )?;
+                drop(marker);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(Self { root })
+    }
 }
 
-// Startup verification reads the whole body within the object limit. Corrupt values can be
-// evicted, but an I/O failure or unexpected EOF must stop recovery, not become a cache miss.
+fn key_name(key: Key, buffer: &mut [u8; KEY_NAME_BYTES]) -> Result<&CStr, Error> {
+    match key {
+        Key::Probe => Ok(PROBE_NAME),
+        Key::Object(key) => {
+            let key_bytes = key.bytes();
+            buffer[..key_bytes.len()].copy_from_slice(&key_bytes);
+            buffer[key_bytes.len()] = 0;
+            CStr::from_bytes_with_nul(buffer).map_err(|_| Error::DirectoryNotOwned)
+        }
+    }
+}
+
+fn private_name(
+    slot: usize,
+    generation: u64,
+    buffer: &mut [u8; PRIVATE_NAME_BYTES_MAX],
+) -> Result<&CStr, Error> {
+    let mut output = Cursor::new(&mut buffer[..]);
+    write!(output, "{PRIVATE_NAME_PREFIX}{slot}-{generation}\0")?;
+    let used_bytes = usize::try_from(output.position())
+        .expect("successful private-name encoding stays within the supplied slice");
+    CStr::from_bytes_with_nul(&buffer[..used_bytes]).map_err(|_| Error::Io)
+}
+
+// The prefix alone doesn't make a file ours. Recovery may delete only names this adapter can
+// generate. Unknown names must survive a failed startup unchanged.
+fn private_name_parts(name: &[u8]) -> Option<(u32, u64)> {
+    let suffix = std::str::from_utf8(name.strip_prefix(PRIVATE_NAME_PREFIX.as_bytes())?).ok()?;
+    let (slot, generation) = suffix.split_once('-')?;
+    for number in [slot, generation] {
+        if number.is_empty()
+            || !number.bytes().all(|byte| byte.is_ascii_digit())
+            || (number.len() > 1 && number.starts_with('0'))
+        {
+            return None;
+        }
+    }
+
+    let slot = slot.parse::<u32>().ok()?;
+    let generation = generation.parse::<u64>().ok()?;
+    if generation == 0 {
+        return None;
+    }
+    Some((slot, generation))
+}
+
+// After envelope and length validation, premature body EOF is an I/O failure. It stops
+// recovery rather than turning the value into a miss.
 fn verify_stored_value(file: &File, buffer: &mut [u8; TRANSFER_BYTES]) -> Result<Envelope, Error> {
     let envelope = read_envelope(file)?;
     let mut hasher = Sha256::new();

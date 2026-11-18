@@ -328,6 +328,7 @@ impl Engine {
             } else if description.state() != kuna_core::UploadState::Ready {
                 return Err(OperationError::State);
             }
+
             // Sealing fills the digest. Copy execution facts after that transition, not when
             // checking the key-local conflict above.
             let value = self
@@ -361,8 +362,10 @@ impl Engine {
         })
     }
 
-    /// Claims a garbage entry only after every earlier operation has settled and files were closed.
-    /// Close returned setup/write/publication descriptors before preparing cleanup.
+    /// Prepares unlink after checking that the entry is garbage and has no pending work.
+    ///
+    /// The caller must close any descriptor returned by setup, write or publication before
+    /// preparing cleanup.
     ///
     /// Cleanup has no file type and cannot create or publish a file:
     ///
@@ -425,15 +428,6 @@ impl Engine {
         self.rollback_upload_work(job).map(|_| ())
     }
 
-    fn rollback_upload_work<P>(&mut self, job: Job<P>) -> Result<P, Rejected<Job<P>>> {
-        if !matches!(self.preparing(job.id), Ok(Work::Lifecycle(_))) {
-            return Err(Rejected { error: OperationError::State, owned: job });
-        }
-
-        self.release_operation(job.id);
-        Ok(job.payload)
-    }
-
     /// Applies setup before releasing its credit. Failed setup cancels the original upload and
     /// retains its cleanup charge. Return any created descriptor to writes or explicit closure.
     #[expect(
@@ -478,6 +472,15 @@ impl Engine {
     ) -> Result<bool, Rejected<CleanupCompletion>> {
         self.settle_upload_work(completion)
             .map(|(_, succeeded, _)| succeeded)
+    }
+
+    fn rollback_upload_work<P>(&mut self, job: Job<P>) -> Result<P, Rejected<Job<P>>> {
+        if !matches!(self.preparing(job.id), Ok(Work::Lifecycle(_))) {
+            return Err(Rejected { error: OperationError::State, owned: job });
+        }
+
+        self.release_operation(job.id);
+        Ok(job.payload)
     }
 
     // Payloads constrain execution, not receipts or physical settlement. All three operations use

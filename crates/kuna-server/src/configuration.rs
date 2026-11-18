@@ -49,37 +49,10 @@ pub(super) enum Error {
     },
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Usage => output.write_str(USAGE),
-            Self::MissingValue => output.write_str("missing server option value"),
-            Self::InvalidOption => output.write_str("unknown or repeated server option"),
-            Self::InvalidPort => output.write_str("PORT must be an unsigned 16-bit integer"),
-            Self::InvalidSocketPath => output.write_str("Unix socket path must be absolute"),
-            Self::InvalidDiskBytes => {
-                output.write_str("disk bytes must be an unsigned 64-bit integer")
-            }
-            Self::InvalidEntries => {
-                output.write_str("entries must be a platform-sized unsigned integer")
-            }
-            Self::InvalidPoolBytes => {
-                output.write_str("Core pool byte budget must be a positive platform-sized integer")
-            }
-            Self::Core(failure) => write!(output, "invalid Core configuration: {failure}"),
-            Self::PoolBudgetExceeded { required_bytes, max_bytes } => write!(
-                output,
-                "Core pools require {required_bytes} bytes, exceeding --core-pool-bytes-max {max_bytes}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
 /// Parses startup arguments without I/O or pool allocation. Requires a directory and either a
 /// loopback port or `--unix-socket ABSOLUTE_PATH`, with optional byte and entry limits.
 /// Accepts the legacy third positional byte limit, but not alongside the named byte option.
+/// `--operator-socket` requires Unix data mode and a distinct absolute socket path.
 /// Repeated options and limits exceeding the Core-pool budget are errors.
 pub(super) fn parse(arguments: &[String]) -> Result<ServerConfig, Error> {
     if arguments.len() < 2 {
@@ -97,6 +70,7 @@ pub(super) fn parse(arguments: &[String]) -> Result<ServerConfig, Error> {
             .map_err(|_| Error::InvalidPort)?;
         (Endpoint::Loopback(port), 2)
     };
+
     let mut remaining = arguments[options_start..].iter().peekable();
     let mut disk_bytes_max = None;
     if remaining
@@ -111,6 +85,7 @@ pub(super) fn parse(arguments: &[String]) -> Result<ServerConfig, Error> {
                 .map_err(|_| Error::InvalidDiskBytes)?,
         );
     }
+
     let mut entries_max = None;
     let mut core_pool_bytes_max = None;
     let mut operator_socket = None;
@@ -146,6 +121,7 @@ pub(super) fn parse(arguments: &[String]) -> Result<ServerConfig, Error> {
     {
         return Err(Error::InvalidOption);
     }
+
     let mut core = Config::standard(disk_bytes_max.unwrap_or(DISK_BYTES_DEFAULT));
     if let Some(entries_max) = entries_max {
         core.entries_max = entries_max;
@@ -171,6 +147,34 @@ pub(super) fn parse(arguments: &[String]) -> Result<ServerConfig, Error> {
         core_pool_bytes_max,
     })
 }
+
+impl fmt::Display for Error {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage => output.write_str(USAGE),
+            Self::MissingValue => output.write_str("missing server option value"),
+            Self::InvalidOption => output.write_str("unknown or repeated server option"),
+            Self::InvalidPort => output.write_str("PORT must be an unsigned 16-bit integer"),
+            Self::InvalidSocketPath => output.write_str("Unix socket path must be absolute"),
+            Self::InvalidDiskBytes => {
+                output.write_str("disk bytes must be an unsigned 64-bit integer")
+            }
+            Self::InvalidEntries => {
+                output.write_str("entries must be a platform-sized unsigned integer")
+            }
+            Self::InvalidPoolBytes => {
+                output.write_str("Core pool byte budget must be a positive platform-sized integer")
+            }
+            Self::Core(failure) => write!(output, "invalid Core configuration: {failure}"),
+            Self::PoolBudgetExceeded { required_bytes, max_bytes } => write!(
+                output,
+                "Core pools require {required_bytes} bytes, exceeding --core-pool-bytes-max {max_bytes}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
 
 #[cfg(test)]
 mod tests {
@@ -326,6 +330,7 @@ mod tests {
             parse(&values).unwrap().core_pool_bytes_max,
             startup.core_pool_bytes
         );
+
         *values.last_mut().unwrap() = (startup.core_pool_bytes - 1).to_string();
         assert_eq!(
             parse(&values).unwrap_err(),

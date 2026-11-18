@@ -1,7 +1,7 @@
 //! Bounded Core inspection pages, separate from connection capture and transport encoding.
 //!
-//! Each page shows state after one applied transition and leaves out sensitive data. Records are
-//! copies, not references to Core's pools. A page cannot authorize changes or restore state.
+//! Each page is a separate capture of current Core metadata with sensitive data omitted. Records
+//! are copies, not references to Core's pools. A page cannot authorize changes or restore state.
 
 use serde::Serialize;
 
@@ -55,13 +55,15 @@ pub struct ReaderView {
 }
 
 /// A bounded, redacted Core page. Transfer arrays preserve pool positions, including empty slots.
-/// Compare entry pages only at matching event positions. `transfers_truncated` flags a pool beyond
-/// the page limit, not a count of omitted active transfers.
+/// Discard a combined view if event positions differ. Matching positions are evidence of an
+/// unchanged view only for pages from the same Core instance before the counter saturates.
+/// `transfers_truncated` flags a pool beyond the page limit, not a count of omitted active transfers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct CoreSnapshot {
     /// Version of the redacted Core schema.
     pub schema_version: u32,
-    /// In-process transition counter. It saturates and does not survive a restart.
+    /// In-process event counter. Rejected attempts can advance it without changing ownership.
+    /// It saturates and does not survive a restart.
     pub event_position: u64,
     /// Full body-plus-envelope reservations for private uploads.
     pub reserved_bytes: u64,

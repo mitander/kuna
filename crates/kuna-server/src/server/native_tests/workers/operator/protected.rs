@@ -90,132 +90,146 @@ fn protected_operator_diagnosis() {
         "explicit selected nginx is required"
     );
 
-    // Case A: an old descriptor is physically closed but its result is held. The old value remains
-    // pinned and charged after a newer publication fills the logical budget.
-    let mut fixture = Fixture::new(106);
-    fixture.put(b"old");
-    let close = Arc::new(Gate::default());
-    let held = Arc::clone(&close);
-    let count = AtomicUsize::new(0);
-    let mut poller = PollFixture::start(
-        fixture,
-        Controls {
-            after_execute: Some(Arc::new(move |_| {
-                if count.fetch_add(1, Ordering::Relaxed) == 3 {
-                    held.hold();
-                }
-            })),
-            ..Controls::default()
-        },
-    );
-    let release = Release(Arc::clone(&close));
-    let path = enable(&mut poller);
-    let read = poller.request("GET", b'a', 0, b"");
-    assert!(poller.response(read).ends_with(b"\r\n\r\nold"));
-    poller.until(|_| close.entered());
-    let put = poller.request("PUT", b'a', 7, b"healthy");
-    assert!(poller.response(put).starts_with(b"HTTP/1.1 201 "));
-    assert_eq!(
-        &fs::read(poller.fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
-        b"healthy"
-    );
-    let view = protected_capture(&mut poller, &path, "A");
-    assert_eq!(view["core"]["stored_bytes"], 106);
-    assert_eq!(view["core"]["disk_bytes_max"], 106);
-    assert!(
-        view["core"]["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v["reader_count"] == 1)
-    );
-    close.release();
-    poller.until(|p| p.settled(55).is_ok());
-    drop(release);
-    drop(poller);
+    {
+        // Case A: an old descriptor is physically closed but its result is held. The old value remains
+        // pinned and charged after a newer publication fills the logical budget.
+        let mut fixture = Fixture::new(106);
+        fixture.put(b"old");
+        let close = Arc::new(Gate::default());
+        let held = Arc::clone(&close);
+        // Seeding precedes worker startup: open, verify and stream precede the fourth job, close.
+        let count = AtomicUsize::new(0);
+        let mut poller = PollFixture::start(
+            fixture,
+            Controls {
+                after_execute: Some(Arc::new(move |_| {
+                    if count.fetch_add(1, Ordering::Relaxed) == 3 {
+                        held.hold();
+                    }
+                })),
+                ..Controls::default()
+            },
+        );
+        let _release = Release(Arc::clone(&close));
+        let path = enable(&mut poller);
 
-    // Case B: independently injected partial write and failed private unlink retain a physical
-    // private file and the full garbage charge. Restoring returning successful I/O must reclaim it.
-    let injected = Arc::new(Mutex::new(Faults {
-        private_write_bytes_before_failure: Some(1),
-        should_fail_private_unlink: true,
-        ..Faults::default()
-    }));
-    let mut poller = PollFixture::new(Controls {
-        faults: Some(Arc::clone(&injected)),
-        ..Controls::default()
-    });
-    let path = enable(&mut poller);
-    let put = poller.request("PUT", b'a', 3, b"abc");
-    assert!(poller.response(put).is_empty());
-    poller.until(|p| p.fixture.server.io_failure_count >= 2);
-    let private = fs::read_dir(&poller.fixture.directory.0)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
+        let read = poller.request("GET", b'a', 0, b"");
+        assert!(poller.response(read).ends_with(b"\r\n\r\nold"));
+        poller.until(|_| close.entered());
+        let put = poller.request("PUT", b'a', 7, b"healthy");
+        assert!(poller.response(put).starts_with(b"HTTP/1.1 201 "));
+        assert_eq!(
+            &fs::read(poller.fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
+            b"healthy"
+        );
+
+        let view = protected_capture(&mut poller, &path, "A");
+        assert_eq!(view["core"]["stored_bytes"], 106);
+        assert_eq!(view["core"]["disk_bytes_max"], 106);
+        assert!(
+            view["core"]["entries"]
+                .as_array()
                 .unwrap()
-                .to_str()
+                .iter()
+                .any(|v| v["reader_count"] == 1)
+        );
+
+        close.release();
+        poller.until(|p| p.settled(55).is_ok());
+    }
+
+    {
+        // Case B: independently injected partial write and failed private unlink retain a physical
+        // private file and the full garbage charge.
+        let injected = Arc::new(Mutex::new(Faults {
+            private_write_bytes_before_failure: Some(1),
+            should_fail_private_unlink: true,
+            ..Faults::default()
+        }));
+        let mut poller = PollFixture::new(Controls {
+            faults: Some(Arc::clone(&injected)),
+            ..Controls::default()
+        });
+        let path = enable(&mut poller);
+
+        let put = poller.request("PUT", b'a', 3, b"abc");
+        assert!(poller.response(put).is_empty());
+        poller.until(|p| p.fixture.server.io_failure_count >= 2);
+        let private = fs::read_dir(&poller.fixture.directory.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(".upload-")
+            })
+            .unwrap();
+        assert_eq!(&fs::read(&private).unwrap()[48..], b"a");
+
+        let view = protected_capture(&mut poller, &path, "B");
+        assert_eq!(view["core"]["stored_bytes"], 51);
+        assert!(view["io_failure_count"].as_u64().unwrap() >= 2);
+        assert!(
+            view["core"]["entries"]
+                .as_array()
                 .unwrap()
-                .starts_with(".upload-")
-        })
+                .iter()
+                .any(|v| v["state"] == "garbage")
+        );
+
+        // Clearing the unlink fault lets later maintenance reclaim the private file.
+        *injected.lock().unwrap() = Faults::default();
+        poller.until(|p| p.settled(0).is_ok());
+        assert!(!private.exists());
+    }
+
+    {
+        // Case C: eight accepted setup jobs, no worker permitted to dequeue. No private file exists.
+        let mut fixture = Fixture::new(4096);
+        fixture.server.engine = Engine::new(
+            Config {
+                entries_max: 32,
+                uploads_max: 16,
+                readers_max: 16,
+                disk_bytes_max: 4096,
+            },
+            Limits::default(),
+        )
         .unwrap();
-    assert_eq!(&fs::read(&private).unwrap()[48..], b"a");
-    let view = protected_capture(&mut poller, &path, "B");
-    assert_eq!(view["core"]["stored_bytes"], 51);
-    assert!(view["io_failure_count"].as_u64().unwrap() >= 2);
-    assert!(
-        view["core"]["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v["state"] == "garbage")
-    );
-    *injected.lock().unwrap() = Faults::default();
-    poller.until(|p| p.settled(0).is_ok());
-    assert!(!private.exists());
-    drop(poller);
+        let gate = Arc::new(Gate::default());
+        let held = Arc::clone(&gate);
+        let mut poller = PollFixture::start(
+            fixture,
+            Controls {
+                before_dequeue: Some(Arc::new(move || held.hold())),
+                ..Controls::default()
+            },
+        );
+        let _release = Release(Arc::clone(&gate));
+        let path = enable(&mut poller);
 
-    // Case C: eight accepted setup jobs, no worker permitted to dequeue. No private file exists.
-    let mut fixture = Fixture::new(4096);
-    fixture.server.engine = Engine::new(
-        Config {
-            entries_max: 32,
-            uploads_max: 16,
-            readers_max: 16,
-            disk_bytes_max: 4096,
-        },
-        Limits::default(),
-    )
-    .unwrap();
-    let gate = Arc::new(Gate::default());
-    let held = Arc::clone(&gate);
-    let mut poller = PollFixture::start(
-        fixture,
-        Controls {
-            before_dequeue: Some(Arc::new(move || held.hold())),
-            ..Controls::default()
-        },
-    );
-    let _release = Release(Arc::clone(&gate));
-    let path = enable(&mut poller);
-    let mut peers = Vec::new();
-    for key in b'a'..=b'f' {
-        peers.push(poller.request("PUT", key, 2, b"x"));
+        let mut peers = Vec::new();
+        for key in b'a'..=b'f' {
+            peers.push(poller.request("PUT", key, 2, b"x"));
+        }
+        for key in b'0'..=b'1' {
+            peers.push(poller.request("PUT", key, 2, b"x"));
+        }
+        poller.until(|p| p.fixture.server.engine.operations().available == 0);
+
+        let view = protected_capture(&mut poller, &path, "C");
+        assert_eq!(view["readiness"], "saturated");
+        assert_eq!(view["engine"]["available"], 0);
+        assert_eq!(view["engine"]["queued"], 8);
+        assert_eq!(
+            fs::read_dir(&poller.fixture.directory.0).unwrap().count(),
+            2
+        );
+
+        drop(peers);
+        gate.release();
+        poller.until(|p| p.settled(0).is_ok());
     }
-    for key in b'0'..=b'1' {
-        peers.push(poller.request("PUT", key, 2, b"x"));
-    }
-    poller.until(|p| p.fixture.server.engine.operations().available == 0);
-    let view = protected_capture(&mut poller, &path, "C");
-    assert_eq!(view["readiness"], "saturated");
-    assert_eq!(view["engine"]["available"], 0);
-    assert_eq!(view["engine"]["queued"], 8);
-    assert_eq!(
-        fs::read_dir(&poller.fixture.directory.0).unwrap().count(),
-        2
-    );
-    drop(peers);
-    gate.release();
-    poller.until(|p| p.settled(0).is_ok());
 }

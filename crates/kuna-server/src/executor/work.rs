@@ -107,10 +107,11 @@ impl DiskJob {
                 }
             })),
             Self::Write(job) => DiskCompletion::Write(job.execute(files::write_private)),
-            Self::PublishClosed(job) => DiskCompletion::Publication(
-                job.publish(|file, entry, value| store.publish(file, entry, value).is_ok())
-                    .close_publication_file(),
-            ),
+            Self::PublishClosed(job) => {
+                let published =
+                    job.publish(|file, entry, value| store.publish(file, entry, value).is_ok());
+                DiskCompletion::Publication(published.close_publication_file())
+            }
             Self::Cleanup(job) => {
                 DiskCompletion::Cleanup(job.cleanup(|entry| store.remove_private(entry).is_ok()))
             }
