@@ -269,7 +269,7 @@ impl Server {
                 || matches!(request.phase, Phase::OpeningRead(_)))
                 && matches!(request.socket.peek(&mut [0; 1]), Ok(0));
             let views = if matches!(request.phase, Phase::Headers { .. }) {
-                std::array::from_fn(|slot| connections[slot].view(slot))
+                std::array::from_fn(|slot| self.connection_view(slot, &connections[slot]))
             } else {
                 [None; CONNECTION_COUNT]
             };

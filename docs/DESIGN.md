@@ -724,9 +724,10 @@ not an invariant failure.
 ### HTTP continuations and passive maintenance
 
 A connection waiting on disk owns an operation identity, cancellation identity and diagnostic
-progress, not a borrowed worker buffer. Operation-specific pending-request variants determine
-cancellation ownership, diagnostic phase and progress together. Callers cannot independently pair an
-upload cancellation owner with a read phase tag. The driver retains at most one continuation per
+progress, not a borrowed worker buffer. Operation-specific pending-request variants tie cancellation
+ownership to the diagnostic phase. Publication keeps its progress and any rollback authority in the
+driver's pending record. Inspection resolves publication progress by operation identity, and
+completion uses that same progress for the response. The driver retains at most one continuation per
 Engine credit. Completion routing finds that identity among the fixed connection slots. A
 disconnected or reused slot cannot receive an old result. The owner still applies that result and
 retires returned resources. Upload setup, writes, verification, streaming and admission after

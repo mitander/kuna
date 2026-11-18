@@ -9,7 +9,7 @@ use std::{fs::File, mem};
 use kuna_core::{EntryId, Key, ReaderId, UploadId};
 use kuna_engine::{AdmissionId, OperationId, PinnedRead, PrivateFile};
 
-use super::{Error, response, transport::Socket};
+use super::{Error, fatal_invariant, response, transport::Socket};
 use crate::{
     files::TRANSFER_BYTES,
     inspection::{ConnectionPhase, ConnectionView},
@@ -54,7 +54,7 @@ pub(super) enum Phase {
 }
 
 /// Operation-specific cancellation and diagnostic facts, separate from the driver's disk owner.
-/// A publication has no cancellable upload identity. The driver rolls back unissued work first.
+/// Publication leaves progress and rollback ownership with the driver's pending record.
 pub(super) enum PendingRequest {
     Setup {
         upload: UploadId,
@@ -63,9 +63,7 @@ pub(super) enum PendingRequest {
         upload: UploadId,
         written_bytes: u64,
     },
-    Publication {
-        written_bytes: u64,
-    },
+    Publication,
     ReadOpen {
         reader: ReaderId,
     },
@@ -90,7 +88,7 @@ impl PendingRequest {
             | Self::Verification { reader, .. }
             | Self::Streaming { reader, .. } => Owner::Reader(reader),
             Self::Admission { admission } => Owner::Admission(admission),
-            Self::Publication { .. } => Owner::None,
+            Self::Publication => Owner::None,
         }
     }
 
@@ -99,20 +97,19 @@ impl PendingRequest {
             Self::Setup { .. } | Self::ReadOpen { .. } | Self::Admission { .. } => {
                 ConnectionPhase::Headers
             }
-            Self::Write { .. } | Self::Publication { .. } => ConnectionPhase::Upload,
+            Self::Write { .. } | Self::Publication => ConnectionPhase::Upload,
             Self::Verification { .. } => ConnectionPhase::Verify,
             Self::Streaming { .. } => ConnectionPhase::Send,
         }
     }
 
-    fn transferred_bytes(&self) -> u64 {
+    fn transferred_bytes(&self) -> Option<u64> {
         match *self {
-            Self::Write { written_bytes, .. } | Self::Publication { written_bytes } => {
-                written_bytes
-            }
-            Self::Verification { verified_bytes, .. } => verified_bytes,
-            Self::Streaming { streamed_bytes, .. } => streamed_bytes,
-            Self::Setup { .. } | Self::ReadOpen { .. } | Self::Admission { .. } => 0,
+            Self::Write { written_bytes, .. } => Some(written_bytes),
+            Self::Verification { verified_bytes, .. } => Some(verified_bytes),
+            Self::Streaming { streamed_bytes, .. } => Some(streamed_bytes),
+            Self::Setup { .. } | Self::ReadOpen { .. } | Self::Admission { .. } => Some(0),
+            Self::Publication => None,
         }
     }
 }
@@ -188,12 +185,6 @@ impl Connection {
             buffer: vec![0; TRANSFER_BYTES].into_boxed_slice(),
         }
     }
-
-    /// Copies the phase and resource identities without sensitive data.
-    /// Returns `None` for an empty slot.
-    pub(super) fn view(&self, slot: usize) -> Option<ConnectionView> {
-        self.request.as_ref().map(|request| request.view(slot))
-    }
 }
 
 impl Request {
@@ -228,8 +219,10 @@ impl Request {
         buffer: &mut [u8],
         message: response::Message<'_>,
     ) -> Result<(), Error> {
+        // An in-flight publication can only respond through result application.
+        let transferred_bytes = self.phase.transferred_bytes().ok_or(Error::State)?;
         let mut response = Response::encode(buffer, message)?;
-        response.transferred_bytes = self.phase.transferred_bytes();
+        response.transferred_bytes = transferred_bytes;
 
         // Don't return while moving these resources. Dropping them would leave Core records active.
         let previous = mem::replace(&mut self.phase, Phase::Headers { used_bytes: 0 });
@@ -279,7 +272,12 @@ impl Request {
         }
     }
 
-    fn view(&self, slot: usize) -> ConnectionView {
+    /// Copies redacted request facts, resolving pending publication progress through its owner.
+    pub(super) fn view(
+        &self,
+        slot: usize,
+        publication_written_bytes: impl FnOnce(OperationId) -> u64,
+    ) -> ConnectionView {
         let (phase, upload, reader) = match &self.phase {
             Phase::Headers { .. } | Phase::OpeningRead(_) => (ConnectionPhase::Headers, None, None),
             Phase::Admitting(_) => (ConnectionPhase::Headers, None, None),
@@ -303,12 +301,18 @@ impl Request {
             }
         };
 
+        let transferred_bytes = self.phase.transferred_bytes().unwrap_or_else(|| {
+            let Some(operation) = self.pending_operation() else {
+                fatal_invariant();
+            };
+            publication_written_bytes(operation)
+        });
         ConnectionView {
             slot,
             phase,
             upload,
             reader,
-            transferred_bytes: self.phase.transferred_bytes(),
+            transferred_bytes,
             deadline_ms: self.deadline_ms,
         }
     }
@@ -331,15 +335,16 @@ impl Phase {
         }
     }
 
-    fn transferred_bytes(&self) -> u64 {
+    // Pending publication progress lives in the driver. All other phases have local progress.
+    fn transferred_bytes(&self) -> Option<u64> {
         match self {
-            Self::Headers { .. } | Self::OpeningRead(_) | Self::Admitting(_) => 0,
-            Self::CreatingUpload(upload) => upload.written_bytes,
+            Self::Headers { .. } | Self::OpeningRead(_) | Self::Admitting(_) => Some(0),
+            Self::CreatingUpload(upload) => Some(upload.written_bytes),
             Self::Pending { request, .. } => request.transferred_bytes(),
-            Self::Upload(upload) => upload.written_bytes,
-            Self::Verify(read) => read.verified_bytes(),
-            Self::Send(download) => download.read.streamed_bytes(),
-            Self::Response(response) => response.transferred_bytes,
+            Self::Upload(upload) => Some(upload.written_bytes),
+            Self::Verify(read) => Some(read.verified_bytes()),
+            Self::Send(download) => Some(download.read.streamed_bytes()),
+            Self::Response(response) => Some(response.transferred_bytes),
         }
     }
 }
@@ -391,43 +396,43 @@ mod tests {
             (
                 PendingRequest::Setup { upload },
                 ConnectionPhase::Headers,
-                0,
+                Some(0),
                 Owner::Reservation(upload),
             ),
             (
                 PendingRequest::Write { upload, written_bytes: 4 },
                 ConnectionPhase::Upload,
-                4,
+                Some(4),
                 Owner::Reservation(upload),
             ),
             (
-                PendingRequest::Publication { written_bytes: 10 },
+                PendingRequest::Publication,
                 ConnectionPhase::Upload,
-                10,
+                None,
                 Owner::None,
             ),
             (
                 PendingRequest::ReadOpen { reader },
                 ConnectionPhase::Headers,
-                0,
+                Some(0),
                 Owner::Reader(reader),
             ),
             (
                 PendingRequest::Verification { reader, verified_bytes: 6 },
                 ConnectionPhase::Verify,
-                6,
+                Some(6),
                 Owner::Reader(reader),
             ),
             (
                 PendingRequest::Streaming { reader, streamed_bytes: 8 },
                 ConnectionPhase::Send,
-                8,
+                Some(8),
                 Owner::Reader(reader),
             ),
             (
                 PendingRequest::Admission { admission },
                 ConnectionPhase::Headers,
-                0,
+                Some(0),
                 Owner::Admission(admission),
             ),
         ];

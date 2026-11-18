@@ -359,7 +359,13 @@ fn native_worker_late_setup_cannot_deliver_into_a_reused_connection_and_upload_s
         .iter()
         .position(|connection| connection.request.is_some())
         .unwrap();
-    let old = poller.connections[slot].view(slot).unwrap().upload.unwrap();
+    let old = poller
+        .fixture
+        .server
+        .connection_view(slot, &poller.connections[slot])
+        .unwrap()
+        .upload
+        .unwrap();
     drop(a);
     poller.until(|poller| poller.connections[slot].request.is_none());
 
@@ -380,17 +386,13 @@ fn native_worker_late_setup_cannot_deliver_into_a_reused_connection_and_upload_s
     });
     // No client traffic follows release until the obsolete completion has fully settled.
     descriptor.assert_open();
-    assert_eq!(
-        poller.connections[slot].view(slot).unwrap().upload,
-        Some(replacement)
-    );
-    assert_eq!(
-        poller.connections[slot]
-            .view(slot)
-            .unwrap()
-            .transferred_bytes,
-        5
-    );
+    let view = poller
+        .fixture
+        .server
+        .connection_view(slot, &poller.connections[slot])
+        .unwrap();
+    assert_eq!(view.upload, Some(replacement));
+    assert_eq!(view.transferred_bytes, 5);
     assert_eq!(
         poller
             .fixture
@@ -499,6 +501,86 @@ fn native_worker_rejected_publication_remains_cancellable_without_replacing_old_
         &fs::read(poller.fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
         b"old"
     );
+}
+
+#[test]
+#[ignore = "real worker publication and reused HTTP slot: cargo xtask native"]
+fn native_worker_late_publication_settles_without_responding_to_the_reused_slot() {
+    let mut fixture = Fixture::new(4096);
+    let old = fixture.put(b"old");
+    let gate = Arc::new(Gate::default());
+    let held = Arc::clone(&gate);
+    let mut poller = PollFixture::start(
+        fixture,
+        Controls {
+            after_execute: Some(Arc::new(move |_| held.hold())),
+            ..Controls::default()
+        },
+    );
+    let _release = Release(Arc::clone(&gate));
+    let (upload, file) = poller.fixture.written_upload(b"fresh");
+    let entry = poller.fixture.server.engine.upload(upload).unwrap().entry();
+    let descriptor = DescriptorObservation::new(file.file(), &poller.fixture.private_path(entry));
+    let visible = poller.fixture.directory.0.join("a".repeat(64));
+    let (mut connection, mut peer) = connected_pair();
+    let request = connection.request.as_mut().unwrap();
+    request.phase = Phase::Upload(Upload {
+        id: upload,
+        entry,
+        file,
+        body_bytes: 5,
+        written_bytes: 5,
+        buffered_bytes: 0,
+    });
+    poller.fixture.server.publish_upload(request).unwrap();
+    poller.connections[0] = connection;
+    poller.until(|_| gate.entered());
+
+    // The worker renamed and closed the file, but no result has reached the driver yet.
+    descriptor.assert_closed();
+    assert_eq!(&fs::read(&visible).unwrap()[48..], b"fresh");
+    poller.fixture.assert_charges(53, 51);
+    assert_eq!(poller.fixture.server.engine.lookup(key()), Some(old));
+    let view = poller
+        .fixture
+        .server
+        .connection_view(0, &poller.connections[0])
+        .unwrap();
+    assert_eq!(view.phase, ConnectionPhase::Upload);
+    assert_eq!(
+        (view.upload, view.reader, view.transferred_bytes),
+        (None, None, 5)
+    );
+    peer.set_nonblocking(true).unwrap();
+    assert_eq!(
+        peer.read(&mut [0; 1]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    drop(peer);
+    poller
+        .fixture
+        .server
+        .close_connection(&mut poller.connections[0])
+        .unwrap();
+    let replacement = poller.request("GET", b'a', 0, b"");
+    poller.until(|p| {
+        matches!(
+            p.connections[0]
+                .request
+                .as_ref()
+                .map(|request| &request.phase),
+            Some(Phase::OpeningRead(_))
+        )
+    });
+    // The reused slot still cannot open the new name until the old operation is applied.
+    poller.fixture.assert_charges(53, 51);
+    gate.release();
+    let response = poller.response(replacement);
+    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(response.ends_with(b"\r\n\r\nfresh"));
+    poller.until(|p| p.settled(53).is_ok());
+    assert_eq!(poller.fixture.server.engine.lookup(key()), Some(entry));
 }
 
 #[test]

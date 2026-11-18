@@ -414,7 +414,12 @@ fn native_controlled_execution_routes_queued_results_after_request_and_upload_sl
             )
             .unwrap();
     }
-    let old = connections[0].view(0).unwrap().upload.unwrap();
+    let old = fixture
+        .server
+        .connection_view(0, &connections[0])
+        .unwrap()
+        .upload
+        .unwrap();
     assert!(connections[..2].iter().all(|connection| matches!(
         connection.request.as_ref().unwrap().phase,
         Phase::Pending { .. }
@@ -445,7 +450,12 @@ fn native_controlled_execution_routes_queued_results_after_request_and_upload_sl
             b"charlie",
         )
         .unwrap();
-    let replacement = connections[0].view(0).unwrap().upload.unwrap();
+    let replacement = fixture
+        .server
+        .connection_view(0, &connections[0])
+        .unwrap()
+        .upload
+        .unwrap();
     assert_eq!(old.slot(), replacement.slot());
     assert_ne!(old.generation(), replacement.generation());
     assert_eq!(fixture.server.engine.operations().queued, 3);
@@ -459,7 +469,14 @@ fn native_controlled_execution_routes_queued_results_after_request_and_upload_sl
             connection.request.as_ref().unwrap().phase,
             Phase::Response(_)
         ));
-        assert_eq!(connection.view(0).unwrap().transferred_bytes, progress);
+        assert_eq!(
+            fixture
+                .server
+                .connection_view(0, connection)
+                .unwrap()
+                .transferred_bytes,
+            progress
+        );
     }
     assert_eq!(
         &fs::read(fixture.directory.0.join("b".repeat(64))).unwrap()[48..],
@@ -1172,7 +1189,7 @@ fn native_response_changes_preserve_nonzero_upload_verification_and_stream_progr
     let mut fixture = Fixture::new(1024 * 1024);
     let (mut connection, _peer) = connected_pair();
     fixture.begin_upload(&mut connection, 8, b"abc").unwrap();
-    let before = connection.view(0).unwrap();
+    let before = fixture.server.connection_view(0, &connection).unwrap();
     assert_eq!(before.transferred_bytes, 3);
     for _ in 0..2 {
         connection
@@ -1181,7 +1198,7 @@ fn native_response_changes_preserve_nonzero_upload_verification_and_stream_progr
             .unwrap()
             .respond(&mut connection.buffer, response::INVALID_BODY)
             .unwrap();
-        let view = connection.view(0).unwrap();
+        let view = fixture.server.connection_view(0, &connection).unwrap();
         assert_eq!(view.upload, before.upload);
         assert_eq!(view.transferred_bytes, 3);
     }
@@ -1193,7 +1210,14 @@ fn native_response_changes_preserve_nonzero_upload_verification_and_stream_progr
             .respond(&mut [0; 1], response::INVALID_BODY),
         Err(Error::ResponseTooLarge)
     );
-    assert_eq!(connection.view(0).unwrap().transferred_bytes, 3);
+    assert_eq!(
+        fixture
+            .server
+            .connection_view(0, &connection)
+            .unwrap()
+            .transferred_bytes,
+        3
+    );
     fixture.close_connection(&mut connection).unwrap();
     fixture.cleanup_step().unwrap();
     fixture.assert_charges(0, 0);
@@ -1209,7 +1233,14 @@ fn native_response_changes_preserve_nonzero_upload_verification_and_stream_progr
             .write_upload_chunk(&mut upload, chunk.len())
             .unwrap();
     }
-    assert_eq!(upload.view(0).unwrap().transferred_bytes, body.len() as u64);
+    assert_eq!(
+        fixture
+            .server
+            .connection_view(0, &upload)
+            .unwrap()
+            .transferred_bytes,
+        body.len() as u64
+    );
     fixture.close_connection(&mut upload).unwrap();
 
     for streaming in [false, true] {
@@ -1237,7 +1268,7 @@ fn native_response_changes_preserve_nonzero_upload_verification_and_stream_progr
                 .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT])
                 .unwrap();
         }
-        let before = connection.view(0).unwrap();
+        let before = fixture.server.connection_view(0, &connection).unwrap();
         assert_eq!(before.transferred_bytes, 65536);
         let file = match &connection.request.as_ref().unwrap().phase {
             Phase::Verify(read) => read.file().unwrap(),
@@ -1253,8 +1284,9 @@ fn native_response_changes_preserve_nonzero_upload_verification_and_stream_progr
                 .unwrap()
                 .respond(&mut connection.buffer, response::READ_FAILED)
                 .unwrap();
-            assert_eq!(connection.view(0).unwrap().reader, before.reader);
-            assert_eq!(connection.view(0).unwrap().transferred_bytes, 65536);
+            let view = fixture.server.connection_view(0, &connection).unwrap();
+            assert_eq!(view.reader, before.reader);
+            assert_eq!(view.transferred_bytes, 65536);
             descriptor.assert_open();
         }
         assert_eq!(
@@ -1265,7 +1297,14 @@ fn native_response_changes_preserve_nonzero_upload_verification_and_stream_progr
                 .respond(&mut [0; 1], response::READ_FAILED),
             Err(Error::ResponseTooLarge)
         );
-        assert_eq!(connection.view(0).unwrap().transferred_bytes, 65536);
+        assert_eq!(
+            fixture
+                .server
+                .connection_view(0, &connection)
+                .unwrap()
+                .transferred_bytes,
+            65536
+        );
         descriptor.assert_open();
         fixture.close_connection(&mut connection).unwrap();
         descriptor.assert_closed();
@@ -1349,7 +1388,7 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
             expected_body,
             "{damage:?}"
         );
-        let view = connection.view(0).unwrap();
+        let view = fixture.server.connection_view(0, &connection).unwrap();
         assert_eq!(view.phase, ConnectionPhase::Response);
         assert!(view.reader.is_some());
         assert_eq!(fixture.server.engine.entry(old).unwrap().reader_count(), 1);
@@ -1361,7 +1400,14 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
             .unwrap()
             .respond(&mut [0; 1], response::READ_FAILED);
         assert!(matches!(result, Err(Error::ResponseTooLarge)));
-        assert_eq!(connection.view(0).unwrap().reader, view.reader);
+        assert_eq!(
+            fixture
+                .server
+                .connection_view(0, &connection)
+                .unwrap()
+                .reader,
+            view.reader
+        );
 
         fixture.put(b"newer");
         let Phase::Response(response) = &connection.request.as_ref().unwrap().phase else {

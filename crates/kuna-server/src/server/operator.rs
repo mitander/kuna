@@ -259,7 +259,7 @@ impl Server {
         let Some(mut operator) = self.operator.take() else {
             return Ok(());
         };
-        let views = std::array::from_fn(|slot| connections[slot].view(slot));
+        let views = std::array::from_fn(|slot| self.connection_view(slot, &connections[slot]));
         let result = operator.turn(self, &views);
         self.operator = Some(operator);
         result

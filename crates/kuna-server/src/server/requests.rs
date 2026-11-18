@@ -290,10 +290,7 @@ impl Server {
                 };
             }
         };
-        request.wait(
-            job.id(),
-            PendingRequest::Publication { written_bytes: upload.written_bytes },
-        );
+        request.wait(job.id(), PendingRequest::Publication);
         self.enqueue(
             DiskJob::PublishClosed(job),
             Continuation::Publish {

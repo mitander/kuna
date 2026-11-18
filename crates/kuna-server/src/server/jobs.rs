@@ -8,9 +8,9 @@ use std::fs::File;
 use kuna_engine::{Closing, OPERATIONS_MAX, OperationError, OperationId};
 
 use super::{
-    Admission, CONNECTION_COUNT, Connection, DiskJob, Download, EntryState, Error, Output, Phase,
-    ReadFailure, Request, Response, Server, Upload, UploadStart, fatal_invariant, operation_error,
-    read_error, response,
+    Admission, CONNECTION_COUNT, Connection, ConnectionView, DiskJob, Download, EntryState, Error,
+    Output, Phase, ReadFailure, Request, Response, Server, Upload, UploadStart, fatal_invariant,
+    operation_error, read_error, response,
 };
 use crate::executor::{Event, Returned, work::DiskCompletion};
 
@@ -398,6 +398,30 @@ impl Server {
         Ok(())
     }
 
+    /// Projects the connection's applied facts. A suspended publication must still have a
+    /// driver continuation under the same operation identity.
+    pub(super) fn connection_view(
+        &self,
+        slot: usize,
+        connection: &Connection,
+    ) -> Option<ConnectionView> {
+        let request = connection.request.as_ref()?;
+        Some(request.view(slot, |id| match self.pending_by_id(id) {
+            Some(Pending {
+                continuation: Continuation::Publish { written_bytes, .. },
+                ..
+            }) => *written_bytes,
+            _ => fatal_invariant(),
+        }))
+    }
+
+    fn pending_by_id(&self, id: OperationId) -> Option<&Pending> {
+        self.pending
+            .iter()
+            .flatten()
+            .find(|pending| pending.id == id)
+    }
+
     pub(super) fn pending_incomplete_upload(&self, request: &Request) -> bool {
         if let Phase::Admitting(admission) = &request.phase {
             return (admission.initial_bytes as u64) < admission.body_bytes;
@@ -405,10 +429,7 @@ impl Server {
         let Some(id) = request.pending_operation() else {
             return false;
         };
-        self.pending
-            .iter()
-            .flatten()
-            .find(|pending| pending.id == id)
+        self.pending_by_id(id)
             .is_some_and(|pending| match &pending.continuation {
                 Continuation::Setup(start) | Continuation::Write(start) => {
                     start.written_bytes + (start.buffered_bytes as u64) < start.body_bytes
