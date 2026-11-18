@@ -69,7 +69,7 @@ use serde::Serialize;
 
 use self::operation::Phase;
 pub use self::{
-    admission::{AdmissionId, AdmissionProgress},
+    admission::{AdmissionId, AdmissionProgress, AdmissionStart},
     close::{CloseCompletion, CloseJob, Closing},
     eviction::{EvictionCompletion, EvictionJob, EvictionOperation},
     lifecycle::{

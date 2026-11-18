@@ -4,7 +4,7 @@
 //! stays in jobs, while polling supplies readiness, deadlines and opportunities to make progress.
 
 use kuna_core::{Failure, Key};
-use kuna_engine::{AdmissionProgress, OperationError};
+use kuna_engine::{AdmissionProgress, AdmissionStart, OperationError};
 use rustix::event::PollFlags;
 
 use super::{
@@ -144,29 +144,14 @@ impl Server {
                 Err(error) => return Err(operation_error(error)),
             }
         } else {
-            if self.engine.admission_owner().is_some() {
-                return Ok(());
-            }
             match self
                 .engine
-                .begin_upload(admission.key, admission.body_bytes)
+                .begin_admission(admission.key, admission.body_bytes)
             {
-                Ok(upload) => Some(upload),
-                Err(Failure::Capacity | Failure::MetadataFull)
-                    if self
-                        .engine
-                        .config()
-                        .upload_fits_empty_store(admission.body_bytes) =>
-                {
-                    match self
-                        .engine
-                        .prepare_admission(admission.key, admission.body_bytes)
-                    {
-                        Ok(owner) => admission.pressure = Some(owner),
-                        Err(failure) => {
-                            return request.respond(buffer, upload_rejection(failure.into())?);
-                        }
-                    }
+                Ok(AdmissionStart::Reserved(upload)) => Some(upload),
+                Ok(AdmissionStart::WaitForPressure) => return Ok(()),
+                Ok(AdmissionStart::Reclaim(owner)) => {
+                    admission.pressure = Some(owner);
                     None
                 }
                 Err(failure) => return request.respond(buffer, upload_rejection(failure.into())?),

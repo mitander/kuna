@@ -422,11 +422,15 @@ body-plus-envelope charge larger than the total configured logical byte budget. 
 that upload fit even in an empty store, so it must not discard useful values. This check is not a
 general side-effect-free rejection promise: other pressure attempts may evict before failing.
 
+Engine owns the initial admission decision. A new request waits behind an existing pressure owner so
+it cannot spend reclaimed capacity. Otherwise Engine tries the full reservation. Only byte or entry
+pressure can lead to reclamation. Before Engine claims the pressure owner, Core checks the key,
+object bound, empty-store fit and currently available upload/request identities. Callers that do not
+allow eviction can still request a reservation directly.
+
 A single-victim retry can reject a larger artifact even when several eligible values would make
-room. Engine instead owns one resumable pressure admission. Before claiming it, Core checks the key,
-object bound, empty-store fit and currently available upload/request identities. The intent retains
-the key, full body length, a nonwrapping admission identity and remaining scan budget. It allocates
-no additional pool. Other new admissions wait behind it so they cannot spend reclaimed capacity.
+room. Engine instead owns one resumable pressure admission. The intent retains the key, full body
+length, a nonwrapping admission identity and remaining scan budget. It allocates no additional pool.
 Already-reserved uploads, reads and settlement remain eligible.
 
 Eviction starts with the oldest live publication. Rotating through reusable slots could put a newly

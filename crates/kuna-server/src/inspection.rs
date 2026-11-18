@@ -194,10 +194,13 @@ mod tests {
     #[test]
     fn unit_pressure_admission_capture_reports_ownership_without_keys_or_mutation() {
         let mut state =
-            kuna_engine::Engine::new(Config::standard(1024), kuna_engine::Limits::default())
-                .unwrap();
+            kuna_engine::Engine::new(Config::standard(67), kuna_engine::Limits::default()).unwrap();
         let key = Key::object(&[b'a'; 64]).unwrap();
-        let owner = state.prepare_admission(key, 19).unwrap();
+        state.recover_value(Key::Probe, 19, [7; 32]).unwrap();
+        let kuna_engine::AdmissionStart::Reclaim(owner) = state.begin_admission(key, 19).unwrap()
+        else {
+            panic!("the full store must start reclamation");
+        };
         let before = state.inspect(0);
         let operations_before = state.operations();
         let mut output = [0; CAPTURE_BYTES_MAX];

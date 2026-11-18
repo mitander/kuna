@@ -27,6 +27,17 @@ pub(crate) struct PressureAdmission {
     pub(crate) is_cancelled: bool,
 }
 
+/// The initial decision for a new upload that permits reclamation.
+#[derive(Debug, Eq, PartialEq)]
+pub enum AdmissionStart {
+    /// Core reserved the full upload. The caller now owns its setup and cancellation.
+    Reserved(UploadId),
+    /// Another admission owns reclamation. Retry without claiming any resources.
+    WaitForPressure,
+    /// This attempt owns reclamation. Advance or cancel it by this identity.
+    Reclaim(AdmissionId),
+}
+
 /// One nonblocking admission turn. Only Evict needs physical execution before another turn.
 pub enum AdmissionProgress {
     /// Core reserved the complete upload. The pressure owner is released.
@@ -43,13 +54,24 @@ impl Engine {
         self.admission.map(|admission| admission.id)
     }
 
-    /// Claims the single pressure owner before destructive eviction. Checks nonreclaimable upload
-    /// resources first. Other new admissions must wait until reservation or cancellation settles.
-    /// Existing reads/uploads and operation settlement do not wait for this owner. No I/O occurs.
-    pub fn prepare_admission(&mut self, key: Key, body_bytes: u64) -> Result<AdmissionId, Failure> {
-        if self.admission.is_some() || self.has_namespace_conflict(key) {
-            return Err(Failure::Busy);
+    /// Tries full reservation or claims bounded reclamation if eviction can help. Waiting behind
+    /// an existing pressure owner leaves diagnostics and resources untouched. Without such an
+    /// owner, a same-key conflict is rejected, not deferred. No victim is selected here.
+    /// Use [`Engine::begin_upload`] to reserve without permitting eviction.
+    pub fn begin_admission(
+        &mut self,
+        key: Key,
+        body_bytes: u64,
+    ) -> Result<AdmissionStart, Failure> {
+        if self.admission.is_some() {
+            return Ok(AdmissionStart::WaitForPressure);
         }
+        match self.begin_upload(key, body_bytes) {
+            Ok(upload) => return Ok(AdmissionStart::Reserved(upload)),
+            Err(Failure::Capacity | Failure::MetadataFull) => {}
+            Err(failure) => return Err(failure),
+        }
+
         self.core.check_reclamation(key, body_bytes)?;
         let generation = self
             .admission_generation
@@ -66,7 +88,7 @@ impl Engine {
             pending: None,
             is_cancelled: false,
         });
-        Ok(id)
+        Ok(AdmissionStart::Reclaim(id))
     }
 
     /// Tries the full reservation, otherwise examines at most scan_max remaining pool slots and

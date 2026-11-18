@@ -378,7 +378,7 @@ impl Response {
 #[cfg(test)]
 mod tests {
     use kuna_core::Config;
-    use kuna_engine::{Engine, Limits};
+    use kuna_engine::{AdmissionStart, Engine, Limits};
 
     use super::*;
 
@@ -390,8 +390,13 @@ mod tests {
         engine.recover_value(key, 10, [1; 32]).unwrap();
         let open = engine.prepare_read::<()>(key).unwrap().unwrap();
         let reader = open.reader();
-        let mut admission_engine = Engine::new(Config::standard(1024), Limits::default()).unwrap();
-        let admission = admission_engine.prepare_admission(Key::Probe, 10).unwrap();
+        let mut admission_engine = Engine::new(Config::standard(58), Limits::default()).unwrap();
+        admission_engine.recover_value(key, 10, [1; 32]).unwrap();
+        let AdmissionStart::Reclaim(admission) =
+            admission_engine.begin_admission(Key::Probe, 10).unwrap()
+        else {
+            panic!("the full store must start reclamation");
+        };
         let cases = [
             (
                 PendingRequest::Setup { upload },

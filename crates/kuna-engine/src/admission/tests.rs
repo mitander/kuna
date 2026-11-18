@@ -35,6 +35,13 @@ fn issue<P>(engine: &mut Engine, job: Job<P>) -> Job<P> {
     issued.unwrap()
 }
 
+fn start_pressure(engine: &mut Engine, key: Key, body_bytes: u64) -> AdmissionId {
+    match engine.begin_admission(key, body_bytes).unwrap() {
+        AdmissionStart::Reclaim(id) => id,
+        other => panic!("expected reclamation, got {other:?}"),
+    }
+}
+
 fn victim(engine: &mut Engine, owner: AdmissionId, scan_max: usize) -> EvictionJob {
     match engine.progress_admission(owner, scan_max).unwrap() {
         AdmissionProgress::Evict(job) => job,
@@ -43,9 +50,94 @@ fn victim(engine: &mut Engine, owner: AdmissionId, scan_max: usize) -> EvictionJ
 }
 
 #[test]
+fn unit_admission_reserves_immediately_and_rejects_a_same_key_conflict() {
+    let mut engine = Engine::new(Config::standard(100), Limits::default()).unwrap();
+    let AdmissionStart::Reserved(upload) = engine.begin_admission(key(0), 2).unwrap() else {
+        panic!("the upload fits without reclamation");
+    };
+    assert!(engine.upload(upload).is_some());
+    assert_eq!(engine.inspect(0).reserved_bytes, 50);
+    assert_eq!(engine.begin_admission(key(0), 1), Err(Failure::Busy));
+    assert!(engine.admission_owner().is_none());
+    assert_eq!(engine.operations().available, 8);
+    assert_eq!(engine.inspect(0).reserved_bytes, 50);
+    assert_eq!(engine.inspect(0).stored_bytes, 0);
+}
+
+#[test]
+fn unit_admission_rejects_an_impossible_charge_without_claiming_pressure() {
+    let mut engine = full();
+    let mut without_eviction = full();
+    // The full charge is 295 bytes. Even evicting all six values would recover only 294.
+    assert_eq!(
+        without_eviction.begin_upload(key(6), 247),
+        Err(Failure::Capacity)
+    );
+    let before = engine.operations();
+    assert_eq!(engine.begin_admission(key(6), 247), Err(Failure::Capacity));
+    assert_eq!(engine.inspect(0), without_eviction.inspect(0));
+    assert_eq!(engine.operations(), before);
+    assert!(engine.admission_owner().is_none());
+    assert_eq!(engine.inspect(0).stored_bytes, 294);
+    assert!((0..6).all(|index| engine.lookup(key(index)).is_some()));
+}
+
+#[test]
+fn unit_admission_waits_behind_pressure_even_when_the_key_is_fenced() {
+    let mut engine = full();
+    let open = engine.prepare_read::<()>(key(0)).unwrap().unwrap();
+    let owner = start_pressure(&mut engine, key(6), 98);
+    let core_before = engine.inspect(0);
+    let operations_before = engine.operations();
+
+    assert_eq!(
+        engine.begin_admission(key(0), 1),
+        Ok(AdmissionStart::WaitForPressure)
+    );
+    assert_eq!(engine.inspect(0), core_before);
+    assert_eq!(engine.operations(), operations_before);
+
+    engine.cancel_admission(owner).unwrap();
+    assert_eq!(engine.begin_admission(key(0), 1), Err(Failure::Busy));
+    assert_eq!(engine.inspect(0), core_before);
+    assert!(engine.admission_owner().is_none());
+    engine.rollback_read(open).unwrap();
+}
+
+#[test]
+fn unit_admission_does_not_reclaim_when_the_upload_pool_is_full() {
+    let mut engine = Engine::new(
+        Config { uploads_max: 1, ..Config::standard(98) },
+        Limits::default(),
+    )
+    .unwrap();
+    engine.recover_value(key(0), 1, [7; 32]).unwrap();
+    let live = engine.lookup(key(0)).unwrap();
+    engine.begin_upload(key(1), 1).unwrap();
+    let core_before = engine.inspect(0);
+    let operations_before = engine.operations();
+
+    // A third 49-byte charge would fit after eviction, but eviction cannot free an upload slot.
+    assert_eq!(engine.begin_admission(key(2), 1), Err(Failure::UploadsFull));
+    let after = engine.inspect(0);
+    assert_eq!(after.stored_bytes, 49);
+    assert_eq!(after.reserved_bytes, 49);
+    assert_eq!(after.event_position, core_before.event_position + 1);
+    assert_eq!(
+        after.admission_rejection_count,
+        core_before.admission_rejection_count + 1
+    );
+    assert_eq!(after.last_admission_failure, Some(Failure::Capacity));
+    assert_eq!(after.entries, core_before.entries);
+    assert_eq!(after.uploads, core_before.uploads);
+    assert_eq!(engine.lookup(key(0)), Some(live));
+    assert_eq!(engine.operations(), operations_before);
+}
+
+#[test]
 fn unit_pressure_evicts_older_unpinned_value_before_a_reused_slot() {
     let mut engine = Engine::new(
-        Config { entries_max: 4, ..Config::standard(196) },
+        Config { entries_max: 4, ..Config::standard(1024) },
         Limits::default(),
     )
     .unwrap();
@@ -59,7 +151,8 @@ fn unit_pressure_evicts_older_unpinned_value_before_a_reused_slot() {
     engine.finished(completion.receipt()).unwrap();
     let pin = engine.apply_read(completion, &mut []).unwrap().read;
 
-    let owner = engine.prepare_admission(key(4), 1).unwrap();
+    // The byte budget has room, but all four entry slots are occupied.
+    let owner = start_pressure(&mut engine, key(4), 1);
     assert!(matches!(
         engine.progress_admission(owner, 1).unwrap(),
         AdmissionProgress::Continue
@@ -99,8 +192,17 @@ fn unit_pressure_evicts_older_unpinned_value_before_a_reused_slot() {
 #[test]
 fn unit_pressure_admission_reclaims_multiple_values_without_losing_capacity_to_competitors() {
     let mut engine = full();
-    let owner = engine.prepare_admission(key(6), 98).unwrap();
-    assert_eq!(engine.prepare_admission(key(7), 0), Err(Failure::Busy));
+    assert_eq!(engine.begin_upload(key(6), 98), Err(Failure::Capacity));
+    assert!(engine.admission_owner().is_none());
+    let owner = start_pressure(&mut engine, key(6), 98);
+    let core_before = engine.inspect(0);
+    let operations_before = engine.operations();
+    assert_eq!(
+        engine.begin_admission(key(7), 0),
+        Ok(AdmissionStart::WaitForPressure)
+    );
+    assert_eq!(engine.inspect(0), core_before);
+    assert_eq!(engine.operations(), operations_before);
     assert_eq!(engine.begin_upload(key(7), 0), Err(Failure::Busy));
 
     // Six literal (1 + 48)-byte values fill 294 bytes. A 146-byte reservation needs three
@@ -164,7 +266,7 @@ fn unit_pressure_scan_budget_and_credit_exhaustion_do_not_turn_into_unbounded_re
         engine.finished(completion.receipt()).unwrap();
         pins.push(engine.apply_read(completion, &mut []).unwrap().read);
     }
-    let owner = engine.prepare_admission(key(6), 98).unwrap();
+    let owner = start_pressure(&mut engine, key(6), 98);
     // Only the six live entries are visited. The two free slots do not prolong failure.
     for remaining in (3..8).rev() {
         assert!(matches!(
@@ -207,7 +309,7 @@ fn unit_pressure_scan_budget_and_credit_exhaustion_do_not_turn_into_unbounded_re
     )
     .unwrap();
     small.recover_value(key(0), 1, [0; 32]).unwrap();
-    let owner = small.prepare_admission(key(1), 1).unwrap();
+    let owner = start_pressure(&mut small, key(1), 1);
     let open = small.prepare_read::<()>(key(0)).unwrap().unwrap();
     assert_eq!(
         small.progress_admission(owner, 2).err(),
@@ -229,7 +331,7 @@ fn unit_pressure_scan_budget_and_credit_exhaustion_do_not_turn_into_unbounded_re
 fn unit_cancelled_and_unknown_pressure_evictions_retain_the_owner_until_settlement() {
     for known_outcome in [None, Some(false), Some(true)] {
         let mut engine = full();
-        let owner = engine.prepare_admission(key(6), 98).unwrap();
+        let owner = start_pressure(&mut engine, key(6), 98);
         let job = victim(&mut engine, owner, 1);
         let job = issue(&mut engine, job);
         let completion = job.evict(|_| known_outcome.unwrap_or(true));
@@ -260,7 +362,7 @@ fn unit_cancelled_and_unknown_pressure_evictions_retain_the_owner_until_settleme
 #[test]
 fn unit_pressure_rollback_and_stale_cancellation_cannot_release_another_owner() {
     let mut engine = full();
-    let old = engine.prepare_admission(key(6), 98).unwrap();
+    let old = start_pressure(&mut engine, key(6), 98);
     let job = victim(&mut engine, old, 1);
     let (_, job) = engine
         .submit(job, Submission::Rejected)
@@ -271,7 +373,7 @@ fn unit_pressure_rollback_and_stale_cancellation_cannot_release_another_owner() 
     engine.rollback_eviction(job).unwrap();
     assert!(engine.admission_owner().is_none());
     assert_eq!(engine.inspect(0).stored_bytes, 294);
-    let current = engine.prepare_admission(key(6), 98).unwrap();
+    let current = start_pressure(&mut engine, key(6), 98);
     assert_ne!(current, old);
     let before = engine.operations();
     assert_eq!(engine.cancel_admission(old), Err(OperationError::State));
@@ -279,9 +381,6 @@ fn unit_pressure_rollback_and_stale_cancellation_cannot_release_another_owner() 
     assert_eq!(engine.admission_owner(), Some(current));
     engine.cancel_admission(current).unwrap();
     engine.admission_generation = u64::MAX;
-    assert_eq!(
-        engine.prepare_admission(key(6), 98),
-        Err(Failure::Exhausted)
-    );
+    assert_eq!(engine.begin_admission(key(6), 98), Err(Failure::Exhausted));
     assert!(engine.admission_owner().is_none());
 }
