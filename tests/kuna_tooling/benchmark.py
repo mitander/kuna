@@ -177,17 +177,17 @@ def main() -> None:
         raise ValueError("KUNA_BENCH_REPETITIONS must be between 1 and 5")
 
     standalone = os.environ.get("KUNA_BENCH_STANDALONE", "0")
-    if standalone not in {"0", "1"}:
-        raise ValueError("KUNA_BENCH_STANDALONE must be 0 or 1")
+    if standalone not in {"0", "1", "capacity"}:
+        raise ValueError("KUNA_BENCH_STANDALONE must be 0, 1 or capacity")
 
-    configuration = {
+    configuration: dict[str, object] = {
         "repetitions": repetition_count,
         "transfer_quota_bytes": TRANSFER_QUOTA_BYTES,
         "pressure_quota_bytes": PRESSURE_QUOTA_BYTES,
         "response_hashing": True,
     }
-    if standalone == "1":
-        configuration["standalone"] = True
+    if standalone != "0":
+        configuration["standalone"] = True if standalone == "1" else standalone
     write_json(evidence / "benchmark-identity.json", measurement_identity(evidence, configuration))
 
     repetitions: list[list[WorkloadResult | InspectionPairResult]] = []
@@ -203,6 +203,10 @@ def main() -> None:
         from kuna_tooling.benchmark_standalone import baseline
 
         baseline(evidence)
+    elif standalone == "capacity":
+        from kuna_tooling.benchmark_capacity import capacity
+
+        capacity(evidence)
     write_json(
         evidence / "benchmark-completed.json", {"completed": True, "repetitions": repetition_count}
     )

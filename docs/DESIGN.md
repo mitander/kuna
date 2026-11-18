@@ -257,7 +257,7 @@ sockets. Implementation is not installed-service or useful-capacity qualificatio
 
 | Area              | Implemented                                                                                                 | Remaining qualification                                                                              |
 | ----------------- | ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Storage lifecycle | Private uploads, complete publication, verified reads, pinned replacement and bounded multi-victim eviction | Useful sustained capacity and the claimed installed/client route                                     |
+| Storage lifecycle | Private uploads, complete publication, verified reads, pinned replacement and bounded multi-victim eviction | Installed/client route and capacity beyond the tested envelope                                       |
 | Disk execution    | Bounded workers and returns, pending HTTP phases, off-owner close, passive cleanup and returning-I/O drain  | Installed shutdown/lifecycle and operating resource budgets. Blocked syscalls remain noncancellable. |
 | Protected access  | nginx TLS and reader/writer/operator roles, private data/operator sockets and bounded operator admission    | Installed assembly, proxy authentication/load budget and release-profile evidence                    |
 
@@ -429,14 +429,21 @@ the key, full body length, a nonwrapping admission identity and remaining scan b
 no additional pool. Other new admissions wait behind it so they cannot spend reclaimed capacity.
 Already-reserved uploads, reads and settlement remain eligible.
 
-Eviction rotates through Core's existing cursor to find an unpinned, unfenced live value. Each
-connection turn examines at most 16 victim-scan slots and selects at most one unlink. A skipped slot
-consumes budget too. Across all turns, one attempt examines at most entries_max slots. The owner
-applies the selected unlink before another admission turn, and reserves the full upload as soon as
-it fits. Private-file creation and body work begin only after that reservation. Operation pressure
-consumes no scan budget. While a byte deficit remains, a constant-work budget check avoids repeating
-Core's linear admission scans. Entry/identity checks still have their existing pool-scan costs when
-enough bytes are available.
+Eviction starts with the oldest live publication. Rotating through reusable slots could put a newly
+published value directly in the path of eviction while older values remained. Core instead links the
+live entries in publication order. Publication appends and retirement unlinks in constant work using
+links in the existing entry pool. Replacement counts as a new publication. Reads do not change the
+order, and recovery rebuilds it in recovery traversal order rather than persisting age on disk.
+
+Each pressure admission starts at the head and walks the same order across connection turns. A turn
+examines at most 16 live entries and selects at most one unlink. Pinned and namespace-fenced entries
+consume a visit and are skipped for this attempt. Retirement between turns advances the cursor if it
+removes the next entry, so a reused slot cannot redirect the scan. An attempt stops at the end of
+the order or after `entries_max` visits. The owner applies the selected unlink before another turn
+and reserves the full upload as soon as it fits. Private-file creation and body work begin only
+after that reservation. Operation pressure consumes no scan budget. While a byte deficit remains, a
+constant-work budget check avoids repeating Core's linear admission scans. Entry and identity checks
+still have their existing pool-scan costs when enough bytes are available.
 
 An admission keeps the request's original ten-second deadline. Cancellation rolls back an unissued
 victim and releases its intent. An issued unlink instead retains its credit, key-local fence and
@@ -455,18 +462,18 @@ stuck unlink can delay new admissions even when other workers are available. Rea
 and settlement do not share that gate. Parallel pressure owners would need evidence that this
 tradeoff limits useful service, plus explicit capacity claims and bounds of their own.
 
-A bounded scan is not necessarily a cheap scan. Measure useful admissions and retention at the
-intended entry count, as well as work per request. Fast rejection isn't the goal. Sustained capacity
-and the larger operating profile remain unqualified.
+The [sustained capacity trial](testing/measurements.md#sustained-trial-result) checks that the scan
+retains recent values under both byte and entry pressure. Its result does not extend to larger
+caches.
 
 **Proposed mechanisms.**
 
-CLOCK is an initial retention candidate, not an adopted eviction requirement. A startup-sized
-capped-bucket index is a candidate response to linear lookup cost, not a requirement to invent a
-container. It would need exact full-key comparisons, explicit collision rejection, a claimed pending
-record before destructive eviction, accounted recovery overflow and measured costs. Compare
-retention using actual object sizes, pins, replacement and build outcomes. Select one mechanism
-against the capacity requirements; do not add a policy framework merely to retain experiments.
+Publication order does not promise LRU or hot-set retention. A startup-sized capped-bucket index is
+a candidate response to linear lookup cost, not a requirement to invent a container. It would need
+exact full-key comparisons, explicit collision rejection, a claimed pending record before
+destructive eviction, accounted recovery overflow and measured costs. Compare retention using actual
+object sizes, pins, replacement and build outcomes. Select one mechanism against the capacity
+requirements; do not add a policy framework merely to retain experiments.
 
 ## Coordination and resource ownership
 
@@ -1064,11 +1071,9 @@ Four simultaneous consumer operations are the selected service load, not a reduc
 sixteen connection slots. Provision at least 1 GiB of free physical space and 1,000 free inodes
 beyond the populated cache. All writers remain trusted across the whole cache.
 
-These are proposed qualification inputs, not measured host minimums or current support. Starting at
-the defaults bounds the initial claim without assuming linear lookup and eager recovery scale to
-65,536 entries. The former 32-GiB/65,536-entry candidate is not selected. The finite
-[baseline study](testing/measurements.md#standalone-operating-envelope-baseline) informs this
-decision. Sustained full-cache and installed-route qualification remain separate.
+The [sustained trial](testing/measurements.md#sustained-trial-result) met these bounds on the tested
+VM. They are not measured host minimums or installed-route qualification. The former
+32-GiB/65,536-entry candidate is not selected.
 
 The Rust allocation meter totals allocation calls and requested bytes over time, including library
 and runtime startup and recovery. It doesn't measure live heap, allocator bookkeeping, libc, stacks,

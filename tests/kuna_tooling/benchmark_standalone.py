@@ -13,6 +13,8 @@ import platform
 import socket
 import subprocess
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -57,16 +59,19 @@ class Operation(TypedDict):
     elapsed_ms: float
 
 
-def inspection(daemon: Daemon) -> dict[str, object]:
+def inspection(daemon: Daemon, slot: int = 0) -> dict[str, object]:
     if daemon.operator_socket is None:
         raise RuntimeError("standalone baseline requires the separate operator socket")
     connection = UnixHTTPConnection(daemon.operator_socket)
     try:
-        connection.request("GET", "/_inspect")
+        connection.request("GET", f"/_inspect?slot={slot}")
         response = connection.getresponse()
         if response.status != 200:
             raise RuntimeError("baseline inspection failed")
-        return object_record(json.loads(response.read()))
+        record = object_record(json.loads(response.read(65537)))
+        if daemon.process is None or record["process_id"] != daemon.process.pid:
+            raise RuntimeError("inspection did not identify the owned daemon")
+        return record
     finally:
         connection.close()
 
@@ -110,16 +115,19 @@ class Window:
         self.deadline = deadline
         self.observations = observations
 
-    def operation(self, item: tuple[str, Value]) -> Operation:
+    def operation(self, item: tuple[str, Value], *, due: float | None = None) -> Operation:
         if time.monotonic() >= self.deadline:
             raise RuntimeError("standalone study exhausted its execution budget")
         method, value = item
-        # Generation and expected hashing are preparation, outside the request timing boundary.
+        # The exploratory baseline excludes preparation. A scheduled offer charges it to its slot.
         payload = value.payload()
         expected = ExpectedValue(value.size_bytes, hashlib.sha256(payload).digest())
-        started = time.monotonic()
+        started = time.monotonic() if due is None else due
         status = None
         try:
+            remaining = min(started + 5, self.deadline) - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("missed request deadline")
             response = request_with_deadline(
                 self.proxy.connection(),
                 method,
@@ -130,9 +138,12 @@ class Window:
                         "writer" if method == "PUT" else "reader"
                     )
                 },
+                timeout_seconds=remaining,
             )
             status = response.status
             outcome = response_outcome(method, response, expected)
+            if method == "PUT" and response.body_bytes:
+                outcome = "error"
         except TimeoutError:
             outcome = "timeout"
         except (OSError, http.client.HTTPException, RuntimeError):
@@ -250,6 +261,29 @@ def interrupt(daemon: Daemon) -> dict[str, object]:
     return {"before": before, "after": after, "seconds": time.monotonic() - started}
 
 
+@contextmanager
+def profile(executable: Path) -> Generator[tuple[Daemon, ProtectedNginx], None, None]:
+    with FixtureResources() as resources:
+        store = resources.directory(prefix="kuna-profile-", parent=Path(".build").resolve())
+        sockets = resources.directory(prefix="kuna-profile-sockets-")
+        workspace = resources.directory(prefix="kuna-profile-nginx-")
+        daemon = Daemon(
+            store,
+            entries_max=256,
+            startup_attempts=3000,
+            unix_socket=sockets / "data",
+            operator_socket=sockets / "operator",
+        )
+        resources.callback(partial(daemon.stop, remove_socket=True))
+        daemon.start()
+        proxy = ProtectedNginx(
+            executable, sockets / "data", operator_socket=sockets / "operator", workspace=workspace
+        )
+        resources.callback(proxy.stop)
+        proxy.start()
+        yield daemon, proxy
+
+
 def baseline(evidence: Path) -> None:
     """Execute exactly two protected repetitions, with a shared twenty-minute execution budget."""
     from kuna_tooling.benchmark_evidence import verify_standalone
@@ -295,32 +329,15 @@ def baseline(evidence: Path) -> None:
             repetitions.append(record)
             captures: dict[str, object] = {}
             record["captures"] = captures
-            with FixtureResources() as resources:
-                store = resources.directory(prefix="kuna-profile-", parent=Path(".build").resolve())
-                sockets = resources.directory(prefix="kuna-profile-sockets-")
-                workspace = resources.directory(prefix="kuna-profile-nginx-")
+            with profile(executable) as (daemon, proxy):
+                store = daemon.root
                 record["filesystem"] = subprocess.check_output(
                     ["findmnt", "--json", "--target", str(store)], text=True, timeout=5
                 )
-                daemon = Daemon(
-                    store,
-                    entries_max=256,
-                    startup_attempts=3000,
-                    unix_socket=sockets / "data",
-                    operator_socket=sockets / "operator",
-                )
-                resources.callback(partial(daemon.stop, remove_socket=True))
-                daemon.start()
-                proxy = ProtectedNginx(
-                    executable,
-                    sockets / "data",
-                    operator_socket=sockets / "operator",
-                    workspace=workspace,
-                )
-                resources.callback(proxy.stop)
-                proxy.start()
+                if proxy.directory is None:
+                    raise RuntimeError("protected fixture lost its workspace")
                 record["rendered_configuration_sha256"] = hashlib.sha256(
-                    (workspace / "nginx.conf").read_bytes()
+                    (proxy.directory / "nginx.conf").read_bytes()
                 ).hexdigest()
                 capture(daemon, proxy, captures, "initial")
                 expected: dict[str, Value] = {}

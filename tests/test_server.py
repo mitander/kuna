@@ -586,6 +586,20 @@ class NativeServerTests(unittest.TestCase):
         self.assertEqual((capture["stored_bytes"], capture["reserved_bytes"]), (104, 0))
         self.assertEqual(list(self.root.glob(".upload-*")), [])
 
+    def test_pressure_preserves_a_recent_value_after_replacement(self) -> None:
+        self.daemon.stop()
+        self.daemon = Daemon(self.root, disk_bytes_max=196, entries_max=4)
+        self.daemon.start()
+
+        # Four one-byte values fit. Replacing A frees its first slot for D.
+        for key, body in (("a", b"A"), ("b", b"B"), ("c", b"C"), ("a", b"x"), ("d", b"D")):
+            self.assertEqual(self.daemon.request("PUT", object_path(key * 64), body)[0], 201)
+        recent = object_path("d" * 64)
+        self.assertEqual(self.daemon.request("GET", recent), (200, b"D"))
+
+        self.assertEqual(self.daemon.request("PUT", object_path("e" * 64), b"E")[0], 201)
+        self.assertEqual(self.daemon.request("GET", recent), (200, b"D"))
+
     def test_pressure_admission_reclaims_several_values_before_creating_the_upload(self) -> None:
         self.daemon.stop()
         self.daemon = Daemon(self.root, disk_bytes_max=524672, entries_max=32)

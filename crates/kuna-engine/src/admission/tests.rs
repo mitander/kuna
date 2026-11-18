@@ -43,6 +43,60 @@ fn victim(engine: &mut Engine, owner: AdmissionId, scan_max: usize) -> EvictionJ
 }
 
 #[test]
+fn unit_pressure_evicts_older_unpinned_value_before_a_reused_slot() {
+    let mut engine = Engine::new(
+        Config { entries_max: 4, ..Config::standard(196) },
+        Limits::default(),
+    )
+    .unwrap();
+    for index in [0, 1, 2, 0, 3] {
+        engine.recover_value(key(index), 1, [index; 32]).unwrap();
+    }
+    // Replacement of 0 freed a low slot for the newest value, 3. Pin the oldest remaining
+    // publication, 1, and admit a new value with one visit per turn.
+    let open = engine.prepare_read(key(1)).unwrap().unwrap();
+    let completion = issue(&mut engine, open).open(|_| OpenResult::Opened(()));
+    engine.finished(completion.receipt()).unwrap();
+    let pin = engine.apply_read(completion, &mut []).unwrap().read;
+
+    let owner = engine.prepare_admission(key(4), 1).unwrap();
+    assert!(matches!(
+        engine.progress_admission(owner, 1).unwrap(),
+        AdmissionProgress::Continue
+    ));
+    assert_eq!(
+        engine.prepare_eviction(4).err(),
+        Some(OperationError::Core(Failure::Busy))
+    );
+    let job = victim(&mut engine, owner, 1);
+    let completion = issue(&mut engine, job).evict(|value| {
+        assert_eq!(value.key(), key(2));
+        true
+    });
+    engine.finished(completion.receipt()).unwrap();
+    assert!(engine.apply_eviction(completion).unwrap());
+    let AdmissionProgress::Reserved(upload) = engine.progress_admission(owner, 1).unwrap() else {
+        panic!("one victim must permit the full reservation")
+    };
+    assert_eq!(engine.inspect(0).reserved_bytes, 49);
+    assert_eq!(engine.inspect(0).stored_bytes, 147);
+    let kept = engine.lookup(key(3)).unwrap();
+    assert_eq!(engine.entry(kept).unwrap().value().digest(), [3; 32]);
+    assert!(engine.lookup(key(1)).is_some());
+    assert!(engine.lookup(key(2)).is_none());
+
+    let job = engine.prepare_close(Closing::Read(pin)).unwrap().unwrap();
+    let completion = issue(&mut engine, job).close();
+    engine.finished(completion.receipt()).unwrap();
+    engine.apply_close(completion).unwrap();
+    let entry = engine.cancel_upload(upload).unwrap();
+    let job = engine.prepare_cleanup(entry).unwrap();
+    let completion = issue(&mut engine, job).cleanup(|_| true);
+    engine.finished(completion.receipt()).unwrap();
+    assert!(engine.apply_cleanup(completion).unwrap());
+}
+
+#[test]
 fn unit_pressure_admission_reclaims_multiple_values_without_losing_capacity_to_competitors() {
     let mut engine = full();
     let owner = engine.prepare_admission(key(6), 98).unwrap();
@@ -111,7 +165,8 @@ fn unit_pressure_scan_budget_and_credit_exhaustion_do_not_turn_into_unbounded_re
         pins.push(engine.apply_read(completion, &mut []).unwrap().read);
     }
     let owner = engine.prepare_admission(key(6), 98).unwrap();
-    for remaining in (1..8).rev() {
+    // Only the six live entries are visited. The two free slots do not prolong failure.
+    for remaining in (3..8).rev() {
         assert!(matches!(
             engine.progress_admission(owner, 1).unwrap(),
             AdmissionProgress::Continue

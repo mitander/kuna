@@ -40,44 +40,63 @@ impl Job<EvictionOperation> {
 }
 
 impl Engine {
-    /// Checks for credit, then scans up to `scan_max` entries for an unpinned, unfenced live
-    /// victim. Skips keys owned by pending open/publication/eviction work. Selection claims the
-    /// key until rollback or application. With no eligible victim, a fenced candidate returns
-    /// Busy, otherwise None. Credit exhaustion performs no scan. Preparation never unlinks.
+    /// Checks for credit, then examines up to `scan_max` live publications in age order.
+    /// Continues the standalone traversal, restarting at the oldest when it is exhausted.
+    /// A pressure admission owns the traversal exclusively and returns Busy here. With no
+    /// eligible victim, an unpinned, fenced candidate returns Busy, otherwise None.
+    /// Selection claims the key until rollback or application. Preparation never unlinks.
     pub fn prepare_eviction(
         &mut self,
         scan_max: usize,
     ) -> Result<Option<EvictionJob>, OperationError> {
+        if self.admission.is_some() {
+            return Err(OperationError::Core(Failure::Busy));
+        }
         let slot = self.available_operation()?;
+        if !self.core.eviction_scan_has_more() {
+            self.core.start_eviction_scan();
+        }
         let mut saw_conflict = false;
-        // Scan one slot per turn through Core's existing cursor. Rejected candidates still consume
-        // the caller's slot budget, so filtering cannot restart or multiply the entry-pool scan.
         for _ in 0..scan_max.min(self.core.config().entries_max) {
-            let Some(entry) = self.core.eviction_candidate(1) else {
-                continue;
-            };
-            let value = self
-                .core
-                .entry(entry)
-                .expect("selected live victim")
-                .value();
-            if self.has_namespace_conflict(value.key()) {
-                saw_conflict = true;
-                continue;
+            if !self.core.eviction_scan_has_more() {
+                break;
             }
-
-            let record = Eviction { entry, value };
-            let id = self.prepare_operation(slot, Work::Eviction(record));
-            return Ok(Some(Job {
-                id,
-                payload: EvictionOperation { record },
-            }));
+            match self.prepare_next_eviction(slot) {
+                Ok(Some(job)) => return Ok(Some(job)),
+                Ok(None) => {}
+                Err(Failure::Busy) => saw_conflict = true,
+                Err(error) => return Err(OperationError::Core(error)),
+            }
         }
         if saw_conflict {
             Err(OperationError::Core(Failure::Busy))
         } else {
             Ok(None)
         }
+    }
+
+    // The caller owns the traversal and has checked the operation slot is available.
+    pub(super) fn prepare_next_eviction(
+        &mut self,
+        slot: usize,
+    ) -> Result<Option<EvictionJob>, Failure> {
+        let Some(entry) = self.core.next_eviction_entry() else {
+            return Ok(None);
+        };
+        if entry.reader_count() != 0 {
+            return Ok(None);
+        }
+        let value = entry.value();
+        if self.has_namespace_conflict(value.key()) {
+            return Err(Failure::Busy);
+        }
+
+        let record = Eviction { entry: entry.id(), value };
+        let id = self.prepare_operation(slot, Work::Eviction(record));
+        Ok(Some(Job {
+            id,
+            payload: EvictionOperation { record },
+        }))
     }
 
     /// Releases unissued eviction credit/fence without discarding a value or changing its charge.

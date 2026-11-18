@@ -57,6 +57,7 @@ impl Engine {
             .ok_or(Failure::Exhausted)?;
         let id = AdmissionId(generation);
         self.admission_generation = generation;
+        self.core.start_eviction_scan();
         self.admission = Some(PressureAdmission {
             id,
             key,
@@ -69,9 +70,10 @@ impl Engine {
     }
 
     /// Tries the full reservation, otherwise examines at most scan_max remaining pool slots and
-    /// prepares at most one ordinary eviction. The whole attempt consumes at most entries_max
-    /// victim-scan slots. Credit pressure consumes no scan budget. Known terminal rejection releases
-    /// the owner. An outstanding unlink must settle before this method can run again.
+    /// prepares at most one ordinary eviction. The attempt stops at the end of the live publication
+    /// order or after `entries_max` visits, whichever comes first. Credit pressure consumes no scan
+    /// budget. Known terminal rejection releases the owner. An outstanding unlink must settle before
+    /// this method can run again.
     pub fn progress_admission(
         &mut self,
         id: AdmissionId,
@@ -104,20 +106,22 @@ impl Engine {
                 }
             }
         };
-        if admission.scan_remaining == 0 {
+        if admission.scan_remaining == 0 || !self.core.eviction_scan_has_more() {
             self.admission = None;
             return Err(OperationError::Core(failure));
         }
 
-        // One-slot offers preserve Core's cursor and account for skipped/fenced candidates. The
-        // fixed operation pool is checked before scanning, so pressure cannot burn this budget.
-        self.available_operation()?;
+        // A pinned or fenced publication still consumes one visit, but credit pressure does not.
+        let slot = self.available_operation()?;
         for _ in 0..scan_max.min(admission.scan_remaining) {
+            if !self.core.eviction_scan_has_more() {
+                break;
+            }
             self.admission
                 .as_mut()
                 .expect("validated admission")
                 .scan_remaining -= 1;
-            match self.prepare_eviction(1) {
+            match self.prepare_next_eviction(slot) {
                 Ok(Some(job)) => {
                     self.admission
                         .as_mut()
@@ -125,11 +129,13 @@ impl Engine {
                         .pending = Some(job.id());
                     return Ok(AdmissionProgress::Evict(job));
                 }
-                Ok(None) | Err(OperationError::Core(Failure::Busy)) => {}
-                Err(error) => return Err(error),
+                Ok(None) | Err(Failure::Busy) => {}
+                Err(error) => return Err(OperationError::Core(error)),
             }
         }
-        if self.admission.expect("validated admission").scan_remaining == 0 {
+        if self.admission.expect("validated admission").scan_remaining == 0
+            || !self.core.eviction_scan_has_more()
+        {
             self.admission = None;
             Err(OperationError::Core(failure))
         } else {

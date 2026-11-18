@@ -10,6 +10,8 @@ import os
 import socket
 import threading
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple, TypedDict
 
@@ -117,6 +119,8 @@ def request_connection(
         while body_chunk := response.read(READ_CHUNK_BYTES):
             response_body_bytes += len(body_chunk)
             response_body_digest.update(body_chunk)
+        if response.length not in (None, 0):
+            raise http.client.IncompleteRead(b"", response.length)
         return ResponseObservation(
             response.status, response_body_bytes, response_body_digest.digest()
         )
@@ -139,6 +143,15 @@ def request_with_deadline(
     an owned duplicate can shut down the transport even after HTTPResponse takes over the socket.
     The watchdog retires before its descriptor closes. This cancels client waiting, not server I/O.
     """
+    with bounded_connection(connection, timeout_seconds):
+        return request_connection(connection, method, path, body, headers)
+
+
+@contextmanager
+def bounded_connection(
+    connection: http.client.HTTPConnection, timeout_seconds: float
+) -> Generator[http.client.HTTPConnection, None, None]:
+    """Retain the deadline across split header, prefix and body observations."""
     if connection.host != "127.0.0.1" or timeout_seconds <= 0:
         raise ValueError("deadline requests require numeric loopback and a positive budget")
     deadline = time.monotonic() + timeout_seconds
@@ -166,7 +179,7 @@ def request_with_deadline(
             watchdog.start()
             try:
                 try:
-                    return request_connection(connection, method, path, body, headers)
+                    yield connection
                 finally:
                     if expired.is_set():
                         raise TimeoutError("absolute request deadline expired")

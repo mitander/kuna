@@ -4,8 +4,9 @@
 //! outcomes must already be known before these transitions can release their obligations.
 
 use crate::{
-    Core, Digest, ENVELOPE_BYTES, Entry, EntryId, EntryState, Failure, Key, OBJECT_BYTES_MAX,
-    Reader, ReaderId, RequestId, Upload, UploadDescription, UploadId, UploadState,
+    Core, Digest, ENVELOPE_BYTES, Entry, EntryDescription, EntryId, EntryState, Failure, Key,
+    OBJECT_BYTES_MAX, Reader, ReaderId, RequestId, Upload, UploadDescription, UploadId,
+    UploadState,
 };
 
 impl Core {
@@ -181,6 +182,7 @@ impl Core {
             self.retire(old);
         }
         self.entries[upload.entry.slot].state = EntryState::Live;
+        self.append_publication(upload.entry.slot);
 
         let charge_bytes = entry.body_bytes + ENVELOPE_BYTES;
         self.reserved_bytes -= charge_bytes;
@@ -284,20 +286,26 @@ impl Core {
         Ok(())
     }
 
-    /// Rotates through at most `scan_max` pool slots and selects one unpinned live value.
-    /// The caller must exclude keys with pending namespace work and serialize selection, unlink
-    /// and `evicted` for each key. Failed unlink must retain the value and charge.
-    pub fn eviction_candidate(&mut self, scan_max: usize) -> Option<EntryId> {
+    /// Starts the sole eviction traversal at the oldest live publication.
+    /// The coordinator must keep other traversals from resetting it mid-admission.
+    pub fn start_eviction_scan(&mut self) {
+        self.eviction_next = self.oldest;
+    }
+
+    /// Reports whether another live entry remains to be examined in this traversal.
+    pub fn eviction_scan_has_more(&self) -> bool {
+        self.eviction_next.is_some()
+    }
+
+    /// Advances by one live publication, including pinned values, without wrapping.
+    /// The caller must select only unpinned, unfenced entries and immediately claim the namespace.
+    /// Retiring the next entry between turns advances this traversal before its slot can be reused.
+    pub fn next_eviction_entry(&mut self) -> Option<EntryDescription> {
+        let slot = self.eviction_next?;
         self.advance();
-        for _ in 0..scan_max.min(self.entries.len()) {
-            let slot = self.eviction_cursor;
-            self.eviction_cursor = (slot + 1) % self.entries.len();
-            let entry = self.entries[slot];
-            if entry.state == EntryState::Live && entry.reader_count == 0 {
-                return Some(EntryId { slot, generation: entry.generation });
-            }
-        }
-        None
+        let entry = self.entries[slot];
+        self.eviction_next = entry.newer;
+        Some(entry.describe(slot))
     }
 
     /// Applies successful unlink of an unpinned live value before another same-key namespace
@@ -344,10 +352,37 @@ impl Core {
         upload.entry
     }
 
+    fn append_publication(&mut self, slot: usize) {
+        self.entries[slot].older = self.newest;
+        if let Some(newest) = self.newest {
+            self.entries[newest].newer = Some(slot);
+        } else {
+            self.oldest = Some(slot);
+        }
+        self.newest = Some(slot);
+    }
+
     fn retire(&mut self, handle: EntryId) {
-        self.entries[handle.slot].state = EntryState::Retired;
-        if self.entries[handle.slot].reader_count == 0 {
-            self.release_entry(handle.slot);
+        let slot = handle.slot;
+        let older = self.entries[slot].older.take();
+        let newer = self.entries[slot].newer.take();
+        if let Some(older) = older {
+            self.entries[older].newer = newer;
+        } else {
+            self.oldest = newer;
+        }
+        if let Some(newer) = newer {
+            self.entries[newer].older = older;
+        } else {
+            self.newest = older;
+        }
+        if self.eviction_next == Some(slot) {
+            self.eviction_next = newer;
+        }
+
+        self.entries[slot].state = EntryState::Retired;
+        if self.entries[slot].reader_count == 0 {
+            self.release_entry(slot);
         }
     }
 

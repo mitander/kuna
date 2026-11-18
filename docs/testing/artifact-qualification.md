@@ -13,7 +13,8 @@ service, pinned readers, cleanup, corruption rejection and process-crash recover
 GET/PUT timings separate from misses, rejections, errors and timeouts. Qualify physical headroom,
 the actual access route and installed lifecycle separately from logical storage charges. The
 [bounded baseline](measurements.md#standalone-operating-envelope-baseline) selects the proposed
-envelope. It is not the sustained-capacity or installed-service campaign.
+envelope. The [sustained trial](measurements.md#sustained-trial-result) met the criteria below on
+the tested guest. Installed-service qualification is separate.
 
 The consumer uses a five-second absolute whole-request budget and no retries. Failure or an unknown
 PUT reply returns control without losing an already available result. Exercise absence, stall and

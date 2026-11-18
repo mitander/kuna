@@ -1,6 +1,7 @@
 """Test the benchmark's measurements and checks without opening sockets or reading /proc."""
 
 import hashlib
+import http.client
 import io
 import itertools
 import json
@@ -29,6 +30,7 @@ from kuna_tooling.benchmark_workload import (
     ResponseObservation,
     WorkloadResult,
     request,
+    request_connection,
     response_outcome,
     workload,
 )
@@ -227,6 +229,17 @@ class BenchmarkCommandTests(unittest.TestCase):
                 self.run_command("failed-standalone")
             self.assertFalse((self.root / "failed-standalone/benchmark-completed.json").exists())
 
+    def test_failed_capacity_window_prevents_benchmark_completion(self) -> None:
+        with (
+            patch.dict(os.environ, {"KUNA_BENCH_STANDALONE": "capacity"}),
+            patch(
+                "kuna_tooling.benchmark_capacity.capacity", side_effect=ValueError("missed offer")
+            ),
+            self.assertRaisesRegex(ValueError, "missed offer"),
+        ):
+            self.run_command("failed-capacity")
+        self.assertFalse((self.root / "failed-capacity/benchmark-completed.json").exists())
+
     def test_default_and_explicit_repetitions_execute_the_complete_work(self) -> None:
         for value, expected in ((None, 3), ("1", 1), ("2", 2), ("4", 4), ("5", 5)):
             with self.subTest(value=value), patch.dict(os.environ):
@@ -415,6 +428,17 @@ class ResponsePolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "download value mismatch"):
             response_outcome("GET", mismatched_value_response, self.expected)
 
+    def test_expected_bytes_do_not_excuse_a_truncated_http_response(self) -> None:
+        sock = Mock()
+        sock.makefile.return_value = io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc")
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        connection = Mock()
+        connection.getresponse.return_value = response
+        with self.assertRaises(http.client.IncompleteRead):
+            request_connection(connection, "GET", "/", None)
+        connection.close.assert_called_once()
+
     def test_unexpected_success_statuses_are_not_admissions(self) -> None:
         for method, status in [
             ("GET", 201),
@@ -481,7 +505,7 @@ class BenchmarkObserverTests(unittest.TestCase):
                 status = self.get_status
                 payload = self.get_body(path, self.values[path])
 
-            response = Mock(status=status)
+            response = Mock(status=status, length=0)
             response.read.side_effect = io.BytesIO(payload).read
             self.responses.append(response)
             return response

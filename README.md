@@ -107,18 +107,18 @@ full. The [protected-access guide](docs/protected-access.md) covers startup, acc
 storage/socket permissions, credential rotation and pressure diagnosis.
 
 A [prepared Linux archive](docs/protected-access.md#use-a-prepared-linux-archive) includes the
-executable, attributable source/build inputs and service templates for use outside a checkout.
-Capacity settings remain explicit. The
-[proposed operating envelope](docs/DESIGN.md#worker-memory-qualification-model) is not yet
-qualified. Preparation does not qualify an installed service. Keep the standalone loopback quick
-start for local trials. Never expose its unauthenticated TCP listener as a substitute.
+executable, attributable source/build inputs and service templates for use outside a checkout. The
+[standalone capacity trial](docs/testing/measurements.md#sustained-trial-result) passed at 256
+entries and 1 GiB of logical storage. Neither that result nor archive preparation qualifies an
+installed service. Keep the standalone loopback quick start for local trials. Never expose its
+unauthenticated TCP listener as a substitute.
 
 ## Current support and limitations
 
 | Route                       | Where it stands                                                                              |
 | --------------------------- | -------------------------------------------------------------------------------------------- |
 | sccache 0.18.0 with WebDAV  | Experimental integration. Whole-build outage and installed-service requirements are not met. |
-| Standalone artifact API     | Existing bounded GET/PUT route. Operating envelope and installed service remain unqualified. |
+| Standalone artifact API     | Sustained GET/PUT passed at the tested envelope. Installed service remains unqualified.      |
 | Application integrations    | Each application separately qualifies identity, applicability and bounded fallback.          |
 | Qualified installed service | Not available yet.                                                                           |
 
@@ -152,9 +152,9 @@ simulator runs the production coordinator, interrupting work and delaying outcom
 survives without building a second cache.
 
 Bounded disk workers, multi-victim admission and a protected operator lane keep unrelated work
-moving while resources remain available. Useful sustained capacity and an installed service still
-need qualification. Other artifact clients can use the same lifecycle without putting their recipes
-or source semantics in the server. [Design](docs/DESIGN.md) explains the mechanisms and tradeoffs.
+moving while resources remain available. Other artifact clients can use the same lifecycle without
+putting their recipes or source semantics in the server. [Design](docs/DESIGN.md) explains the
+mechanisms and tradeoffs.
 
 ## Hacking on Kuna
 

@@ -235,7 +235,9 @@ class TransportCases(unittest.TestCase, ABC):
         proxy = self.proxy(unused_port())
         started = time.monotonic()
         self.assertEqual(self.request(proxy, "GET", object_path("c" * 64))[0], 502)
-        self.observations.append({"case": "absent", "seconds": time.monotonic() - started})
+        elapsed = time.monotonic() - started
+        self.assertLessEqual(elapsed, 5)
+        self.observations.append({"case": "absent", "seconds": elapsed})
         upstream = self.upstream("stall_headers")
         proxy = self.proxy(upstream)
         started = time.monotonic()

@@ -312,6 +312,8 @@ struct Entry {
     body_bytes: u64,
     digest: Digest,
     reader_count: u32,
+    older: Option<usize>,
+    newer: Option<usize>,
 }
 
 impl Entry {
@@ -338,6 +340,8 @@ impl Default for Entry {
             body_bytes: 0,
             digest: [0; 32],
             reader_count: 0,
+            older: None,
+            newer: None,
         }
     }
 }
@@ -457,7 +461,9 @@ pub struct Core {
     disk_bytes_max: u64,
     event_position: u64,
     request_sequence: u64,
-    eviction_cursor: usize,
+    oldest: Option<usize>,
+    newest: Option<usize>,
+    eviction_next: Option<usize>,
     reserved_bytes: u64,
     stored_bytes: u64,
     admission_rejection_count: u64,
@@ -477,7 +483,9 @@ impl Core {
             disk_bytes_max: config.disk_bytes_max,
             event_position: 0,
             request_sequence: 0,
-            eviction_cursor: 0,
+            oldest: None,
+            newest: None,
+            eviction_next: None,
             reserved_bytes: 0,
             stored_bytes: 0,
             admission_rejection_count: 0,
@@ -833,6 +841,46 @@ mod tests {
     }
 
     #[test]
+    fn unit_eviction_scan_survives_replacement_and_reuse_of_the_next_slot() {
+        let mut state = Core::new(Config { entries_max: 4, ..Config::standard(196) }).unwrap();
+        for index in 0..3 {
+            publish_one_byte(&mut state, key(index));
+        }
+        let old = state.lookup(key(1)).unwrap();
+        let pin = state.begin_read(key(1)).unwrap().unwrap();
+        state.start_eviction_scan();
+        assert_eq!(state.next_eviction_entry().unwrap().value().key(), key(0));
+
+        // Replace the cursor's next publication while it is pinned. The old slot stays charged
+        // but must leave the live order immediately. Its reuse must append, not redirect the scan.
+        publish_one_byte(&mut state, key(1));
+        assert_eq!(state.entry(old).unwrap().state(), EntryState::Retired);
+        assert_eq!(state.inspect(0).stored_bytes, 196);
+        state.end_read(pin).unwrap();
+        publish_one_byte(&mut state, key(3));
+        assert_eq!(state.lookup(key(3)).unwrap().slot(), old.slot());
+        assert!(state.entry(old).is_none());
+
+        for index in [2, 1, 3] {
+            let publication = state.next_eviction_entry().unwrap();
+            assert_eq!(publication.id(), state.lookup(key(index)).unwrap());
+        }
+        assert!(state.next_eviction_entry().is_none());
+        state.start_eviction_scan();
+        for index in [0, 2, 1, 3] {
+            let publication = state.next_eviction_entry().unwrap();
+            assert_eq!(publication.value().key(), key(index));
+            state.evicted(publication.id()).unwrap();
+        }
+        assert!(!state.eviction_scan_has_more());
+        assert_eq!(state.inspect(0).stored_bytes, 0);
+        publish_one_byte(&mut state, key(4));
+        state.start_eviction_scan();
+        assert_eq!(state.next_eviction_entry().unwrap().value().key(), key(4));
+        assert!(state.next_eviction_entry().is_none());
+    }
+
+    #[test]
     fn unit_admission_bounds_and_generation_retirement() {
         for capacity in [1, 2, 4] {
             let mut state = Core::new(Config {
@@ -874,8 +922,9 @@ mod tests {
         });
         assert_eq!(state.begin_read(key(0)), Err(Failure::ReadersFull));
 
-        let victim = state.eviction_candidate(256).unwrap();
-        state.evicted(victim).unwrap();
+        state.start_eviction_scan();
+        let victim = state.next_eviction_entry().unwrap();
+        state.evicted(victim.id()).unwrap();
         state
             .entries
             .fill(Entry { generation: u64::MAX, ..Entry::default() });

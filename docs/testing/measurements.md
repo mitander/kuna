@@ -21,14 +21,76 @@ transfer/worker, admission-pressure or inspection costs. State the changed polic
 before judging timings. It has no automatic speed threshold and does not qualify a workload/release
 profile by itself. A full opt-in hosted request runs the client journey and this benchmark.
 
+## Run the sustained capacity trial
+
+Use the
+[fixed qualification criteria](artifact-qualification.md#standalone-final-qualification-criteria)
+for this run, not the exploratory baseline below. On the selected Debian guest, prepare the
+protected tools as below and use a fresh results directory:
+
+```sh
+KUNA_BENCH_STANDALONE=capacity cargo xtask experiment bench --output .build/capacity-results
+```
+
+The extension runs after the ordinary benchmark. Allow the full 90 minutes **in addition** to
+preparation and ordinary checks. Retain host evidence for the SSD backing and the guest's exact
+2-GiB RAM limit. An ordinary Linux benchmark host does not establish those conditions.
+
+To diagnose a failing candidate without rerunning preparation, use a matching prepared executable
+and source manifest in the same guest:
+
+```sh
+KUNA_BINARY=/absolute/prepared/kuna KUNA_SOURCE_MANIFEST=/absolute/prepared/source-sha256.txt \
+KUNA_ARTIFACT_DIR=/absolute/new-results KUNA_BENCH_STANDALONE=capacity \
+PYTHONPATH=tests python3 -m kuna_tooling.benchmark
+```
+
+This is not a substitute for a passing native gate. Run unprivileged so the fixture can temporarily
+deny unlink in its own store. Provision 2.25 GiB free and 2,000 inodes before population. Steady
+samples reserve a 256-MiB margin above the 1-GiB floor for writes between samples. This assumes no
+unrelated writers.
+
+The [runner](../../tests/kuna_tooling/benchmark_capacity.py) uses the baseline's fixture and byte
+checks. Its byte-pressure seed is 124 × 8 MiB plus one value each of 1 MiB, 64 KiB and 4 KiB. Its
+entry-pressure seed is 256 × 64 KiB. These are separate from the exploratory baseline's 240-object
+mixed population. Each of the six windows offers its declared PUTs and GETs on half-second slots.
+Late offers, wrong bytes and missing round samples fail rather than reducing the load. Each
+`capacity-*.json` records the attempted trial, including work up to failure. A per-trial file isn't
+a pass: require a successful exit and benchmark completion after all fixtures retire.
+
+Run the [protected transport suite](service-qualification.md#transport-and-roles) with the same Kuna
+binary, nginx binary and template for absent upstream, incomplete delivery and lost replies. Match
+its `kuna_sha256`, `proxy_sha256` and `config_sha256` to the executable, nginx and template hashes
+in `capacity-identity.json`. The benchmark marker does not cover that separate suite. Neither the
+small retention regression nor the exploratory baseline qualifies sustained capacity.
+
+### Sustained trial result
+
+With publication-order eviction, the tested standalone profile passed on a Debian 13 x86-64 guest
+with two vCPUs, 2 GiB RAM, no swap and SSD-backed ext4. All 7,200 steady operations and all 96 final
+retention reads returned the expected outcomes and bytes. Nine process-crash restarts preserved the
+settled files and index. Before any fresh write, all 1,752 reads of recovered values returned their
+expected bytes. The protected transport suite also passed all 13 cases on matching inputs.
+
+Across the six windows, the highest successful GET p99 was 1.049 s and PUT p99 was 0.456 s. The
+slowest successful steady operation took 1.303 s. Peak window-average CPU was 0.745 cores and summed
+RSS high-water stayed below 15 MiB. The slowest protected inspection took 0.503 s. This result
+covers this workload on this guest, not a host minimum, installed service or application
+integration.
+
+Qualification source manifest SHA-256:
+`e00c6acee130dacd3164b20ff04162903a84f3c884e297478da704e7681e81f6`. Tested executable SHA-256:
+`ecff7c8ccb4d3a1dfafad14051b9fbeb688024a689e420de91f28bdfd01907b5`.
+
 ## Standalone operating-envelope baseline
 
 The proposed v0.1 profile starts at the current defaults: 256 entries, 1 GiB of logical storage and
 a 64 MiB Core-pool ceiling. The service route is nginx 1.26.3 with TLS, bcrypt cost 12 and separate
 reader, writer and operator credentials, over private data/operator Unix sockets. All writers are
 trusted for the whole cache. The candidate host has two x86-64 CPUs, 2 GiB RAM and local ext4 SSD
-storage without external writers. These are proposed limits, not qualified support. The larger
-32-GiB/65,536-entry candidate is not selected.
+storage without external writers. This baseline selected inputs for the
+[sustained trial](#sustained-trial-result), not host minimums. The larger 32-GiB/65,536-entry
+candidate is not selected.
 
 Provision the existing unprivileged protected tools with
 `bash tests/setup-protected.sh NEW_TOOL_DIR` and export its `tools.env`. The default source list is
