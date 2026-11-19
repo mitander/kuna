@@ -1,10 +1,9 @@
 # Measurements and experiments
 
-The HTTP benchmark measures transfer, pressure and inspection costs with independently expected
-bytes.
-
-Use the [testing guide](../TESTING.md#required-checks-for-a-change) to choose checks. Follow its
-[Linux preparation](../TESTING.md#run-linux-qualification) before running an experiment.
+Two runs are useful for different reasons. The ordinary HTTP benchmark measures transfer, eviction
+pressure and inspection overhead. The sustained trial asks whether a full cache can keep serving the
+_scheduled_ reads and writes without losing recent results. A fast 507 looks good in a latency
+histogram unless you count the failures separately.
 
 ## Run an experiment
 
@@ -15,11 +14,10 @@ repository root. The HTTP experiment runs the common checks once, then its full 
 cargo xtask experiment bench --output .build/bench-results
 ```
 
-`bench` remains a recurring development measurement under the
-[selected qualification scope](../TESTING.md#maintained-qualification-scope). Use it to compare
-transfer/worker, admission-pressure or inspection costs. State the changed policy and comparison
-before judging timings. It has no automatic speed threshold and does not qualify a workload/release
-profile by itself. A full opt-in hosted request runs the client journey and this benchmark.
+Use `bench` for comparisons, for example to measure what inspection after each PUT costs. Specify
+the change and comparison before looking at timings. The ordinary benchmark has no speed threshold.
+It doesn't qualify a release. See [Linux prerequisites](../TESTING.md#run-linux-qualification) and
+[hosted suite selection](../TESTING.md#hosted-ci).
 
 ## Run the sustained capacity trial
 
@@ -32,9 +30,9 @@ protected tools as below and use a fresh results directory:
 KUNA_BENCH_STANDALONE=capacity cargo xtask experiment bench --output .build/capacity-results
 ```
 
-The extension runs after the ordinary benchmark. Allow the full 90 minutes **in addition** to
-preparation and ordinary checks. Retain host evidence for the SSD backing and the guest's exact
-2-GiB RAM limit. An ordinary Linux benchmark host does not establish those conditions.
+Budget 90 minutes for the capacity trial **after** preparation and the ordinary benchmark. Record
+the backing SSD and the guest's actual 2-GiB RAM limit. CPU affinity on a larger host isn't the same
+experiment.
 
 To diagnose a failing candidate without rerunning preparation, use a matching prepared executable
 and source manifest in the same guest:
@@ -50,13 +48,12 @@ deny unlink in its own store. Provision 2.25 GiB free and 2,000 inodes before po
 samples reserve a 256-MiB margin above the 1-GiB floor for writes between samples. This assumes no
 unrelated writers.
 
-The [runner](../../tests/kuna_tooling/benchmark_capacity.py) uses the baseline's fixture and byte
-checks. Its byte-pressure seed is 124 × 8 MiB plus one value each of 1 MiB, 64 KiB and 4 KiB. Its
-entry-pressure seed is 256 × 64 KiB. These are separate from the exploratory baseline's 240-object
-mixed population. Each of the six windows offers its declared PUTs and GETs on half-second slots.
-Late offers, wrong bytes and missing round samples fail rather than reducing the load. Each
-`capacity-*.json` records the attempted trial, including work up to failure. A per-trial file isn't
-a pass: require a successful exit and benchmark completion after all fixtures retire.
+The [runner](../../tests/kuna_tooling/benchmark_capacity.py) fills one store with 124 × 8 MiB plus
+one value each of 1 MiB, 64 KiB and 4 KiB. That puts pressure on bytes. For entry pressure it fills
+all 256 slots with 64-KiB values. Across six windows, each scheduled GET or PUT has a half-second
+slot. A late offer, wrong body or missing round sample fails the trial. Slowing the offered rate
+would change the question. `capacity-*.json` records partial attempts too: require a successful exit
+and benchmark completion after the fixtures retire.
 
 Run the [protected transport suite](service-qualification.md#transport-and-roles) with the same Kuna
 binary, nginx binary and template for absent upstream, incomplete delivery and lost replies. Match
@@ -110,12 +107,10 @@ started.
 
 ### Declare the study before execution
 
-The baseline asks whether the existing implementation can serve successful mixed-size work near
-these limits without an immediate resource, cleanup or eager-recovery obstacle. It does not measure
-application demand, avoided derivation, superiority or sustained capacity. The comparison is the
-existing direct-loopback HTTP benchmark, not another proposed release profile. It exposes proxy and
-authentication costs, but its different workload prevents attributing the difference solely to TLS.
-No larger resident-object diagnostic is selected.
+The baseline came first. Could the server return correct mixed-size values near its limits, clean up
+after a disconnect and restart a populated store in time? It measured those costs, not application
+demand or sustained capacity. The direct-loopback HTTP benchmark gives a comparison without the
+proxy, but also uses a different workload. Don't attribute the whole timing difference to TLS.
 
 Use two fresh stores and two repetitions of this fixed protected-route sequence:
 
@@ -131,9 +126,9 @@ Use two fresh stores and two repetitions of this fixed protected-route sequence:
 Population starts at 993.0625 MiB plus 240 independently specified 48-byte envelopes, about 97% of
 the logical limit. Payloads are generated one operation at a time, not retained as a GiB-sized
 client buffer. Required GETs name recent writes, not arbitrary old values that eviction may discard.
-Retention is a workload-specific observation, not an LRU promise. The native pinned-reader and
-unknown-outcome histories remain the owners of controlled execution/application intervals. The
-baseline must not claim to inject those hidden intervals through HTTP.
+Retention is a workload-specific observation, not an LRU promise. HTTP can't stop a rename between
+execution and metadata application. Use the native pinned-reader and unknown-outcome tests for those
+intervals.
 
 Before execution, retain the exact source manifest, binary/configuration/proxy digests, compiler,
 OS, CPU affinity and actual store filesystem. Restrict the workload and its children to two
@@ -145,25 +140,23 @@ establish these physical costs. Page cache is uncontrolled. File hashing is outs
 windows and can warm subsequent reads. Closed-loop batches are not an open-loop capacity or
 production-tail test.
 
-The study budget is two repetitions, at most 1,500 protected requests and 20 minutes of measured
-work including setup, observation and retirement. The ordinary benchmark and build/check gates are
-separate. Stop on the first wrong byte, unexpected operation result, missing required observation,
-resource-limit breach or elapsed budget. A failed run retains raw observations and never writes
-completion. A timer does not settle work. Process/fixture retirement remains mandatory, with roots
-retained when retirement is unresolved. Do not add cases or optimize a discovered bottleneck here.
+Allow two repetitions, at most 1,500 protected requests and 20 minutes including fixture setup,
+observation and shutdown. Budget for the ordinary benchmark and build checks separately. Stop at the
+first wrong byte, unexpected result, missing observation, resource breach or time limit. Keep the
+raw data on failure and don't write a completion marker. Reap the fixture processes even on timeout.
+If you can't confirm they exited, retain their directories. Investigate bottlenecks after the run
+rather than changing the experiment midway.
 
-Existing `native` checks supply corruption-before-200, interrupted publication, multi-victim
-admission, physical descriptors, lost outcomes and passive cleanup fault schedules. Existing HTTP
-windows supply direct transfer/pressure timings. The minimal extension needed here is the selected
-near-full protected sequence, process-pair/physical snapshots and timed restart, dispatched by the
-existing benchmark command. It does not replace the complete ordinary HTTP workload or introduce a
-second qualification runner.
+Use `native` for faults that need precise control over an open descriptor, held completion or failed
+cleanup. Use the ordinary HTTP windows for direct transfer timings. The baseline adds near-full
+traffic through nginx, process and filesystem measurements, and a timed restart to the same
+benchmark command.
 
 ### Baseline observations and decision
 
-The bounded Linux study completed both repetitions. Each made all 659 required data operations
-successful, plus one protected operator request. The ordinary three-repetition HTTP workload and the
-complete protected transport/writer/reader journey also passed their executing observers.
+Both repetitions completed all 659 data operations and one protected operator request each. The
+ordinary three-repetition HTTP benchmark and the full protected transport and writer/reader builds
+passed too.
 
 | Observation                                                         | Repetition 1 | Repetition 2 |
 | ------------------------------------------------------------------- | -----------: | -----------: |
@@ -204,13 +197,13 @@ operation. Directory block counts also omit unlinked pinned descriptors. The pin
 independently returned all old bytes while protected GET returned the replacement. Recovery
 preserved the entire independently checked settled inventory, not merely its count.
 
-Keep the smaller profile as the proposed qualification envelope. The baseline shows no immediate
-reason to expand metadata capacity or replace eager recovery. Authentication dominated observed
-process CPU, but this is not an optimization mandate. The longer retention/recovery GET samples
-remain part of the evidence rather than being pooled away into the mixed-window percentiles. The
-[final criteria](artifact-qualification.md#standalone-final-qualification-criteria) deliberately
-require separate byte-full and entry-full sustained windows and the actual constrained/installed
-environment. No sustained or application-usefulness claim follows from this study.
+The sustained trial retained 256 entries and eager recovery. The restart took about 3.3 seconds. At
+concurrency four, nginx used roughly 40 CPU seconds to Kuna's 1.74. That makes proxy and
+authentication cost worth measuring alongside server cost. The slowest GETs were in the retention
+and recovery probes, outside the mixed windows. Don't pool them into a single percentile. The
+[final criteria](artifact-qualification.md#standalone-final-qualification-criteria) call for
+separate byte-full and entry-full windows on a genuinely constrained guest. Installed checks still
+need their own run.
 
 Compiler-key retention needs its own representative workload, matched controls, declared budgets and
 acceptance. The [client workflow decision](../DESIGN.md#workflow-feasibility-decision) explains why
@@ -260,9 +253,9 @@ bodies, swapped keys, streaming, hashing and outcome accounting as part of `ci`.
 
 ## Backend comparisons
 
-A backend comparison needs current backend profiles, matched workloads, explicit budgets and
-predeclared acceptance criteria. Completing the HTTP benchmark establishes neither an overall speed
-or resource advantage for Kuna nor compiler-key retention.
+To recommend Kuna over another backend, run both on matched workloads with the same budgets and
+decide in advance what difference would matter. This HTTP benchmark has no competing backend or
+compiler in it.
 
 ## Measurement interpretation
 

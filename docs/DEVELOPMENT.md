@@ -1,30 +1,26 @@
 # Development
 
-Prepare a checkout, format a change and run the contributor commands from the repository root.
-[Testing](TESTING.md#required-checks-for-a-change) selects completion checks and explains what their
-results establish.
+The server is Rust. The executable, sccache and benchmark harnesses use standard-library Python.
+Node runs Pyright. Neither Python nor Node ships with the server.
 
 ## Setup
 
-Have rustup, Python 3.10+ and Node.js 22+ on `PATH`. Use the compiler in `rust-toolchain.toml` and
-the single workspace `Cargo.lock`. Python fixtures need only the standard library. Node runs the
-checksum-pinned local Pyright package. Neither Python nor Node is a client or server runtime.
+From the repository root with rustup, Python 3.10+ and Node.js 22+ on `PATH`:
 
 ```sh
 cargo fetch --locked
 cargo xtask setup
 ```
 
-Setup downloads the checksum-pinned tools and locked dependencies. It doesn't change the default
-toolchain, shell or hooks. Afterward, xtask uses locked offline resolution. Missing tools produce
-setup instructions, not downloads. Rustup can still install a missing pinned toolchain before xtask
-starts. Set `RUSTUP_AUTO_INSTALL=0` if you want that case to fail instead. All dprint plugins use
-local paths, so checks cannot fetch a plugin even when dprint's cache is empty.
+The workspace pins Rust 1.100.0 in `rust-toolchain.toml` and uses one `Cargo.lock`. The
+ripgrep/sccache fixture has its own lockfile, output collector and compiler (Rust 1.98.0). Changing
+the server compiler doesn't change the client workload.
 
-The workspace root owns profiles and lints. Kuna uses Rust 1.100.0. The separate ripgrep/sccache
-fixture stays on Rust 1.98.0 with its own lockfile and artifact collector. Upgrading Kuna's compiler
-does not qualify a new client compiler profile. Optional coverage and mutation tools have explicit
-[setup commands](testing/diagnostics.md).
+Setup downloads the checksum-pinned tools without changing shell configuration, hooks or the default
+toolchain. Subsequent checks use locked, offline resolution and local dprint plugins. If a tool is
+missing, the check asks for setup rather than fetching it. Rustup itself can still install a missing
+toolchain _before_ xtask starts. Set `RUSTUP_AUTO_INSTALL=0` to make that fail instead.
+[Coverage and mutation testing](testing/diagnostics.md) have separate setup commands.
 
 ## Edit and check
 
@@ -33,43 +29,25 @@ cargo xtask fmt
 cargo xtask ci
 ```
 
-`ci` checks canonical formatting, selected Python lints, strict Python types, strict all-target
-workspace Clippy, explicit `pub` declaration documentation and warning-denying private-item rustdoc.
-It runs units, offline fixture-observer regressions, bounded simulation and release compilation. It
-opens no sockets and runs no clients or benchmarks. Python regressions under `tests/offline/` use
-standard `unittest` discovery, so adding an offline test does not require updating a filename list
-in xtask. `docs-check` checks Rust declarations and rustdoc links, not whether prose agrees with the
-code.
+`ci` checks formatting, Python lints and types, all-target Clippy and rustdoc. It runs unit tests,
+offline Python tests, bounded simulation and a release build. No socket, client or benchmark runs in
+this gate. [Testing](TESTING.md#required-checks-for-a-change) lists the additional checks by change
+type.
 
-### Focused checks
+| Focused command                    | What it checks                                                                                |
+| ---------------------------------- | --------------------------------------------------------------------------------------------- |
+| `cargo xtask fmt-check`            | Formatting, Python lints and shell syntax                                                     |
+| `cargo xtask python-check`         | Selected Ruff rules and strict Pyright across maintained Python                               |
+| `cargo xtask docs-check`           | Explicit `pub` declaration coverage and warning-denying private-item rustdoc, including links |
+| `cargo xtask unit`                 | Workspace `unit_` tests                                                                       |
+| `cargo xtask sim`                  | Server `sim_` tests                                                                           |
+| `cargo test --locked -p kuna-core` | Core without compiling the server                                                             |
+| `cargo tree --locked -p kuna-core` | Core dependencies                                                                             |
 
-These already run in `ci`. Use them while editing rather than repeating the entire list before it:
-
-| Command                            | Use                                                             |
-| ---------------------------------- | --------------------------------------------------------------- |
-| `cargo xtask fmt-check`            | Canonical formatting, Python lints and shell syntax             |
-| `cargo xtask python-check`         | Selected Ruff rules and strict Pyright across maintained Python |
-| `cargo xtask docs-check`           | Explicit `pub` Rust declarations and rustdoc                    |
-| `cargo xtask unit`                 | The workspace's `unit_` tests                                   |
-| `cargo xtask sim`                  | The server's `sim_` tests                                       |
-| `cargo test --locked -p kuna-core` | Core tests without compiling the server                         |
-| `cargo tree --locked -p kuna-core` | Core's dependency direction                                     |
-
-`cargo test --workspace` runs units, simulation and tooling. The ignored native adapter tests run
-through `native`.
-
-Run only the offline Python regressions with:
-
-```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/offline -t tests
-```
-
-Use `PYTHONPATH=tests python3 -m unittest offline.test_client` for one module. Shared daemon and
-measurement controls live in `test_server_fixture.py` and `test_measurement.py`, not in benchmark or
-client campaign tests. `test_resources.py` checks shared root ownership and effective native,
-benchmark and standalone composition. `test_sccache.py` owns the process-inventory controls.
-Executable, socket and opt-in protected tests retain their root-level entry points and separate
-gates.
+`cargo test --workspace` runs units, simulation and tooling. Run only the offline Python suite with
+`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/offline -t tests`, or one module
+with `PYTHONPATH=tests python3 -m unittest offline.test_client`. New offline tests use standard
+`unittest` discovery. Executable and socket tests have separate entry points under `tests/`.
 
 ## Native checks
 
@@ -77,81 +55,62 @@ gates.
 cargo xtask native
 ```
 
-This exercises the built release executable with real files and loopback sockets. It also runs
-ignored adapter tests in an optimized Rust test binary and maintained trace-proxy checks for partial
-uploads, complete downloads and credential redaction. Tests own their storage and listeners. Report
-the command, tested source/artifact and result. A workflow definition is not evidence that it ran.
+`native` exercises the release executable with real files and loopback sockets and runs the ignored
+Rust adapter tests in an optimized test binary. Trace-proxy checks cover partial uploads, complete
+downloads and credential redaction. Each fixture owns its store and listeners. Report the tested
+source or executable along with the command and result.
 
-Cargo artifact messages locate the `kuna` executable from `kuna-server`, even with a custom target
-directory. The path is saved in `.build/binary-path`. Python launchers use `KUNA_BINARY` or that
-file rather than assuming the executable is `target/release/kuna`.
+xtask finds `kuna-server`'s `kuna` executable from Cargo artifact messages, including with a custom
+`CARGO_TARGET_DIR`. It saves the path in `.build/binary-path`. Python launchers use `KUNA_BINARY` or
+that file, not a hardcoded `target/release/kuna`.
 
 ## Prepare a Linux archive
 
-On native Linux x86-64, after the normal dependency setup:
+On native Linux x86-64 with the pinned compiler, a C linker, GNU `readelf`, Git and tar:
 
 ```sh
 mkdir -p .build
 cargo xtask package --output .build/package
 ```
 
-The output must be a new directory with an existing parent, either outside the checkout or in an
-ignored location. The command never installs a service or downloads tools. It needs the pinned
-compiler, a C linker, GNU `readelf`, Git and tar. It builds `kuna-server`'s `kuna` target through
-the same Cargo artifact-message discovery as `native`, preserving `CARGO_TARGET_DIR`. It explicitly
-selects `x86_64-unknown-linux-gnu`, the pinned compiler and `-Ctarget-cpu=x86-64 -Clinker=cc`
-instead of inheriting ambient Rust flags or wrappers. Release overflow checks stay enabled.
+Pick a new output directory with an existing parent, outside the checkout or in an ignored location.
+Inspect nonignored new files **before** packaging: they go into the source snapshot too. The command
+doesn't download tools or install a service.
 
-The directory contains `kuna-linux-x86_64.tar.gz`, its outer `SHA256SUMS` and the unpacked staging
-tree. The archive includes source, per-file identities, the source delta, compiler/linker/libc and
-ELF runtime requirements, binary hash, existing protected configuration, service templates and
-operator documentation. Inspect nonignored new files before packaging: they are source inputs and
-will be included. Source changes during assembly fail without a completed outer checksum file. A
-failed assembly leaves its partial output for inspection. Retry in a new directory, not by reusing a
-possibly foreign destination. The archive is attributable, not byte-reproducible or signed.
+The build selects `x86_64-unknown-linux-gnu` and `-Ctarget-cpu=x86-64 -Clinker=cc`, with release
+overflow checks enabled. It retains `CARGO_TARGET_DIR` but doesn't inherit ambient Rust flags or
+compiler wrappers. As in `native`, Cargo identifies the binary.
 
-Follow [the operator guide](protected-access.md#use-a-prepared-linux-archive) to verify the archive
-and understand its outside-checkout layout. It has no qualified capacity or client/service profile.
-[Service qualification](testing/service-qualification.md#test-an-existing-binary) keeps
-exact-artifact execution separate from assembly and separately authorized installation.
+The output contains the staged tree, `kuna-linux-x86_64.tar.gz` and an outer `SHA256SUMS`. Inside
+are the binary, source, per-file hashes, Git delta, compiler/linker/libc and ELF runtime
+requirements, nginx configuration, service templates and operator docs. These identify the inputs
+and binary. They aren't a signature or a promise of byte-reproducible builds. A source change during
+assembly fails the build without a completed outer checksum file. Inspect partial output in place
+and retry in a new directory.
+
+[Verify and unpack the archive](protected-access.md#use-a-prepared-linux-archive) outside the
+checkout. Test [that binary](testing/service-qualification.md#test-an-existing-binary), not a
+rebuild, when checking package behavior. Installed-service trials require a separately authorized
+disposable environment.
 
 ## Formatting
 
-`cargo xtask fmt` formats the workspace with separate native tools:
-
-- `cargo fmt --all` uses the toolchain in `rust-toolchain.toml` and `rustfmt.toml`.
-- `.dev-tools/bin/ruff` sorts Python imports and formats `tests`.
-- `.dev-tools/bin/dprint` formats Markdown, JSON and TOML selected by `dprint.json`.
-
-`cargo xtask fmt-check` checks the same scopes without rewriting files, and adds Python lints and
-shell syntax checks. `cargo xtask ci` includes this formatting gate. Rust formatting uses no
-separate nightly toolchain or dprint process plugin.
-
-Editors should format the current buffer with rustfmt or Ruff directly. They do not need to run the
-workspace command or load unrelated dprint plugins for Rust and Python. Rustup selects the project's
-Rust toolchain automatically. [Style](../STYLE.md#formatting-and-lints) owns formatting choices,
-lint policy and caller-documentation requirements.
-
-## Qualification commands
-
-[Testing](TESTING.md#run-linux-qualification) covers Linux prerequisites, suite selection and run
-summaries. [Hosted CI](TESTING.md#hosted-ci) explains ordinary jobs, changed-owner routing and
-explicit full qualification. Detailed procedures live in the
-[client](testing/client-qualification.md), [measurement](testing/measurements.md) and
-[qualification-observation](testing/evidence.md) references. The
-[artifact-client requirements](testing/artifact-qualification.md#qualify-a-selected-artifact-client)
-cover a future second client. There isn't a separate artifact-client SDK or suite to install.
+`cargo xtask fmt` runs the pinned rustfmt for Rust, Ruff for Python imports and layout, and dprint
+for Markdown, JSON and TOML. `fmt-check` checks the same files without writing, plus lints and shell
+syntax. An editor can run rustfmt or Ruff directly on the current file. No separate nightly
+formatter is needed. See [Style](../STYLE.md#formatting-and-lints) for lint policy.
 
 ## Contributor tooling
 
-The server and storage coordinator are Rust. Standard-library Python drives executable, released
-client and measurement tests. Qualification checks observations independently of the tools that
-produced them before reporting success. Node runs the contributor type checker, not the cache. Tests
-build their own fixtures and own their temporary stores and listeners.
+Start with [Linux qualification](TESTING.md#run-linux-qualification) to run the released client or
+[measurements](testing/measurements.md) to run a benchmark. [Hosted CI](TESTING.md#hosted-ci)
+explains automatic and explicit suite selection. There's no separate SDK or installed suite for a
+second artifact client. Each application needs its own
+[reference workload](testing/artifact-qualification.md#qualify-a-selected-artifact-client).
 
-A tooling replacement must retire a complete responsibility while preserving its observations and
-process ownership. Compiler-command exit is not daemon retirement. Keep shared process support until
-all consumers move, and retire duplicate implementations. Preserve the
-[protocol/storage and lifecycle checks](TESTING.md#test-boundaries), credential redaction and the
-executing checkers' input safety and raw negative fixtures. Implementation language or two passing
-copies do not establish reduced maintenance. A complete Rust migration is not a V1 release gate.
+When replacing a harness, preserve what it observes and what it cleans up. For instance, compiler
+exit doesn't mean the sccache daemon is dead or its files are safe to remove. Keep shared process
+handling until its last caller moves. Retain independent byte checks, credential redaction, safe
+reads of evidence files and malformed-input fixtures. Two implementations that both pass but both
+need maintaining aren't a simplification. Porting all the tooling to Rust isn't a release
+requirement.

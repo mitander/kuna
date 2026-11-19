@@ -1,9 +1,9 @@
 # Service qualification
 
-These checks exercise supplied executables, protected access and installed archives. Choose the
-required checks with the [testing guide](../TESTING.md#required-checks-for-a-change). Run checkout
-commands from the repository root after [setup](../DEVELOPMENT.md#setup). Guest commands use the
-transferred artifacts named in their procedures.
+Test the binary you'll actually run. Rebuilding from the same commit won't catch a missing runtime
+library in an archive, a misinstalled unit or a socket an outsider can open. Run checkout commands
+from the repository root after [setup](../DEVELOPMENT.md#setup). Guest checks use transferred
+artifacts, not a checkout.
 
 - [Test a supplied executable](#test-an-existing-binary) without rebuilding it.
 - [Check an installed archive](#check-an-installed-archive) in a separately authorized fresh guest.
@@ -29,9 +29,9 @@ explicit CPU flags and refusal to reuse an existing output directory when the as
 changes. Packaging units cover command selection and path rules. These observations prove assembly
 and executable behavior, not systemd or installed permissions.
 
-Installation needs a separately authorized disposable environment and the actual package being
-qualified, not a fresh build. Use the maintained check below for the service templates and manual
-endpoint retirement procedure. Selected-client and useful-capacity requirements remain unchanged.
+Use the installed check below for systemd, permissions and stale-socket handling. Run it only in a
+separately authorized disposable environment. It doesn't run a compiler workload or qualify
+sustained capacity.
 
 ### Check an installed archive
 
@@ -66,34 +66,37 @@ installs that archive without rebuilding. Trial-only capacity is 32 entries, 16 
 and an 8 MiB Core-pool ceiling, not defaults or process-RAM limits. It reuses the standalone
 permission observer's certificate issuer and kernel probes.
 
-Live observations cover authenticated PUT/GET and independently read physical bytes, all three
-operator credential refusals, separate cross-listener route rejection, filesystem/socket bypass
-negatives, process identities and listener bounds. The real service-manager sequence checks
-readiness, inspection under occupied data slots, stop/restart, process interruption/recovery,
-invalid settings and ownership, a foreign endpoint, unavailable storage, failed replacement EXEC,
-same-artifact replacement and storage-preserving removal. Systemd static verification alone is not
-lifecycle evidence.
+The check reads the stored bytes independently of the authenticated PUT/GET. It tests all three
+operator credential refusals, requests on the wrong listener, attempts to bypass the proxy via the
+filesystem or sockets, and the actual process IDs and listeners.
 
-Success follows retirement of the owned services. Failure retains the installation for diagnosis,
-never repairs an unknown installation or deletes storage. A stop timeout leaves retirement
-unresolved. The guest supervisor must independently establish final VM retirement and retain its
-state/evidence. Never rerun this fresh-install check on its failed layout. This does not establish
-older-version upgrade/downgrade, boot enablement, useful capacity, selected-client reuse, power-loss
-durability or cancellation of a permanently blocked syscall. Signals interrupt Kuna, not initiate a
-graceful drain.
+It then drives systemd: inspect under full data slots, stop and restart, interrupt and recover.
+Invalid settings, wrong ownership, a foreign endpoint, unavailable storage and a replacement that
+fails to exec must fail safely. Replacing the service with the same artifact and removing it must
+leave the store intact. A clean `systemd-analyze verify` can't establish any of this.
+
+Require both services to have exited before reporting success. On failure, keep the installation for
+diagnosis. Don't repair unknown files, remove storage or rerun a fresh-install test on a failed
+layout. A stop timeout does not mean the process exited. The guest supervisor must independently
+confirm VM retirement and keep its state and evidence.
+
+Signals interrupt Kuna rather than draining it. This check doesn't cover older-version upgrades or
+downgrades, boot enablement, sustained capacity, compiler reuse, power loss or cancellation of a
+stuck syscall.
 
 ### First verified compiler reuse
 
-The installed adoption target is verified compiler reuse within five minutes on a prepared machine.
-Time from download/configuration and client wiring through population and a clean-rebuild hit with
-independently correct output. Record compiler/dependency provisioning and authorization waits
-separately. A source-built loopback trial does not establish this installed journey.
+The target on a prepared machine is five minutes from downloading the package to a verified compiler
+hit. Include configuration, connecting sccache, populating the cache and rebuilding clean. Compare
+the output with an uncached build. Record time spent provisioning the compiler and dependencies or
+waiting for authorization separately. A source-built loopback run skips the installation you're
+trying to measure.
 
 ## Exercise protected TLS and Unix access
 
-Access-boundary changes require `ci`, `native`, independent review and the three checks below:
-transport/roles, the released-client journey and separate local identities. The optional diagnosis
-exercise is separate. These are maintained procedures, not a declaration that a run passed.
+For an access-boundary change, run `ci`, `native` and all three checks: transport/roles,
+released-client builds and separate local identities. Get independent read-only review. Operator
+diagnosis is optional.
 
 The [transport rationale](../DESIGN.md#proxy-transport-choices) explains the nginx selection and
 connection policy.
@@ -104,8 +107,8 @@ unprivileged hosted lane builds checksum-pinned upstream nginx and extracts auth
 packages for htpasswd without installing them. `ci` checks rendering and redaction offline. Neither
 ordinary gate installs a proxy or treats skipped tests as qualification.
 
-On a fresh Ubuntu 24.04 checkout with its compiler, OpenSSL 3 and development libraries, prepare a
-new owned tool directory and run the complete same-user transport/client composition:
+On a fresh Ubuntu 24.04 checkout with its compiler, OpenSSL 3 and development libraries, choose a
+new tool directory and run the same-user transport and client tests:
 
 ```sh
 mkdir -p .build
@@ -116,8 +119,8 @@ set +a
 cargo xtask qualify protected --output .build/protected-results
 ```
 
-The command keeps the existing source/binary identity checks, live client expectations and physical
-transport observers. It does not run the separately authorized local-identity guest checks.
+This checks source and binary identity, client outputs and transport behavior. It runs under one OS
+user. Use the guest check below to test whether a different user can bypass the proxy.
 
 ### Transport and roles
 
@@ -199,5 +202,6 @@ KUNA_OPERATOR_DIAGNOSIS_RESULTS=.build/operator-diagnosis \
 known pin, cleanup and execution-capacity causes and independently checks files, charges and healthy
 settlement. Diagnose saved captures A/B/C with the
 [operator procedure](../protected-access.md#diagnose-pressure) before reading the injected causes.
-Record the proposed action or truthful limitation. Distinguish author interpretation from
-independent diagnosis. Captures are read-only evidence, not production fault controls.
+Record which resource is held and what you'd do next. If a page isn't enough to tell, say which
+observation is missing. Distinguish a diagnosis made blind from an explanation by the person who
+injected the fault. The captures can't change production state.

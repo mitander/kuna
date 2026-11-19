@@ -489,7 +489,7 @@ mod tests {
         assert!(!state.finished(receipt).unwrap());
         check_credits(&state.operations(), [0, 0, 0, 1]).unwrap();
 
-        // This forged view conserves both totals, but contradicts the completion we still own.
+        // This forged view conserves both totals, but contradicts the unapplied completion held here.
         let mut premature = state.operations();
         premature.available += 1;
         premature.awaiting_application -= 1;

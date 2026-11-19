@@ -1,24 +1,20 @@
 # Configure protected access
 
-Use Kuna's optional nginx profile for TLS and separate reader, writer and operator credentials. This
-guide has two starting points:
+Put nginx in front of Kuna for remote access. nginx authenticates the request and terminates TLS.
+Kuna listens only on private Unix sockets: one for data, one for inspection. A reader can't publish,
+an operator can't read artifacts, and a writer can replace anything in the cache.
 
-- For an owned foreground instance, [prepare storage and sockets](#prepare-storage-and-sockets),
-  then configure nginx and connect clients.
-- For a systemd trial outside a checkout,
-  [use a prepared Linux archive](#use-a-prepared-linux-archive). That route includes verification,
-  installation, restart, replacement and removal.
+For a foreground instance, start with [storage and sockets](#prepare-storage-and-sockets). For a
+systemd trial outside a checkout, start with the [prepared archive](#use-a-prepared-linux-archive).
+Use disposable storage and loopback TLS binds first. Provision accounts, certificates and services
+or expose a listener only with explicit authorization. The
+[standalone quick start](../README.md#start-kuna) doesn't need a proxy.
 
-Start with loopback bindings and disposable storage. Installing a service, provisioning users or
-certificates, and exposing a listener require explicit authorization. The standalone
-[quick start](../README.md#start-kuna) needs no proxy.
-
-The selected profile targets Debian 13 Linux x86-64, local ext4 storage on SSD and nginx 1.26.3.
-Record the exact package and executable digest and requalify affected behavior after updates.
-[Design](DESIGN.md#protected-cache-and-operator-access) owns the access contract, transport choices
-and readiness semantics.
-[Service qualification](testing/service-qualification.md#exercise-protected-tls-and-unix-access)
-owns qualification commands.
+The reference configuration is Debian 13 x86-64, local ext4 on SSD and nginx 1.26.3. Record the
+package and executable digest and recheck affected behavior after updates. See
+[Design](DESIGN.md#protected-cache-and-operator-access) for the transport choices and
+[service qualification](testing/service-qualification.md#exercise-protected-tls-and-unix-access) for
+the tests.
 
 ## Prepare storage and sockets
 
@@ -33,12 +29,12 @@ Kuna's protected startup form is:
 kuna STORAGE_DIRECTORY --unix-socket DATA_PATH --operator-socket OPERATOR_PATH
 ```
 
-Both socket paths must be absolute and distinct. The store must belong to Kuna's effective user and
-deny all group/other access. Kuna checks its opened descriptor before writing a marker. Socket
-parents must be real service-owned directories, deny other access and group write, and supply the
-provisioned group. Kuna creates each socket without replacing an existing entry, checks its group
-and sets mode 0660 before serving. It opens no backend TCP listener. Omitting the operator option
-loses independent operator admission.
+Use distinct absolute socket paths. Kuna checks the _opened_ store directory before writing its
+marker: it must belong to the effective user and deny all group/other access. Each socket parent
+must be a real service-owned directory with the provisioned group, no group write and no access for
+others. Kuna creates each socket without replacing an existing entry, checks its group and sets mode
+0660 before serving. There's no backend TCP listener. Omit the operator socket and inspection
+competes for the same connection slots as cache traffic.
 
 Kuna never automatically unlinks stale endpoints. Prove the old process has retired before removing
 only its endpoint. Never delete storage behind a live owner.
@@ -117,31 +113,27 @@ Start with readiness, then distinguish the resources rather than treating every 
 | Garbage remains charged in `stored_bytes`, with issued `cleanup` or recurring I/O failures | Cleanup has not settled. Check permissions, physical device space and filesystem health if progress does not resume. Do not delete owned files manually.                             |
 | `engine.available` is zero, with preparing, queued, executing or unapplied operations      | Execution credits are retained. Stop adding pressure and investigate the storage path. More connections do not create credits. Held returns can precede owner-applied notifications. |
 
-Observe ownership across captures, not instantaneous worker activity. Pages can establish the
-presence of a cause, not its absence from unobserved slots. A fence or pin is not itself a failure.
-If the bounded probe times out, report unavailable. That does not establish disk failure or grant
-permission to restart or remove storage.
+Compare successive captures to see whether work is moving. An open pin is normal during a GET, and
+one page can't rule out owners in other slots. If the probe times out, the service is unavailable to
+that probe. That alone doesn't diagnose a disk failure or justify a restart or file removal.
 
 ## Use a prepared Linux archive
 
-Use the archive for a [disposable byte-storage trial](#start-inspect-and-stop), not as a supported
-client or capacity profile. The
-[installed-package check](testing/service-qualification.md#check-an-installed-archive) exercises the
-same layout through systemd in a separately authorized fresh guest. It contains `bin/kuna`, the
-unchanged protected nginx template, two systemd unit templates, an unselected capacity file, this
-guide and its references. `source/` contains the complete nonignored source snapshot, including new
-files. `build.json` binds its per-file SHA-256 inventory, Git revision/delta, compiler, target,
-flags and binary. `runtime.txt` records the ELF interpreter, shared libraries and required symbol
-versions. Configuration and documentation remain in `source/config/` and `source/docs/`, with their
-relative links intact. The configuration paths below are relative to that `source/` directory. No
-nginx executable, certificate, password, client or selected operating profile is bundled.
+The archive is for a [disposable installation trial](#start-inspect-and-stop). It contains
+`bin/kuna`, the nginx template, two systemd units, a capacity file with no preset values, and the
+complete nonignored source (including new files). `build.json` identifies the inputs and executable
+by SHA-256, along with the Git revision and delta, compiler, target and flags. `runtime.txt` lists
+the ELF interpreter, shared libraries and required symbol versions.
 
-The CPU baseline is explicitly LLVM's `x86-64`, not `native` or x86-64-v2/v3/v4. This does not
-promise an arbitrary Linux distribution will run the executable. Check the recorded libc/symbol
-requirements against the destination. The selected access reference remains Debian 13, nginx 1.26.3,
-OpenSSL 3 and bcrypt cost 12. Record actual destination versions and hashes during separate
-installation qualification. There is no qualified capacity default or supported-client claim in the
-archive.
+Configuration paths below are relative to `source/` in the archive. The docs remain in
+`source/docs/`. Supply nginx, certificates, passwords and any client separately. The
+[installed-package test](testing/service-qualification.md#check-an-installed-archive) exercises this
+layout in a separately authorized fresh guest. Archive assembly alone doesn't qualify the installed
+service.
+
+The CPU target is LLVM's `x86-64`, not `native` or x86-64-v2/v3/v4. Check libc and symbol
+requirements against the destination. The access profile uses Debian 13, nginx 1.26.3, OpenSSL 3 and
+bcrypt cost 12. Record the actual installed versions and hashes.
 
 ### Verify and unpack
 
@@ -309,17 +301,16 @@ curl --silent --show-error --fail --connect-timeout 1 --max-time 3 \
   --cacert /private/trial/ca.pem --netrc-file /private/trial/operator.netrc "$operator"
 ```
 
-Require successful commands, byte-for-byte equality and an inspection with `readiness: "ready"` and
-`data_admission_open: true`. For each of anonymous, reader and writer access to the **operator**
-URL, require HTTP 401. Omit `--fail` for these expected refusals and use
+Expect `cmp` to succeed and inspection to report `readiness: "ready"` and
+`data_admission_open: true`. Also try the **operator** URL three ways: anonymously, as a reader and
+as a writer. All three must return HTTP 401. Omit `--fail` for these expected refusals and use
 `--output /dev/null --write-out '%{http_code}'`. For anonymous access, put `--disable` first after
 `curl` and use `--no-netrc` instead of a netrc file so curl cannot load ambient credentials. Writer
 access to `/_inspect` on the **data** listener and operator access to a cache target on the operator
 listener must return 404. Those route checks are not substitutes for the three credential refusals.
 
-Repeat GET and `cmp` after restart and same-artifact replacement below. Follow removal to leave
-storage and its owner intact. This trial does not select a real client or replace its qualification
-recipe.
+Repeat GET and `cmp` after restart and after the same-artifact replacement below. These steps check
+retained bytes, not application reuse.
 
 For a controlled stop, stop the proxy before Kuna:
 
@@ -328,12 +319,11 @@ sudo systemctl stop kuna-proxy.service
 sudo systemctl stop kuna.service
 ```
 
-Signals currently terminate Kuna. They do **not** initiate its recoverable-error drain/apply/join
-path. Treat service stop as process interruption followed by eager recovery on the next start, not
-as successful graceful settlement. An uncertain PUT reply remains uncertain. Neither unit restarts
-automatically. Both disable forced timeout escalation. A permanently blocked syscall can leave a
-stop pending indefinitely. Do not change symlinks, clear sockets or touch storage while retirement
-is unresolved.
+**A service stop interrupts Kuna.** Signals don't initiate the drain used for recoverable driver
+errors. The next start verifies the store, and stopping doesn't tell a client whether its last PUT
+succeeded. Neither unit restarts automatically. Forced timeout escalation is disabled, so a
+permanently blocked syscall can leave a stop pending indefinitely. Until the processes are gone,
+don't switch the release symlink, clear sockets or touch storage.
 
 Before another start, establish both units are stopped, their control groups contain no processes,
 and no independently launched owner uses this store or these sockets. A stop request alone is not
@@ -352,11 +342,10 @@ an atomic same-directory rename over `current`. Never overwrite a running execut
 `/var/lib/kuna`, identities, credentials and capacity settings unchanged. Clear only the proven
 retired endpoints, start and check protected readiness, then run the selected client's checks.
 
-A failed verification or staging step leaves `current` unchanged. A failed start must not trigger
-store deletion, marker creation by an installer, recursive permission repair or an unattended
-fallback binary. Diagnose configuration, ownership, storage availability and the retained logs.
-Recovery can already have removed recognized private/corrupt/excess files, so changing `current`
-back does not undo storage effects.
+If verification or staging fails, leave `current` alone. If startup fails, inspect configuration,
+ownership, storage and the retained logs. Don't delete the store, create a marker by hand,
+recursively change permissions or automatically start a fallback binary. Recovery may already have
+removed recognized private, corrupt or excess files. Switching `current` back can't undo that.
 
 The current retained format is `KUNA0001`, with eager body verification. It is not a frozen public
 interchange format. The first package has no older public upgrade baseline. There is no downgrade or
@@ -366,13 +355,14 @@ provisioned empty directory under a separately selected configuration. Shrinking
 recognized entries or refuse recovery. Clients must tolerate cache loss, and power-loss durability
 is not promised.
 
-For removal, stop both units and prove retirement. Disable only these two units if previously
-enabled. Remove only their administrator-installed unit files and reload systemd. Remove the
-`current` symlink and individually identified release directories only after checking they belong to
-this installation. Remove the known socket entries and use `rmdir /run/kuna` only if empty. Remove
-only the rendered configuration, account/key files and capacity file owned by this installation,
-then remove empty configuration directories. Do not use recursive removal on a parent with unknown
-contents. Retire identities only after checking no other resource uses them. **Keep `/var/lib/kuna`
-and its owner identity by default.** Deleting retained cache data requires a separate explicit
-request naming that directory. Preserve credentials securely when retaining configuration for a
-later reinstall.
+**Removal keeps `/var/lib/kuna` and its owner by default.** Deleting retained data requires a
+separate explicit request naming that directory.
+
+1. Stop both units and confirm retirement as above. Disable these units if previously enabled,
+   remove their administrator-installed unit files and reload systemd.
+2. Check that `current` and each release directory belong to this installation before removing them.
+   Remove the two known socket entries. Use `rmdir /run/kuna` only if empty.
+3. Remove this instance's rendered configuration, account files, keys and capacity file, then the
+   empty configuration directories. Don't recursively delete a parent with unknown contents. If
+   keeping configuration for a reinstall, protect the credentials.
+4. Retire an identity only after checking that no retained store or other resource still uses it.

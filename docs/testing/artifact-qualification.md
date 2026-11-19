@@ -1,34 +1,29 @@
 # Artifact qualification
 
-The standalone byte-storage API and each application integration qualify separately. Use the
-[testing guide](../TESTING.md#required-checks-for-a-change) to select checks and the
-[service qualification guide](service-qualification.md) for exact-artifact, protected-route and
-installed-service procedures.
+A byte-for-byte match proves the cache returned the stored artifact. It doesn't prove the client
+should use that artifact instead of recomputing it. Use a GET/PUT consumer with known bytes for the
+storage test. Use the application and its own uncached reference for the reuse test.
 
 ## Qualify the standalone artifact API
 
-Use the existing GET/PUT route with independently specified key/version-specific bytes and a small
-consumer needing no sibling application. Require complete responses, replacement, near-full useful
-service, pinned readers, cleanup, corruption rejection and process-crash recovery. Keep successful
-GET/PUT timings separate from misses, rejections, errors and timeouts. Qualify physical headroom,
-the actual access route and installed lifecycle separately from logical storage charges. The
-[bounded baseline](measurements.md#standalone-operating-envelope-baseline) selects the proposed
-envelope. The [sustained trial](measurements.md#sustained-trial-result) met the criteria below on
-the tested guest. Installed-service qualification is separate.
+Specify expected bytes for every key and version before the run. Exercise the existing object route,
+including replacement with an open reader, near-full churn, cleanup, corruption rejection and
+process-crash recovery. Observe physical disk headroom as well as logical charges. Time successful
+GETs and PUTs separately from misses and failures.
 
-The consumer uses a five-second absolute whole-request budget and no retries. Failure or an unknown
-PUT reply returns control without losing an already available result. Exercise absence, stall and
-incomplete delivery against that budget. A server or proxy timeout does not prove client fallback or
-settle issued disk work. No real application producer or comparison win is required for this API
-qualification.
+Give the consumer five seconds per request, end to end, with no retries. Test backend absence, a
+stalled response and incomplete delivery. When an optional PUT times out, the consumer must keep its
+already available result. Only the server can settle the disk operation. The
+[sustained trial](measurements.md#sustained-trial-result) passed on the tested guest. An
+[installed archive](service-qualification.md#check-an-installed-archive) still needs its own access
+and lifecycle checks.
 
 ### Standalone final qualification criteria
 
-These criteria are fixed before sustained qualification. They consume the proposed
-[service profile](../DESIGN.md#worker-memory-qualification-model) and the
-[bounded baseline's observations and limits](measurements.md#baseline-observations-and-decision).
-They are not a record of a completed qualification. Change an untenable envelope explicitly rather
-than relax a threshold after a failed final run.
+These are the pass criteria, set from the
+[baseline measurements](measurements.md#baseline-observations-and-decision) for the proposed
+[service profile](../DESIGN.md#worker-memory-qualification-model). Keep them fixed during a run. If
+the profile is untenable, report the failure and change the profile explicitly.
 
 Use Debian 13 x86-64, two CPUs and a demonstrated 2-GiB service memory envelope without swap, local
 ext4 SSD storage and the unchanged nginx 1.26.3/cost-12 profile. The configured limits remain 256
@@ -77,23 +72,24 @@ fault/recovery schedules, and 90 minutes of execution excluding build/tool prepa
 wrong byte, missing required work, resource breach or execution budget. Preserve failed evidence and
 unresolved cleanup owners. Do not optimize or extend the matrix inside qualification.
 
-The installed API/operator journey consumes the same settings and thresholds on the exact archive,
-without rebuilding. It additionally checks service identities, local bypass protection, lifecycle,
-credential rotation and checkout-free first use. A two-host protected route must independently
-record network conditions and meet the same whole-operation budget. This loopback baseline does not
-establish that route. Application integrations and sccache retain their separate requirements.
+For an installed-service claim, run the same workload and thresholds on the exact archive, without
+rebuilding. Test service identities, local bypass protection, start/stop and replacement, credential
+rotation and first use outside a checkout. For a two-host claim, record the network conditions and
+meet the same end-to-end deadline between those hosts. Loopback can't establish that result, and
+none of these runs tests application reuse.
 
 ## Qualify a selected artifact client
 
-No application artifact-client suite is implemented yet. Each application supplies its profile and
-independent reference workload, extending the existing observation owners:
+There isn't a second application suite yet. To qualify one, supply its workload, its reference
+outputs and the following checks:
 
 1. Declare canonical source/recipe identity, envelope schema, trust/scope and refresh rules, plus an
    absolute whole-operation time budget and cost allowance. Use the existing object route and a
    dedicated loopback instance/store. Record source, executable and client identities.
-2. Compare no cache, competent app-owned storage and isolated Kuna with matched inputs and logical
-   cache budgets. Observe cold derivation, population and validated warm reuse. Change source and
-   recipe independently and offer intact but inapplicable envelopes as negative controls.
+2. Compare no cache, storage the application would otherwise use, and isolated Kuna with matched
+   inputs and logical cache budgets. Observe cold derivation, population and validated warm reuse.
+   Change source and recipe independently and offer intact but inapplicable envelopes as negative
+   controls.
 3. Exercise miss, rejection/pressure, eviction/loss, corruption, restart, absence/stall, interrupted
    GET/PUT and lost PUT reply. Require complete delivery, current permissions and bounded optional
    cache cost. An uncertain optional PUT must not invalidate an already-derived result.

@@ -1,83 +1,78 @@
-# Qualification observations
+# Reading qualification results
 
-A qualification run must check what happened before reporting success. Keep its source manifest,
-executable, logs, raw observations and actual command outcome together. A pass covers the selected
-work, not an installed service or a performance claim.
-
-Use the [testing guide](../TESTING.md#required-checks-for-a-change) to select checks.
+Start with the exit status of the command that ran the suite. Then read `summary.json`, the selected
+phases and their logs. A JSON file containing `"passed"` isn't evidence that a compiler ran, let
+alone that it produced the right binary.
 
 ## Keep acceptance independent of the workload
 
-A driver supplies work and collects observations. It must not choose the expected result from
-whatever it happened to execute. Require complete work and output inventories, not agreement between
-two potentially incomplete results.
+The driver schedules builds or requests. A separate checker specifies what must happen. Otherwise a
+bug that silently skips the second build could also remove the second build from the expected
+results.
 
-| Check                               | Responsibility                                                                                                                                                                                          |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Client correctness and reuse        | The [client observer](../../tests/kuna_tooling/client_evidence.py) independently expects the required builds, worker-local outputs, cache outcomes and startup traffic.                                 |
-| Benchmark completeness and progress | The [benchmark observer](../../tests/kuna_tooling/benchmark_evidence.py) independently expects the requested workload, repetitions and outcome accounting.                                              |
-| Physical effects and fault ordering | Live scenarios and native observers establish bytes, descriptors, cleanup and causal ordering that saved counters cannot reconstruct.                                                                   |
-| Run identity and completion         | The [outer checker](../../tests/kuna_tooling/verify_evidence.py) binds source, executable, selected phases and post-retirement completion. It does not reinterpret the suites' diagnostic result files. |
+| Check                                                                 | Who checks it                                                                                                                 |
+| --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Required builds, worker-local outputs, cache hits and startup traffic | [Client observer](../../tests/kuna_tooling/client_evidence.py)                                                                |
+| Required repetitions and requests, outcome counts and useful progress | [Benchmark observer](../../tests/kuna_tooling/benchmark_evidence.py)                                                          |
+| File contents, descriptor lifetime and fault ordering                 | Live scenarios and native observers. Saved counters can't reconstruct an unobserved interval.                                 |
+| Source, executable, selected phases and completion after retirement   | [Outer checker](../../tests/kuna_tooling/verify_evidence.py). It doesn't reinterpret the individual suites' diagnostic files. |
 
-Challenge these checks with wrong output, missing work, matching empty inventories, missing traffic
-and unsafe input. A control must reach the condition it challenges. Production assertions and
-self-consistent records do not replace independent detection. Coverage of acceptance must exercise
-the executing checks, not just the workload producers.
+Give the checker plausible bad results: same-length wrong bytes, two matching empty inventories,
+missing traffic, unsafe file input. A control that never reaches its target hasn't tested it.
+Exercise the code that _accepts_ a run, not just the code that generates it. A production assertion
+by itself doesn't establish independent detection.
 
-Keep observations at the boundary that can establish them. For example, HTTP 507 can mean admission
-rejection or a later storage failure. Classify the actual response while receiving it, rather than
-inferring admission from counters. [Outcome classification](measurements.md#outcome-classification)
-explains that distinction. Equal replay captures establish repeatability, not simulation semantics.
+Observe a failure where you can still distinguish its causes. A 507 during PUT can mean rejection at
+admission or disk failure after admission. Classify the
+[response and body](measurements.md#outcome-classification) while receiving them rather than
+inferring the outcome later from aggregate counters. Two equal replay captures establish
+repeatability, not correctness.
 
 ## Fixture retirement
 
-Register cleanup before starting a process: failed startup can still leave a daemon. Retire only
-work owned by the trial, and attempt independent cleanup even when another stop fails. Commands,
-daemons, serving threads and request handlers must retire before dependent roots are removed. A
-closed listener alone is not proof of retirement.
+Register cleanup before starting a process. A failed startup can leave a daemon behind. Stop and
+reap only processes the fixture owns, and try independent cleanup even if another stop failed. A
+closed listener doesn't prove its request handlers are gone. Commands, daemons, serving threads and
+handlers must retire before removing their working directories.
 
-If ownership or retirement remains unresolved, fail and retain the roots. Cleanup must also run
-after a failed scenario. Retained roots can contain fixture credentials and must not be copied into
-result artifacts. The shared [resource owner](../../tests/kuna_tooling/resources.py) implements
-these lifetime and cleanup rules.
+If ownership or retirement is uncertain, fail the run and retain the directories. Run cleanup after
+failed scenarios too. Retained roots may contain fixture passwords and keys. Don't copy them into
+results. See the [shared resource owner](../../tests/kuna_tooling/resources.py).
 
 ## Read completed results
 
-Check the original command or CI job outcome, then inspect `summary.json` and its referenced logs,
-identities and raw observations. Every selected phase must pass. A killed runner may leave status
-`running`. Suite completion follows live acceptance and owned-process retirement, not compiler exit
-alone. A common-only run qualifies no client or measurement suite.
+Keep the command outcome, source manifest, executable, logs and raw observations together. A killed
+runner may leave `running` in the summary. Every selected phase must pass and every owned process
+must retire. A common-only run qualifies no client or benchmark.
 
-A saved `passed` field or completion marker does not prove execution. Diagnostic files are not
-independently recertified after completion. Consistent records cannot establish an honest producer
-or reconstruct unobserved work. There is no public saved-report certification interface or
-compatibility promise for historical layouts. Keep historical reports unchanged with their producing
-source and original command outcomes. Do not rewrite records or manifests to fit current code.
+Completion files are diagnostics, not independently verifiable certificates. Internally consistent
+records can't establish an honest producer or reconstruct missing work. There's no public
+saved-report format to migrate. Keep older reports with their producing source and original outcome
+rather than rewriting them for the current checker.
 
 ## Bind results to their inputs
 
-The run checks source paths and digests against the manifest and binds the exact executable and
-effective configuration. The inventory covers the source checked by preparation, not just a selected
-suite's imports. Paths are workspace-relative so checkout and Cargo target locations do not supply
-identity. `KUNA_RUN_ID` and `KUNA_SOURCE_ID` are caller labels, not verified identities. Changed
-inputs require new evidence even when the Git revision is unchanged.
+The run checks paths and digests against the source manifest, including preparation inputs outside
+the selected suite's imports. It records the executable and effective configuration.
+Workspace-relative paths make identity independent of checkout and Cargo target locations.
+`KUNA_RUN_ID` and `KUNA_SOURCE_ID` are caller labels, not verified identities. A dirty checkout can
+change the tested source without changing the commit ID.
 
 ## Read retained files safely
 
-File-based verification reads stationary outputs after the producing child commands retire, with a
-trusted, stationary source root. Descriptor-relative reads reject traversal, symlinks, hard links
-and nonregular files. Detected size or timestamp changes fail acceptance. This is not an atomic
-snapshot and does not support hostile concurrent writers.
+Read stationary outputs after the producing children have retired, from a trusted, stationary source
+root. Descriptor-relative reads reject traversal, symlinks, hard links and nonregular files. Changes
+in size or timestamp during the read fail the check. This is not an atomic filesystem snapshot and
+does not support hostile concurrent writers.
 
 The [file reader](../../tests/kuna_tooling/evidence_files.py) and
-[identity checker](../../tests/kuna_tooling/evidence_identity.py) own file, count and cumulative
-read bounds. Filesystem calls have no hard wall-clock deadline. Invalid, oversized or incomplete
-inputs must fail the run, with malformed-input controls in ordinary CI.
+[identity checker](../../tests/kuna_tooling/evidence_identity.py) bound file sizes, counts and
+cumulative reads. Filesystem calls themselves have no hard deadline. Ordinary CI must exercise
+malformed, oversized and incomplete inputs, not only healthy reports.
 
 ## Change acceptance
 
-Changes to qualification acceptance require `cargo xtask ci`, `cargo xtask native`, the applicable
-finished-source Linux runs and independent read-only oracle/evidence/input-boundary review. There is
-no verifier-only shortcut using historical results. Preserve independent wrong-output, missing-work,
-retirement and unsafe-input controls alongside healthy acceptance. Ordinary gates and old reports
-cannot substitute for a changed procedure's live observations.
+If the rules for accepting a run change, run `cargo xtask ci`, `cargo xtask native` and the
+applicable Linux suites on the finished source. Get independent read-only review of the oracle,
+evidence and input boundaries. Keep wrong-output, missing-work, retirement and unsafe-input
+controls. Checking a historical report isn't a shortcut for observing the new procedure live.

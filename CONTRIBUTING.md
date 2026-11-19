@@ -1,73 +1,53 @@
 # Contributing
 
-Kuna's interesting changes usually cross a boundary: a file becomes visible, a reader lets go, or a
-late completion arrives after its request has gone. Start with the behavior you want to change and
-an observation that would tell you it went wrong. Then follow that operation through the
-[design](docs/DESIGN.md), implementation and direct tests.
+Start with the operation you're changing. If it's replacement, for example, the interesting question
+isn't just whether the PUT returns 201. Can a reader that opened the old version finish reading it?
+[Design](docs/DESIGN.md) describes the ordering. [Testing](docs/TESTING.md#test-boundaries) points
+to the tests that can observe it.
 
-[README](README.md) gets the server running. This page gets a change ready for review.
-[Style](STYLE.md) covers expressing ownership and control flow in the code.
+## Build and check
 
-## Setup
-
-Prepare the pinned tools from the repository root:
+From the repository root:
 
 ```sh
 cargo fetch --locked
 cargo xtask setup
-```
-
-[Development](docs/DEVELOPMENT.md#setup) lists prerequisites, tool pins and focused commands. Setup
-is explicit. Once the pinned toolchains and tools are present, checks work offline without changing
-your shell. Development also explains how to disable rustup's automatic toolchain installation.
-
-## Make a change
-
-```sh
 cargo xtask fmt
 cargo xtask ci
 ```
 
-Use [Testing](docs/TESTING.md#required-checks-for-a-change) to select additional checks. File/socket
-work and cross-cutting runtime changes also need `cargo xtask native`. Put regressions at their
-[owning boundary](docs/TESTING.md#test-boundaries). Keep expected values and semantic snapshots
-independent of the implementation.
+[Development](docs/DEVELOPMENT.md#setup) lists the prerequisites and focused checks. Setup fetches
+the tools explicitly. With the pinned tools and toolchains installed, the checks run offline. For
+file, socket or cross-cutting runtime changes, also run `cargo xtask native`. For client, package,
+benchmark or access changes, use the
+[change-to-check table](docs/TESTING.md#required-checks-for-a-change).
 
-Keep the [client boundary](docs/DESIGN.md#artifact-and-client-contract) in view. Clients decide
-identity, applicability and fallback. Kuna publishes complete bytes and settles the work that owns
-them. A new artifact type doesn't need server-owned recipes or workflow semantics.
+## What belongs where
 
-Metadata changes go through the
-[coordination owner](docs/DESIGN.md#production-coordination-and-simulation), shared by serving and
-modeled execution. Tests exercise that owner rather than a second coordinator or a wider testing
-API. The [test boundary map](docs/TESTING.md#test-boundaries) shows where to observe each promise.
+Clients choose the key, decide whether a hit applies and handle fallback. New artifact formats
+shouldn't require new server-side recipes. Inside Kuna,
+[Engine](docs/DESIGN.md#production-coordination-and-simulation) owns metadata changes for both the
+real server and the simulator. Exercise its production transitions rather than widening a test API
+or implementing another coordinator.
 
-Inspect the finished diff, including its explanation. If a design changes intentionally, document
-why, what it costs and which checks cover it. [Style](STYLE.md#documentation-responsibilities)
-points to the right page. Keep one editing process per checkout and preserve unrelated work.
+Keep expected values independent of the code under test. If unlink fails, check the file and its
+charge, not just the return code. When the design changes, explain the tradeoff and update the
+checks that would catch a regression. [Style](STYLE.md) covers code conventions and
+[caller-facing rustdoc](STYLE.md#caller-facing-documentation). `cargo xtask docs-check` checks
+explicit `pub` declarations and rustdoc links. It can't check that the contract you wrote is true.
 
-## Checks and review
+## Before review
 
-Changes to recovery, publication, access control or hostile-input handling require independent
-read-only review. Client, benchmark and exact-artifact changes follow the
-[change-to-check table](docs/TESTING.md#required-checks-for-a-change). Cross-compilation is not
-runtime evidence. Missing required tests or review means the work is incomplete.
+Read the finished diff. Changes to recovery, publication, access control or hostile-input handling
+need independent read-only review. Qualify an exact artifact by running it, not by cross-compiling a
+replacement. A missing required check or review leaves the change incomplete.
 
-`cargo xtask docs-check` checks explicit `pub` Rust declarations and rustdoc links.
-[Style](STYLE.md#caller-facing-documentation) defines the caller-facing documentation contract.
-Review the explanation as well as its presence.
+[Hosted CI](docs/TESTING.md#hosted-ci) selects full unprivileged Linux runs for changes to client,
+benchmark and protected-access tooling. Check the selection: a production change can affect a client
+without touching its fixtures. The `qualify:` subject and manual dispatch cover cases that paths
+miss. A local commit can precede the long checks, but they must pass on the source to merge.
+Privileged guest and installed-service checks require separate authorization.
 
-Changed qualification owners automatically select their complete unprivileged Linux lanes.
-[Hosted CI](docs/TESTING.md#hosted-ci) defines the finite routing, `qualify:` subject exception,
-manual selection and result requirements. Review still classifies semantic changes that paths cannot
-identify. An authorized local commit may precede the long checks, but required qualification must
-complete against the source you will merge. Ordinary green CI cannot substitute for it. Privileged
-guest and installed-service qualification remain separately authorized.
-
-## Permissions
-
-Development commands use disposable stores and loopback listeners. Never point a test at valuable
-data or a live service. A local test run doesn't install Kuna or authorize changes to an existing
-deployment.
-
-Coding agents should also read [AGENTS.md](AGENTS.md).
+Tests use disposable stores and loopback listeners. Don't use valuable data or a live service. Keep
+one editing process per checkout and leave unrelated work intact. For coding agents, see
+[AGENTS.md](AGENTS.md).

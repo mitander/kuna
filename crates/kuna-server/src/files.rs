@@ -451,8 +451,8 @@ fn private_name(
     CStr::from_bytes_with_nul(&buffer[..used_bytes]).map_err(|_| Error::Io)
 }
 
-// The prefix alone doesn't make a file ours. Recovery may delete only names this adapter can
-// generate. Unknown names must survive a failed startup unchanged.
+// The prefix alone doesn't establish that this adapter owns a file. Recovery may delete only
+// names this adapter can generate. Unknown names must survive a failed startup unchanged.
 fn private_name_parts(name: &[u8]) -> Option<(u32, u64)> {
     let suffix = std::str::from_utf8(name.strip_prefix(PRIVATE_NAME_PREFIX.as_bytes())?).ok()?;
     let (slot, generation) = suffix.split_once('-')?;

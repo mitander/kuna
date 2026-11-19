@@ -1,82 +1,63 @@
 # Coverage and mutation diagnostics
 
-Coverage shows where code ran. Mutation testing asks whether selected mistakes get caught. Neither
-is a score to maximize or a replacement for the
-[required checks](../TESTING.md#required-checks-for-a-change). Both are opt-in diagnostics. Coverage
-collection requires Linux. Run commands from the repository root after
-[setup](../DEVELOPMENT.md#setup).
+Use coverage to find code that never ran. Use mutation testing when the code ran but you want to
+know whether its assertions would notice a mistake. Neither has a percentage target, and neither
+replaces the [required checks](../TESTING.md#required-checks-for-a-change).
 
 ## Inspect test coverage
 
-Prepare the coverage tools explicitly, then run the existing tests with measurement enabled:
+On Linux, from the repository root after [normal setup](../DEVELOPMENT.md#setup):
 
 ```sh
 cargo xtask setup coverage
 cargo xtask coverage
 ```
 
-Ordinary `setup` doesn't install LLVM tools, cargo-llvm-cov or coverage.py. Coverage setup installs
-only those tools into the pinned compiler and `.dev-tools`. macOS profiling is not supported.
+Coverage setup adds LLVM components to the pinned toolchain and installs cargo-llvm-cov and
+coverage.py under `.dev-tools`. Ordinary setup doesn't install them. macOS profiling isn't
+supported.
 
-Open the printed Rust and Python HTML paths under `.build/coverage/run-*`. Each invocation keeps a
-new report directory. To choose its location, supply a new or empty directory:
+Open the two HTML reports under the printed `.build/coverage/run-*` path. Each run gets a new
+directory. To choose another new or empty directory:
 
 ```sh
 cargo xtask coverage --output .build/coverage-report
 ```
 
-The runner uses the pinned tools and compiler's LLVM components. It runs offline, opens only
-test-owned loopback sockets and doesn't run released clients or benchmarks. Instrumented builds live
-in `.build/coverage-target`, regardless of `CARGO_TARGET_DIR`. The command doesn't overwrite
-`.build/binary-path` or supply an executable for qualification. It locks out another coverage run
-and rejects source changes during collection. Its native selection excludes the explicitly opt-in
-nginx diagnosis, matching `cargo xtask native`. Ordinary `ci` and `native` still apply to
-uninstrumented inputs.
+Collection runs offline, with fixture-owned loopback sockets and no released clients or benchmarks.
+It locks out concurrent coverage runs and rejects source changes during collection. Instrumented
+builds go in `.build/coverage-target` regardless of `CARGO_TARGET_DIR`, so the run won't overwrite
+`.build/binary-path` or produce the binary for qualification. Like `native`, it excludes the opt-in
+nginx diagnosis. Still run ordinary checks on uninstrumented builds.
 
 ### Read the reports
 
-There is one HTML report per language:
+| Report                   | Includes                                                                                                                              | Limits                                                                                                                                                                                   |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rust/html/index.html`   | Line and region execution in Core, Engine and server from units, simulation, ignored native adapter tests and Python executable tests | No nightly branch or doctest coverage. Excludes xtask, simulation/replay sources, dedicated test files and test-only adapter faults. Inline tests and shared dispatch files still count. |
+| `python/html/index.html` | Statement and branch execution from `tests/offline/` discovery and root-level executable/proxy tests                                  | Excludes the offline test package and root `test_*.py` bodies, but includes unexecuted tooling modules. Python child processes aren't separately traced.                                 |
 
-- **Rust runtime** (`rust/html/index.html`): Core, Engine and serving, exercised by workspace units,
-  simulation, ignored native adapter tests and Python executable tests. The report excludes xtask,
-  simulation/replay sources and dedicated test files. Their execution of runtime code still counts.
-- **Python tooling** (`python/html/index.html`): statement and branch coverage from every discovered
-  suite in `tests/offline/` and the root-level executable/proxy tests. Python subprocesses aren't
-  separately traced, so code exercised only in a child can still appear unexecuted.
-
-Rust reports include line and region execution, not nightly-only branch or doctest coverage. Totals
-still include inline test bodies and shared runtime/command dispatch files. Test-only adapter faults
-are excluded. Python reports exclude the offline test package and root-level `test_*.py` bodies but
-include unexecuted maintained tooling modules. The runner retains Python JSON and parser-counter
-exports for collection checks, not additional presentation formats. There is no combined percentage
-or minimum score.
-
-`summary.json` records status, commands/logs/timings and source-manifest/instrumented-binary
-digests. `source-sha256.txt` binds the report to its inputs. Missing data, a failed test or changed
-source fails collection. Investigate uncovered high-risk paths rather than raising a score with
-tests that assert nothing.
+`summary.json` records status, command logs, timings and source/binary digests. `source-sha256.txt`
+identifies the inputs. Python JSON and parser-counter exports let the runner check collection.
+There's no combined score. Missing data, failed tests or changed source fail the run.
 
 ### Check coverage from killed servers
 
-The executable tests keep their existing termination and crash behavior. LLVM continuously maps
-profile counters to a file, so collection doesn't require graceful exit or a production profiling
-endpoint. Linux uses runtime counter relocation only for instrumented builds.
+The executable tests terminate servers with SIGTERM and SIGKILL. Flushing profiles only on graceful
+exit would lose results from these runs. Linux instrumented builds use LLVM runtime counter
+relocation to map counters continuously to a file. The production executable needs no profiling
+endpoint.
 
-Two controls upload and read literal bytes through the existing process fixture, then terminate the
-server with SIGTERM or SIGKILL. The runner independently merges each PID's profile and requires
-executed lines in the production HTTP parser. A file full of zero counters isn't success.
+Two controls upload and fetch literal bytes through the process fixture, then terminate the server.
+The runner independently merges each PID's profile and requires executed lines in the production
+HTTP parser. An all-zero profile file doesn't count. Each test family must also execute its expected
+unit, simulation, native or protocol functions, so an empty filter can't pass on allocator activity
+alone. `collection.json`, probe exports and per-family profiles retain those checks. They establish
+working collection, not storage durability.
 
-Each test family's profiles must also contain executed unit, simulation, native-test or protocol
-functions as appropriate. An empty filter can't pass through allocator activity alone.
-`collection.json`, probe exports and per-family profiles retain these observations. Compiler or
-profiling-tool changes must preserve the controls. They check collection, not storage durability.
-
-When changing collection or setup, exercise `ci`, `native` and Linux `coverage` against the finished
-inputs.
+After changing collection or setup, run `ci`, `native` and Linux `coverage` on the finished inputs.
 
 ## Challenge accounting and ownership tests
-
-Install the pinned mutation tool once, preview its selected mutations, then run them:
 
 ```sh
 cargo xtask setup mutants
@@ -84,20 +65,17 @@ cargo xtask mutants --list
 cargo xtask mutants
 ```
 
-Setup builds cargo-mutants with its published lockfile into `.dev-tools`, using the pinned compiler.
-The check runs offline in a disposable source copy, not the editing checkout. It uses release units
-from Core/Engine and the server's simulation observers. Ignored native tests and Python/client
-workloads aren't part of this check.
+Setup builds cargo-mutants with its published lockfile under `.dev-tools` using the pinned compiler.
+The runner works offline in a disposable source copy. It runs optimized Core/Engine units and the
+server's simulation observers, not ignored native or Python/client tests.
 
-[.cargo/mutants.toml](../../.cargo/mutants.toml) selects only cancellation charge transfer,
-last-reader release, retired-credit rejection and namespace-fence release. Review `--list` when
-changing that selection. The command doesn't accept arbitrary scope or in-place overrides.
+[`.cargo/mutants.toml`](../../.cargo/mutants.toml) targets cancellation charge transfer, last-reader
+release, retired-credit rejection and namespace-fence release. Inspect `--list` when changing the
+selection. The command doesn't accept arbitrary scope or in-place overrides.
 
-Read `.build/mutants.out/missed.txt`, `outcomes.json` and the per-mutation logs. Cargo-mutants keeps
-the previous output as `mutants.out.old`, replacing any older copy.
-
-A surviving mutation is a lead, not automatically a bug or permission to exclude it. Strengthen the
-owning assertions when observable incorrect behavior survives. Uncompilable mutations are
-inconclusive, and timeouts need separate inspection. Inspect caught failures too: a production
-assertion and an independent oracle observing wrong ownership provide different evidence. Passing
-establishes only that the selected generated mistakes were detected, not exhaustive correctness.
+Start with `.build/mutants.out/missed.txt`, `outcomes.json` and the per-mutation logs. The previous
+run moves to `mutants.out.old`, replacing the older copy. A surviving mutation is worth
+investigating: if it changes observable behavior, strengthen the test at that boundary. An
+uncompilable mutant is inconclusive. Investigate timeouts separately. For a caught mutant, check
+_why_ it failed. An invariant panic and an oracle catching the wrong reader version tell you
+different things.

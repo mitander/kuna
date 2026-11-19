@@ -1,30 +1,29 @@
 # Style
 
-A reader should be able to follow validation, state changes, I/O and settlement without rebuilding a
-state machine from flags.
+A maintainer tracing a request should be able to find the validation, the I/O, the metadata change
+and the point where the resources come back. Write the code in that order when that's the order in
+which it happens.
 
 ## Names and control flow
 
-Reuse the [design vocabulary](docs/DESIGN.md#keys-and-operation-identities) across modules. Name
-actual contents and roles: a request-prefix buffer can contain both the HTTP head and body bytes. A
-slot is reusable storage, while a handle also identifies its generation. Don't name a helper after
-its current caller merely to record the call graph.
+Name what a value actually holds. A request-prefix buffer can already contain part of the body, so
+`headers` is a misleading name for it. A slot is storage. A handle identifies one generation of that
+slot. Use the same [terms](docs/DESIGN.md#keys-and-operation-identities) in Core, Engine and the
+adapter. Name a helper for its job, not its current caller.
 
-Put units and bounds last: `body_bytes`, `reader_count`, `disk_bytes_max`. Distinguish time points
-from durations and counts from limits. Boolean names read as predicates, such as
-`has_pending_verification`. Preserve external spellings at adapter boundaries.
+Put units and bounds last: `body_bytes`, `reader_count`, `disk_bytes_max`. Distinguish durations
+from timestamps and counts from limits. A boolean should read as a predicate
+(`has_pending_verification`). Keep external spellings at the adapter.
 
-A chain should expose a transformation, not hide branching, distinct failures or resource lifetimes.
-Introduce a local when it names a useful fact or separates calculation from mutation. Preserve
-short-circuiting, bounds checks and fallible evaluation order when extracting expressions.
+Use a method chain for a transformation. Use a local when it names a useful intermediate result or
+separates calculation from mutation. Don't hide branches, different failure cases or the lifetime of
+a resource in the middle of a chain. When extracting an expression, preserve short-circuiting,
+bounds checks and the order of fallible work.
 
 ### Group a function by responsibility
 
-Separate validation, calculation, mutation, I/O and cleanup when the job changes, not after every
-statement. Keep one transition or homogeneous record construction together. A short, single-phase
-function may need no internal blank line.
-
-In this excerpt, `Core::published` checks the upload, changes visibility, then settles the charge:
+In `Core::published` the blank lines separate validation, the visibility change and the charge
+transfer:
 
 ```rust
 self.advance();
@@ -38,6 +37,7 @@ if let Some(old) = self.lookup(entry.key) {
     self.retire(old);
 }
 self.entries[upload.entry.slot].state = EntryState::Live;
+self.append_publication(upload.entry.slot);
 
 let charge_bytes = entry.body_bytes + ENVELOPE_BYTES;
 self.reserved_bytes -= charge_bytes;
@@ -46,209 +46,150 @@ self.uploads[handle.slot].state = UploadState::Free;
 Ok(())
 ```
 
-`Ok(())` finishes settlement. Another blank line would suggest a new responsibility where there
-isn't one. Formatting won't choose these groups for you.
+Keep one transition or record construction together. Use a helper when it hides a rule callers would
+otherwise repeat, not just to shorten a function. A module with one production responsibility
+doesn't need splitting because its tests are long.
 
 ## Interfaces, ownership and failure
 
-A useful helper or module hides a rule or mechanism. Removing its interface should make callers
-repeat knowledge, not merely lose a forwarding hop. Keep ordered transitions together when splitting
-would obscure their obligations. Judge cohesion by production responsibilities, not total lines
-including tests.
+Keep fields and helpers private by default. Cross-crate Rust APIs are internal contracts, not a
+supported SDK. Don't widen them for tests. Use distinct types where confusing two values would cause
+a real mistake. Add a trait, crate or index for an actual consumer, a clearer ownership boundary or
+a measured access pattern. Consider repeated scans and external calls as the workload grows.
 
-Add identity types where confusing values would cause a real mistake, not wrappers around every
-primitive. A trait, crate, shared owner or specialized index needs a concrete consumer, ownership
-benefit or measured access pattern. Consider growth, repeated scans and external calls before
-introducing machinery.
+When work can outlive its caller, move the buffer, file or job to the next owner. Copying an ID
+doesn't retain anything. A destructor can close a file. It can't prove unlink succeeded or release
+the corresponding charge. [Engine](docs/DESIGN.md#production-coordination-and-simulation) applies
+the physical result. Don't build another state machine in a caller to predict it.
 
-Default fields and helpers to private. Kuna's cross-crate Rust APIs are implementation contracts,
-not a supported SDK. Don't widen visibility for tests or documentation diagnostics.
+Invalid input, capacity exhaustion, disconnects and known I/O errors happen in normal operation.
+Return the appropriate result or follow the documented cache-loss policy. Reserve assertions for
+contradictions _after_ validation. Explain the invariant behind a production `expect`. Don't
+translate a broken invariant into an ordinary 507 or turn a best-effort cleanup error into a panic.
 
-Move owned buffers, files and operation records when work can outlive its caller. Make success,
-failure and cancellation owners explicit. A copied identity doesn't retain a resource. RAII can
-close a file, but cannot prove unlink succeeded or authorize releasing a storage charge. Follow
-DESIGN's [coordination contract](docs/DESIGN.md#production-coordination-and-simulation) rather than
-introducing another owner or state machine.
-
-Capacity exhaustion, invalid input, disconnect and I/O failure are operating conditions. Return an
-observable outcome or follow the documented cache-loss policy. Assertions protect internal
-invariants after validation and handled failures. A necessary production `expect` must explain its
-invariant, not disguise an operating failure. Don't translate invariant failures into ordinary
-capacity rejections. Essential bounded guards must remain active in release builds. Keep expensive
-whole-state audits in simulation or explicit verification unless their serving cost is justified.
-
-Check resource arithmetic, allocation layouts and integer conversions. Keep release overflow checks
-enabled and generations nonwrapping. Use fixed-width external identities and byte quantities, with
-checked conversions to `usize` at indexing boundaries. Name the owner, maximum and purpose of any
-steady-state allocation exception. DESIGN owns the
-[resource and confidence obligations](docs/DESIGN.md#confidence-disciplines-in-rust), including
-physical settlement that Rust moves or destructors alone cannot prove.
+Check resource arithmetic, allocation layouts and conversions. Keep overflow checks enabled in
+release builds. Generations never wrap. Use fixed-width external identities and byte quantities,
+then check the conversion to `usize` where an index is needed. Cheap guards that protect ownership
+must remain active in release. Run expensive whole-state audits in simulation or explicit
+verification, not on every request. Any steady-state allocation exception needs an owner, maximum
+and purpose. See [the resource invariants](docs/DESIGN.md#confidence-disciplines-in-rust).
 
 ### Unsafe code
 
 Application code denies unsafe Rust. The sole exception is
 [`allocation.rs`](crates/kuna-server/src/allocation.rs), which forwards unchanged operations to the
-System allocator for measurement. It must preserve the allocator contract, and correctness must not
-depend on its observations. Use maintained dependencies for OS calls, HTTP syntax, hashes and
-serialization. Bounded hot paths follow [DESIGN](docs/DESIGN.md#current-memory-accounting), not a
-general allocation ban.
+System allocator for measurement. Preserve the allocator contract. Correctness mustn't depend on the
+meter. Use maintained dependencies for OS calls, HTTP syntax, hashing and serialization.
+[Hot-path memory accounting](docs/DESIGN.md#current-memory-accounting) is more precise than a
+blanket allocation ban.
 
 ## Tests and review
 
-Name tests for the behavior they establish. Put them at the
-[owning boundary](docs/TESTING.md#test-boundaries), with visible preparation, action, observation
-and cleanup groups. Fixtures remove irrelevant setup without hiding causal steps. Keep ordered
-scenarios together when ordering is the point, even when they are long.
+Name a test for the behavior it checks. Choose a [test boundary](docs/TESTING.md#test-boundaries)
+where the failure is visible. Separate setup, action, observation and cleanup. Fixtures should
+remove incidental setup, not the sequence that makes the bug possible. If the order matters, keep
+the events together.
 
-Observe the resource that could fail, not merely a successful response or a production assertion.
-Retain fixed fault schedules and semantic snapshots of values, owners, charges and pending work.
-Private layout isn't a snapshot contract, and a failing oracle isn't permission to regenerate the
-answer.
+Production facts should have one definition. Expected results sometimes need their own: the storage
+encoder uses `kuna_core::ENVELOPE_BYTES`, but the model calculates its expected charge with a
+separately specified envelope size. Sharing the constant would let an accidental format change fix
+up its own test. Document that reason beside the expectation. Share input configuration with the
+simulator, not production answers or victim selection.
 
-Declare production facts once and derive dependent values from them. Expected results must stay
-independent where sharing would hide a defect. The storage encoder uses `kuna_core::ENVELOPE_BYTES`,
-but the model specifies its expected charge separately. Otherwise, an accidental format change could
-also change the expected answer. Explain this separation beside the expectation. Simulation may
-share input configuration, not production answers or eviction policy.
+Check the version, descriptor, charge or pending job that could be wrong. An HTTP success or a
+production assertion isn't an independent check on those resources. Keep fixed schedules for
+ordering bugs and snapshots of values, owners and pending work. Don't regenerate a failed snapshot
+until you can explain why the expected behavior changed.
 
 ### Embedded structured data
 
-Present embedded JSON, SQL and other documents with visible fields and nesting, not as minified
-single-line blobs. Use multiline raw strings for small documents. For JSON test inputs assembled as
-data, `serde_json::json!` keeps the structure visible and emits valid JSON without manual escaping.
-Keep malformed-input fixtures literal so construction cannot repair the fault being tested.
+Format embedded documents so the fields and nesting are visible. Use multiline raw strings for small
+documents, `serde_json::json!` for structured JSON inputs and fixture files for large expectations.
+Add JSON fixtures to `dprint.json`. Rustfmt doesn't reflow string contents.
 
-Large documents belong in fixture files when their format can be checked by the existing formatter.
-Add those files to `dprint.json` for JSON fixtures. Rustfmt formats Rust syntax, not raw-string
-contents, so embedded document layout still needs review.
+Compare complete parsed JSON values when testing schema and content. Specify the expected fields
+independently of production types, including nulls and empty slots if they're part of the schema.
+That catches extra fields without freezing object order or whitespace. Use exact bytes for encoding,
+framing and deliberately malformed input. A serializer or request builder can repair the very fault
+you're trying to test.
 
-Compare complete parsed JSON values for schema and content expectations. Keep expected fields and
-values independent of production types, and include unused array slots and nullable fields when
-those are part of the schema. Complete comparisons catch unexpected fields without freezing
-incidental object order or whitespace. Large expectations belong in formatted JSON fixtures, not
-`concat!` fragments that a reader must mentally assemble.
-
-Use exact-byte expectations where encoding, framing or malformed input is the behavior under test.
-Keep those cases small and focused. Short scalar literals and HTTP framing strings need no extra
-abstraction. Don't use a normal serializer or request builder to construct a deliberately malformed
-input, since it may repair the fault.
-
-Substantial executable fixture programs belong in ordinary source files under the maintained
-lint/type scope, with an import-safe entry point. Generated source and configuration should use
-readable multiline templates with calculation separated from rendering. Tiny compiler probes and
-short generated declarations can remain inline.
+Put substantial executable fixtures in normal source files with an import-safe entry point under
+lint and type checking. For generated source or config, calculate values first and render a readable
+multiline template. Tiny compiler probes and short declarations can stay inline.
 
 ## Python tooling
 
 Annotate cross-module interfaces and meaningful records. Use `TypedDict` for serialized records,
 small dataclasses for owned values and narrow protocols for genuinely shared lifecycles. Validate
-consumed JSON and subprocess fields before narrowing their types. Evidence acceptance stays
-independent of producer schemas. Don't hide uncertainty with mass `Any`, unchecked casts or blanket
-suppressions. A narrow exception needs a technical reason at its owner.
-
-Ruff's selected lints and strict Pyright checks cover every maintained Python file. Their rules live
-in `ruff.toml` and `pyrightconfig.json`.
+JSON and subprocess output before narrowing types. In particular, the checker that accepts a run
+shouldn't derive its expected schema from the producer. Prefer a local, explained exception to mass
+`Any`, unchecked casts or blanket suppressions.
 
 ## Formatting and lints
 
-Run `cargo xtask fmt` for canonical formatting. It runs `cargo fmt --all` for Rust, pinned Ruff for
-Python import sorting and formatting, and pinned dprint for Markdown, JSON and TOML. For other lint
-repairs, run `.dev-tools/bin/ruff check --fix tests` separately and review the diff. Use
-sentence-case Markdown headings and let dprint wrap prose to 100 columns.
+Run `cargo xtask fmt`. It uses the pinned rustfmt for Rust, Ruff for Python imports and formatting,
+and dprint for Markdown, JSON and TOML. Use sentence-case Markdown headings. Let dprint wrap prose
+to 100 columns. Wrap edited comments and rustdoc to roughly the same width (links, tables and exact
+literals can exceed it). To apply other Ruff fixes, run `.dev-tools/bin/ruff check --fix tests`
+separately and inspect the diff. `ruff.toml` and `pyrightconfig.json` cover every maintained Python
+file.
 
-[rustfmt.toml](rustfmt.toml) is the single Rust formatting configuration. It uses rustfmt from
-[rust-toolchain.toml](rust-toolchain.toml), so ordinary editor formatting and the repository gate
-share the same policy without a separate nightly formatter. It sets 100 columns and `Default`
-small-item heuristics, with `struct_lit_width = 40` and `array_width = 100`. These overrides keep
-short records and homogeneous fixture rows compact while larger records expand. Calls, chains and
-conditional expressions retain Default widths. Keep standard-library, external and crate imports
-easy to distinguish, but no nightly import regrouping is enforced.
+[rustfmt.toml](rustfmt.toml) configures the same stable rustfmt used in editors and CI. The width is
+100 with `Default` small-item heuristics, `struct_lit_width = 40` and `array_width = 100`. This
+keeps short records and homogeneous fixture rows compact. Calls, chains and conditionals use their
+default widths. Keep standard-library, external and crate imports distinguishable. There's no
+nightly regrouping pass.
 
-Wrap comments and Rustdoc prose to about 100 columns when editing them. Stable rustfmt does not
-reflow them. Links, tables, examples and exact literals may exceed the target. Review owns
-readability and documentation quality, not a separate prose-width gate.
+`Cargo.toml` sets workspace lint levels, including for xtask. Clippy's default groups warn locally
+and correctness stays at `deny`. Extra rules target unfinished code, unnecessary copies,
+conversions, byte order, discarded results, lock lifetimes, unsafe explanations and test intent.
+Compiler lints deny unsafe code and unused must-use results. CI denies warnings across maintained
+targets. Add a lint for a concrete failure mode, not for every available pedantic or restriction
+group.
 
-`Cargo.toml` owns workspace lint levels. Clippy's default groups warn locally, with correctness
-errors kept at `deny`. Selected extra rules check unfinished code, unnecessary ownership copies,
-numeric conversions, explicit byte order, discarded results, lock lifetimes, unsafe explanations and
-test intent. Compiler lints also deny unsafe code and unused must-use results across every package,
-including contributor tooling. CI checks all maintained targets with warnings denied. Add rules for
-concrete failure modes, not blanket pedantic, nursery or restriction groups or lexical taste checks.
+`clippy.toml` configures rules rather than selecting their level. It permits test `unwrap`, checks
+the test MSRV and private unsafe contracts, and treats cross-crate APIs as internal. Test `super::*`
+is fine. Cargo's `rust-version` supplies the MSRV. Other settings follow the pinned compiler.
 
-`clippy.toml` configures those rules without selecting lint levels. It permits ordinary test
-`unwrap`, checks test MSRV and private unsafe contracts, and treats cross-crate APIs as internal
-implementation contracts rather than a supported SDK. Ordinary test `super::*` remains permitted.
-The MSRV comes from Cargo's `rust-version`. Other settings retain the pinned compiler's defaults.
-
-Keep exceptions narrow and explain their technical reason. Prefer `#[expect(..., reason = "...")]`
-for a concrete finding, so a stale exception becomes visible. Use `allow` for an intentional scope
-policy, such as the isolated unsafe allocator boundary. Checked conversions must preserve the
-existing failure policy. A proven bound can justify an invariant `expect` or a checked constant
-cast. Best-effort cleanup must not become a panic merely to consume its result. Retain local
-large-error and enum-size exceptions where boxing would change resource ownership or allocation,
-rather than raising global thresholds. Lint success does not prove physical settlement or replace
-independent observations.
+Prefer `#[expect(..., reason = "...")]` for a specific lint so a stale exception is visible. Use
+`allow` for intentional scope policy, such as the allocator boundary. A proven bound can justify an
+invariant `expect` or a checked constant cast. A local large-enum or large-error exception is
+preferable to boxing a job that needs to retain its resources inline, or raising the threshold for
+everyone.
 
 ## Caller-facing documentation
 
-Give crate roots and substantive modules `//!` documentation explaining their responsibility and
-boundaries. Explicit `pub` declarations need caller-facing rustdoc, even inside private modules.
-This keeps cross-crate contracts and public methods discoverable without depending on effective
-reachability. Trait members need contracts too. Trait implementations inherit them, and re-exports
-point to the originals.
+Document crate roots and substantive modules with `//!`. Explain what they own and how to use them.
+Give the main usage model a compiling example where useful. Thin re-exports don't need a second
+explanation of the same contract.
 
-Restricted and private interfaces need documentation when correct use depends on consequential
-bounds, ownership, side effects, failure, cancellation or ordering. Obvious internal declarations
-don't need boilerplate merely because a parent module uses them. Review must establish which
-contracts matter.
+Every explicit `pub` declaration needs rustdoc, even in a private module. Document trait members at
+the trait. Implementations inherit their contracts and re-exports point to the original. Document
+restricted or private interfaces when their caller needs to know a bound, ownership transfer, side
+effect, failure, cancellation or ordering rule. Distinguish what the caller must do from what the
+function actually checks. Add `# Errors`, `# Panics` or examples when they tell the caller something
+useful. First consider removing a caller-reachable panic.
 
-Separate caller obligations from checks the function performs. Use `# Errors`, `# Panics` and
-examples when they add information, not empty sections or duplicated error catalogs. Prefer removing
-a caller-reachable panic. Comments explain invariants, ownership transfers, ordering constraints and
-tradeoffs, not line-by-line narration or edit history. First consider whether a clearer name, type
-or responsibility group removes the need for a comment. Extract a helper only when it hides a rule
-or mechanism, not merely to move a few ordered statements out of sight.
+Put explanatory `//` comments directly above the code. Use trailing comments only for short value or
+table annotations, never safety or cleanup obligations. Don't align comment columns. Put `//!` in
+the module itself and `///` on the item. If a better name makes the comment redundant, use the name.
 
-Put explanatory `//` comments on their own line immediately above the affected code. Reserve
-trailing comments for short, tightly attached value, table or fixture annotations. Safety,
-lifecycle, cleanup and ordering obligations always belong on their own lines. Don't manually align
-comment columns. Use `//!` at the crate or module owner and `///` above the documented item, without
-duplicating the same explanation at the module declaration and in its file.
-
-Crate docs should also show the main usage model, with a compiling example when it helps. Orient the
-maintainer without repeating the README, module tree or roadmap. Thin re-exports and obvious glue
-don't need ceremonial module headers.
-
-`cargo xtask docs-check` enforces declaration coverage with Syn, including cfg-disabled branches but
-not macro expansion. Ordinary comments, empty docs and `#[doc(hidden)]` don't satisfy it. Compiler
-`missing_docs` and warning-denying rustdoc with private items rendered also check compiled APIs and
-links. Restricted contracts, module explanations and documentation quality remain review
-obligations.
+`cargo xtask docs-check` uses Syn to check explicit declarations, including cfg-disabled branches
+but not macro expansions. Ordinary comments, empty docs and `#[doc(hidden)]` don't count. Compiler
+`missing_docs` and warning-denying rustdoc also check compiled APIs and links with private items
+rendered. Review still has to check the meaning.
 
 ## Documentation responsibilities
 
-[README](README.md) owns product orientation, current support and quick start.
-[Contributing](CONTRIBUTING.md) is the contributor entry point, and [AGENTS](AGENTS.md) keeps
-agent-specific repository constraints. [Development](docs/DEVELOPMENT.md) owns setup and build/check
-commands. [Testing](docs/TESTING.md) owns testing strategy, check selection and CI.
-[Artifact qualification](docs/testing/artifact-qualification.md) owns API and application-client
-acceptance. [Service qualification](docs/testing/service-qualification.md) owns exact-artifact,
-protected-route and installed-service procedures. Client, measurement, evidence, simulation and
-diagnostic references cover their respective checks and observations. [Design](docs/DESIGN.md) owns
-behavior, architecture, resource equations and decisions. This guide owns code expression. Code and
-rustdoc own local mechanics.
+[README](README.md) introduces Kuna and gets a server running. [Contributing](CONTRIBUTING.md) is
+the change entry point. [Development](docs/DEVELOPMENT.md) has the commands,
+[Testing](docs/TESTING.md) the checks and [Design](docs/DESIGN.md) the architecture, limits and
+rationale. The testing references hold the detailed procedures and acceptance criteria. Keep local
+mechanics in code and rustdoc, and repository-specific agent constraints in [AGENTS.md](AGENTS.md).
 
-Lead explanations with the operation and its consequences, then give the exact contract. README
-should make the project interesting and let someone try it. Detailed reference pages can be precise
-without making every paragraph a checklist. Name Kuna, the client or the resource owner as the actor
-rather than assuming a collective author voice. Personal workflows and planning history aren't
-product documentation.
-
-Update the owning explanation when a promise, limit, procedure or design changes. A helper rename or
-regression test doesn't require unrelated prose changes. Explain intentional design changes with
-their reason, obligations and affected checks. Resolve code/design disagreements rather than editing
-them away, and label selected but unimplemented behavior. Link directly to the owning page and its
-current heading. Update inbound references when moving sections instead of accumulating aliases for
-retired headings.
-
-Select completion checks in [TESTING](docs/TESTING.md#required-checks-for-a-change).
+Write for engineers who know their tools but haven't worked on this cache. Name the component or
+actor rather than implying a development team. Explain _why_ the old descriptor still counts, not
+what an HTTP request is. Keep a warning next to the operation it changes. Update the existing
+explanation when a promise, limit, procedure or design changes. A helper rename or a new regression
+doesn't need a change report in the guide. Label unimplemented designs, resolve disagreements with
+the code and fix inbound links when a section moves.

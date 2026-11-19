@@ -1,12 +1,9 @@
 # Client qualification
 
-A compiler-cache hit is useful only if the build gets the right output. This guide checks the
-released sccache route against uncached controls and keeps the unresolved whole-build outage limit
-visible.
-
-Choose checks with the [testing guide](../TESTING.md#required-checks-for-a-change), then follow its
-[Linux preparation](../TESTING.md#run-linux-qualification). Run checkout commands from the Kuna
-repository root. The prepared-fixture rerun below uses the ripgrep checkout.
+Build ripgrep with and without sccache, compare the outputs, then interrupt the cache and build
+again. Those checks answer three different questions: did the build reuse compiler work, was the
+result correct, and what did an unavailable backend cost? The last one still blocks a claim of
+sccache support.
 
 ## Released client and fixture
 
@@ -24,9 +21,15 @@ finish before dependent roots are removed or the run reports completion.
 
 ## Run the client journey
 
-Run `cargo xtask qualify client --output .build/client-results` from a fresh owned Linux x86-64
-checkout. The journey uses two independent worker roots sharing one cache. It exercises population,
-warm reuse, retained-store restart, cache loss, simultaneous startup and interrupted work.
+From the root of a [prepared Linux x86-64 checkout](../TESTING.md#run-linux-qualification), with a
+new or empty output directory:
+
+```sh
+cargo xtask qualify client --output .build/client-results
+```
+
+Two independent worker roots share one cache. The suite builds on cold and warm stores, restarts
+with retained data, loses the cache, starts clients concurrently and interrupts an upload.
 
 ### Compare outputs and observe startup
 
@@ -40,10 +43,10 @@ Trace both workers' actual startup GETs and PUTs rather than trusting daemon exi
 conflict is not publication: require the other worker's successful write of matching bytes in that
 startup pair.
 
-The [live client observer](../../tests/kuna_tooling/client_evidence.py) owns the pinned fixture's
-required work, artifact counts and expected outcomes independently of the execution schedule. The
-scenario owns causal fault ordering and physical observations. Extend both when changing what the
-journey is intended to establish.
+The [client observer](../../tests/kuna_tooling/client_evidence.py) specifies which builds, artifacts
+and HTTP outcomes it expects. It doesn't ask the driver how many builds the driver ran. Change the
+scenario and the expectations together when changing the workload. Check the order of faults and
+physical effects while they happen.
 
 ### Check failure and recovery
 
@@ -65,8 +68,8 @@ directory or its parent, set `KUNA_SOURCE_MANIFEST` to its absolute path:
 PYTHONPATH=/path/to/kuna/tests python3 -m kuna_tooling.client
 ```
 
-The rerun executes the complete journey and live observer with fresh owned worker roots. It is not
-an uninstrumented timing mode.
+This runs the whole suite, including its observers, with fresh worker roots. Don't interpret the
+timings as uninstrumented build performance.
 
 ## Worker-root reuse
 
@@ -120,10 +123,12 @@ PUT reply as publication failure. Neither action resolves the unknown outcome.
 
 ### Why per-lookup timeouts are insufficient
 
-The investigated upstream [#2953](https://github.com/mozilla/sccache/pull/2953), merge revision
-`dac6c807c65f5c9009efe492f458288a3c16248a`, added `SCCACHE_CACHE_READ_TIMEOUT_SECS`. It renews for
-each lookup and does not bound startup, writes or the sum of waits along a build's dependency graph.
-It does not replace the pinned sccache 0.18.0 profile.
+The timeout experiment tested an upstream change,
+[sccache #2953](https://github.com/mozilla/sccache/pull/2953) at merge revision
+`dac6c807c65f5c9009efe492f458288a3c16248a`. It added `SCCACHE_CACHE_READ_TIMEOUT_SECS`, which starts
+again on each lookup. It doesn't cover startup or writes. A build with several levels of
+dependencies can therefore outwait the budget even if each lookup times out as configured. The
+released-client fixture still uses 0.18.0.
 
 A synthetic experiment used four independent chains of eight Rust libraries, four Cargo jobs, fixed
 compiler-visible paths and no incremental compilation. Cached compiler and executable outputs
@@ -140,7 +145,6 @@ Both stalled builds completed without watchdog assistance. Healthy reuse and sub
 each produced 32 hits. The windows excluded startup and final client retirement, so they already
 exceeded the five-second additional whole-build allowance without those costs.
 
-This is source-bound synthetic evidence, not released-client performance qualification. Eight
-dependency levels exposed renewable waits even with four concurrent jobs. A usable aggregate bound
-still needs to preserve healthy reuse, later recovery and unknown PUT outcomes. The five-second
-contract remains unchanged.
+Four concurrent jobs didn't hide the waits along eight dependency levels. This synthetic build
+explains why a per-lookup timeout isn't the fix. A whole-build bound still has to preserve healthy
+hits, recovery and uncertain PUT outcomes on the released client.

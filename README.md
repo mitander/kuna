@@ -1,183 +1,106 @@
 # Kuna
 
-Kuna is a standalone, single-node disk cache for recomputable opaque artifacts, written in Rust.
-Clients decide what can be reused. Kuna stores whole values, bounds resource use and makes failures
-understandable.
+Kuna is a self-hosted artifact cache written in Rust. It runs on a single node, stores artifacts as
+ordinary files and serves them by key over HTTP. There's no separate database. The current
+experimental integration is [sccache](https://github.com/mozilla/sccache): one CI job publishes a
+compilation result, and another can reuse it through sccache's existing WebDAV backend.
 
-The first intended use is self-hosted, disk-backed cache sharing among trusted builders already
-using [sccache](https://github.com/mozilla/sccache). Its WebDAV backend works with Kuna's existing
-object route as an experimental integration.
-
-The goal is useful service from a full cache on modest hardware, without a separate database.
-
-> [!WARNING]
-> Experimental. The standalone TCP listener has no authentication. Keep it on localhost. Other local
-> TCP clients can read or replace cached results, and cached data may disappear. Use an empty
-> directory you own, with nothing valuable inside.
+Storage accounting matters when the cache fills up. Suppose a build is downloading an archive while
+another replaces it. A rename replaces the archive at that path, but it doesn't free the disk blocks
+held by the first build's open file. Kuna reserves the full replacement up front and charges both
+versions until the old reader closes. If the upload breaks halfway through, no reader gets the
+partial archive.
 
 ## Quick start
 
 ### Start Kuna
 
-Install [rustup](https://rustup.rs/), then build with the Rust 1.100.0 compiler pinned in
-[rust-toolchain.toml](rust-toolchain.toml):
+From a checkout, with [rustup](https://rustup.rs/) and the [pinned toolchain](rust-toolchain.toml):
 
 ```sh
-git clone https://github.com/mitander/kuna.git
-cd kuna
-
 cache_dir=$(mktemp -d)
 cargo run --locked --release --package kuna-server --bin kuna -- "$cache_dir" 8080
 ```
 
-Keep this terminal open. Kuna runs in the foreground on `127.0.0.1:8080`, with 256 entry slots and 1
-GiB of logical storage by default. A new store must be empty. Later starts check its ownership
-marker and recover retained values. Stop it with Ctrl-C and keep the directory to reuse the cache.
+This starts a foreground server on `127.0.0.1:8080`. **The TCP listener has no authentication.** Any
+process that can connect can read or replace entries. Use an empty directory on local storage, with
+no other writers. To reuse the store, restart Kuna with the same path. It checks the ownership
+marker and verifies retained files before listening.
 
 ### Store, read and replace a value
-
-In a second terminal, use [curl](https://curl.se/):
 
 ```sh
 key=$(printf '%064d' 0)
 url="http://127.0.0.1:8080/rust-ci/v1/0/0/0/$key"
-curl --fail --silent --show-error --request PUT --data-binary 'first value' "$url"
-curl --fail --silent --show-error "$url"
-printf '\n'
-curl --fail --silent --show-error --request PUT --data-binary 'replacement value' "$url"
-curl --fail --silent --show-error "$url"
-printf '\n'
+curl -fsS -X PUT --data-binary 'first version' "$url"
+curl -fsS -w '\n' "$url"  # first version
+curl -fsS -X PUT --data-binary 'second version' "$url"
+curl -fsS -w '\n' "$url"  # second version
 ```
 
-The output should be:
-
-```text
-first value
-replacement value
-```
-
-The all-zero key is an example, with `0/0/0` matching its first three digits. Real clients choose
-which inputs and recipe identify reusable work. The key need not be the body's hash. This trial
-checks storage, not whether a cached artifact belongs to its inputs.
-
-A PUT stays private until complete. Replacement doesn't take away an old reader's open file. Both
-values need space until that reader finishes, as the
-[replacement example](docs/DESIGN.md#replacement-with-an-active-reader) shows.
+Keys are 64 lowercase hex digits. The three path components before the key repeat its first three
+digits. A key identifies work, not necessarily content: the client chooses it and decides whether
+the result still applies. Kuna computes a separate SHA-256 to verify the stored bytes before serving
+them. For the wire contract, see
+[HTTP protocol and resource limits](docs/DESIGN.md#http-protocol-and-resource-limits).
 
 ### Connect sccache
 
-The [sccache guide](docs/sccache.md) covers client configuration and a clean rebuild that
-demonstrates compiler reuse. It uses the existing client directly, without a build wrapper or
-companion.
+[Configure sccache 0.18.0 and run a clean rebuild](docs/sccache.md) to see compiler hits. No
+companion process or build wrapper beyond sccache is required. The integration is experimental.
+Compiler-visible paths affect reuse, and repeated waits for an unavailable backend can still stall
+or fail a build.
 
-### Inspect cache state
+## Capacity and access
 
-```sh
-curl --fail --silent --show-error http://127.0.0.1:8080/_inspect
-```
+| Startup option          | Default | Limit                                                                         |
+| ----------------------- | ------: | ----------------------------------------------------------------------------- |
+| `--entries-max`         |     256 | Entry slots                                                                   |
+| `--disk-bytes-max`      |   1 GiB | Logical storage, including reservations, envelopes and files awaiting cleanup |
+| `--core-pool-bytes-max` |  64 MiB | Core metadata pools, not process RSS                                          |
 
-The response reports reservations, storage charges and resource owners, without keys, paths,
-credentials or payloads. The [inspection reference](docs/DESIGN.md#inspection-and-replay) explains
-paging and counters.
+The server admits 16 data connections, accepts bodies up to 64 MiB and enforces a ten-second
+absolute request deadline. A deadline doesn't cancel an issued syscall. `GET /_inspect` shows where
+the slots and bytes went, including files that are no longer visible. It doesn't expose keys, paths
+or payloads. Allow for filesystem overhead beyond the logical budget. Shrinking a store can discard
+entries or prevent recovery. Keep authoritative data elsewhere.
 
-## Configuration
+For remote access, use the [nginx profile](docs/protected-access.md), not a forwarded TCP listener.
+nginx terminates TLS, authenticates readers, writers and operators, and connects to Kuna over
+private Unix sockets. A writer can replace **any** result in the cache. Operator inspection gets its
+own connection slots so a full data listener doesn't lock you out.
 
-Capacity options take effect at startup:
+In the [standalone capacity trial](docs/testing/measurements.md#sustained-trial-result), all 7,200
+scheduled GETs and PUTs passed through the protected route under byte and entry pressure. The trial
+used 256 entries and 1 GiB on a two-vCPU, 2-GiB guest. That's a result for a specific workload, not
+a hardware minimum. The
+[Linux archive and systemd procedure](docs/protected-access.md#use-a-prepared-linux-archive) are
+available for installation trials. The installed service isn't qualified yet. Other applications can
+exercise the [artifact API](docs/DESIGN.md#artifact-and-client-contract) on a dedicated instance
+independently of sccache.
 
-| Option                  | Default | What it bounds                                         |
-| ----------------------- | ------: | ------------------------------------------------------ |
-| `--entries-max`         |     256 | Entry slots                                            |
-| `--disk-bytes-max`      |   1 GiB | Logical storage charges, not physical filesystem usage |
-| `--core-pool-bytes-max` |  64 MiB | Core pool payloads, not total process RAM              |
+## Working on Kuna
 
-Other limits are fixed: 16 data connections, bodies up to 64 MiB and a ten-second absolute request
-lifetime.
+One coordinator owns the metadata. Four disk workers do the I/O. A worker can finish a rename before
+the coordinator applies the result. During that interval a new open for the same key must wait, but
+an unrelated read can proceed. [Design](docs/DESIGN.md) explains the ordering, including what
+survives a disconnect or a crash.
 
-Logical storage includes full upload reservations, envelopes, pinned old versions and cleanup
-obligations. These defaults aren't a validated working-set size or a measured host minimum. The
-[configuration reference](docs/DESIGN.md#http-protocol-and-resource-limits) covers full startup
-syntax, resource bounds and the cache-loss risks of shrinking a store.
-
-### Protected access
-
-The optional [nginx profile](config/protected.nginx.conf) provides TLS and separate reader, writer
-and operator credentials. Kuna uses private data and operator Unix sockets, not an additional TCP
-port. Operator inspection has its own bounded admission even when data slots or disk credits are
-full. The [protected-access guide](docs/protected-access.md) covers startup, account files,
-storage/socket permissions, credential rotation and pressure diagnosis.
-
-A [prepared Linux archive](docs/protected-access.md#use-a-prepared-linux-archive) includes the
-executable, attributable source/build inputs and service templates for use outside a checkout. The
-[standalone capacity trial](docs/testing/measurements.md#sustained-trial-result) passed at 256
-entries and 1 GiB of logical storage. Neither that result nor archive preparation qualifies an
-installed service. Keep the standalone loopback quick start for local trials. Never expose its
-unauthenticated TCP listener as a substitute.
-
-## Current support and limitations
-
-| Route                       | Where it stands                                                                              |
-| --------------------------- | -------------------------------------------------------------------------------------------- |
-| sccache 0.18.0 with WebDAV  | Experimental integration. Whole-build outage and installed-service requirements are not met. |
-| Standalone artifact API     | Sustained GET/PUT passed at the tested envelope. Installed service remains unqualified.      |
-| Application integrations    | Each application separately qualifies identity, applicability and bounded fallback.          |
-| Qualified installed service | Not available yet.                                                                           |
-
-The [client reference](docs/testing/client-qualification.md) describes the pinned Linux/ripgrep
-trials, output controls and remaining outage qualification. Compatibility is not a support claim.
-
-Disk work uses four bounded workers. A stuck filesystem call keeps its worker and resources, despite
-the request deadline. Unrelated keys can progress while execution capacity remains. There is no
-built-in authentication, remote-service installer or power-loss durability promise. The optional
-nginx boundary owns TLS and authorization. Use local storage without external writers. Backend
-outages can delay or fail builds.
-
-For another artifact-client trial, use the existing object route and a dedicated loopback
-instance/store. Shared-store interference is outside that first profile. The
-[client contract](docs/DESIGN.md#artifact-and-client-contract) keeps identity, applicability and
-fallback with the client. General WebDAV and a new neutral route aren't part of the API.
-
-The standalone API can qualify with a reproducible byte-storage consumer, independently of sccache
-or another application. This establishes storage behavior, not application reuse. The
-[release requirements](docs/DESIGN.md#installed-service-qualification) require each claimed
-integration to qualify its applicability, fallback and installed route separately.
-
-## Design priorities
-
-- Publish whole values, never a half-written replacement.
-- Give files, buffers, reservations and readers explicit owners. Disconnect is not cleanup.
-- Bound resource use and work before admitting a request.
-
-Ordinary files hold the bytes. One metadata owner tracks visibility and resource lifetimes. The
-simulator runs the production coordinator, interrupting work and delaying outcomes to check what
-survives without building a second cache.
-
-Bounded disk workers, multi-victim admission and a protected operator lane keep unrelated work
-moving while resources remain available. Other artifact clients can use the same lifecycle without
-putting their recipes or source semantics in the server. [Design](docs/DESIGN.md) explains the
-mechanisms and tradeoffs.
-
-## Hacking on Kuna
-
-Start with [Contributing](CONTRIBUTING.md) to prepare the tools and run the checks. The server is
-Rust. Python drives external client and executable tests, and Node runs the contributor type
-checker. Neither is needed by the server at runtime.
-
-To see why cancellation is interesting, stop the simulator when a late completion arrives:
+The simulator uses the production coordinator and can stop _between_ the filesystem change and the
+metadata change. For a different race, try cancelling an upload, reusing its slot and delivering the
+old write:
 
 ```sh
 cargo xtask explore -- --seed 7 --events 1000 --debug-stage stale_rejected
 ```
 
-Check `stale_accepted: false` and a written position of zero on the replacement upload. The
-[walkthrough](docs/TESTING.md#inspect-an-upload-after-cancellation) follows the old write through
-settlement, even after cancellation.
+In the [capture](docs/TESTING.md#inspect-an-upload-after-cancellation), `stale_accepted` is `false`:
+the replacement is still at byte zero, even though the old write finished. Native tests cover what a
+simulator can't, including which inode an open descriptor actually names.
 
-## Documentation
-
-- [Design](docs/DESIGN.md): how values move through the cache, who owns them and why.
-- [Testing](docs/TESTING.md): which checks to run and what their results establish.
-- [Development](docs/DEVELOPMENT.md): tool setup and focused commands.
-- [Style](STYLE.md): code conventions and documentation responsibilities.
+[Contributing](CONTRIBUTING.md) covers making a change. See [Development](docs/DEVELOPMENT.md) for
+tools and commands, [Testing](docs/TESTING.md) for check selection and [Style](STYLE.md) for code
+conventions.
 
 ## License
 
