@@ -11,7 +11,9 @@ use crate::{
 /// A private close has no read pin but fences the entry's key until application.
 #[derive(Clone, Copy)]
 pub(super) struct CloseWork {
+    /// Entry whose descriptor is retiring.
     pub(super) entry: EntryId,
+    /// Read pin to release on application, or none for a private close.
     pub(super) reader: Option<ReaderId>,
 }
 

@@ -25,18 +25,27 @@ pub(super) struct Pending {
 /// Request progress or maintenance intent retained while the disk job owns its payload.
 /// A missing request suppresses delivery, not application of the physical result.
 pub(super) enum Continuation {
+    /// Restore or retire the private owner returned by setup.
     Setup(UploadStart),
+    /// Apply body progress and route the returned private owner.
     Write(UploadStart),
+    /// Apply the namespace outcome and reply to any still-live request.
     Publish {
         upload: kuna_core::UploadId,
         entry: kuna_core::EntryId,
         written_bytes: u64,
     },
+    /// Apply a pinned open before starting verification.
     Open,
+    /// Apply hash progress before deciding whether the read can stream.
     Verify,
+    /// Restore a pinned descriptor and deliver any produced body bytes.
     Stream,
+    /// Apply the selected victim outcome before resuming reclamation.
     Admission(Admission),
+    /// Settle observed removal of abandoned private storage.
     Cleanup,
+    /// Release the pin or fence after physical descriptor retirement.
     Close,
 }
 
@@ -525,8 +534,8 @@ impl Server {
     }
 }
 
-// Rejected file-bearing results must not be dropped on the owner while translating an invariant
-// into an ordinary error. Production's failure domain is the process, before any owner unwinding.
+/// Returns the success value or aborts before unwinding can drop the rejected resources.
+/// Use only when rejection means an invariant is broken.
 fn checked<T, E>(result: Result<T, E>) -> T {
     match result {
         Ok(value) => value,

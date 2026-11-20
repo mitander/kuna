@@ -19,16 +19,22 @@ use crate::{
 /// One reusable socket slot with request-prefix and transfer buffers retained across requests.
 /// The prefix holds the head and any body bytes buffered with it.
 pub(super) struct Connection {
+    /// Active request, or none when the reusable slot is available.
     pub(super) request: Option<Request>,
+    /// Input region retaining the head and any body prefix read with it.
     pub(super) request_prefix: Box<[u8]>,
+    /// Transfer storage reused by the active phase.
     pub(super) buffer: Box<[u8]>,
 }
 
 /// An accepted socket with phase-owned resources and an absolute deadline since server startup.
 /// Input and phase changes never renew the deadline. Dropping a request doesn't release Core pins.
 pub(super) struct Request {
+    /// Accepted nonblocking peer socket.
     pub(super) socket: Socket,
+    /// Absolute expiration in milliseconds since server startup.
     pub(super) deadline_ms: u64,
+    /// Current phase and its request-owned resources.
     pub(super) phase: Phase,
 }
 
@@ -36,48 +42,55 @@ pub(super) struct Request {
 /// Pending phases retain cancellation identities while the driver owns the operation continuation.
 /// The used prefix bytes include any body bytes buffered with the head.
 pub(super) enum Phase {
-    Headers {
-        used_bytes: usize,
-    },
+    /// Read the head into the request-prefix buffer before routing.
+    Headers { used_bytes: usize },
+    /// Wait for reservation or advance pressure reclamation.
     Admitting(Admission),
     /// A validated GET awaiting namespace settlement, with no issued read, pin or credit.
     OpeningRead(Key),
+    /// Retain a reservation while waiting to prepare private-file setup.
     CreatingUpload(UploadStart),
+    /// Receive or write body bytes with the private descriptor locally owned.
     Upload(Upload),
+    /// Wait for the driver to apply an operation result.
     Pending {
         operation: OperationId,
         request: PendingRequest,
     },
+    /// Hold the pinned descriptor for the next verification chunk.
     Verify(PinnedRead<File>),
+    /// Send verified data and retain the descriptor for subsequent chunks.
     Send(Download),
+    /// Send a buffered reply while retaining any resources needed for cleanup.
     Response(Response),
 }
 
 /// Operation-specific cancellation and diagnostic facts, separate from the driver's disk owner.
 /// Publication leaves progress and rollback ownership with the driver's pending record.
 pub(super) enum PendingRequest {
-    Setup {
-        upload: UploadId,
-    },
+    /// Private-file creation can still be cancelled by upload identity.
+    Setup { upload: UploadId },
+    /// Body write in flight. The copied progress excludes this write.
     Write {
         upload: UploadId,
         written_bytes: u64,
     },
+    /// Namespace change awaiting result application rather than request cancellation.
     Publication,
-    ReadOpen {
-        reader: ReaderId,
-    },
+    /// File open in flight. The reader identity remains available for cancellation.
+    ReadOpen { reader: ReaderId },
+    /// Verification chunk in flight. Progress excludes the outstanding chunk.
     Verification {
         reader: ReaderId,
         verified_bytes: u64,
     },
+    /// Streaming chunk in flight. Progress excludes the outstanding chunk.
     Streaming {
         reader: ReaderId,
         streamed_bytes: u64,
     },
-    Admission {
-        admission: AdmissionId,
-    },
+    /// Victim unlink in flight under a cancellable pressure-admission identity.
+    Admission { admission: AdmissionId },
 }
 
 impl PendingRequest {
@@ -116,19 +129,28 @@ impl PendingRequest {
 
 /// Admission continuation. Engine owns the pressure lease and its bounded reclamation budget.
 pub(super) struct Admission {
+    /// Target key for the upload being admitted.
     pub(super) key: Key,
+    /// Full declared body length, excluding the envelope.
     pub(super) body_bytes: u64,
+    /// Body bytes already held in the request prefix.
     pub(super) initial_bytes: usize,
+    /// Pressure claim to resume or cancel, if one has been acquired.
     pub(super) pressure: Option<AdmissionId>,
 }
 
 /// Copied upload facts retained while setup or a private write owns the descriptor.
 #[derive(Clone, Copy)]
 pub(super) struct UploadStart {
+    /// Reservation identity used to resume or cancel the upload.
     pub(super) id: UploadId,
+    /// Private entry that retains the reservation.
     pub(super) entry: EntryId,
+    /// Full declared body length, excluding the envelope.
     pub(super) body_bytes: u64,
+    /// Body bytes already applied before this job.
     pub(super) written_bytes: u64,
+    /// Body bytes buffered for the next write or currently offered to the worker.
     pub(super) buffered_bytes: usize,
 }
 
@@ -137,42 +159,61 @@ pub(super) struct UploadStart {
 /// this phase. A completion still owned by Engine has not yet advanced these counters.
 /// Cancellation keeps the full charge.
 pub(super) struct Upload {
+    /// Active reservation to use for write or publication preparation.
     pub(super) id: UploadId,
+    /// Private entry associated with the owned file.
     pub(super) entry: EntryId,
+    /// Descriptor to transfer to the next job or retire on cancellation.
     pub(super) file: PrivateFile<File>,
+    /// Full declared body length, excluding the envelope.
     pub(super) body_bytes: u64,
+    /// Acknowledged body prefix, including any progress before a write failure.
     pub(super) written_bytes: u64,
+    /// Received prefix still waiting to be written.
     pub(super) buffered_bytes: usize,
 }
 
 /// Second-pass streaming through the same verified descriptor, preserving its pin until close.
 pub(super) struct Download {
+    /// Verified descriptor and pin used for subsequent streaming chunks.
     pub(super) read: PinnedRead<File>,
+    /// Encoded or streamed bytes waiting for socket delivery.
     pub(super) output: Output,
 }
 
 /// A buffered response that can still own resources while waiting to send its output.
 pub(super) struct Response {
+    /// Buffered reply and its socket-write cursor.
     pub(super) output: Output,
+    /// Resource to cancel or retire when the response ends.
     pub(super) retained: Owner,
+    /// Applied request progress retained for inspection during the reply.
     pub(super) transferred_bytes: u64,
 }
 
 /// Resources that still need a Core transition to release them.
 /// A pending open or create owns a cancellation identity while its descriptor belongs to the job.
 pub(super) enum Owner {
+    /// No request-owned resource needs a cancellation or close transition.
     None,
+    /// Pressure claim to cancel, even if victim work must still settle.
     Admission(AdmissionId),
+    /// Upload reservation whose descriptor is not owned by the request.
     Reservation(UploadId),
+    /// Upload reservation and locally owned private descriptor.
     Upload(Upload),
+    /// Read identity to cancel while the job owns physical resources.
     Reader(ReaderId),
+    /// Locally owned pinned read to retire through Engine.
     Read(PinnedRead<File>),
 }
 
 /// One bounded buffer's pending socket output. A short write advances only `sent_bytes`.
 /// The driver maintains `sent_bytes <= used_bytes <= buffer.len()` and preserves unsent bytes.
 pub(super) struct Output {
+    /// Initialized bytes in the current output buffer range.
     pub(super) used_bytes: usize,
+    /// Prefix of that range already accepted by the socket.
     pub(super) sent_bytes: usize,
 }
 
@@ -340,7 +381,8 @@ impl Phase {
         }
     }
 
-    // Pending publication progress lives in the driver. All other phases have local progress.
+    /// Reports request-local progress. Returns `None` for pending publication, whose progress
+    /// lives in the driver.
     fn transferred_bytes(&self) -> Option<u64> {
         match self {
             Self::Headers { .. } | Self::OpeningRead(_) | Self::Admitting(_) => Some(0),

@@ -1,7 +1,7 @@
 //! Checks shared declarations, even where private modules limit effective visibility.
 //!
-//! Syn parses source before cfg evaluation and macro expansion. Private contracts, fields,
-//! variants and module prose need human review rather than blanket coverage.
+//! Syn parses source before cfg evaluation and macro expansion. Shared named fields and shared
+//! enum variants are checked. Private contracts and module prose still need human review.
 //! Re-exports and trait implementations reuse original contracts. Rustdoc validates compiled docs.
 
 use std::{fs, path::Path};
@@ -140,6 +140,30 @@ impl<'ast> Visit<'ast> for DocumentationVisitor {
         visit::visit_item(self, item);
     }
 
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        self.scope.push(item.ident.to_string());
+        for field in &item.fields {
+            if let Some(name) = &field.ident
+                && is_shared(&field.vis)
+            {
+                self.require(&field.attrs, name);
+            }
+        }
+        visit::visit_item_struct(self, item);
+        self.scope.pop();
+    }
+
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        self.scope.push(item.ident.to_string());
+        if is_shared(&item.vis) {
+            for variant in &item.variants {
+                self.require(&variant.attrs, &variant.ident);
+            }
+        }
+        visit::visit_item_enum(self, item);
+        self.scope.pop();
+    }
+
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
         self.scope.push(item.ident.to_string());
         visit::visit_item_mod(self, item);
@@ -259,8 +283,8 @@ mod tests {
             pub static COUNT: usize = 0;
             pub enum State { Ready }
             pub union Bits { integer: u64 }
-            /// A documented record does not impose comments on every obvious field.
-            pub struct Record { pub count: usize }
+            /// A documented record.
+            pub struct Record;
             impl Record {
                 pub const LIMIT: usize = 1;
                 pub type Value = usize;
@@ -269,7 +293,16 @@ mod tests {
         "#;
         assert_eq!(
             missing_documentation(source).unwrap(),
-            ["Alias", "COUNT", "State", "Bits", "Record::LIMIT", "Record::Value", "external_call",]
+            [
+                "Alias",
+                "COUNT",
+                "State",
+                "State::Ready",
+                "Bits",
+                "Record::LIMIT",
+                "Record::Value",
+                "external_call",
+            ]
         );
     }
 
@@ -282,7 +315,7 @@ mod tests {
                     {visibility} type Alias = usize;
                     {visibility} const LIMIT: usize = 1;
                     {visibility} static COUNT: usize = 0;
-                    {visibility} struct Record;
+                    {visibility} struct Record {{ {visibility} count: usize }}
                     {visibility} enum State {{ Ready }}
                     {visibility} union Bits {{ integer: u64 }}
                     {visibility} trait Behavior {{
@@ -306,7 +339,9 @@ mod tests {
                     "LIMIT",
                     "COUNT",
                     "Record",
+                    "Record::count",
                     "State",
+                    "State::Ready",
                     "Bits",
                     "Behavior",
                     "Behavior::invoke",
@@ -320,6 +355,41 @@ mod tests {
                 "{visibility}"
             );
         }
+    }
+
+    #[test]
+    fn unit_member_documentation_distinguishes_members_from_payloads() {
+        let source = r#"
+            struct Internal {
+                pub(super) shared: usize,
+                private: usize,
+                pub(self) local: usize,
+            }
+            /// Shared tuple record.
+            pub(super) struct Tuple(pub(super) usize);
+            enum Local { Undocumented }
+            /// Shared state.
+            pub(crate) enum State {
+                /// The record holds a count.
+                Active { count: usize },
+                ///
+                #[doc(hidden)]
+                Empty,
+            }
+            mod second {
+                /// Shared record.
+                pub(super) struct Internal {
+                    /// Number of pending writes.
+                    pub(super) shared: usize,
+                    #[cfg(any())]
+                    pub(crate) inactive: usize,
+                }
+            }
+        "#;
+        assert_eq!(
+            missing_documentation(source).unwrap(),
+            ["Internal::shared", "State::Empty", "second::Internal::inactive"]
+        );
     }
 
     #[test]

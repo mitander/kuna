@@ -17,16 +17,12 @@ use crate::{
     protocol::{self, HEADER_BYTES_MAX, Method, Route},
 };
 
-#[cfg(test)]
-mod native_tests;
-
 const CONNECTIONS_MAX: usize = 2;
 const LIFETIME_MS: u64 = 1_000;
 
 // Allow room for the HTTP head in addition to a full inspection capture.
 const OUTPUT_BYTES: usize = CAPTURE_BYTES_MAX + 1024;
 
-/// Fixed operator buffers and transport state, with no data-request resource owners.
 struct OperatorConnection {
     request: Option<OperatorRequest>,
     request_prefix: Box<[u8]>,
@@ -279,3 +275,6 @@ impl Operator {
         Ok(ConnectionAction::KeepOpen)
     }
 }
+
+#[cfg(test)]
+mod native_tests;

@@ -80,6 +80,7 @@ const PLUGINS: [(&str, &str); 3] = [
 /// Paths to this checkout's tools. The paths alone don't mean the tools are installed or verified.
 pub(super) struct Tools {
     root: PathBuf,
+    /// Pinned Ruff executable used for Python checks and formatting.
     pub(super) ruff: PathBuf,
 }
 

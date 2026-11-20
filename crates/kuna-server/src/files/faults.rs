@@ -11,12 +11,19 @@ use kuna_core::ENVELOPE_BYTES;
 /// The enumeration countdown includes dot and marker records.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Faults {
+    /// Successful enumeration calls allowed before injecting failure.
     pub(crate) enumeration_calls_before_failure: Option<usize>,
+    /// Bytes of the initial envelope to write before injecting failure.
     pub(crate) initial_envelope_prefix_bytes: Option<usize>,
+    /// Private body bytes allowed before injecting a write failure.
     pub(crate) private_write_bytes_before_failure: Option<usize>,
+    /// Bytes of the final envelope to write before injecting failure.
     pub(crate) final_envelope_prefix_bytes: Option<usize>,
+    /// Reject the envelope read instead of reading the file.
     pub(crate) should_fail_envelope_read: bool,
+    /// Make the publication rename fail.
     pub(crate) should_fail_rename: bool,
+    /// Make removal of the private file fail.
     pub(crate) should_fail_private_unlink: bool,
 }
 

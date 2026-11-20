@@ -14,7 +14,9 @@ use crate::{
 /// Selected unpinned victim facts retained until unlink and metadata application settle.
 #[derive(Clone, Copy)]
 pub(crate) struct Eviction {
+    /// Exact entry incarnation selected for eviction.
     pub(crate) entry: EntryId,
+    /// Selected value used to locate the file and retain its charge.
     pub(crate) value: Value,
 }
 

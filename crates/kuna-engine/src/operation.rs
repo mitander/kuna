@@ -26,7 +26,9 @@ use crate::{
 /// ```
 #[must_use = "recover the returned owner for retry or retirement, dropping a rejection does not settle it"]
 pub struct Rejected<T> {
+    /// Reason the transition could not accept the owner.
     pub(crate) error: OperationError,
+    /// Ownership returned without transferring it to the attempted transition.
     pub(crate) owned: T,
 }
 
@@ -70,7 +72,9 @@ impl<T> Rejected<T> {
 /// ```
 #[must_use = "submit or roll back the job through its Engine, dropping it does not release its Engine credit"]
 pub struct Job<P> {
+    /// Operation incarnation used for submission and notification.
     pub(crate) id: OperationId,
+    /// Resources and inputs consumed by execution or returned by rollback.
     pub(crate) payload: P,
 }
 
@@ -102,7 +106,9 @@ pub enum Submission<J> {
 /// Applying the result requires the owned completion, not a receipt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Receipt {
+    /// Operation incarnation the worker reports.
     pub(crate) id: OperationId,
+    /// Copyable outcome checked again against the owned completion.
     pub(crate) outcome: Outcome,
 }
 
@@ -129,7 +135,9 @@ pub struct Receipt {
 /// ```
 #[must_use = "notify and apply the completion through its Engine, dropping it does not settle the operation"]
 pub struct Completion<P> {
+    /// Issued operation and any resources it still owns.
     pub(crate) job: Job<P>,
+    /// Observed physical result awaiting application.
     pub(crate) outcome: Outcome,
 }
 
@@ -143,10 +151,15 @@ impl<P> Completion<P> {
 /// Operation-specific immutable coordination facts, separate from the executor-owned payload.
 #[derive(Clone, Copy)]
 pub(crate) enum Work {
+    /// Private write with a claimed transfer buffer.
     Write(Write),
+    /// Upload setup, publication, or private cleanup.
     Lifecycle(Lifecycle),
+    /// Pinned open or chunk read.
     Read(crate::read::ReadWork),
+    /// Victim unlink with its namespace fence.
     Eviction(crate::eviction::Eviction),
+    /// Descriptor retirement before pin or fence release.
     Close(crate::close::CloseWork),
 }
 
@@ -176,10 +189,15 @@ impl Work {
 /// Known physical result. A missing or ambiguous outcome cannot be represented as a failure here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Outcome {
+    /// Successful write prefix and any terminal write failure.
     Write(WriteOutcome),
+    /// Known result of setup, publication, or cleanup.
     Lifecycle(bool),
+    /// Read progress and any terminal read failure.
     Read(crate::ReadOutcome),
+    /// Whether the selected victim was successfully removed.
     Eviction(bool),
+    /// Descriptor closure completed.
     Close,
 }
 
@@ -187,10 +205,15 @@ pub(crate) enum Outcome {
 #[derive(Clone, Copy, Default)]
 pub(crate) enum Phase {
     #[default]
+    /// No work owned. An exhausted generation may still prevent reuse.
     Free,
+    /// Prepared but not accepted by an executor.
     Preparing(Work),
+    /// Accepted by the executor, with no start recorded yet.
     Queued(Work),
+    /// Start recorded, with no known completion recorded yet.
     Executing(Work),
+    /// Result recorded, with its credit and resources still held.
     AwaitingApplication(Work, Outcome),
 }
 

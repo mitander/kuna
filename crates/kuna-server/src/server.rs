@@ -55,7 +55,7 @@ enum Error {
 enum ConnectionAction {
     KeepOpen,
     Close,
-    Inspect(usize),
+    Inspect { page_start: usize },
 }
 
 struct Server {
@@ -362,6 +362,8 @@ impl Server {
         Ok(())
     }
 
+    /// Advances a data request. For inspection, captures the applied connection and metadata
+    /// views together before changing the request to its response phase.
     fn serve_connection(
         &mut self,
         connections: &mut [Connection; CONNECTION_COUNT],
@@ -369,17 +371,15 @@ impl Server {
         events: PollFlags,
     ) -> Result<ConnectionAction, Error> {
         let action = self.step_connection(&mut connections[index], events)?;
-        let ConnectionAction::Inspect(slot) = action else {
+        let ConnectionAction::Inspect { page_start } = action else {
             return Ok(action);
         };
 
-        // Build views only for an accepted inspection request, before changing its phase.
-        // No metadata transition may separate these views from the rest of the capture.
         let views = std::array::from_fn(|slot| self.connection_view(slot, &connections[slot]));
         let mut output = [0; CAPTURE_BYTES_MAX];
         let body = self.encode_inspection(
             &mut output,
-            slot,
+            page_start,
             &views,
             self.operator.as_ref().map(operator::Operator::view),
         )?;

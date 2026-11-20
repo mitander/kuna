@@ -54,10 +54,15 @@ const READ_FLAGS: OFlags = OFlags::RDONLY
 /// A storage or recovery failure. Formatted errors leave out private paths.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Error {
+    /// A filesystem operation failed.
     Io,
+    /// The file does not match the expected envelope or contents.
     Corrupt,
+    /// The directory does not satisfy the owned-store checks.
     DirectoryNotOwned,
+    /// Recovery hit its configured work or capacity limit.
     RecoveryLimit,
+    /// Core rejected a metadata operation.
     Core(Failure),
 }
 
@@ -94,7 +99,9 @@ impl From<Failure> for Error {
 /// The body still needs to be checked against the checksum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Envelope {
+    /// Declared payload length, not including the envelope.
     pub(super) body_bytes: u64,
+    /// Digest stored in the envelope, not independently verified.
     pub(super) digest: Digest,
 }
 

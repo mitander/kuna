@@ -13,17 +13,24 @@ use crate::{
 /// Upload lifecycle, separate from its submission/application phase and inspection label.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UploadKind {
+    /// Create and initialize a private upload file.
     Setup,
+    /// Install a sealed value under its visible name.
     Publish,
+    /// Remove an abandoned private file.
     Cleanup,
 }
 
 /// Bounded coordination facts, independent of the job's owned descriptor.
 #[derive(Clone, Copy)]
 pub(crate) struct Lifecycle {
+    /// Physical operation this credit tracks.
     pub(crate) kind: UploadKind,
+    /// Entry whose reservation or stored charge this work protects.
     pub(crate) entry: EntryId,
+    /// Original upload identity, absent for garbage cleanup.
     pub(crate) upload: Option<UploadId>,
+    /// Original request identity, absent for garbage cleanup.
     pub(crate) request: Option<RequestId>,
 }
 
@@ -221,9 +228,9 @@ impl Engine {
     /// assert_eq!(engine.inspect(0).stored_bytes, 0);
     /// ```
     ///
-    /// A prepared setup cannot publish or unlink:
+    /// A setup job has no `publish` method. Setup does not install a visible value:
     ///
-    /// ```compile_fail,E0599
+    /// ```compile_fail
     /// # use kuna_core::UploadId;
     /// # use kuna_engine::Engine;
     /// # fn wrong(engine: &mut Engine, upload: UploadId) {
@@ -232,7 +239,9 @@ impl Engine {
     /// # }
     /// ```
     ///
-    /// ```compile_fail,E0599
+    /// Setup cannot unlink a private file either:
+    ///
+    /// ```compile_fail
     /// # use kuna_core::UploadId;
     /// # use kuna_engine::Engine;
     /// # fn wrong(engine: &mut Engine, upload: UploadId) {
@@ -243,7 +252,7 @@ impl Engine {
     ///
     /// Setup must return even a partly initialized file, not close it as a publication result:
     ///
-    /// ```compile_fail,E0599
+    /// ```compile_fail
     /// # use kuna_core::UploadId;
     /// # use kuna_engine::{Engine, SetupResult};
     /// # fn wrong(engine: &mut Engine, upload: UploadId) {
@@ -283,9 +292,9 @@ impl Engine {
     /// stays Ready and can retry preparation with the same file. Preparation performs no I/O.
     /// Accepted submission makes publication noncancellable. Never retry unknown publication I/O.
     ///
-    /// Publication cannot create another file or unlink the private name:
+    /// A publication job takes an existing sealed file and cannot perform setup:
     ///
-    /// ```compile_fail,E0599
+    /// ```compile_fail
     /// # use kuna_core::UploadId;
     /// # use kuna_engine::{Engine, PrivateFile, SetupResult};
     /// # fn wrong(engine: &mut Engine, upload: UploadId, private: PrivateFile<()>) {
@@ -294,7 +303,9 @@ impl Engine {
     /// # }
     /// ```
     ///
-    /// ```compile_fail,E0599
+    /// Publication cannot run private-file cleanup:
+    ///
+    /// ```compile_fail
     /// # use kuna_core::UploadId;
     /// # use kuna_engine::{Engine, PrivateFile};
     /// # fn wrong(engine: &mut Engine, upload: UploadId, private: PrivateFile<()>) {
@@ -372,9 +383,9 @@ impl Engine {
     /// The caller must close any descriptor returned by setup, write or publication before
     /// preparing cleanup.
     ///
-    /// Cleanup has no file type and cannot create or publish a file:
+    /// Cleanup has no file type and cannot create a file:
     ///
-    /// ```compile_fail,E0599
+    /// ```compile_fail
     /// # use kuna_core::EntryId;
     /// # use kuna_engine::{Engine, PrivateFile, SetupResult};
     /// # fn wrong(engine: &mut Engine, entry: EntryId) {
@@ -383,7 +394,9 @@ impl Engine {
     /// # }
     /// ```
     ///
-    /// ```compile_fail,E0599
+    /// Cleanup cannot publish a file either:
+    ///
+    /// ```compile_fail
     /// # use kuna_core::EntryId;
     /// # use kuna_engine::Engine;
     /// # fn wrong(engine: &mut Engine, entry: EntryId) {

@@ -364,8 +364,8 @@ impl Fixture {
     }
 }
 
-// Accept and start an ordinary owned job. Execution, notification and application stay with the
-// scenario so observations can stop independently at each boundary.
+/// Submits the job and records its start without executing it. The caller controls execution,
+/// completion notification and application so the scenario can observe each boundary.
 fn issue_job<P>(engine: &mut Engine, job: Job<P>) -> Job<P> {
     let mut queued = None;
     let id = engine
@@ -675,7 +675,7 @@ fn native_inspection_action_requires_complete_valid_inspection_headers() {
             .server
             .step_connection(&mut connection, events)
             .unwrap(),
-        ConnectionAction::Inspect(2),
+        ConnectionAction::Inspect { page_start: 2 },
     );
     assert!(matches!(
         connection.request.as_ref().unwrap().phase,
@@ -694,6 +694,7 @@ fn native_on_demand_inspection_captures_all_current_slots_before_responding() {
         *connection = accepted;
         peers.push(peer);
     }
+
     let core_before = fixture.server.engine.inspect(0);
     let operations_before = fixture.server.engine.operations();
     let mut expected_connections: Vec<_> = (0..16)
@@ -748,6 +749,7 @@ fn native_on_demand_inspection_captures_all_current_slots_before_responding() {
         expected_connections[1] = serde_json::Value::Null;
         expected_connections[index]["phase"] = serde_json::json!("response");
     }
+
     for connection in &mut fixture.connections {
         fixture.server.close_connection(connection).unwrap();
     }

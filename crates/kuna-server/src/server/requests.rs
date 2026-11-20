@@ -182,7 +182,7 @@ impl Server {
                 if head.method != Method::Get || body_bytes != 0 {
                     request.respond(buffer, response::METHOD_NOT_ALLOWED)?;
                 } else {
-                    return Ok(ConnectionAction::Inspect(slot));
+                    return Ok(ConnectionAction::Inspect { page_start: slot });
                 }
             }
             Route::Collection => {
@@ -330,7 +330,8 @@ impl Server {
         self.enqueue(DiskJob::Setup(job), Continuation::Setup(start))
     }
 
-    /// Prepares a pinned open or waits for a same-key fence without claiming a pin or credit.
+    /// Prepares a pinned open or waits for a same-key fence. Waiting keeps the slot and deadline
+    /// without claiming a pin or credit.
     pub(super) fn begin_read(
         &mut self,
         request: &mut Request,
@@ -341,8 +342,6 @@ impl Server {
             Ok(Some(job)) => job,
             Ok(None) => return request.respond(buffer, response::OBJECT_NOT_FOUND),
             Err(OperationError::Core(Failure::Busy)) => {
-                // Keep this slot and deadline while the same-key fence settles, without taking
-                // a pin or operation credit.
                 request.phase = Phase::OpeningRead(key);
                 return Ok(());
             }

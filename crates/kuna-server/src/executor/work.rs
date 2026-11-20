@@ -12,24 +12,39 @@ use crate::files::{self, Files};
 
 /// The owned jobs accepted by the native executor. No variant borrows connection storage.
 pub(crate) enum DiskJob {
+    /// Create and initialize a private file.
     Setup(SetupJob<File>),
+    /// Write an owned body prefix to the private descriptor.
     Write(WriteJob<File>),
+    /// Publish a sealed file and close the returned descriptor on the worker.
     PublishClosed(PublicationJob<File>),
+    /// Unlink an abandoned private file.
     Cleanup(CleanupJob),
+    /// Open and validate a pinned value.
     Open(ReadJob<File>),
+    /// Verify or stream a body chunk from an open descriptor.
     Read(ReadJob<File>),
+    /// Unlink the selected live victim.
     Evict(EvictionJob),
+    /// Physically close a descriptor before metadata settlement.
     Close(CloseJob<File>),
 }
 
 /// Known physical outcomes. A panic or lost result cannot be encoded as an I/O failure here.
 pub(crate) enum DiskCompletion {
+    /// Known setup result with any created descriptor.
     Setup(SetupCompletion<File>),
+    /// Known publication result after the worker closed its descriptor.
     Publication(PublicationCompletion<File>),
+    /// Known result of removing an abandoned private file.
     Cleanup(CleanupCompletion),
+    /// Private descriptor and observed write progress.
     Write(WriteCompletion<File>),
+    /// Known open or chunk result retaining the read owner.
     Read(ReadCompletion<File>),
+    /// Known unlink result for the fenced victim.
     Eviction(EvictionCompletion),
+    /// Evidence the worker closed the descriptor.
     Close(CloseCompletion),
 }
 

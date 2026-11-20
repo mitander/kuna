@@ -9,10 +9,7 @@
 //! Stop admission on any worker/delivery failure. Unknown retains Engine's credit, fence, pins and
 //! charges. The executor never retries it or manufactures failed I/O. Stop input, drain/apply known
 //! outcomes, then join returning workers. Neither Drop nor a deadline proves issued work retired.
-//! This protocol is qualified separately before production driver integration.
 
-#[cfg(test)]
-mod native_tests;
 pub(super) mod work;
 
 #[cfg(test)]
@@ -54,8 +51,11 @@ const STACK_BYTES_MAX: usize = 8 * 1024 * 1024;
 /// size is per worker and must be between 64 KiB and 8 MiB inclusive.
 #[derive(Clone, Copy)]
 pub(super) struct Settings {
+    /// Maximum number of jobs waiting for a worker.
     pub(super) queue_max: usize,
+    /// Number of worker threads to start.
     pub(super) workers_max: usize,
+    /// Requested stack size per worker, in bytes.
     pub(super) stack_bytes: usize,
 }
 
@@ -88,19 +88,28 @@ impl Settings {
 /// Static startup/protocol errors. No OS messages or store paths escape through these tags.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Error {
+    /// Requested worker, queue, or stack bounds are invalid.
     Settings,
+    /// Worker handle storage could not be reserved.
     Allocation,
+    /// Executor transport or worker startup failed.
     Startup,
+    /// A transport endpoint closed unexpectedly.
     Disconnected,
+    /// Returns exceeded their reserved transport capacity.
     ReturnCapacity,
+    /// Wake notification failed.
     Wake,
+    /// A worker failed or could not be joined successfully.
     Worker,
 }
 
-/// Temporary rejection returns the exact unissued job for Engine retry or rollback.
+/// Rejection returns the exact unissued job for Engine retry or rollback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Pressure {
+    /// Input or return capacity is exhausted. The driver can retry the returned job.
     Full,
+    /// The executor is not accepting offers. Retain the returned job for rollback or shutdown.
     Stopped,
 }
 
@@ -110,8 +119,11 @@ pub(super) enum Pressure {
     reason = "Return slots own inline resources without per-operation allocation"
 )]
 pub(super) enum Event {
+    /// Start notification for an accepted operation. Physical work may already have finished.
     Started(OperationId),
+    /// Known physical result that the driver must still apply.
     Completed(Returned),
+    /// The worker cannot report a known result. Do not settle this operation as a failure.
     Unknown(OperationId),
 }
 
@@ -130,10 +142,9 @@ struct Wake {
     suppress: bool,
 }
 
-/// The queue owns the file-bearing job before the worker begins. Keep the store reference last so
-/// unwinding/drop closes an unexecuted job's descriptors before releasing its store lease.
 struct Issued {
     job: DiskJob,
+    // Keep this field last so the job drops its descriptors before releasing the store lease.
     store: Arc<Files>,
 }
 
@@ -165,11 +176,17 @@ pub(super) struct Executor {
 #[cfg(test)]
 #[derive(Clone, Default)]
 pub(super) struct Controls {
+    /// Zero-based worker spawn index at which to inject startup failure.
     pub(super) fail_spawn_at: Option<usize>,
+    /// Hook before a worker attempts to dequeue a job.
     pub(super) before_dequeue: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Hook after sending Started and before executing the identified job.
     pub(super) after_started: Option<Arc<dyn Fn(OperationId) + Send + Sync>>,
+    /// Hook after execution and before sending the terminal result.
     pub(super) after_execute: Option<Arc<dyn Fn(OperationId) + Send + Sync>>,
+    /// Shared fault configuration installed by workers for physical work.
     pub(super) faults: Option<Arc<Mutex<crate::files::faults::Faults>>>,
+    /// Leave the wake socket quiet even when an event is queued.
     pub(super) suppress_wake: bool,
 }
 
@@ -540,3 +557,6 @@ impl Drop for Executor {
         self.stop();
     }
 }
+
+#[cfg(test)]
+mod native_tests;

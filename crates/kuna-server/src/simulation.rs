@@ -63,9 +63,13 @@ type ModelFile = io::Cursor<Vec<u8>>;
 /// error.
 #[derive(Debug)]
 pub(super) enum Error {
+    /// Could not record the inputs needed to reproduce the history.
     Reproduction(io::Error),
+    /// Core rejected a modeled transition.
     Core(Failure),
+    /// Engine rejected a modeled operation.
     Operation(OperationError),
+    /// An independent model observation did not match the expected result.
     Check(&'static str),
 }
 
@@ -98,9 +102,13 @@ impl std::error::Error for Error {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum DebugStage {
+    /// Stop after cancellation releases the original reservation.
     ReservationReleased,
+    /// Stop after a new upload claims the reusable slot.
     SlotReused,
+    /// Stop after rejecting the old write notification.
     StaleRejected,
+    /// Run the entire debug history through its final observation.
     Complete,
 }
 

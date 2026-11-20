@@ -32,7 +32,9 @@ pub enum ReadFailure {
 /// A known read outcome. Partial physical progress remains observable even on error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReadOutcome {
+    /// Successfully read bytes, including any prefix before failure.
     pub(crate) read_bytes: usize,
+    /// Observed failure after the recorded prefix, if any.
     pub(crate) failure: Option<ReadFailure>,
 }
 
@@ -137,14 +139,18 @@ impl<F> PinnedRead<F> {
 /// Body-read purpose, with verification distinct from already-verified streaming.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ReadChunkKind {
+    /// Hash the next body prefix without delivering it.
     Verify,
+    /// Read bytes from an already verified descriptor for delivery.
     Stream,
 }
 
 /// Copied read coordination: only chunks claim a buffer slot and bounded body progress facts.
 #[derive(Clone, Copy)]
 pub(crate) enum ReadKind {
+    /// Open and validate the file for a pinned entry.
     Open,
+    /// Read a bounded prefix into the operation's buffer.
     Chunk {
         kind: ReadChunkKind,
         offset_bytes: u64,
@@ -156,10 +162,15 @@ pub(crate) enum ReadKind {
 /// Copied coordination facts. Cancellation and buffer-slot ownership never move to the executor.
 #[derive(Clone, Copy)]
 pub(crate) struct ReadWork {
+    /// Pin that survives until the read is retired.
     pub(crate) reader: ReaderId,
+    /// Original admitted request, even after cancellation.
     pub(crate) request: RequestId,
+    /// Exact entry incarnation held by the pin.
     pub(crate) entry: EntryId,
+    /// Current physical read step.
     pub(crate) kind: ReadKind,
+    /// Suppresses delivery without settling the outstanding operation.
     pub(crate) is_cancelled: bool,
 }
 

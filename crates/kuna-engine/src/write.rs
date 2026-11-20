@@ -16,10 +16,15 @@ use crate::{
 /// Private-write facts needed to apply physical progress, without borrowing executor resources.
 #[derive(Clone, Copy)]
 pub(crate) struct Write {
+    /// Upload incarnation that owns the private file.
     pub(crate) upload: UploadId,
+    /// Original request identity used for delivery.
     pub(crate) request: RequestId,
+    /// Entry retaining the private file's charge.
     pub(crate) entry: EntryId,
+    /// Applied body length before this write, excluding the envelope.
     pub(crate) offset_bytes: u64,
+    /// Offered payload prefix length in the owned transfer buffer.
     pub(crate) count_bytes: usize,
     buffer_slot: usize,
 }
@@ -27,6 +32,7 @@ pub(crate) struct Write {
 /// An exclusively owned private descriptor tracking the digest of physically completed body writes.
 /// The adapter initializes its envelope before body work and publishes only after settlement.
 pub struct PrivateFile<F> {
+    /// Owned descriptor or modeled equivalent.
     pub(crate) file: F,
     hasher: Sha256,
 }
@@ -62,8 +68,11 @@ impl<F> PrivateFile<F> {
 
 /// Private-body execution resources. Only Engine can construct a job containing this payload.
 pub struct PrivateWrite<F> {
+    /// Private descriptor to return on completion or rollback.
     pub(crate) private: PrivateFile<F>,
+    /// Fixed transfer buffer containing the offered prefix.
     pub(crate) buffer: Box<[u8]>,
+    /// Initialized prefix of the buffer offered to the writer.
     pub(crate) count_bytes: usize,
 }
 
@@ -76,7 +85,9 @@ pub type WriteCompletion<F> = Completion<PrivateWrite<F>>;
 /// A known physical outcome. Partial successful bytes remain distinct from the final error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WriteOutcome {
+    /// Successful prefix, even when a later attempt fails.
     pub(crate) written_bytes: usize,
+    /// Terminal write failure, if the offered prefix was not fully written.
     pub(crate) failure: Option<WriteFailure>,
 }
 

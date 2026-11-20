@@ -20,7 +20,9 @@ use crate::configuration::Endpoint;
 
 /// One listener, never a simultaneous unauthenticated TCP fallback in Unix mode.
 pub(super) enum Listener {
+    /// Loopback listener for data connections.
     Tcp(TcpListener),
+    /// Unix listener for data or operator connections.
     Unix(UnixListener),
 }
 

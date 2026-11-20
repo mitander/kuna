@@ -46,10 +46,10 @@ real descriptor closed.
 
 Engine's doctests also check the Rust interface. Use
 `cargo test --locked --offline -p kuna-engine --doc -- --show-output` to inspect compile-fail
-diagnostics. A test meant to catch a discarded `#[must_use]` job shouldn't pass because of an
-unrelated type error. The examples check job-specific methods and discard warnings through
-submission, rollback, application and close. Warnings can't prevent explicit drop or prove that a
-caller applied a result.
+diagnostics when adding or changing a snippet. The stable runner checks that compilation fails, not
+that it fails for the intended reason. Look for the missing method or `unused_must_use` diagnostic
+that the example names. These examples check which operations compile, not whether physical work
+settled. Warnings can't prevent explicit drop or prove that a caller applied a result.
 
 ### Add a regression at its owner
 

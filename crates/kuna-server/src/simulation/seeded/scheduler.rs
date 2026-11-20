@@ -16,23 +16,41 @@ pub(super) const FAULT_WINDOW_EVENTS: u32 = 128;
 /// Scheduler choice. Declaration order fixes the coverage bits independently of the draw order.
 #[derive(Clone, Copy)]
 pub(super) enum Operation {
+    /// Attempt to reserve a private entry for the selected upload.
     BeginUpload,
+    /// Offer a prefix of the selected upload's body to the modeled worker.
     IssueWrite,
+    /// Advance eligible write or publication work with a successful physical result.
     CompleteIo,
+    /// Record the known publication outcome without applying it.
     NotifyPublication,
+    /// Apply the notified publication and settle its owners.
     ApplyPublication,
+    /// Advance eligible work with a known physical failure.
     FailIo,
+    /// Record the completed body length and digest before publication.
     SealUpload,
+    /// Prepare and submit the selected sealed upload for publication.
     StartPublication,
+    /// Cancel the selected request without losing any outstanding return.
     CancelUpload,
+    /// Open a pinned read of the selected fixture key.
     BeginRead,
+    /// Prepare or release a selected read for retirement.
     EndRead,
+    /// Physically close a prepared read before reporting the result.
     ExecuteClose,
+    /// Record that descriptor closure finished without releasing the pin.
     NotifyClose,
+    /// Settle a notified close and release its pin.
     ApplyClose,
+    /// Attempt a bounded victim selection and modeled unlink.
     Evict,
+    /// Rebuild modeled state from the values visible across restart.
     Restart,
+    /// Settle removal of a selected abandoned private entry.
     ReapGarbage,
+    /// Observe the current state without intentionally mutating it.
     Inspect,
 }
 
@@ -67,11 +85,17 @@ impl Operation {
 
 /// One scheduled turn. Indices select fixture records, not Core pool slots.
 pub(super) struct Selection {
+    /// Zero-based event position in the seeded history.
     pub(super) event_index: u32,
+    /// Fixture key chosen after applying the hot-key bias.
     pub(super) key_index: usize,
+    /// Candidate slot in the model's pending-upload array.
     pub(super) upload_index: usize,
+    /// Candidate slot in the model's pinned-read array.
     pub(super) read_index: usize,
+    /// Operation after applying the healthy-window remap.
     pub(super) operation: Operation,
+    /// Whether fault choices are remapped for this event.
     pub(super) is_healthy_window: bool,
 }
 

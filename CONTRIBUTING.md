@@ -34,8 +34,8 @@ Keep expected values independent of the code under test. If unlink fails, check 
 charge, not just the return code. When the design changes, explain the tradeoff and update the
 checks that would catch a regression. [Style](STYLE.md) covers code conventions and
 [caller-facing rustdoc](STYLE.md#caller-facing-documentation). `cargo xtask docs-check` checks
-shared declarations, including restricted visibility, and rustdoc links. It can't check that the
-contract you wrote is true.
+shared declarations and members, including restricted visibility, and rustdoc links. It can't check
+that the contract you wrote is true.
 
 ## Before review
 

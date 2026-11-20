@@ -18,18 +18,26 @@ const PREFIX: &str = "/rust-ci/v1/";
 /// A validated target. It does not reserve cache space or permit opening files.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Route {
+    /// One object identified by a validated cache key.
     Object(Key),
+    /// The collection root rather than an individual object.
     Collection,
+    /// Read-only capture starting at the requested entry-page offset.
     Inspection(usize),
 }
 
 /// Why a target, request syntax or framing was rejected. The server chooses the HTTP status.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Error {
+    /// Target did not match an accepted route.
     InvalidPath,
+    /// Request head was malformed or incomplete.
     InvalidHeaders,
+    /// Body framing did not satisfy the accepted request profile.
     UnsupportedFraming,
+    /// The Expect header cannot be honored.
     UnsupportedExpectation,
+    /// The requested WebDAV depth is not supported.
     UnsupportedDepth,
 }
 
@@ -37,10 +45,15 @@ pub(super) enum Error {
 /// Unknown spellings are `Unsupported`. MKCOL is recognized, but the server rejects creation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Method {
+    /// Retrieve an object or inspection response where the route permits it.
     Get,
+    /// Upload a declared body to an object route.
     Put,
+    /// Recognized collection creation method. Kuna does not create collections on request.
     Mkcol,
+    /// Request WebDAV collection properties.
     Propfind,
+    /// Method spelling outside the adapter's recognized set.
     Unsupported,
 }
 
@@ -48,8 +61,11 @@ pub(super) enum Method {
 /// The target still needs routing. A missing Content-Length is distinct from an explicit zero.
 #[derive(Debug)]
 pub(super) struct Head<'a> {
+    /// Recognized method before checking whether the selected route permits it.
     pub(super) method: Method,
+    /// Borrowed request target before route validation.
     pub(super) target: &'a str,
+    /// Declared body length, absent when no Content-Length was supplied.
     pub(super) content_length: Option<u64>,
 }
 

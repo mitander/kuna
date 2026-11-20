@@ -142,6 +142,10 @@ keeps short records and homogeneous fixture rows compact. Calls, chains and cond
 default widths. Keep standard-library, external and crate imports distinguishable. There's no
 nightly regrouping pass.
 
+Start with module docs, then module declarations and imports, then production items. Put test suites
+at the end, whether inline or in a separate module file. Keep conditional implementation choices
+next to their production counterparts.
+
 Keep related, uncommented declarations together. Separate independently documented items with a
 blank line, even for one-line constants and type aliases. Keep the docs and any attributes attached
 to the item. Related fields and enum variants can stay compact with their own short docs.
@@ -179,17 +183,23 @@ the original. Shared constants get rustdoc like other shared items. Private cons
 comment when the name and value are enough. Use `//` for a local reason such as why a bound exists
 or why a test value is deliberately independent.
 
-Document fields, variants and private interfaces when a caller needs to know a bound, ownership
-transfer, side effect, failure, cancellation or ordering rule. Distinguish what the caller must do
-from what the function checks. Add `# Errors`, `# Panics` or examples when useful. First consider
-removing a caller-reachable panic.
+Give every named struct field with shared visibility and every variant of a shared enum its own
+rustdoc. This applies to `pub`, `pub(crate)`, `pub(super)` and `pub(in …)`, but not `pub(self)`.
+Explain a variant's payload in the variant docs and a tuple struct's payload on the type. Keep
+private member details in the type's invariant or an adjacent `//` reason. The compiler may also
+require documentation on exported members outside the source check's scope.
+
+Distinguish what a caller must do from what the function checks. Document bounds, ownership
+transfers, side effects, failure, cancellation and ordering at their owning interface. Add
+`# Errors`, `# Panics` or examples when useful. First consider removing a caller-reachable panic.
 
 Use a reasoned `#[must_use]` when accidentally ignoring a value would lose an obligation, not just
 because the value is useful. Say what to do with it and what dropping it does not settle. Add a
-small `compile_fail` doctest when a library caller can make a plausible mistake the compiler is
-meant to reject. Check the intended diagnostic. Don't expose binary internals for a doctest or copy
-an Engine example into the adapter. Test server ownership and settlement at the driver or native
-boundary instead.
+small `compile_fail` doctest for a plausible, consequential caller mistake the API is designed to
+reject. Test a distinct regression in each snippet and name the rejection it demonstrates. Use
+`#![deny(unused_must_use)]` for discard examples. Inspect the diagnostic when adding or changing a
+snippet. Don't expose binary internals for a doctest or copy an Engine example into the adapter.
+Test server ownership and settlement at the driver or native boundary instead.
 
 Use body comments for reasons the code can't express, such as an ordering constraint or a
 non-obvious invariant. Put each comment directly above the code it explains. Use trailing comments
@@ -197,11 +207,11 @@ only for short value or table annotations, never safety or cleanup obligations. 
 columns. If a better name makes the comment redundant, use the name.
 
 `cargo xtask docs-check` uses Syn to check shared functions, types, constants, statics, inherent
-items and trait contracts, including cfg-disabled source but not macro expansions. Private
-visibility (including `pub(self)`), module prose, fields and variants are not checked by Syn.
-Ordinary comments, empty docs and `#[doc(hidden)]` don't count. Compiler `missing_docs` and
-warning-denying rustdoc also check compiled APIs and links with private items rendered. Review still
-has to check the meaning.
+items, trait contracts, named struct fields and enum variants, including cfg-disabled source but not
+macro expansions. The source check does not require private member docs, payload field docs or
+module prose. Ordinary comments, empty docs and `#[doc(hidden)]` don't count. Compiler
+`missing_docs` and warning-denying rustdoc also check compiled APIs and links with private items
+rendered. Review still has to check the meaning.
 
 ## Documentation responsibilities
 

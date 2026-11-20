@@ -4,9 +4,6 @@
 //! its selected unlink is pending, including a lost outcome. No bytes are reserved until Core can
 //! admit the complete upload. The caller supplies bounded turns and an external request deadline.
 
-#[cfg(test)]
-mod tests;
-
 use kuna_core::{Failure, Key, UploadId};
 use serde::Serialize;
 
@@ -22,11 +19,17 @@ pub struct AdmissionId(u64);
 /// cancelled owner remains in place until the matching unlink is rolled back or applied.
 #[derive(Clone, Copy)]
 pub(super) struct PressureAdmission {
+    /// Identity used to advance or cancel this claim.
     pub(super) id: AdmissionId,
+    /// Object key awaiting reservation.
     pub(super) key: Key,
+    /// Full requested payload length, excluding the envelope.
     pub(super) body_bytes: u64,
+    /// Pool visits left in this reclamation attempt.
     pub(super) scan_remaining: usize,
+    /// Victim unlink awaiting rollback or application, if one was selected.
     pub(super) pending: Option<OperationId>,
+    /// Suppresses reservation while retaining any outstanding victim ownership.
     pub(super) is_cancelled: bool,
 }
 
@@ -205,3 +208,6 @@ impl Engine {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

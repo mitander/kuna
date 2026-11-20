@@ -19,10 +19,15 @@ pub(super) const CAPTURE_BYTES_MAX: usize = 16 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum ConnectionPhase {
+    /// Reading a request head or waiting to start servicing it.
     Headers,
+    /// Receiving, writing, or publishing an upload.
     Upload,
+    /// Checking a pinned value's digest before download.
     Verify,
+    /// Streaming a verified value.
     Send,
+    /// Sending a buffered reply.
     Response,
 }
 
@@ -31,11 +36,17 @@ pub(super) enum ConnectionPhase {
 /// Responses retain the prior phase's progress. Deadlines are absolute milliseconds since startup.
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct ConnectionView {
+    /// Reusable adapter slot index, not an operation identity.
     pub(super) slot: usize,
+    /// Redacted phase label for the observed request.
     pub(super) phase: ConnectionPhase,
+    /// Upload incarnation when this phase exposes one.
     pub(super) upload: Option<UploadId>,
+    /// Reader incarnation when this phase exposes one.
     pub(super) reader: Option<ReaderId>,
+    /// Applied progress for the current request path, not worker-owned pending bytes.
     pub(super) transferred_bytes: u64,
+    /// Absolute expiry in milliseconds since server startup.
     pub(super) deadline_ms: u64,
 }
 
@@ -43,9 +54,13 @@ pub(super) struct ConnectionView {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Readiness {
+    /// Data admission is open with capacity for new work.
     Ready,
+    /// Data slots, operation credits or transfer buffers are exhausted.
     Saturated,
+    /// Descriptors still need close preparation.
     Degraded,
+    /// The driver is settling work without accepting new data requests.
     Draining,
 }
 
@@ -76,9 +91,13 @@ impl Readiness {
 /// Bounded operator admission facts. Operator slots never own data credits or file resources.
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct OperatorView {
+    /// Fixed capacity of the separate inspection listener.
     pub(super) connections_max: usize,
+    /// Operator slots holding requests at capture time.
     pub(super) connections_used: usize,
+    /// Lifetime allowed for one operator request, in milliseconds.
     pub(super) request_lifetime_ms: u64,
+    /// Cumulative operator admissions rejected for lack of an available slot.
     pub(super) rejected_count: u64,
 }
 
@@ -88,21 +107,37 @@ pub(super) struct OperatorView {
 /// requests, not live heap or resident memory.
 #[derive(Serialize)]
 pub(super) struct Capture<'a> {
+    /// Version of the serialized capture layout.
     pub(super) schema_version: u32,
+    /// Process identity of the serving instance.
     pub(super) process_id: u32,
+    /// Adapter event counter sampled with the capture.
     pub(super) adapter_event_position: u64,
+    /// Readiness reported at capture time.
     pub(super) readiness: Readiness,
+    /// Whether the driver is accepting data connections.
     pub(super) data_admission_open: bool,
+    /// Number of descriptors still awaiting close preparation.
     pub(super) close_debt: usize,
+    /// Operator listener summary, if enabled.
     pub(super) operator: Option<OperatorView>,
+    /// Core metadata and accounting snapshot.
     pub(super) core: CoreSnapshot,
+    /// Engine operation and ownership snapshot.
     pub(super) engine: EngineSnapshot,
+    /// Data requests by adapter slot. Empty slots remain null.
     pub(super) connections: &'a [Option<ConnectionView>; CONNECTION_COUNT],
+    /// Operations recorded as queued by Engine, not a channel length sample.
     pub(super) file_io_queue_depth: u32,
+    /// Cumulative I/O failures recorded by the adapter.
     pub(super) io_failure_count: u64,
+    /// Static tag for the most recent recorded failure, if any.
     pub(super) last_io_failure: Option<&'static str>,
+    /// Number of allocations reported by the application meter.
     pub(super) application_allocations: u64,
+    /// Byte total reported by the application allocation meter.
     pub(super) application_allocated_bytes: u64,
+    /// Configured maximum worker concurrency.
     pub(super) file_io_concurrency_max: u32,
 }
 

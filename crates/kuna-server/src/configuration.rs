@@ -15,7 +15,9 @@ const USAGE: &str = "expected STORAGE_DIRECTORY (PORT | --unix-socket ABSOLUTE_P
 /// Exactly one transport. Unix-socket mode never creates a TCP listener.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Endpoint {
+    /// TCP port on the loopback interface.
     Loopback(u16),
+    /// Absolute path for the Unix listener.
     Unix(PathBuf),
 }
 
@@ -23,11 +25,17 @@ pub(super) enum Endpoint {
 /// Defaults are 256 entries, 16 uploads, 16 readers and a 1 GiB logical storage budget.
 #[derive(Debug)]
 pub(super) struct ServerConfig {
+    /// Local directory to open as the owned cache store.
     pub(super) storage_directory: PathBuf,
+    /// Transport selected for data requests.
     pub(super) endpoint: Endpoint,
+    /// Separate Unix inspection endpoint, if enabled.
     pub(super) operator_socket: Option<PathBuf>,
+    /// Validated Core limits before pool allocation.
     pub(super) core: Config,
+    /// Calculated storage for Core records at these limits.
     pub(super) core_pool_bytes: usize,
+    /// Startup allocation ceiling for Core records, not total process memory.
     pub(super) core_pool_bytes_max: usize,
 }
 
@@ -35,15 +43,25 @@ pub(super) struct ServerConfig {
 /// Diagnostics never include storage paths or unvalidated argument text.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Error {
+    /// Argument list does not match the startup syntax.
     Usage,
+    /// An option was supplied without its value.
     MissingValue,
+    /// An option is unknown, duplicated, or conflicts with the chosen syntax.
     InvalidOption,
+    /// TCP port could not be parsed or is not allowed.
     InvalidPort,
+    /// Unix socket path is not accepted.
     InvalidSocketPath,
+    /// Logical disk budget could not be parsed or is not allowed.
     InvalidDiskBytes,
+    /// Entry limit could not be parsed or is not allowed.
     InvalidEntries,
+    /// Core pool byte limit could not be parsed or is not allowed.
     InvalidPoolBytes,
+    /// Core rejected the requested configuration.
     Core(Failure),
+    /// Required Core pool bytes exceed the configured ceiling.
     PoolBudgetExceeded {
         required_bytes: usize,
         max_bytes: usize,

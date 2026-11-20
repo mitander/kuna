@@ -33,8 +33,8 @@
 //! or admitted them. Identities are local to an Engine, not globally unique. Executors supply known
 //! physical outcomes. They must not turn a lost or ambiguous result into an observed failure.
 //!
-//! For example, rejection before execution leaves the upload's progress unchanged and allows the
-//! caller to recover its in-memory file without consuming a credit:
+//! In this example, preparation claims a credit. Rejected submission returns the unissued job
+//! without changing upload progress. Rollback releases the credit and returns the modeled file:
 //!
 //! ```
 //! #![deny(unused_must_use)]
