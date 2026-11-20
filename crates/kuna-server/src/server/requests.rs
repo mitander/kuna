@@ -8,9 +8,9 @@ use kuna_engine::{AdmissionProgress, AdmissionStart, OperationError};
 use rustix::event::PollFlags;
 
 use super::{
-    Admission, CONNECTION_COUNT, Connection, ConnectionAction, ConnectionView, DiskJob, Download,
-    Error, Output, Phase, Request, Server, Upload, UploadStart, connection::PendingRequest,
-    jobs::Continuation, operation_error, read_rejection, receive, response, send, upload_rejection,
+    Admission, Connection, ConnectionAction, DiskJob, Download, Error, Output, Phase, Request,
+    Server, Upload, UploadStart, connection::PendingRequest, jobs::Continuation, operation_error,
+    read_rejection, receive, response, send, upload_rejection,
 };
 use crate::{
     files::TRANSFER_BYTES,
@@ -24,12 +24,12 @@ const COLLECTION_BODY_BYTES_MAX: u64 = 1024;
 
 impl Server {
     /// Advances one bounded request turn. Polling owns deadlines, disconnects and final closure.
-    /// Pending phases advance only when the job driver applies a result.
+    /// Pending phases advance only when the job driver applies a result. An inspection action
+    /// leaves the request in Headers so the caller can capture all slots before responding.
     pub(super) fn step_connection(
         &mut self,
         connection: &mut Connection,
         events: PollFlags,
-        views: &[Option<ConnectionView>; CONNECTION_COUNT],
     ) -> Result<ConnectionAction, Error> {
         self.event_position = self.event_position.saturating_add(1);
         let request = connection.request.as_mut().ok_or(Error::State)?;
@@ -53,7 +53,7 @@ impl Server {
                 *used_bytes += count;
                 let received = &connection.request_prefix[..*used_bytes];
                 if let Some(head_bytes) = protocol::complete_head_bytes(received) {
-                    self.handle_request(request, received, head_bytes, buffer, views)?;
+                    return self.handle_request(request, received, head_bytes, buffer);
                 } else if *used_bytes == HEADER_BYTES_MAX {
                     request.respond(buffer, response::HEAD_TOO_LARGE)?;
                 }
@@ -160,72 +160,79 @@ impl Server {
         received: &[u8],
         head_bytes: usize,
         buffer: &mut [u8],
-        views: &[Option<ConnectionView>; CONNECTION_COUNT],
-    ) -> Result<(), Error> {
+    ) -> Result<ConnectionAction, Error> {
         let head = match protocol::parse(&received[..head_bytes]) {
             Ok(head) => head,
-            Err(_) => return request.respond(buffer, response::INVALID_REQUEST),
+            Err(_) => {
+                request.respond(buffer, response::INVALID_REQUEST)?;
+                return Ok(ConnectionAction::KeepOpen);
+            }
         };
         let route = match protocol::route(head.target) {
             Ok(route) => route,
-            Err(_) => return request.respond(buffer, response::NOT_FOUND),
+            Err(_) => {
+                request.respond(buffer, response::NOT_FOUND)?;
+                return Ok(ConnectionAction::KeepOpen);
+            }
         };
         let body_bytes = head.content_length.unwrap_or(0);
 
         match route {
             Route::Inspection(slot) => {
                 if head.method != Method::Get || body_bytes != 0 {
-                    return request.respond(buffer, response::METHOD_NOT_ALLOWED);
+                    request.respond(buffer, response::METHOD_NOT_ALLOWED)?;
+                } else {
+                    return Ok(ConnectionAction::Inspect(slot));
                 }
-                self.respond_inspection(
-                    request,
-                    buffer,
-                    slot,
-                    views,
-                    self.operator.as_ref().map(super::operator::Operator::view),
-                )
             }
             Route::Collection => {
                 if body_bytes > COLLECTION_BODY_BYTES_MAX {
-                    return request.respond(buffer, response::COLLECTION_TOO_LARGE);
+                    request.respond(buffer, response::COLLECTION_TOO_LARGE)?;
+                    return Ok(ConnectionAction::KeepOpen);
                 }
                 let body_bytes = usize::try_from(body_bytes)
                     .expect("validated collection bodies are at most 1024 bytes");
                 if body_bytes > HEADER_BYTES_MAX - head_bytes {
-                    return request.respond(buffer, response::HEAD_TOO_LARGE);
+                    request.respond(buffer, response::HEAD_TOO_LARGE)?;
+                    return Ok(ConnectionAction::KeepOpen);
                 }
 
                 if received.len() - head_bytes < body_bytes {
-                    return Ok(());
+                    return Ok(ConnectionAction::KeepOpen);
                 }
                 if head.method != Method::Propfind {
-                    return request.respond(buffer, response::METHOD_NOT_ALLOWED);
+                    request.respond(buffer, response::METHOD_NOT_ALLOWED)?;
+                    return Ok(ConnectionAction::KeepOpen);
                 }
 
                 let mut output = [0; response::COLLECTION_BYTES_MAX];
                 let message = response::collection(&mut output, head.target)?;
-                request.respond(buffer, message)
+                request.respond(buffer, message)?;
             }
             Route::Object(key) => match head.method {
                 Method::Put => {
                     let Some(body_bytes) = head.content_length else {
-                        return request.respond(buffer, response::LENGTH_REQUIRED);
+                        request.respond(buffer, response::LENGTH_REQUIRED)?;
+                        return Ok(ConnectionAction::KeepOpen);
                     };
                     let initial = &received[head_bytes..];
                     if initial.len() as u64 > body_bytes {
-                        return request.respond(buffer, response::INVALID_BODY);
+                        request.respond(buffer, response::INVALID_BODY)?;
+                        return Ok(ConnectionAction::KeepOpen);
                     }
-                    self.begin_upload(request, buffer, key, body_bytes, initial)
+                    self.begin_upload(request, buffer, key, body_bytes, initial)?
                 }
                 Method::Get => {
                     if body_bytes != 0 {
-                        return request.respond(buffer, response::INVALID_BODY);
+                        request.respond(buffer, response::INVALID_BODY)?;
+                        return Ok(ConnectionAction::KeepOpen);
                     }
-                    self.begin_read(request, buffer, key)
+                    self.begin_read(request, buffer, key)?
                 }
-                _ => request.respond(buffer, response::METHOD_NOT_ALLOWED),
+                _ => request.respond(buffer, response::METHOD_NOT_ALLOWED)?,
             },
         }
+        Ok(ConnectionAction::KeepOpen)
     }
 
     /// Retains the initial body prefix while admission or private-file setup waits for capacity.

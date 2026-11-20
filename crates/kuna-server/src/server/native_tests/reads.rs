@@ -362,11 +362,7 @@ fn native_buffer_pressure_defers_verification_without_losing_pins() {
     let (mut connection, _peer) = connected_pair();
     fixture.begin_read(&mut connection);
     fixture
-        .step_connection(
-            &mut connection,
-            PollFlags::empty(),
-            &[None; CONNECTION_COUNT],
-        )
+        .step_connection(&mut connection, PollFlags::empty())
         .unwrap();
     assert!(matches!(
         connection.request.as_ref().unwrap().phase,
@@ -404,11 +400,7 @@ fn native_stream_buffer_exhaustion_retains_file_and_retired_charge_until_close()
         .unwrap();
     fixture.begin_read(&mut connection);
     fixture
-        .step_connection(
-            &mut connection,
-            PollFlags::empty(),
-            &[None; CONNECTION_COUNT],
-        )
+        .step_connection(&mut connection, PollFlags::empty())
         .unwrap();
     for _ in 0..16 {
         let Phase::Send(download) = &connection.request.as_ref().unwrap().phase else {
@@ -418,7 +410,7 @@ fn native_stream_buffer_exhaustion_retains_file_and_retired_charge_until_close()
             break;
         }
         fixture
-            .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT])
+            .step_connection(&mut connection, PollFlags::OUT)
             .unwrap();
     }
     let Phase::Send(download) = &connection.request.as_ref().unwrap().phase else {
@@ -432,7 +424,7 @@ fn native_stream_buffer_exhaustion_retains_file_and_retired_charge_until_close()
     let held_verification = fixture.server.engine.prepare_verification(read).unwrap();
     assert_eq!(
         fixture
-            .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT])
+            .step_connection(&mut connection, PollFlags::OUT)
             .unwrap(),
         ConnectionAction::KeepOpen
     );

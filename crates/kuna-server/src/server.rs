@@ -55,6 +55,7 @@ enum Error {
 enum ConnectionAction {
     KeepOpen,
     Close,
+    Inspect(usize),
 }
 
 struct Server {
@@ -277,19 +278,12 @@ impl Server {
             let disconnected = (self.pending_incomplete_upload(request)
                 || matches!(request.phase, Phase::OpeningRead(_)))
                 && matches!(request.socket.peek(&mut [0; 1]), Ok(0));
-            let views = if matches!(request.phase, Phase::Headers { .. }) {
-                std::array::from_fn(|slot| self.connection_view(slot, &connections[slot]))
-            } else {
-                [None; CONNECTION_COUNT]
-            };
-
-            let connection = &mut connections[index];
             let flags = events[index];
             let action =
                 if expired || disconnected || flags.intersects(PollFlags::ERR | PollFlags::NVAL) {
                     ConnectionAction::Close
                 } else {
-                    match self.step_connection(connection, flags, &views) {
+                    match self.serve_connection(connections, index, flags) {
                         Ok(action) => action,
                         Err(Error::Core(_) | Error::State) => fatal_invariant(),
                         Err(failure) => {
@@ -302,7 +296,7 @@ impl Server {
             if action == ConnectionAction::Close
                 || flags.contains(PollFlags::HUP) && !flags.contains(PollFlags::IN)
             {
-                self.close_connection(connection)?;
+                self.close_connection(&mut connections[index])?;
             }
         }
 
@@ -368,17 +362,34 @@ impl Server {
         Ok(())
     }
 
-    fn respond_inspection(
-        &self,
-        request: &mut Request,
-        buffer: &mut [u8],
-        slot: usize,
-        views: &[Option<ConnectionView>; CONNECTION_COUNT],
-        operator: Option<OperatorView>,
-    ) -> Result<(), Error> {
+    fn serve_connection(
+        &mut self,
+        connections: &mut [Connection; CONNECTION_COUNT],
+        index: usize,
+        events: PollFlags,
+    ) -> Result<ConnectionAction, Error> {
+        let action = self.step_connection(&mut connections[index], events)?;
+        let ConnectionAction::Inspect(slot) = action else {
+            return Ok(action);
+        };
+
+        // Build views only for an accepted inspection request, before changing its phase.
+        // No metadata transition may separate these views from the rest of the capture.
+        let views = std::array::from_fn(|slot| self.connection_view(slot, &connections[slot]));
         let mut output = [0; CAPTURE_BYTES_MAX];
-        let body = self.encode_inspection(&mut output, slot, views, operator)?;
-        request.respond(buffer, response::inspection(body))
+        let body = self.encode_inspection(
+            &mut output,
+            slot,
+            &views,
+            self.operator.as_ref().map(operator::Operator::view),
+        )?;
+        let connection = &mut connections[index];
+        connection
+            .request
+            .as_mut()
+            .ok_or(Error::State)?
+            .respond(&mut connection.buffer, response::inspection(body))?;
+        Ok(ConnectionAction::KeepOpen)
     }
 
     /// Encodes applied facts without changing request phases or acquiring resource ownership.

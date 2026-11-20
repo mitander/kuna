@@ -171,9 +171,8 @@ impl Fixture {
         &mut self,
         connection: &mut Connection,
         events: PollFlags,
-        views: &[Option<ConnectionView>; CONNECTION_COUNT],
     ) -> Result<ConnectionAction, Error> {
-        let action = self.server.step_connection(connection, events, views)?;
+        let action = self.server.step_connection(connection, events)?;
         self.progress_connection(connection)?;
         Ok(action)
     }
@@ -222,11 +221,8 @@ impl Fixture {
                 {
                     break;
                 }
-                self.server.step_connection(
-                    &mut self.connections[0],
-                    PollFlags::empty(),
-                    &[None; CONNECTION_COUNT],
-                )?;
+                self.server
+                    .step_connection(&mut self.connections[0], PollFlags::empty())?;
             }
             Ok(())
         })();
@@ -545,9 +541,7 @@ fn native_connection_actions_keep_waiting_and_sending_open_until_close() {
     let (mut connection, peer) = connected_pair();
     for events in [PollFlags::empty(), PollFlags::IN] {
         assert_eq!(
-            fixture
-                .step_connection(&mut connection, events, &[None; CONNECTION_COUNT])
-                .unwrap(),
+            fixture.step_connection(&mut connection, events).unwrap(),
             ConnectionAction::KeepOpen,
         );
     }
@@ -561,7 +555,7 @@ fn native_connection_actions_keep_waiting_and_sending_open_until_close() {
     }
     assert_eq!(
         fixture
-            .step_connection(&mut connection, PollFlags::IN, &[None; CONNECTION_COUNT])
+            .step_connection(&mut connection, PollFlags::IN)
             .unwrap(),
         ConnectionAction::Close,
     );
@@ -576,11 +570,7 @@ fn native_connection_actions_keep_waiting_and_sending_open_until_close() {
         .unwrap();
     assert_eq!(
         fixture
-            .step_connection(
-                &mut connection,
-                PollFlags::empty(),
-                &[None; CONNECTION_COUNT]
-            )
+            .step_connection(&mut connection, PollFlags::empty())
             .unwrap(),
         ConnectionAction::KeepOpen,
     );
@@ -588,14 +578,14 @@ fn native_connection_actions_keep_waiting_and_sending_open_until_close() {
     // Sending the last bytes leaves the connection open. The next turn notices it is done.
     assert_eq!(
         fixture
-            .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT])
+            .step_connection(&mut connection, PollFlags::OUT)
             .unwrap(),
         ConnectionAction::KeepOpen,
     );
     let mut has_closed = false;
     for _ in 0..16 {
         if fixture
-            .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT])
+            .step_connection(&mut connection, PollFlags::OUT)
             .unwrap()
             == ConnectionAction::Close
         {
@@ -611,6 +601,156 @@ fn native_connection_actions_keep_waiting_and_sending_open_until_close() {
     let mut received = Vec::new();
     peer.read_to_end(&mut received).unwrap();
     assert_eq!(received, b"HTTP/1.1 400 Result\r\nContent-Length: 16\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\ninvalid request\n");
+}
+
+fn input_events(connection: &Connection) -> PollFlags {
+    let socket = &connection.request.as_ref().unwrap().socket;
+    let mut fds = [PollFd::new(socket, PollFlags::IN)];
+    assert_eq!(
+        poll(&mut fds, Some(&Timespec { tv_sec: 1, tv_nsec: 0 })).unwrap(),
+        1
+    );
+    let events = fds[0].revents();
+    assert!(events.contains(PollFlags::IN));
+    events
+}
+
+#[test]
+#[ignore = "real sockets and request dispatch: cargo xtask native"]
+fn native_inspection_action_requires_complete_valid_inspection_headers() {
+    let mut fixture = Fixture::new(4096);
+    for (head, status) in [
+        (
+            "GET /_inspect HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            400,
+        ),
+        ("GET /_inspect?slot=no HTTP/1.1\r\n\r\n", 404),
+        ("PUT /_inspect HTTP/1.1\r\nContent-Length: 0\r\n\r\n", 405),
+        ("GET /_inspect HTTP/1.1\r\nContent-Length: 1\r\n\r\nx", 405),
+        ("GET /rust-ci/v1/.sccache_check HTTP/1.1\r\n\r\n", 404),
+        (
+            "PROPFIND / HTTP/1.1\r\nDepth: 0\r\nContent-Length: 0\r\n\r\n",
+            207,
+        ),
+    ] {
+        let (mut connection, mut peer) = connected_pair();
+        peer.write_all(head.as_bytes()).unwrap();
+        let events = input_events(&connection);
+        assert_eq!(
+            fixture
+                .server
+                .step_connection(&mut connection, events)
+                .unwrap(),
+            ConnectionAction::KeepOpen,
+        );
+        assert!(
+            connection
+                .buffer
+                .starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
+            "request {head:?}: unexpected response prefix {:?}",
+            &connection.buffer[..32],
+        );
+        fixture.close_connection(&mut connection).unwrap();
+    }
+
+    let (mut connection, mut peer) = connected_pair();
+    peer.write_all(b"GET /_inspect?slot=2").unwrap();
+    let events = input_events(&connection);
+    assert_eq!(
+        fixture
+            .server
+            .step_connection(&mut connection, events)
+            .unwrap(),
+        ConnectionAction::KeepOpen,
+    );
+    assert!(matches!(
+        connection.request.as_ref().unwrap().phase,
+        Phase::Headers { .. }
+    ));
+
+    peer.write_all(b" HTTP/1.1\r\n\r\n").unwrap();
+    let events = input_events(&connection);
+    assert_eq!(
+        fixture
+            .server
+            .step_connection(&mut connection, events)
+            .unwrap(),
+        ConnectionAction::Inspect(2),
+    );
+    assert!(matches!(
+        connection.request.as_ref().unwrap().phase,
+        Phase::Headers { .. }
+    ));
+    fixture.close_connection(&mut connection).unwrap();
+}
+
+#[test]
+#[ignore = "real sockets and applied-state capture: cargo xtask native"]
+fn native_on_demand_inspection_captures_all_current_slots_before_responding() {
+    let mut fixture = Fixture::new(4096);
+    let mut peers = Vec::new();
+    for connection in &mut fixture.connections {
+        let (accepted, peer) = connected_pair();
+        *connection = accepted;
+        peers.push(peer);
+    }
+    let core_before = fixture.server.engine.inspect(0);
+    let operations_before = fixture.server.engine.operations();
+    let mut expected_connections: Vec<_> = (0..16)
+        .map(|slot| {
+            serde_json::json!({
+                "slot": slot,
+                "phase": "headers",
+                "upload": null,
+                "reader": null,
+                "transferred_bytes": 0,
+                "deadline_ms": 10_000,
+            })
+        })
+        .collect();
+
+    for (index, readiness) in [(5, "saturated"), (6, "ready")] {
+        peers[index]
+            .write_all(b"GET /_inspect HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let event_before = fixture.server.event_position;
+        let events = input_events(&fixture.connections[index]);
+        assert_eq!(
+            fixture
+                .server
+                .serve_connection(&mut fixture.connections, index, events)
+                .unwrap(),
+            ConnectionAction::KeepOpen,
+        );
+        let connection = &fixture.connections[index];
+        let Phase::Response(response) = &connection.request.as_ref().unwrap().phase else {
+            panic!("inspection must finish capture before starting its response");
+        };
+        let bytes = &connection.buffer[..response.output.used_bytes];
+        assert!(bytes.starts_with(b"HTTP/1.1 200 "));
+        let head_bytes = protocol::complete_head_bytes(bytes).unwrap();
+        let capture: serde_json::Value = serde_json::from_slice(&bytes[head_bytes..]).unwrap();
+        assert_eq!(
+            capture["connections"],
+            serde_json::json!(expected_connections)
+        );
+        assert_eq!(capture["adapter_event_position"], event_before + 1);
+        assert_eq!(capture["readiness"], readiness);
+        assert_eq!(capture["engine"]["available"], 8);
+        assert_eq!(fixture.server.engine.inspect(0), core_before);
+        assert_eq!(fixture.server.engine.operations(), operations_before);
+
+        // The next request must see both retirement and the first request's new response phase.
+        fixture
+            .server
+            .close_connection(&mut fixture.connections[1])
+            .unwrap();
+        expected_connections[1] = serde_json::Value::Null;
+        expected_connections[index]["phase"] = serde_json::json!("response");
+    }
+    for connection in &mut fixture.connections {
+        fixture.server.close_connection(connection).unwrap();
+    }
 }
 
 #[test]
@@ -1275,25 +1415,17 @@ fn native_response_changes_preserve_nonzero_upload_verification_and_stream_progr
         let (mut connection, _peer) = connected_pair();
         fixture.begin_read(&mut connection);
         fixture
-            .step_connection(
-                &mut connection,
-                PollFlags::empty(),
-                &[None; CONNECTION_COUNT],
-            )
+            .step_connection(&mut connection, PollFlags::empty())
             .unwrap();
         if streaming {
             fixture
-                .step_connection(
-                    &mut connection,
-                    PollFlags::empty(),
-                    &[None; CONNECTION_COUNT],
-                )
+                .step_connection(&mut connection, PollFlags::empty())
                 .unwrap();
             fixture
-                .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT])
+                .step_connection(&mut connection, PollFlags::OUT)
                 .unwrap();
             fixture
-                .step_connection(&mut connection, PollFlags::OUT, &[None; CONNECTION_COUNT])
+                .step_connection(&mut connection, PollFlags::OUT)
                 .unwrap();
         }
         let before = fixture.server.connection_view(0, &connection).unwrap();
@@ -1393,11 +1525,7 @@ fn native_error_responses_retain_reader_ownership_through_replacement_and_close(
         drop(fault);
         if matches!(connection.request.as_ref().unwrap().phase, Phase::Verify(_)) {
             fixture
-                .step_connection(
-                    &mut connection,
-                    PollFlags::empty(),
-                    &[None; CONNECTION_COUNT],
-                )
+                .step_connection(&mut connection, PollFlags::empty())
                 .unwrap();
         }
         assert!(
