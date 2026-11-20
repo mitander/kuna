@@ -344,6 +344,13 @@ impl Engine {
         })
     }
 
+    /// Reports whether a nonretired operation credit is free, without reserving it or building
+    /// an inspection snapshot. Scans at most `operations_max` records. Buffer availability is
+    /// independent, and every preparation must still claim its own resources.
+    pub fn has_operation_credit(&self) -> bool {
+        self.available_operation().is_ok()
+    }
+
     /// Finds an available nonretired credit without mutating the pool.
     pub(super) fn available_operation(&self) -> Result<usize, OperationError> {
         self.operations

@@ -186,7 +186,7 @@ impl Server {
                 poll_fds[CONNECTION_COUNT + 2 + slot] = fd;
             }
         }
-        let has_operation_credit = self.engine.operations().available > 0;
+        let has_operation_credit = self.engine.has_operation_credit();
         let mut has_ready_work = self.cleanup_remaining > 0;
         for (index, connection) in connections.iter().enumerate() {
             if let Some(request) = &connection.request {

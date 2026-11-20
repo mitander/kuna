@@ -453,6 +453,84 @@ mod tests {
     }
 
     #[test]
+    fn unit_operation_credit_query_waits_for_rollback_or_application() {
+        let mut engine = Engine::new(
+            Config::standard(1024),
+            Limits { operations_max: 2, buffers_max: 1 },
+        )
+        .unwrap();
+
+        // A retired slot before the usable one must neither count nor hide the later credit.
+        engine.operations[0].generation = u64::MAX;
+        let upload = engine.begin_upload(kuna_core::Key::Probe, 1).unwrap();
+        assert!(engine.has_operation_credit());
+
+        let job = engine.prepare_setup::<()>(upload).unwrap();
+        assert!(!engine.has_operation_credit());
+        engine.rollback_setup(job).unwrap();
+        assert!(engine.has_operation_credit());
+
+        let job = engine.prepare_setup::<()>(upload).unwrap();
+        assert!(!engine.has_operation_credit());
+        let job = queue_job(&mut engine, job);
+        assert!(!engine.has_operation_credit());
+        engine.executing(job.id()).unwrap();
+        assert!(!engine.has_operation_credit());
+        let completion = job.setup(|_| SetupResult::Created(PrivateFile::new(())));
+        assert!(!engine.has_operation_credit());
+        engine.finished(completion.receipt()).unwrap();
+        assert!(!engine.has_operation_credit());
+        let applied = engine.apply_setup(completion).unwrap();
+        assert!(engine.has_operation_credit());
+
+        let core_before = engine.inspect(0);
+        let operations_before = engine.operations();
+        assert!(engine.has_operation_credit());
+        assert_eq!(engine.inspect(0), core_before);
+        assert_eq!(engine.operations(), operations_before);
+
+        let close = engine
+            .prepare_close(Closing::Private(
+                engine.upload(upload).unwrap().entry(),
+                applied.private.unwrap(),
+            ))
+            .unwrap()
+            .unwrap();
+        let close = queue_job(&mut engine, close);
+        engine.executing(close.id()).unwrap();
+        let completion = close.close();
+        engine.finished(completion.receipt()).unwrap();
+        engine.apply_close(completion).unwrap();
+        assert!(engine.has_operation_credit());
+    }
+
+    #[test]
+    fn unit_operation_credit_query_excludes_retirement_not_buffer_pressure() {
+        let mut engine = Engine::new(
+            Config::standard(1024),
+            Limits { operations_max: 2, buffers_max: 1 },
+        )
+        .unwrap();
+        let upload = engine.begin_upload(kuna_core::Key::Probe, 1).unwrap();
+        let job = engine
+            .prepare_write(upload, PrivateFile::new(()), b"x")
+            .unwrap();
+        assert_eq!(engine.operations().buffers_available, 0);
+        assert!(engine.has_operation_credit());
+        engine.rollback_write(job).unwrap();
+
+        // The last generation can be claimed once, but rollback cannot make it reusable.
+        engine.operations[0].generation = u64::MAX;
+        engine.operations[1].generation = u64::MAX - 1;
+        assert!(engine.has_operation_credit());
+        let job = engine.prepare_setup::<()>(upload).unwrap();
+        assert!(!engine.has_operation_credit());
+        engine.rollback_setup(job).unwrap();
+        assert!(!engine.has_operation_credit());
+        assert_eq!(engine.operations().retired, 2);
+    }
+
+    #[test]
     fn unit_limits_reject_invalid_relationships_and_bound_startup_allocations() {
         for limits in [
             Limits { operations_max: 0, buffers_max: 1 },
