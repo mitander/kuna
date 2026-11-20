@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     configuration,
-    inspection::{CAPTURE_BYTES_MAX, CONNECTION_COUNT, ConnectionView, OperatorView},
+    inspection::{CAPTURE_BYTES_MAX, CONNECTION_COUNT, OperatorView},
     protocol::{self, HEADER_BYTES_MAX, Method, Route},
 };
 
@@ -70,8 +70,8 @@ pub(super) struct Operator {
 }
 
 impl Server {
-    /// Services one operator turn against the applied data-connection views. An absent listener
-    /// is a no-op. The caller decides whether to keep the listener after a turn error.
+    /// Services one operator turn, capturing data connections only for an accepted inspection.
+    /// An absent listener is a no-op. The caller decides whether to keep it after a turn error.
     pub(super) fn service_operator(
         &mut self,
         connections: &[Connection; CONNECTION_COUNT],
@@ -79,8 +79,7 @@ impl Server {
         let Some(mut operator) = self.operator.take() else {
             return Ok(());
         };
-        let views = std::array::from_fn(|slot| self.connection_view(slot, &connections[slot]));
-        let result = operator.turn(self, &views);
+        let result = operator.turn(self, connections);
         self.operator = Some(operator);
         result
     }
@@ -140,7 +139,7 @@ impl Operator {
     fn turn(
         &mut self,
         server: &Server,
-        views: &[Option<ConnectionView>; CONNECTION_COUNT],
+        connections: &[Connection; CONNECTION_COUNT],
     ) -> Result<(), Error> {
         let now_ms = server.now_ms();
         for connection in &mut self.connections {
@@ -193,7 +192,7 @@ impl Operator {
             if connection.request.is_none() {
                 continue;
             }
-            let action = Self::step(server, connection, events, views, operator);
+            let action = Self::step(server, connection, events, connections, operator);
             if matches!(action, Err(Error::State | Error::Core(_))) {
                 fatal_invariant();
             }
@@ -211,7 +210,7 @@ impl Operator {
         server: &Server,
         connection: &mut OperatorConnection,
         events: PollFlags,
-        views: &[Option<ConnectionView>; CONNECTION_COUNT],
+        connections: &[Connection; CONNECTION_COUNT],
         operator: OperatorView,
     ) -> Result<ConnectionAction, Error> {
         let request = connection.request.as_mut().ok_or(Error::State)?;
@@ -251,11 +250,14 @@ impl Operator {
 
                     match inspection {
                         Ok(slot) => {
+                            let views = std::array::from_fn(|slot| {
+                                server.connection_view(slot, &connections[slot])
+                            });
                             let mut capture = [0; CAPTURE_BYTES_MAX];
                             let body = server.encode_inspection(
                                 &mut capture,
                                 slot,
-                                views,
+                                &views,
                                 Some(operator),
                             )?;
                             request.respond(&mut connection.buffer, response::inspection(body))?;

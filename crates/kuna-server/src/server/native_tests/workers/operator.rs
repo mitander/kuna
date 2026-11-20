@@ -55,6 +55,81 @@ pub(super) fn capture(poller: &mut PollFixture, path: &std::path::Path) -> serde
 }
 
 #[test]
+#[ignore = "real fragmented operator input and applied upload progress: cargo xtask native"]
+fn native_operator_partial_inspection_captures_current_data_at_header_completion() {
+    let mut poller = PollFixture::new(Controls::default());
+    let path = enable(&mut poller);
+    let mut peer = UnixStream::connect(&path).unwrap();
+    peer.write_all(b"GET /_inspect HTTP/1.1\r\n").unwrap();
+    peer.set_nonblocking(true).unwrap();
+    poller.until(|p| {
+        p.fixture
+            .server
+            .operator
+            .as_ref()
+            .unwrap()
+            .view()
+            .connections_used
+            == 1
+    });
+
+    let upload = poller.request("PUT", b'a', 7, b"new");
+    poller.until(|p| {
+        matches!(
+            p.connections[0].request.as_ref().map(|request| &request.phase),
+            Some(Phase::Upload(upload)) if upload.written_bytes == 3
+        )
+    });
+    let deadline_ms = poller.connections[0].request.as_ref().unwrap().deadline_ms;
+    let core_before = poller.fixture.server.engine.inspect(0);
+    let operations_before = poller.fixture.server.engine.operations();
+    assert_eq!(
+        peer.read(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    peer.write_all(b"\r\n").unwrap();
+    let bytes = response(&mut poller, peer);
+    assert!(bytes.starts_with(b"HTTP/1.1 200 "));
+    let head_bytes = protocol::complete_head_bytes(&bytes).unwrap();
+    let view: serde_json::Value = serde_json::from_slice(&bytes[head_bytes..]).unwrap();
+    let mut expected_connections = vec![serde_json::Value::Null; 16];
+    expected_connections[0] = serde_json::json!({
+        "slot": 0,
+        "phase": "upload",
+        "upload": {"slot": 0, "generation": 1},
+        "reader": null,
+        "transferred_bytes": 3,
+        "deadline_ms": deadline_ms,
+    });
+    assert_eq!(view["connections"], serde_json::json!(expected_connections));
+    assert_eq!(view["core"]["reserved_bytes"], 55);
+    assert_eq!(view["engine"]["available"], 8);
+    assert_eq!(
+        view["operator"],
+        serde_json::json!({
+            "connections_max": 2,
+            "connections_used": 1,
+            "request_lifetime_ms": 1000,
+            "rejected_count": 0,
+        })
+    );
+    assert_eq!(poller.fixture.server.engine.inspect(0), core_before);
+    assert_eq!(poller.fixture.server.engine.operations(), operations_before);
+
+    drop(upload);
+    poller.until(|p| p.settled(0).is_ok());
+    let view = capture(&mut poller, &path);
+    assert_eq!(
+        view["connections"],
+        serde_json::json!(vec![serde_json::Value::Null; 16])
+    );
+    assert_eq!(view["readiness"], "ready");
+    assert_eq!(view["core"]["reserved_bytes"], 0);
+    assert_eq!(view["core"]["stored_bytes"], 0);
+}
+
+#[test]
 #[ignore = "real saturated data admission and operator sockets: cargo xtask native"]
 fn native_operator_survives_all_data_slots_and_preserves_state_then_data_reuses() {
     let mut poller = PollFixture::new(Controls::default());
