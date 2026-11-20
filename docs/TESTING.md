@@ -150,8 +150,10 @@ between separate users.
 Pull requests select on the PR head subject and compare the base with GitHub's normal merge
 checkout. The selector verifies the merge parents so the checked source is the proposed combination.
 Pushes compare the event's before commit with its checked tip, including multi-commit and force-push
-ranges. Selection fetches full history instead of relying on a truncated API file list. Missing
-commits, mismatched identities or unsupported events fail selection. See GitHub's
+ranges. Selection fetches the full history of branches and tags instead of relying on a truncated
+API file list. If the old tip of a force-push isn't in that checkout, all three jobs run rather than
+skipping qualification without a diff. Other missing commits, mismatched identities or unsupported
+events fail selection. See GitHub's
 [event contracts](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows)
 and the [pinned checkout action](https://github.com/actions/checkout/tree/v4.2.2).
 

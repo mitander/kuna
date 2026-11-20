@@ -97,9 +97,9 @@ def commit_id(value: object) -> str:
     return value
 
 
-def git(root: Path, *arguments: str) -> bytes:
+def git(root: Path, *arguments: str, input_bytes: bytes | None = None) -> bytes:
     return subprocess.run(
-        ["git", "-C", str(root), *arguments], capture_output=True, check=True
+        ["git", "-C", str(root), *arguments], input=input_bytes, capture_output=True, check=True
     ).stdout
 
 
@@ -107,7 +107,7 @@ def checked_lanes(root: Path, event_name: str, event: Mapping[str, object], sha:
     """Compare exact event identities with the normal checkout, without network fallback.
 
     New refs, tags and manual dispatch have no useful incremental base and select all lanes.
-    Missing/mismatched identities fail, including unavailable force-push comparison objects.
+    A force-push with a missing old tip also selects all lanes. Other identity errors fail.
     """
     checked = git(root, "rev-parse", "HEAD").decode().strip()
     expected = git(root, "rev-parse", commit_id(sha) + "^{commit}").decode().strip()
@@ -135,6 +135,15 @@ def checked_lanes(root: Path, event_name: str, event: Mapping[str, object], sha:
         base = commit_id(event["before"])
         if ref.startswith("refs/tags/") or base == "0" * 40:
             return set(LANES)
+        if event.get("forced") is True:
+            # Batch mode reports a missing object without treating it as a Git failure.
+            base_type = git(
+                root, "cat-file", "--batch-check=%(objecttype)", input_bytes=f"{base}\n".encode()
+            ).strip()
+            if base_type == f"{base} missing".encode():
+                return set(LANES)
+            if base_type != b"commit":
+                raise ValueError("push base is not a commit")
         subject_commit = checked
     else:
         raise ValueError("unsupported qualification event")

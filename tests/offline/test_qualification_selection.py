@@ -159,6 +159,7 @@ class EventSelectionTests(unittest.TestCase):
             "after": head,
             "ref": "refs/heads/main",
             "deleted": False,
+            "forced": False,
             **changes,
         }
 
@@ -166,6 +167,24 @@ class EventSelectionTests(unittest.TestCase):
         self.commit({"tests/kuna_tooling/benchmark.py": "measurement"})
         head = self.commit({"README.md": "unrelated tip"}, "docs: ordinary subject")
         self.assertEqual(checked_lanes(self.root, "push", self.push(head), head), {"bench"})
+
+    def test_force_push_with_available_old_tip_still_selects_by_diff(self) -> None:
+        old_tip = self.commit({"tests/kuna_tooling/benchmark.py": "old benchmark"})
+        self.git("reset", "--hard", self.base)
+        head = self.commit({"README.md": "rewritten tip"})
+        event = self.push(head, before=old_tip, forced=True)
+
+        self.assertEqual(checked_lanes(self.root, "push", event, head), {"bench"})
+
+    def test_force_push_with_missing_old_tip_selects_all_lanes(self) -> None:
+        head = self.commit({"README.md": "rewritten tip"})
+        event = self.push(head, before="1" * 40, forced=True)
+
+        self.assertEqual(
+            checked_lanes(self.root, "push", event, head), {"client", "bench", "protected"}
+        )
+        with self.assertRaisesRegex(ValueError, "checkout differs"):
+            checked_lanes(self.root, "push", event, self.base)
 
     def test_ordinary_docs_and_case_sensitive_explicit_full_subject(self) -> None:
         for subject, expected in (
@@ -227,7 +246,9 @@ class EventSelectionTests(unittest.TestCase):
         head = self.commit({"README.md": "docs"})
         cases: list[tuple[str, dict[str, object]]] = [
             ("push", self.push(head, before="1" * 40)),
-            ("push", self.push(head, before="HEAD~1")),
+            ("push", self.push(head, before="1" * 40, forced="true")),
+            ("push", self.push(head, before="HEAD~1", forced=True)),
+            ("push", self.push(head, before=self.git("rev-parse", "HEAD^{tree}"), forced=True)),
             ("push", self.push(head, deleted=True)),
             ("push", self.push(head, after=self.base)),
             ("push", self.push(head, ref="ambiguous")),
