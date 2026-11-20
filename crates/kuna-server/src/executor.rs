@@ -17,10 +17,6 @@ pub(super) mod work;
 
 #[cfg(test)]
 mod controlled;
-#[cfg(test)]
-pub(super) use controlled::DiskExecutor;
-#[cfg(not(test))]
-pub(super) type DiskExecutor = Executor;
 
 use std::{
     io::{self, Read as _, Write as _},
@@ -40,13 +36,22 @@ use std::{
 
 use kuna_engine::{Engine, OperationId};
 
-pub(super) use self::work::{DiskJob, Returned};
 use crate::files::Files;
+
+#[cfg(test)]
+pub(super) use self::controlled::DiskExecutor;
+pub(super) use self::work::{DiskJob, Returned};
+
+/// The serving driver uses the native executor directly outside test builds.
+#[cfg(not(test))]
+pub(super) type DiskExecutor = Executor;
 
 const STACK_BYTES_MIN: usize = 64 * 1024;
 const STACK_BYTES_MAX: usize = 8 * 1024 * 1024;
 
-/// Startup qualification settings, not supported capacity promises.
+/// Startup qualification settings, not supported capacity promises. Queue capacity and worker
+/// count must each be nonzero and at most the Engine operation-slot count. The requested stack
+/// size is per worker and must be between 64 KiB and 8 MiB inclusive.
 #[derive(Clone, Copy)]
 pub(super) struct Settings {
     pub(super) queue_max: usize,
@@ -156,6 +161,7 @@ pub(super) struct Executor {
     store: Arc<Files>,
 }
 
+/// Fixture hooks for observing worker phase boundaries or injecting physical faults.
 #[cfg(test)]
 #[derive(Clone, Default)]
 pub(super) struct Controls {
@@ -186,6 +192,8 @@ impl Executor {
         )
     }
 
+    /// Starts real workers with fixture hooks. The startup and ownership rules of
+    /// [`Self::start`] still apply.
     #[cfg(test)]
     pub(super) fn start_controlled(
         engine: &Engine,

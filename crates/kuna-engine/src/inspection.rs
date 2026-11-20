@@ -125,7 +125,8 @@ pub struct EngineSnapshot {
     /// Credits whose known completion has not yet been applied.
     pub awaiting_application: usize,
     /// Conflict owners indexed by operation slot. Null means that slot holds no namespace fence.
-    /// At most operations_max keys are fenced. Private work and already-open chunks are null.
+    /// At most `operations_max` keys are fenced. Private body writes, already-open read chunks
+    /// and read closes do not fence keys.
     pub namespace_owners: [Option<NamespaceOwner>; OPERATIONS_MAX],
     /// Startup fixed-buffer count.
     pub buffers_max: usize,

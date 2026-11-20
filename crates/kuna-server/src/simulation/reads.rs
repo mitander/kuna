@@ -347,6 +347,7 @@ fn sim_lost_close_keeps_retired_pin_credit_and_charge() {
         let job = state.prepare_close(Closing::Read(read)).unwrap().unwrap();
         let job = submit_job(&mut state, job).unwrap();
         state.executing(job.id()).unwrap();
+
         // Neither dropping a lost job nor losing a physical-close result is known settlement.
         if physically_closed {
             let _lost_completion = job.close();
@@ -361,6 +362,7 @@ fn sim_lost_close_keeps_retired_pin_credit_and_charge() {
         assert_eq!(state.inspect(0).stored_bytes, 100);
         check_read_owners(&state.operations(), [0, 0, 1, 0], 0, false).unwrap();
         assert!(!state.can_cleanup(entry));
+
         // A spare credit still permits useful work. It cannot settle the missing close outcome.
         let job = state
             .prepare_read::<ModelFile>(key_for(0))

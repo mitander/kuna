@@ -327,6 +327,7 @@ fn native_executor_partial_startup_joins_every_started_worker() {
             Executor::start_inner(&engine, store.files(), settings(4, 4), controls).err(),
             Some(Error::Startup)
         );
+
         // Every worker clone of the independently supplied hook has retired before failure returns.
         assert_eq!(Arc::strong_count(&hook), 1);
         assert_eq!(Arc::strong_count(store.files.as_ref().unwrap()), 1);
@@ -582,6 +583,7 @@ fn native_executor_partial_write_and_cancelled_generation_settle_then_make_healt
     *faults.lock().unwrap() = Default::default();
 
     let garbage = engine.cancel_upload(replacement).unwrap();
+
     // Negative control: with cleanup omitted, balanced free credits alone cannot pass settlement.
     assert!(check_settled(&engine, 0).is_err());
     cleanup(&mut executor, &mut engine, entry);
@@ -735,6 +737,7 @@ fn native_executor_broken_wake_stops_admission_but_retains_known_results() {
     let store = Store::new();
     let mut engine = engine(2);
     let mut executor = Executor::start(&engine, store.files(), settings(2, 1)).unwrap();
+
     // Break the writer itself. Read-side shutdown alone did not make peer writes fail on macOS.
     executor
         .wake
@@ -960,6 +963,7 @@ fn native_executor_owner_disconnect_keeps_store_locked_until_jobs_and_returns_re
             .unwrap();
         let job = engine.prepare_setup(second).unwrap();
         let second_id = submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job).unwrap();
+
         // The second worker completes despite the first worker being held outside the dequeue
         // mutex. Routing must name that job, not the older operation that is still held.
         let mut returned = Some(record_next_completion(&mut executor, &mut engine));
@@ -999,6 +1003,7 @@ fn native_executor_owner_disconnect_keeps_store_locked_until_jobs_and_returns_re
         for handle in handles {
             handle.join().unwrap();
         }
+
         // When retained, the returned descriptor alone must keep the lock after workers retire.
         if retains_return {
             assert!(Files::open(&store.path).is_err());

@@ -228,6 +228,7 @@ fn native_envelope_failures_preserve_classification_and_ownership_until_close_ap
         assert!(fixture.server.engine.entry(entry).is_none());
         fixture.assert_charges(0, 53);
         assert_eq!(fixture.server.engine.operations().available, 8);
+
         // The independent hard link retains the failed file's bytes, not its descriptor or pin.
         assert_eq!(
             fs::read(descriptor._inode.0.join("observed")).unwrap(),

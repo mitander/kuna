@@ -6,6 +6,7 @@ use std::os::unix::{fs::PermissionsExt as _, net::UnixStream};
 
 use super::*;
 
+/// Binds the fixture's operator listener inside its private store directory.
 pub(super) fn enable(poller: &mut PollFixture) -> PathBuf {
     fs::set_permissions(
         &poller.fixture.directory.0,
@@ -45,6 +46,7 @@ fn response(poller: &mut PollFixture, mut peer: UnixStream) -> Vec<u8> {
     bytes
 }
 
+/// Drives the real poll loop until a successful inspection response reaches the peer.
 pub(super) fn capture(poller: &mut PollFixture, path: &std::path::Path) -> serde_json::Value {
     let bytes = response(poller, request(path, "/_inspect"));
     assert!(bytes.starts_with(b"HTTP/1.1 200 "));
@@ -84,6 +86,7 @@ fn native_operator_survives_all_data_slots_and_preserves_state_then_data_reuses(
     assert_eq!(view["operator"]["connections_max"], 2);
     assert_eq!(poller.fixture.server.engine.inspect(0), core_before);
     assert_eq!(poller.fixture.server.engine.operations(), operations_before);
+
     // Only the owned lock and socket exist. Inspection cannot create cache files.
     assert_eq!(
         fs::read_dir(&poller.fixture.directory.0).unwrap().count(),
@@ -165,6 +168,7 @@ fn native_operator_survives_queued_and_physically_completed_work_at_zero_credits
     poller.until(|_| completed.load(Ordering::Acquire) == 4);
     let core_before = poller.fixture.server.engine.inspect(0);
     let view = capture(&mut poller, &path);
+
     // Physical setup has finished on four workers, but no result has returned to the owner.
     assert_eq!(view["engine"]["available"], 0);
     assert_eq!(view["engine"]["executing"], 4);
@@ -314,6 +318,7 @@ fn native_operator_refuses_data_routes_and_retires_stalled_peers_without_blockin
     let mut output = Vec::new();
     unread.read_to_end(&mut output).unwrap();
     assert!(output.starts_with(b"HTTP/1.1 200 "));
+
     // The full response is bounded by the capture size plus 1 KiB for HTTP framing.
     assert!(output.len() <= CAPTURE_BYTES_MAX + 1024);
     poller.until(|p| p.settled(55).is_ok());

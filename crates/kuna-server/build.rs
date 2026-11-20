@@ -64,6 +64,7 @@ fn main() {
         "cargo:rerun-if-changed={}",
         workspace_root.join("crates").display()
     );
+
     // In sorted path order, hash each workspace-relative path and its contents, each NUL-terminated.
     let mut source_identity = Sha256::new();
     for relative_path in source_paths {

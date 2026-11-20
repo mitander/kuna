@@ -26,6 +26,7 @@ pub(super) const TRANSFER_BYTES: usize = kuna_engine::TRANSFER_BYTES;
 const MAGIC: &[u8; 8] = b"KUNA0001";
 const BODY_LENGTH_OFFSET: usize = MAGIC.len();
 const DIGEST_OFFSET: usize = BODY_LENGTH_OFFSET + size_of::<u64>();
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "The constant assertion checks representability before casting"
@@ -34,11 +35,15 @@ const ENVELOPE_BUFFER_BYTES: usize = {
     assert!(ENVELOPE_BYTES <= usize::MAX as u64);
     ENVELOPE_BYTES as usize
 };
+
 const KEY_NAME_BYTES: usize = 65;
 const PRIVATE_NAME_BYTES_MAX: usize = 80;
 const PRIVATE_NAME_PREFIX: &str = ".upload-";
 const PROBE_NAME: &CStr = c"probe";
+
 const MARKER: &CStr = c".kuna";
+
+// Recovery counts the two dot records and the ownership marker against its scan limit.
 const DIRECTORY_METADATA_RECORD_COUNT: usize = 3;
 
 const READ_FLAGS: OFlags = OFlags::RDONLY

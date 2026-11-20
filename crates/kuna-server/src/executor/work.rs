@@ -35,6 +35,7 @@ pub(crate) enum DiskCompletion {
 
 /// A returned completion keeps the store locked while it owns descriptors awaiting application.
 /// Field order closes those descriptors before releasing this store reference on drop.
+#[must_use = "apply the disk result through the driver, dropping it does not settle Engine work"]
 pub(crate) struct Returned {
     operation: OperationId,
     completion: DiskCompletion,
@@ -79,6 +80,7 @@ impl DiskJob {
         }
     }
 
+    /// Identifies the Engine operation across submission, notification and result routing.
     pub(crate) fn id(&self) -> OperationId {
         match self {
             Self::Setup(job) => job.id(),

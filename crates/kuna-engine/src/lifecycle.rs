@@ -54,14 +54,19 @@ pub struct Cleanup {
 
 /// An owned private-file setup job.
 pub type SetupJob<F> = Job<UploadSetup<F>>;
+
 /// Setup resources awaiting application, including any partly initialized file.
 pub type SetupCompletion<F> = Completion<UploadSetup<F>>;
+
 /// An owned sealed-file publication job.
 pub type PublicationJob<F> = Job<Publication<F>>;
+
 /// A known publication outcome awaiting metadata application.
 pub type PublicationCompletion<F> = Completion<Published<F>>;
+
 /// An owned private unlink job.
 pub type CleanupJob = Job<Cleanup>;
+
 /// A known private unlink outcome awaiting charge settlement.
 pub type CleanupCompletion = Completion<Cleanup>;
 
@@ -569,6 +574,7 @@ mod tests {
             false
         });
         let receipt = completion.receipt();
+
         // A typed payload cannot certify a copied notification. Exact outcome validation still
         // rejects application if a contradictory notification was recorded.
         let mut wrong = receipt;
@@ -589,6 +595,7 @@ mod tests {
             engine.prepare_cleanup(entry).err(),
             Some(OperationError::State)
         );
+
         // Deliberately lose the rejected outcome. Drop must not settle the contradictory record.
         drop(completion);
         assert_eq!(engine.operations(), before);

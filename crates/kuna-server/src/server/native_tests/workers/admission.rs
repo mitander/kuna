@@ -79,6 +79,7 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
                 Some(Phase::Upload(upload)) if upload.written_bytes == 4)
             })
         });
+
         // Four 49-byte complete values plus one 98-byte full reservation fill 294 bytes.
         poller.fixture.assert_charges(98, 196);
 
@@ -160,6 +161,7 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
         poller.until(|poller| {
             before_return.entered() && poller.fixture.server.engine.operations().available == 7
         });
+
         // Physical absence is not available capacity. The return is still held on its worker.
         assert!(!poller.fixture.directory.0.join("a".repeat(64)).exists());
         poller.fixture.assert_charges(0, 294);

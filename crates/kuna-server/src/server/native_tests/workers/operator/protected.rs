@@ -97,6 +97,7 @@ fn protected_operator_diagnosis() {
         fixture.put(b"old");
         let close = Arc::new(Gate::default());
         let held = Arc::clone(&close);
+
         // Seeding precedes worker startup: open, verify and stream precede the fourth job, close.
         let count = AtomicUsize::new(0);
         let mut poller = PollFixture::start(

@@ -1,7 +1,8 @@
 //! Bounded victim selection and owned unlink settlement on the shared operation lifecycle.
 //!
-//! Selection pins the namespace, not a reader. Successful unlink retains its stored charge until
-//! application. Failed or unissued unlink retains the value. Lost outcomes retain credit and fence.
+//! Selection fences the victim's key without taking a reader pin. A successful unlink retains its
+//! stored charge until application. Failed or unissued unlink retains the value. Lost outcomes
+//! retain the credit and fence.
 
 use kuna_core::{EntryId, Failure, Value};
 
@@ -53,6 +54,7 @@ impl Engine {
             return Err(OperationError::Core(Failure::Busy));
         }
         let slot = self.available_operation()?;
+
         if !self.core.eviction_scan_has_more() {
             self.core.start_eviction_scan();
         }
@@ -68,6 +70,7 @@ impl Engine {
                 Err(error) => return Err(OperationError::Core(error)),
             }
         }
+
         if saw_conflict {
             Err(OperationError::Core(Failure::Busy))
         } else {
@@ -122,7 +125,8 @@ impl Engine {
         Ok(succeeded)
     }
 
-    // The caller owns the traversal and has checked the operation slot is available.
+    /// Examines the next publication for eviction without starting or restarting the traversal.
+    /// The caller owns the traversal and must supply an available operation slot.
     pub(super) fn prepare_next_eviction(
         &mut self,
         slot: usize,

@@ -336,6 +336,7 @@ mod tests {
         assert_eq!(engine.operations(), before);
 
         let current = job.id();
+
         // Retain issued work while challenging early release. No outcome is supplied in this test.
         let _queued = queue_job(&mut engine, job);
         for executing in [false, true] {
@@ -364,6 +365,7 @@ mod tests {
             let job = engine
                 .prepare_write(upload, PrivateFile::new(()), b"x")
                 .unwrap();
+
             // Inject the broken return destination, not a duplicate owned job.
             engine.buffers[0] = Some(vec![0; TRANSFER_BYTES].into_boxed_slice());
             let result = catch_unwind(AssertUnwindSafe(|| {

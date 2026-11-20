@@ -17,7 +17,9 @@ use crate::{
     protocol::{self, HEADER_BYTES_MAX, Method, Route},
 };
 
+// Cap the publication slots scanned in one turn so reclamation yields back to polling.
 const ADMISSION_SCAN_MAX: usize = 16;
+
 const COLLECTION_BODY_BYTES_MAX: u64 = 1024;
 
 impl Server {
@@ -316,6 +318,7 @@ impl Server {
             Err(OperationError::OperationsFull) => return Ok(()),
             Err(error) => return Err(operation_error(error)),
         };
+
         request.wait(job.id(), PendingRequest::Setup { upload: start.id });
         self.enqueue(DiskJob::Setup(job), Continuation::Setup(start))
     }
@@ -344,11 +347,13 @@ impl Server {
             }
             Err(error) => return Err(operation_error(error)),
         };
+
         request.wait(job.id(), PendingRequest::ReadOpen { reader: job.reader() });
         self.enqueue(DiskJob::Open(job), Continuation::Open)
     }
 
-    /// Transfers the private file into a write job, retaining it and its buffered prefix under pressure.
+    /// Transfers the private file into a write job. Under pressure, retains the file and its
+    /// buffered prefix with the request.
     pub(super) fn write_upload_chunk(
         &mut self,
         request: &mut Request,
@@ -380,6 +385,7 @@ impl Server {
                 };
             }
         };
+
         request.wait(
             job.id(),
             PendingRequest::Write {
@@ -408,6 +414,7 @@ impl Server {
                 };
             }
         };
+
         request.wait(job.id(), PendingRequest::Publication);
         self.enqueue(
             DiskJob::PublishClosed(job),

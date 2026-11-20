@@ -52,8 +52,10 @@ doesn't need splitting because its tests are long.
 
 ## Interfaces, ownership and failure
 
-Keep fields and helpers private by default. Cross-crate Rust APIs are internal contracts, not a
-supported SDK. Don't widen them for tests. Use distinct types where confusing two values would cause
+Keep fields and helpers private by default. Use `pub(super)` for an interface within a parent
+module's subtree, `pub(crate)` when callers cross that boundary inside the crate, and `pub` for
+cross-crate APIs. Those APIs are internal contracts, not a supported SDK. Don't widen visibility for
+tests or to satisfy documentation checks. Use distinct types where confusing two values would cause
 a real mistake. Add a trait, crate or index for an actual consumer, a clearer ownership boundary or
 a measured access pattern. Consider repeated scans and external calls as the workload grows.
 
@@ -140,6 +142,14 @@ keeps short records and homogeneous fixture rows compact. Calls, chains and cond
 default widths. Keep standard-library, external and crate imports distinguishable. There's no
 nightly regrouping pass.
 
+Keep related, uncommented declarations together. Separate independently documented items with a
+blank line, even for one-line constants and type aliases. Keep the docs and any attributes attached
+to the item. Related fields and enum variants can stay compact with their own short docs.
+
+Inside a block, put a blank line before a comment that starts a new phase. No blank line is needed
+at the start of an `impl`, function or branch, or when the comment explains the next line of the
+same operation. Use spacing to show phases rather than adding a comment to label each step.
+
 `Cargo.toml` sets workspace lint levels, including for xtask. Clippy's default groups warn locally
 and correctness stays at `deny`. Extra rules target unfinished code, unnecessary copies,
 conversions, byte order, discarded results, lock lifetimes, unsafe explanations and test intent.
@@ -163,21 +173,35 @@ Document crate roots and substantive modules with `//!`. Explain what they own a
 Give the main usage model a compiling example where useful. Thin re-exports don't need a second
 explanation of the same contract.
 
-Every explicit `pub` declaration needs rustdoc, even in a private module. Document trait members at
-the trait. Implementations inherit their contracts and re-exports point to the original. Document
-restricted or private interfaces when their caller needs to know a bound, ownership transfer, side
-effect, failure, cancellation or ordering rule. Distinguish what the caller must do from what the
-function actually checks. Add `# Errors`, `# Panics` or examples when they tell the caller something
-useful. First consider removing a caller-reachable panic.
+Document shared declarations with `///`, including restricted visibility in private modules.
+Document trait members at the trait. Implementations inherit their contracts and re-exports point to
+the original. Shared constants get rustdoc like other shared items. Private constants need no
+comment when the name and value are enough. Use `//` for a local reason such as why a bound exists
+or why a test value is deliberately independent.
 
-Put explanatory `//` comments directly above the code. Use trailing comments only for short value or
-table annotations, never safety or cleanup obligations. Don't align comment columns. Put `//!` in
-the module itself and `///` on the item. If a better name makes the comment redundant, use the name.
+Document fields, variants and private interfaces when a caller needs to know a bound, ownership
+transfer, side effect, failure, cancellation or ordering rule. Distinguish what the caller must do
+from what the function checks. Add `# Errors`, `# Panics` or examples when useful. First consider
+removing a caller-reachable panic.
 
-`cargo xtask docs-check` uses Syn to check explicit declarations, including cfg-disabled branches
-but not macro expansions. Ordinary comments, empty docs and `#[doc(hidden)]` don't count. Compiler
-`missing_docs` and warning-denying rustdoc also check compiled APIs and links with private items
-rendered. Review still has to check the meaning.
+Use a reasoned `#[must_use]` when accidentally ignoring a value would lose an obligation, not just
+because the value is useful. Say what to do with it and what dropping it does not settle. Add a
+small `compile_fail` doctest when a library caller can make a plausible mistake the compiler is
+meant to reject. Check the intended diagnostic. Don't expose binary internals for a doctest or copy
+an Engine example into the adapter. Test server ownership and settlement at the driver or native
+boundary instead.
+
+Use body comments for reasons the code can't express, such as an ordering constraint or a
+non-obvious invariant. Put each comment directly above the code it explains. Use trailing comments
+only for short value or table annotations, never safety or cleanup obligations. Don't align comment
+columns. If a better name makes the comment redundant, use the name.
+
+`cargo xtask docs-check` uses Syn to check shared functions, types, constants, statics, inherent
+items and trait contracts, including cfg-disabled source but not macro expansions. Private
+visibility (including `pub(self)`), module prose, fields and variants are not checked by Syn.
+Ordinary comments, empty docs and `#[doc(hidden)]` don't count. Compiler `missing_docs` and
+warning-denying rustdoc also check compiled APIs and links with private items rendered. Review still
+has to check the meaning.
 
 ## Documentation responsibilities
 

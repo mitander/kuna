@@ -728,6 +728,7 @@ mod tests {
                 "budget {budget_bytes}, body {body_bytes}"
             );
         }
+
         // Budget feasibility does not replace Core's separate object-size classification.
         let mut state = Core::new(Config::standard(u64::MAX)).unwrap();
         assert!(state.config().upload_fits_empty_store(67_108_865));

@@ -17,14 +17,17 @@ use crate::{Engine, EvictionJob, OperationError, OperationId};
 #[serde(transparent)]
 pub struct AdmissionId(u64);
 
+/// Exclusive claim on reclamation, not a reservation for the upload's bytes.
+/// Cancellation releases the claim immediately only if no victim is pending. Otherwise the
+/// cancelled owner remains in place until the matching unlink is rolled back or applied.
 #[derive(Clone, Copy)]
-pub(crate) struct PressureAdmission {
-    pub(crate) id: AdmissionId,
-    pub(crate) key: Key,
-    pub(crate) body_bytes: u64,
-    pub(crate) scan_remaining: usize,
-    pub(crate) pending: Option<OperationId>,
-    pub(crate) is_cancelled: bool,
+pub(super) struct PressureAdmission {
+    pub(super) id: AdmissionId,
+    pub(super) key: Key,
+    pub(super) body_bytes: u64,
+    pub(super) scan_remaining: usize,
+    pub(super) pending: Option<OperationId>,
+    pub(super) is_cancelled: bool,
 }
 
 /// The initial decision for a new upload that permits reclamation.
@@ -78,6 +81,7 @@ impl Engine {
             .checked_add(1)
             .ok_or(Failure::Exhausted)?;
         let id = AdmissionId(generation);
+
         self.admission_generation = generation;
         self.core.start_eviction_scan();
         self.admission = Some(PressureAdmission {

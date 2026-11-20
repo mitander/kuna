@@ -34,15 +34,15 @@ offline Python tests, bounded simulation and a release build. No socket, client 
 this gate. [Testing](TESTING.md#required-checks-for-a-change) lists the additional checks by change
 type.
 
-| Focused command                    | What it checks                                                                                |
-| ---------------------------------- | --------------------------------------------------------------------------------------------- |
-| `cargo xtask fmt-check`            | Formatting, Python lints and shell syntax                                                     |
-| `cargo xtask python-check`         | Selected Ruff rules and strict Pyright across maintained Python                               |
-| `cargo xtask docs-check`           | Explicit `pub` declaration coverage and warning-denying private-item rustdoc, including links |
-| `cargo xtask unit`                 | Workspace `unit_` tests                                                                       |
-| `cargo xtask sim`                  | Server `sim_` tests                                                                           |
-| `cargo test --locked -p kuna-core` | Core without compiling the server                                                             |
-| `cargo tree --locked -p kuna-core` | Core dependencies                                                                             |
+| Focused command                    | What it checks                                                                                         |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `cargo xtask fmt-check`            | Formatting, Python lints and shell syntax                                                              |
+| `cargo xtask python-check`         | Selected Ruff rules and strict Pyright across maintained Python                                        |
+| `cargo xtask docs-check`           | Shared declaration coverage (including restricted visibility) and warning-denying private-item rustdoc |
+| `cargo xtask unit`                 | Workspace `unit_` tests                                                                                |
+| `cargo xtask sim`                  | Server `sim_` tests                                                                                    |
+| `cargo test --locked -p kuna-core` | Core without compiling the server                                                                      |
+| `cargo tree --locked -p kuna-core` | Core dependencies                                                                                      |
 
 `cargo test --workspace` runs units, simulation and tooling. Run only the offline Python suite with
 `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/offline -t tests`, or one module

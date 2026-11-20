@@ -205,6 +205,8 @@ impl Request {
         self.phase = Phase::Pending { operation, request };
     }
 
+    /// Identifies the driver continuation this request is waiting for. The driver still owns
+    /// settlement if the request stops waiting or disconnects.
     pub(super) fn pending_operation(&self) -> Option<OperationId> {
         match self.phase {
             Phase::Pending { operation, .. } => Some(operation),
@@ -214,13 +216,13 @@ impl Request {
 
     /// Encodes a response, then transfers any upload or reader to it until the connection closes.
     /// Encoding failure leaves resources with the old phase for cleanup. Discard partial bytes.
-    /// The body is borrowed only during encoding, not while sending the response.
+    /// The body is borrowed only during encoding, not while sending the response. An in-flight
+    /// publication can respond only through result application.
     pub(super) fn respond(
         &mut self,
         buffer: &mut [u8],
         message: response::Message<'_>,
     ) -> Result<(), Error> {
-        // An in-flight publication can only respond through result application.
         let transferred_bytes = self.phase.transferred_bytes().ok_or(Error::State)?;
         let mut response = Response::encode(buffer, message)?;
         response.transferred_bytes = transferred_bytes;

@@ -152,7 +152,8 @@ pub(crate) enum Work {
 
 impl Work {
     /// The pending operation itself owns same-key exclusion through rollback or application.
-    /// Private I/O and already-open chunks do not change which file a new open would name.
+    /// Setup, private writes, private unlink and already-open read chunks do not fence the key.
+    /// Private descriptor close fences it. Read close retains only its pin.
     pub(crate) fn fences_namespace(self) -> bool {
         matches!(self, Self::Lifecycle(record) if record.kind == UploadKind::Publish)
             || matches!(self, Self::Read(record) if matches!(record.kind, crate::read::ReadKind::Open))

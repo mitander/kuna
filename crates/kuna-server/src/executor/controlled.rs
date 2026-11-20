@@ -43,6 +43,7 @@ impl From<Executor> for DiskExecutor {
 }
 
 impl DiskExecutor {
+    /// Starts the native backend by default, with no fixture hooks installed.
     pub(crate) fn start(
         engine: &kuna_engine::Engine,
         store: Arc<Files>,
@@ -69,6 +70,7 @@ impl DiskExecutor {
         }
     }
 
+    /// Offers a job without executing it inline. Rejection returns the exact unissued job.
     #[expect(
         clippy::result_large_err,
         reason = "Rejection returns the exact unissued job"
@@ -117,6 +119,7 @@ impl DiskExecutor {
         }
     }
 
+    /// Returns the poll hint. The controlled backend leaves it quiet even with queued work.
     pub(crate) fn wakeup_fd(&self) -> BorrowedFd<'_> {
         match &self.backend {
             Backend::Native(executor) => executor.wakeup_fd(),
@@ -124,6 +127,7 @@ impl DiskExecutor {
         }
     }
 
+    /// Drains the backend's wake hint without consuming or applying any event.
     pub(crate) fn drain_wakeup(&self) -> Result<(), Error> {
         match &self.backend {
             Backend::Native(executor) => executor.drain_wakeup(),
@@ -141,6 +145,7 @@ impl DiskExecutor {
         }
     }
 
+    /// Reports native transport health. The controlled backend has no worker to fail.
     pub(crate) fn failure(&self) -> Option<Error> {
         match &self.backend {
             Backend::Native(executor) => executor.failure(),
@@ -148,6 +153,7 @@ impl DiskExecutor {
         }
     }
 
+    /// Rejects further offers without discarding already accepted work.
     pub(crate) fn stop(&mut self) {
         match &mut self.backend {
             Backend::Native(executor) => executor.stop(),
@@ -155,6 +161,8 @@ impl DiskExecutor {
         }
     }
 
+    /// Completes transport shutdown once all returns are consumed. Controlled execution has no
+    /// threads to join. The driver must still settle Engine outcomes independently.
     pub(crate) fn join_if_drained(&mut self) -> Result<bool, Error> {
         match &mut self.backend {
             Backend::Native(executor) => executor.join_if_drained(),

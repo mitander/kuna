@@ -35,8 +35,9 @@ use crate::{
 };
 
 const REQUEST_LIFETIME_MS: u64 = 10_000;
-const CLEANUP_SCAN_MAX: usize = 16;
 const POLL_IDLE_TIMEOUT_NS: i64 = 100_000_000;
+
+const CLEANUP_SCAN_MAX: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Error {
@@ -60,6 +61,7 @@ struct Server {
     engine: Engine,
     operator: Option<operator::Operator>,
     draining: bool,
+
     // Retain the store even when no job owns a lease, through descriptor retirement and joins.
     #[cfg_attr(
         not(test),
@@ -78,8 +80,9 @@ struct Server {
     last_io_failure: Option<&'static str>,
 }
 
-/// Recovers owned storage, starts bounded workers, then opens the selected local listener. Broken metadata
-/// relationships stop the process. Syscalls have no cancellation or wall-clock completion bound.
+/// Recovers owned storage, starts bounded workers, then opens the selected local listener.
+/// Broken metadata relationships stop the process. Syscalls have no cancellation or wall-clock
+/// completion bound.
 pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let config = configuration::parse(arguments)?;
     let mut engine = Engine::new(config.core, Limits::default())?;
@@ -169,6 +172,7 @@ impl Server {
         self.progress_jobs(connections)?;
         self.maintenance()?;
         self.executor.drain_wakeup().map_err(|_| Error::State)?;
+
         // Clearing a wake must be followed by an authoritative queue check before blocking.
         self.progress_jobs(connections)?;
 
@@ -267,6 +271,7 @@ impl Server {
                 continue;
             };
             let expired = self.now_ms() >= request.deadline_ms;
+
             // Pending uploads and unprepared reads must notice EOF without spinning on buffered
             // input. A finite poll timeout supplies this check even when disk work emits no wake.
             let disconnected = (self.pending_incomplete_upload(request)

@@ -1,7 +1,7 @@
-//! Checks explicit `pub` declarations, even where private modules limit effective visibility.
+//! Checks shared declarations, even where private modules limit effective visibility.
 //!
-//! Syn parses source before cfg evaluation and macro expansion. Consequential restricted/private
-//! contracts, fields, variants and module prose need human review rather than blanket coverage.
+//! Syn parses source before cfg evaluation and macro expansion. Private contracts, fields,
+//! variants and module prose need human review rather than blanket coverage.
 //! Re-exports and trait implementations reuse original contracts. Rustdoc validates compiled docs.
 
 use std::{fs, path::Path};
@@ -100,6 +100,14 @@ fn has_documentation(attributes: &[Attribute]) -> bool {
     })
 }
 
+fn is_shared(visibility: &Visibility) -> bool {
+    match visibility {
+        Visibility::Public(_) => true,
+        Visibility::Restricted(restriction) => !restriction.path.is_ident("self"),
+        Visibility::Inherited => false,
+    }
+}
+
 impl DocumentationVisitor {
     fn require(&mut self, attributes: &[Attribute], name: &syn::Ident) {
         if !has_documentation(attributes) {
@@ -124,7 +132,9 @@ impl<'ast> Visit<'ast> for DocumentationVisitor {
             Item::TraitAlias(item) => Some((&item.vis, &item.attrs, &item.ident)),
             _ => None,
         };
-        if let Some((Visibility::Public(_), attributes, name)) = declaration {
+        if let Some((visibility, attributes, name)) = declaration
+            && is_shared(visibility)
+        {
             self.require(attributes, name);
         }
         visit::visit_item(self, item);
@@ -151,21 +161,21 @@ impl<'ast> Visit<'ast> for DocumentationVisitor {
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-        if matches!(item.vis, Visibility::Public(_)) {
+        if is_shared(&item.vis) {
             self.require(&item.attrs, &item.sig.ident);
         }
         visit::visit_impl_item_fn(self, item);
     }
 
     fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
-        if matches!(item.vis, Visibility::Public(_)) {
+        if is_shared(&item.vis) {
             self.require(&item.attrs, &item.ident);
         }
         visit::visit_impl_item_const(self, item);
     }
 
     fn visit_impl_item_type(&mut self, item: &'ast syn::ImplItemType) {
-        if matches!(item.vis, Visibility::Public(_)) {
+        if is_shared(&item.vis) {
             self.require(&item.attrs, &item.ident);
         }
         visit::visit_impl_item_type(self, item);
@@ -178,7 +188,9 @@ impl<'ast> Visit<'ast> for DocumentationVisitor {
             syn::ForeignItem::Type(item) => Some((&item.vis, &item.attrs, &item.ident)),
             _ => None,
         };
-        if let Some((Visibility::Public(_), attributes, name)) = declaration {
+        if let Some((visibility, attributes, name)) = declaration
+            && is_shared(visibility)
+        {
             self.require(attributes, name);
         }
         visit::visit_foreign_item(self, item);
@@ -186,7 +198,7 @@ impl<'ast> Visit<'ast> for DocumentationVisitor {
 
     fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
         let previous_requirement = self.trait_requires_docs;
-        self.trait_requires_docs = matches!(item.vis, Visibility::Public(_));
+        self.trait_requires_docs = is_shared(&item.vis);
         self.scope.push(item.ident.to_string());
         visit::visit_item_trait(self, item);
         self.scope.pop();
@@ -211,7 +223,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unit_shared_documentation_checks_pub_without_requiring_restricted_boilerplate() {
+    fn unit_shared_documentation_checks_source_visibility_inside_private_modules() {
         let source = r#"
             mod parent { mod child {
                 pub fn unrestricted() {}
@@ -228,7 +240,15 @@ mod tests {
         "#;
         assert_eq!(
             missing_documentation(source).unwrap(),
-            ["parent::child::unrestricted", "parent::child::Record::observe"]
+            [
+                "parent::child::unrestricted",
+                "parent::child::crate_visible",
+                "parent::child::parent_visible",
+                "parent::child::LIMIT",
+                "parent::child::Record",
+                "parent::child::Record::observe",
+                "parent::child::Record::parent_helper",
+            ]
         );
     }
 
@@ -254,8 +274,8 @@ mod tests {
     }
 
     #[test]
-    fn unit_shared_documentation_leaves_restricted_contract_selection_to_review() {
-        for visibility in ["pub(crate)", "pub(super)", "pub(self)", "pub(in crate::parent)"] {
+    fn unit_shared_documentation_applies_the_same_rules_at_shared_visibilities() {
+        for visibility in ["pub", "pub(crate)", "pub(super)", "pub(in crate::parent)"] {
             let source = format!(
                 r#"
                     {visibility} fn helper() {{}}
@@ -278,8 +298,25 @@ mod tests {
                     unsafe extern "C" {{ {visibility} fn external_call(); }}
                 "#
             );
-            assert!(
-                missing_documentation(&source).unwrap().is_empty(),
+            assert_eq!(
+                missing_documentation(&source).unwrap(),
+                [
+                    "helper",
+                    "Alias",
+                    "LIMIT",
+                    "COUNT",
+                    "Record",
+                    "State",
+                    "Bits",
+                    "Behavior",
+                    "Behavior::invoke",
+                    "Behavior::LIMIT",
+                    "Behavior::Value",
+                    "Record::observe",
+                    "Record::LIMIT",
+                    "Record::Value",
+                    "external_call",
+                ],
                 "{visibility}"
             );
         }
@@ -321,11 +358,7 @@ mod tests {
                 type Value;
             }
             impl Behavior for Record { fn invoke(&self) {} }
-            pub(crate) trait InternalBehavior {
-                fn helper(&self);
-                const LIMIT: usize;
-                type Value;
-            }
+            pub(self) trait LocalBehavior { fn helper(&self); }
             pub(self) type LocalAlias = usize;
             struct Record;
             impl Record { fn private_helper(&self) {} }

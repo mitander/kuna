@@ -7,12 +7,12 @@ use kuna_core::Key;
 
 /// Largest accepted HTTP head and capacity of each connection's request-prefix buffer.
 pub(super) const HEADER_BYTES_MAX: usize = 8192;
-const HEADER_COUNT_MAX: usize = 128;
 
 /// HTTP line ending shared by strict request framing and response encoding.
 pub(super) const HTTP_LINE_TERMINATOR: &[u8] = b"\r\n";
-const HTTP_HEAD_TERMINATOR: &[u8] = b"\r\n\r\n";
 
+const HEADER_COUNT_MAX: usize = 128;
+const HTTP_HEAD_TERMINATOR: &[u8] = b"\r\n\r\n";
 const PREFIX: &str = "/rust-ci/v1/";
 
 /// A validated target. It does not reserve cache space or permit opening files.

@@ -35,7 +35,7 @@ use self::scheduler::{Operation, Random, Selection};
 const KEY_COUNT: usize = 8;
 const PINNED_READS_MAX: usize = MODEL_CONFIG.readers_max;
 
-// These workload settings and the RNG draw order define scheduler version 6.
+// Changing these fixture sizes changes version 6 histories even if the draw order is unchanged.
 const INITIAL_VALUE_COUNT: usize = 2;
 const INITIAL_BODY_BYTES: u64 = 32;
 const WRITE_CHUNK_BYTES_MAX: usize = 17;
@@ -59,6 +59,7 @@ const SETTLEMENT_EVENT_ALLOWANCE: u32 = {
     // credit pressure or fence can block the next step. So at least one step advances per sweep.
     let drain_advances_max = PENDING_UPLOADS_MAX as u64 * upload_events_max
         + PINNED_READS_MAX as u64 * close_events_per_reader;
+
     // Pressure and fence retries consume events too, so charge the full width for every sweep.
     let attempts_per_sweep_max = (PENDING_UPLOADS_MAX + PINNED_READS_MAX) as u64;
     let drain_events_max = drain_advances_max * attempts_per_sweep_max;
@@ -78,11 +79,14 @@ const SETTLEMENT_EVENT_ALLOWANCE: u32 = {
 };
 
 const READ_RELEASE_INTERVAL_EVENTS: u32 = 16;
+
 // Keep notified closes long enough for multi-event replacement, without blocking every credit.
 // The recovery tail uses event position zero so this prefix-only spacing cannot delay settlement.
 const CLOSE_APPLICATION_INTERVAL_EVENTS: u32 = 4;
+
 const RESTART_INTERVAL_EVENTS: u32 = 127;
 const EVICTION_SCAN_MAX: usize = 3;
+
 const SIGNATURE_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const SIGNATURE_PRIME: u64 = 0x100000001b3;
 
@@ -907,6 +911,7 @@ impl History {
         let completion = job.open(|value| {
             matches_metadata = value.digest() == value_digest(physical)
                 && value.body_bytes() == physical.body_bytes;
+
             // This descriptor carries a semantic version, not a verified artifact body.
             OpenResult::Opened(ModelFile::new(physical.version.to_le_bytes().to_vec()))
         });
@@ -1491,6 +1496,7 @@ mod tests {
                 operation: Operation::BeginUpload,
                 is_healthy_window: false,
             };
+
             // Equal bodies let a resource swap conserve both owner totals and private bytes.
             assert!(history.begin_upload(&selection, &mut Random(0)).unwrap());
             history.check().unwrap();
@@ -1538,6 +1544,7 @@ mod tests {
         assert!(history.start_publication(1).unwrap());
         history.check().unwrap();
         history.execution.uploads.swap(0, 1);
+
         // Equal-length files cannot identify this mistake. The callback's actual entry must match
         // the independently retained intent, even when both jobs are otherwise legal.
         assert!(matches!(
@@ -1575,6 +1582,7 @@ mod tests {
             pending_io: None,
             ..intent
         });
+
         // A queued publication cannot supply its own expectation when intent is an idle file.
         assert!(matches!(
             history.check(),
@@ -1584,6 +1592,7 @@ mod tests {
         history.check().unwrap();
 
         history.execution.uploads.swap(0, 1);
+
         // Totals and bytes match, but the publication belongs to the idle record.
         assert!(matches!(
             history.check(),
@@ -1722,6 +1731,7 @@ mod tests {
                             ),
                             "seed {seed}, event {event}"
                         );
+
                         // Same total, wrong lifetime. A publication result does not return a buffer.
                         let mut released = capture;
                         released.available += 1;
@@ -1992,6 +2002,7 @@ mod tests {
     fn sim_generated_settlement_rejects_suppressed_cleanup_after_credits_return() {
         let mut reached = 0;
         let mut rejected = 0;
+
         // Observe the existing fault-window boundary, not a hand-authored cancellation schedule.
         let event_count = WORKLOAD_WINDOW_EVENTS + FAULT_WINDOW_EVENTS;
         for seed in 0..32 {
@@ -2036,6 +2047,7 @@ mod tests {
                             .any(|entry| entry.state() == kuna_core::EntryState::Garbage)
                     );
                     rejected += 1;
+
                     // Retire the challenged history too. Restoring fair cleanup must settle it.
                     history.suppress_cleanup = false;
                 }
@@ -2061,6 +2073,7 @@ mod tests {
             assert_eq!(initial.healthy_published_count, 0);
             let first = run(seed, 1000).unwrap_or_else(|error| panic!("seed {seed}: {error}"));
             assert_eq!(first, run(seed, 1000).unwrap());
+
             // Fixed regression ceiling, independent of the runtime guard.
             assert!(
                 (1..=413).contains(&first.settlement_events),
@@ -2110,6 +2123,7 @@ mod tests {
             semantic.iter().all(|&count| count != 0),
             "missing semantic coverage: {semantic:?}"
         );
+
         // Keep the expected coverage independent of the operation list under test.
         assert_eq!(coverage, 0x3ffff);
         eprintln!("generated semantic coverage: {semantic:?}");

@@ -22,6 +22,8 @@ mod native_tests;
 
 const CONNECTIONS_MAX: usize = 2;
 const LIFETIME_MS: u64 = 1_000;
+
+// Allow room for the HTTP head in addition to a full inspection capture.
 const OUTPUT_BYTES: usize = CAPTURE_BYTES_MAX + 1024;
 
 /// Fixed operator buffers and transport state, with no data-request resource owners.
@@ -60,6 +62,7 @@ impl OperatorRequest {
     }
 }
 
+/// Dedicated listener and fixed peer slots, independent of data admission and disk credits.
 pub(super) struct Operator {
     listener: Listener,
     connections: [OperatorConnection; CONNECTIONS_MAX],
@@ -67,6 +70,8 @@ pub(super) struct Operator {
 }
 
 impl Server {
+    /// Services one operator turn against the applied data-connection views. An absent listener
+    /// is a no-op. The caller decides whether to keep the listener after a turn error.
     pub(super) fn service_operator(
         &mut self,
         connections: &[Connection; CONNECTION_COUNT],
@@ -116,6 +121,7 @@ impl Operator {
         })
     }
 
+    /// Reports operator occupancy and rejection counts without advancing either listener.
     pub(super) fn view(&self) -> OperatorView {
         OperatorView {
             connections_max: CONNECTIONS_MAX,

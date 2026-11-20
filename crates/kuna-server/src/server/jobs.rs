@@ -14,14 +14,16 @@ use super::{
 };
 use crate::executor::{Event, Returned, work::DiskCompletion};
 
+/// One operation retained independently of its socket. Before acceptance this also owns the job
+/// for retry or rollback. After acceptance only the continuation stays, until result application.
 pub(super) struct Pending {
     id: OperationId,
-    // Some retains an unissued job for retry or rollback. None means the executor accepted it;
-    // the continuation stays here until its outcome is applied.
     job: Option<DiskJob>,
     continuation: Continuation,
 }
 
+/// Request progress or maintenance intent retained while the disk job owns its payload.
+/// A missing request suppresses delivery, not application of the physical result.
 pub(super) enum Continuation {
     Setup(UploadStart),
     Write(UploadStart),
@@ -57,14 +59,17 @@ impl Server {
             .find(|slot| slot.is_none())
             .unwrap_or_else(|| fatal_invariant());
         *slot = Some(pending);
+
         self.submit_pending()
     }
 
+    /// Applies at most `2 * OPERATIONS_MAX` notifications, including results for disconnected
+    /// requests. Schedules closes before retrying other queued submissions.
+    /// A coordination failure is not an ordinary request error or proof of settlement.
     pub(super) fn progress_jobs(
         &mut self,
         connections: &mut [Connection; CONNECTION_COUNT],
     ) -> Result<(), Error> {
-        // Return transport is bounded by 2Q, independently of how fast clients submit new work.
         for _ in 0..2 * OPERATIONS_MAX {
             let event = self.executor.try_next().map_err(|_| Error::State)?;
             match event {
@@ -124,6 +129,7 @@ impl Server {
     /// and garbage cleanup to succeed.
     pub(super) fn drain(&mut self, connections: &mut [Connection; CONNECTION_COUNT]) {
         self.draining = true;
+
         // An unknown result or broken coordination cannot be repaired by request-level cleanup.
         if self.executor.failure().is_some() {
             fatal_invariant();
@@ -205,6 +211,7 @@ impl Server {
                     }
                     return Ok(());
                 };
+
                 if !applied.succeeded {
                     let was_created = applied.private.is_some();
                     if let Some(file) = applied.private {
@@ -217,6 +224,7 @@ impl Server {
                     self.record_io_failure(Error::Io);
                     return request.respond(buffer, response::FILE_CREATION_FAILED);
                 }
+
                 if !applied.delivered {
                     fatal_invariant();
                 }
@@ -228,6 +236,7 @@ impl Server {
                     written_bytes: 0,
                     buffered_bytes: start.buffered_bytes,
                 });
+
                 self.write_upload_chunk(request, buffer, start.buffered_bytes)
             }
             (Continuation::Write(start), DiskCompletion::Write(completion)) => {
@@ -267,6 +276,7 @@ impl Server {
                 if let Some(file) = applied.private {
                     self.retire(Closing::Private(entry, file))?;
                 }
+
                 let message = if applied.succeeded {
                     response::UPLOAD_CREATED
                 } else {
@@ -340,6 +350,7 @@ impl Server {
                         request.phase = Phase::Headers { used_bytes: 0 };
                         return request.respond(buffer, response::UPLOAD_REJECTED);
                     }
+
                     // Resume on the next connection turn, not recursively while draining returns.
                     // Each turn has one bounded victim scan even when workers complete immediately.
                     request.phase = Phase::Admitting(admission);
@@ -361,6 +372,9 @@ impl Server {
         }
     }
 
+    /// Transfers the close owner to the driver even if scheduling fails. Credit pressure leaves
+    /// a descriptor in close debt. A descriptor-free read can release its pin at preparation.
+    /// Descriptor-bearing work keeps its pin or fence until close application.
     pub(super) fn retire(&mut self, closing: Closing<File>) -> Result<(), Error> {
         let slot = self
             .closing
@@ -368,6 +382,7 @@ impl Server {
             .find(|slot| slot.is_none())
             .unwrap_or_else(|| fatal_invariant());
         *slot = Some(closing);
+
         self.schedule_closes()
     }
 
@@ -392,8 +407,11 @@ impl Server {
         Ok(())
     }
 
+    /// Gives descriptor closes first use of credits, then advances one bounded cleanup scan.
+    /// Only a finished sweep starts the delay before another sweep.
     pub(super) fn maintenance(&mut self) -> Result<(), Error> {
         self.schedule_closes()?;
+
         if self.cleanup_remaining == 0 {
             if self.now_ms() < self.cleanup_next_ms {
                 return Ok(());
@@ -479,6 +497,8 @@ impl Server {
             .find(|pending| pending.id == id)
     }
 
+    /// Reports whether a deferred upload still needs bytes from its peer. Counts buffered input
+    /// as received, even when the driver has not applied its write yet.
     pub(super) fn pending_incomplete_upload(&self, request: &Request) -> bool {
         if let Phase::Admitting(admission) = &request.phase {
             return (admission.initial_bytes as u64) < admission.body_bytes;
@@ -498,6 +518,8 @@ impl Server {
             })
     }
 
+    /// Reports close owners still held by the driver before close preparation. Issued closes are
+    /// tracked separately and may still own pins or fences when this returns false.
     pub(super) fn has_close_debt(&self) -> bool {
         self.closing.iter().any(Option::is_some)
     }

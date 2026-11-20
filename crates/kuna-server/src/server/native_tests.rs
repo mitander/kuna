@@ -240,7 +240,7 @@ impl Fixture {
         self.server.progress_jobs(&mut self.connections)
     }
 
-    // Direct Engine/adapter histories control execution, notification and application explicitly.
+    /// Issues and executes the job and records its completion. The caller applies the result.
     fn execute_job<P, R>(
         &mut self,
         job: Job<P>,
@@ -680,6 +680,7 @@ fn native_creation_failure_keeps_charge_until_cleanup_and_allows_retry() {
     assert_eq!(fixture.server.io_failure_count, 1);
     assert_eq!(fixture.server.last_io_failure, Some("Io"));
     assert!(fixture.server.engine.lookup(key()).is_none());
+
     // A 100-byte reservation plus the independently specified 48-byte envelope remains charged.
     fixture.assert_charges(0, 148);
     assert!(blocker.is_dir());
@@ -714,6 +715,7 @@ fn native_initial_envelope_failure_keeps_file_and_charge_until_cleanup() {
         });
 
         fixture.begin_upload(&mut connection, 100, b"").unwrap();
+
         // The real completion router handles ordinary I/O failure by closing the request. Queue
         // submission itself succeeds and cannot report an outcome that has not executed yet.
         assert!(connection.request.is_none());
@@ -762,6 +764,7 @@ fn native_private_body_partial_error_applies_progress_before_cancel_and_cleanup(
                 private_write_bytes_before_failure: Some(prefix_bytes),
                 ..Faults::default()
             });
+
             // Observe Engine's actual applied progress before cancellation. The HTTP router closes
             // a failed request in that same turn, so this observation belongs at the Engine boundary.
             let job = fixture
@@ -871,6 +874,7 @@ fn native_publication_errors_preserve_old_value_and_charge_until_cleanup_retry()
                 fixture.server.engine.entry(entry).unwrap().state(),
                 EntryState::Garbage
             );
+
             // Old value (3 + 48) and failed full replacement (8 + 48), not just its prefix.
             fixture.assert_charges(0, 107);
             assert_eq!(fixture.server.engine.lookup(key()), Some(old));
@@ -976,6 +980,7 @@ fn native_rename_completion_retains_namespace_and_descriptors_until_application(
         assert!(applied.delivered);
         let returned = applied.private.unwrap();
         descriptor.assert_open();
+
         // Compare fstat to the pathname, not macOS /dev/fd's synthetic device number.
         let held = returned.file().metadata().unwrap();
         let named = fs::metadata(published_path).unwrap();

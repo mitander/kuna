@@ -260,6 +260,7 @@ impl Core {
 
         entry.reader_count -= 1;
         self.readers[handle.slot].is_active = false;
+
         if entry.state == EntryState::Retired && entry.reader_count == 0 {
             self.release_stored_entry(entry_slot);
         }
@@ -328,6 +329,7 @@ impl Core {
         if self.request_sequence == u64::MAX {
             return Err(self.reject(Failure::Exhausted));
         }
+
         self.request_sequence += 1;
         Ok(RequestId(self.request_sequence))
     }
@@ -345,6 +347,7 @@ impl Core {
     fn discard_upload(&mut self, upload: UploadDescription) -> EntryId {
         let entry = &mut self.entries[upload.entry.slot];
         entry.state = EntryState::Garbage;
+
         let charge_bytes = entry.body_bytes + ENVELOPE_BYTES;
         self.reserved_bytes -= charge_bytes;
         self.stored_bytes += charge_bytes;

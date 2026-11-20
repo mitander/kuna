@@ -33,17 +33,20 @@ impl Gate {
             .unwrap();
         assert!(*released, "test must release held native I/O");
     }
+
     fn release(&self) {
         *self.released.lock().unwrap() = true;
         self.wake.notify_all();
     }
+
     fn entered(&self) -> bool {
         self.entered.load(Ordering::Acquire)
     }
 }
 
-// Release gates on assertion failure before the fixture joins its owned worker threads.
+/// Releases the gate on drop so an assertion failure does not leave a worker held during join.
 struct Release(Arc<Gate>);
+
 impl Drop for Release {
     fn drop(&mut self) {
         self.0.release();
@@ -75,6 +78,7 @@ impl PollFixture {
         )
         .unwrap();
         fixture.server.executor = executor.into();
+
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
@@ -85,12 +89,14 @@ impl PollFixture {
             connections: std::array::from_fn(|_| Connection::new()),
         }
     }
+
     fn turn(&mut self) {
         self.fixture
             .server
             .poll_turn(&self.listener, &mut self.connections)
             .unwrap();
     }
+
     fn until(&mut self, mut check: impl FnMut(&Self) -> bool) {
         let deadline = Instant::now() + WAIT;
         while !check(self) {
@@ -101,6 +107,7 @@ impl PollFixture {
             self.turn();
         }
     }
+
     fn request(&self, method: &str, key: u8, declared: usize, body: &[u8]) -> TcpStream {
         let mut peer = TcpStream::connect(self.address).unwrap();
         let path = if key == 0 {
@@ -260,6 +267,7 @@ fn native_worker_same_key_get_waits_for_open_settlement_and_retires_unprepared_w
             drop(waiting);
             poller.until(|poller| poller.connections[slot].request.is_none());
         }
+
         // Closing a not-yet-prepared read cannot release the other request's issued work.
         assert_eq!(poller.fixture.server.engine.operations().available, 7);
         assert_eq!(poller.fixture.server.engine.readers().count(), 1);
@@ -324,6 +332,7 @@ fn native_worker_held_setup_allows_other_http_then_disconnect_settles_without_tr
     assert_eq!(poller.fixture.server.engine.inspect(0).stored_bytes, 203);
     assert_eq!(poller.fixture.server.engine.operations().available, 7);
     gate.release();
+
     // No more HTTP requests. Actual poll-loop maintenance must close and unlink A's file.
     poller.until(|poller| poller.settled(55).is_ok());
     assert_eq!(
@@ -384,6 +393,7 @@ fn native_worker_late_setup_cannot_deliver_into_a_reused_connection_and_upload_s
         poller.fixture.server.engine.operations().available == 8
             && poller.fixture.server.engine.inspect(0).stored_bytes == 0
     });
+
     // No client traffic follows release until the obsolete completion has fully settled.
     descriptor.assert_open();
     let view = poller
@@ -441,6 +451,7 @@ fn native_worker_rejected_publication_remains_cancellable_without_replacing_old_
     );
     let _release = Release(Arc::clone(&gate));
     poller.until(|_| gate.entered());
+
     // Controlled setup/body execution prepares the target. The actual native submission queue is
     // held full so publication, unlike its private bytes, cannot have been issued.
     let (upload, file) = poller.fixture.written_upload(b"new");
@@ -573,6 +584,7 @@ fn native_worker_late_publication_settles_without_responding_to_the_reused_slot(
             Some(Phase::OpeningRead(_))
         )
     });
+
     // The reused slot still cannot open the new name until the old operation is applied.
     poller.fixture.assert_charges(53, 51);
     gate.release();
@@ -881,6 +893,7 @@ fn run_fatal_child(mode: &str) {
     let held = Arc::clone(&gate);
     let worker_marker = marker.clone();
     let worker_panic = mode == "worker";
+
     // The PUT runs setup, body write, then publication. Hold setup or panic after publication.
     let trigger_operation_index = if worker_panic { 2 } else { 0 };
     let calls = Arc::new(AtomicUsize::new(0));
@@ -921,6 +934,7 @@ fn run_fatal_child(mode: &str) {
         });
         poller.connections[0] = connection;
         fs::write(&marker, b"filesystem owner reached").unwrap();
+
         // Normal teardown must surface the stale-owner close error. Do not install the fatal
         // panic hook here: an unrelated assertion panic must not look like the expected abort.
         drop(poller);

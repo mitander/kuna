@@ -16,6 +16,7 @@ use super::{
 };
 
 impl Model {
+    /// Verifies modeled values and charges, folding expected live digests into the run signature.
     pub(super) fn check(&self, state: &Engine, signature: &mut u64) -> Result<(), Error> {
         let mut reserved_bytes = 0;
         let mut stored_bytes = 0;
@@ -148,6 +149,8 @@ impl Model {
         require(stored_bytes == capture.stored_bytes, "model storage sum")
     }
 
+    /// Checks that each modeled job has exactly one matching operation record, with its expected
+    /// identity and phase. Also checks namespace owners and credit totals.
     pub(super) fn check_operations(&self, capture: &EngineSnapshot) -> Result<(), Error> {
         self.check_credits(capture)?;
         self.check_namespace(capture)?;
@@ -217,6 +220,8 @@ impl Model {
         )
     }
 
+    /// Checks reader-to-version ownership against a complete Core snapshot. A truncated capture
+    /// cannot establish the absence of an extra reader.
     pub(super) fn check_pins(&self, capture: &CoreSnapshot) -> Result<(), Error> {
         require(
             !capture.transfers_truncated && capture.next_slot.is_none(),
@@ -262,6 +267,7 @@ impl Model {
         Ok(())
     }
 
+    /// Checks operation and buffer ownership against modeled work, not observed counters.
     pub(super) fn check_credits(&self, capture: &EngineSnapshot) -> Result<(), Error> {
         check_credits_with_lifecycles(
             capture,
@@ -276,6 +282,7 @@ impl Model {
         Ok(())
     }
 
+    /// Checks that only modeled pending publications hold namespace fences in this history.
     pub(super) fn check_namespace(&self, capture: &EngineSnapshot) -> Result<(), Error> {
         let mut expected = 0;
         for request in self.pending.iter().flatten() {
@@ -295,6 +302,7 @@ impl Model {
         )
     }
 
+    /// Counts modeled writes still in their queued phase, including the current write if queued.
     pub(super) fn queued_writes(&self) -> usize {
         self.pending
             .iter()
@@ -328,11 +336,13 @@ impl Model {
         phases
     }
 
+    /// Predicts credit availability from modeled work without consulting Engine.
     pub(super) fn has_credit(&self) -> bool {
         self.queued_writes() + self.lifecycle_phases().iter().sum::<usize>()
             < SEEDED_ENGINE_LIMITS.operations_max
     }
 
+    /// Predicts whether a pending publication fences the selected fixture key.
     pub(super) fn is_fenced(&self, key_index: usize) -> bool {
         self.pending.iter().flatten().any(|request| {
             request.key_index as usize == key_index

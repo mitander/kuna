@@ -7,10 +7,12 @@ use crate::{
     operation::{Completion, Job, Outcome, Work},
 };
 
+/// The entry and optional read pin retained by an outstanding descriptor close.
+/// A private close has no read pin but fences the entry's key until application.
 #[derive(Clone, Copy)]
-pub(crate) struct CloseWork {
-    pub(crate) entry: EntryId,
-    pub(crate) reader: Option<ReaderId>,
+pub(super) struct CloseWork {
+    pub(super) entry: EntryId,
+    pub(super) reader: Option<ReaderId>,
 }
 
 /// Resources awaiting physical descriptor closure. An unissued rejection returns them unchanged.
@@ -34,6 +36,7 @@ pub enum Closing<F> {
 
 /// An owned descriptor-close job using a credit but no transfer buffer.
 pub type CloseJob<F> = Job<Closing<F>>;
+
 /// Evidence that the executor finished dropping the descriptor, not just that closure was requested.
 pub type CloseCompletion = Completion<()>;
 

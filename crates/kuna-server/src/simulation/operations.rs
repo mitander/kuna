@@ -11,21 +11,22 @@ use kuna_engine::{
     PublicationCompletion, SetupCompletion, SetupResult, Submission, WriteJob,
     inspection::EngineSnapshot,
 };
-
 #[cfg(test)]
 use kuna_engine::{Closing, OpenResult, PinnedRead};
 
 use super::{EXPECTED_ENVELOPE_BYTES, Error, MODEL_ENGINE_LIMITS, ModelFile, require};
 
+/// Maps one fixture index in `0..=9` to an object key independent of Engine slots.
 pub(super) fn key_for(index: u8) -> Key {
     Key::object(&[b'0' + index; 64]).expect("model key indices are decimal digits")
 }
 
+/// Builds a semantic fixture digest. It is not a checksum of modeled body bytes.
 pub(super) fn digest_for(value: u8) -> Digest {
     [value; 32]
 }
 
-// Calculate expected charges and owners from records, not Core's accounting helpers.
+/// Checks charges and pins by summing individual records, not by reusing Core's accounting.
 pub(super) fn audit_core_records(state: &Engine) -> Result<(), Error> {
     let mut reserved_bytes = 0;
     let mut stored_bytes = 0;
@@ -257,6 +258,8 @@ pub(super) fn complete_write_with_lifecycles(
     Ok(applied)
 }
 
+/// Transfers a prepared job through Engine submission into the modeled executor. The returned
+/// job is queued, not executing. An error ends the simulation rather than retrying the offer.
 pub(super) fn submit_job<P>(state: &mut Engine, job: Job<P>) -> Result<Job<P>, Error> {
     let mut queued = None;
     state
@@ -268,12 +271,15 @@ pub(super) fn submit_job<P>(state: &mut Engine, job: Job<P>) -> Result<Job<P>, E
     queued.ok_or(Error::Check("missing executor owner"))
 }
 
+/// Notifies and applies a modeled rename outcome, then verifies that the receipt is stale.
+/// The caller owns any private file returned by application.
 pub(super) fn apply_publication(
     state: &mut Engine,
     completion: PublicationCompletion<ModelFile>,
 ) -> Result<AppliedUpload<ModelFile>, Error> {
     let receipt = completion.receipt();
     require(state.finished(receipt)?, "lifecycle notification accepted")?;
+
     let applied = state
         .apply_publication(completion)
         .map_err(|rejected| rejected.into_parts().0)?;
@@ -290,6 +296,7 @@ fn apply_setup(
 ) -> Result<AppliedUpload<ModelFile>, Error> {
     let receipt = completion.receipt();
     require(state.finished(receipt)?, "setup notification accepted")?;
+
     let applied = state
         .apply_setup(completion)
         .map_err(|rejected| rejected.into_parts().0)?;
@@ -303,6 +310,7 @@ fn apply_setup(
 fn apply_cleanup(state: &mut Engine, completion: CleanupCompletion) -> Result<bool, Error> {
     let receipt = completion.receipt();
     require(state.finished(receipt)?, "cleanup notification accepted")?;
+
     let succeeded = state
         .apply_cleanup(completion)
         .map_err(|rejected| rejected.into_parts().0)?;
@@ -313,6 +321,7 @@ fn apply_cleanup(state: &mut Engine, completion: CleanupCompletion) -> Result<bo
     Ok(succeeded)
 }
 
+/// Creates and applies the modeled setup for a reserved upload, returning its empty private file.
 pub(super) fn setup(state: &mut Engine, upload: UploadId) -> Result<PrivateFile<ModelFile>, Error> {
     let job = state.prepare_setup(upload)?;
     let job = submit_job(state, job)?;
@@ -324,10 +333,13 @@ pub(super) fn setup(state: &mut Engine, upload: UploadId) -> Result<PrivateFile<
         .ok_or(Error::Check("setup file missing"))
 }
 
+/// Drives cleanup through application with an observed successful modeled unlink.
 pub(super) fn cleanup(state: &mut Engine, entry: EntryId) -> Result<(), Error> {
     cleanup_outcome(state, entry, true)
 }
 
+/// Applies the selected physical cleanup outcome and checks it against Engine's result.
+/// `succeeds = false` models known failure, not a lost outcome.
 pub(super) fn cleanup_outcome(
     state: &mut Engine,
     entry: EntryId,
@@ -343,6 +355,7 @@ pub(super) fn cleanup_outcome(
     )
 }
 
+/// Publishes a sealed upload with a known successful modeled rename and consumes its file.
 pub(super) fn finish_publication(
     state: &mut Engine,
     upload: UploadId,
@@ -358,6 +371,7 @@ pub(super) fn finish_publication(
     Ok(())
 }
 
+/// Applies an open with an empty modeled descriptor on a hit. The caller must settle the pin.
 #[cfg(test)]
 pub(super) fn open_model_read(
     state: &mut Engine,
@@ -377,6 +391,7 @@ pub(super) fn open_model_read(
     Ok(Some(applied.read))
 }
 
+/// Consumes the modeled read and applies any required close, releasing the pin.
 #[cfg(test)]
 pub(super) fn close_model_read(
     state: &mut Engine,
@@ -397,8 +412,8 @@ pub(super) fn close_model_read(
     Ok(())
 }
 
-// This driver writes zero-filled bodies but seals with semantic version digests. It checks value
-// identity and ownership, not byte integrity. The fixed read histories use real body digests.
+/// Publishes a zero-filled body with a semantic version digest. Use this for value identity and
+/// ownership, not byte integrity. The fixed read histories use real body digests.
 #[cfg(test)]
 pub(super) fn publish(
     state: &mut Engine,
@@ -504,6 +519,7 @@ mod tests {
         assert_eq!(outcome.written_bytes(), 3);
         assert_eq!(outcome.failure(), Some(kuna_engine::WriteFailure::DiskFull));
         assert_eq!(private.file().get_ref(), b"abc");
+
         // Published SHA-256 test vector, independent of the executor's hashing procedure.
         assert_eq!(
             private.digest(),
@@ -771,6 +787,7 @@ mod tests {
         let job = submit_job(&mut state, job).unwrap();
         state.executing(job.id()).unwrap();
         let completion = job.publish(|_, _, _| true);
+
         // Lost delivery leaves the outcome unknown. Neither retry nor resource reclamation is safe.
         drop(completion);
         check_owned_credits(&state.operations(), [0; 4], [0, 0, 1, 0]).unwrap();

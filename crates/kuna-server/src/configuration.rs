@@ -9,6 +9,7 @@ use kuna_core::{Config, Failure};
 
 const DISK_BYTES_DEFAULT: u64 = 1024 * 1024 * 1024;
 const CORE_POOL_BYTES_DEFAULT: usize = 64 * 1024 * 1024;
+
 const USAGE: &str = "expected STORAGE_DIRECTORY (PORT | --unix-socket ABSOLUTE_PATH) [DISK_BYTES_MAX] [--disk-bytes-max N] [--entries-max N] [--core-pool-bytes-max N] [--operator-socket ABSOLUTE_PATH]";
 
 /// Exactly one transport. Unix-socket mode never creates a TCP listener.

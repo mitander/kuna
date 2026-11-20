@@ -1,6 +1,7 @@
+use kuna_core::Config;
+
 use super::*;
 use crate::{Closing, Job, Limits, OpenResult, Submission};
-use kuna_core::Config;
 
 fn key(index: u8) -> Key {
     Key::object(&[b'0' + index; 64]).unwrap()
@@ -68,6 +69,7 @@ fn unit_admission_reserves_immediately_and_rejects_a_same_key_conflict() {
 fn unit_admission_rejects_an_impossible_charge_without_claiming_pressure() {
     let mut engine = full();
     let mut without_eviction = full();
+
     // The full charge is 295 bytes. Even evicting all six values would recover only 294.
     assert_eq!(
         without_eviction.begin_upload(key(6), 247),
@@ -144,6 +146,7 @@ fn unit_pressure_evicts_older_unpinned_value_before_a_reused_slot() {
     for index in [0, 1, 2, 0, 3] {
         engine.recover_value(key(index), 1, [index; 32]).unwrap();
     }
+
     // Replacement of 0 freed a low slot for the newest value, 3. Pin the oldest remaining
     // publication, 1, and admit a new value with one visit per turn.
     let open = engine.prepare_read(key(1)).unwrap().unwrap();
@@ -270,6 +273,7 @@ fn unit_pressure_scan_budget_and_credit_exhaustion_do_not_turn_into_unbounded_re
         pins.push(engine.apply_read(completion, &mut []).unwrap().read);
     }
     let owner = start_pressure(&mut engine, key(6), 98);
+
     // Only the six live entries are visited. The two free slots do not prolong failure.
     for remaining in (3..8).rev() {
         assert!(matches!(
