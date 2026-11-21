@@ -2,13 +2,23 @@
 
 import hashlib
 import io
+import json
+import subprocess
 import tarfile
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
-from test_installed_package import TARGET, InstalledTrial, check_archive, main
+from test_installed_package import (
+    TARGET,
+    UNITS,
+    InstalledTrial,
+    check_archive,
+    main,
+    stop_and_clear,
+)
 
 
 class InstalledPackageTests(unittest.TestCase):
@@ -74,6 +84,70 @@ class InstalledPackageTests(unittest.TestCase):
             self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
             self.assertEqual(output.stat().st_mode & 0o777, 0o700)
 
+    def test_output_cannot_create_a_reserved_layout_even_through_an_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            stores = root / "campaign-stores"
+            alias = root / "alias"
+            alias.symlink_to(stores)
+            for output in (stores, stores / "results", alias / "results"):
+                with (
+                    self.subTest(output=output),
+                    patch("test_installed_package.RESERVED_PATHS", (stores,)),
+                    patch("test_installed_package.preflight") as preflight,
+                    patch(
+                        "sys.argv",
+                        [
+                            "check",
+                            "--archive",
+                            "unused",
+                            "--archive-sha256",
+                            "0" * 64,
+                            "--output",
+                            str(output),
+                        ],
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "outside the reserved install layout"),
+                ):
+                    main()
+                preflight.assert_not_called()
+                self.assertFalse(stores.exists())
+
+    def test_empty_restart_distinguishes_ownership_marker_from_cached_files(self) -> None:
+        for contents, status, error in (
+            ((".kuna",), 404, None),
+            ((), 404, "just the ownership marker"),
+            ((".kuna", "a" * 64), 404, "just the ownership marker"),
+            ((".kuna", ".upload-0-1"), 404, "just the ownership marker"),
+            ((".kuna",), 200, "served a hit"),
+        ):
+            with (
+                self.subTest(contents=contents, status=status),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                store = Path(directory)
+                trial = InstalledTrial(store / "unused-archive", "0" * 64, store / "unused-results")
+                for name in contents:
+                    (store / name).touch()
+                with (
+                    patch("test_installed_package.STORE", store),
+                    patch.object(trial, "start") as start,
+                    patch("test_installed_package.stop") as stop_service,
+                    patch("test_installed_package.clear_endpoints") as clear,
+                    patch.object(trial, "request", return_value=(status, b"")) as request,
+                ):
+                    if error is None:
+                        trial.check_empty_restart()
+                        request.assert_called_once_with("GET", TARGET, role="reader")
+                        self.assertIs(trial.observations["empty_store_restart"], True)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            trial.check_empty_restart()
+                        self.assertNotIn("empty_store_restart", trial.observations)
+                    self.assertEqual(start.call_count, 2)
+                    stop_service.assert_called_once()
+                    clear.assert_called_once()
+
     def test_uncertain_retirement_prevents_configuration_restoration(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -100,6 +174,66 @@ class InstalledPackageTests(unittest.TestCase):
             ):
                 trial.check_lifecycle()
             self.assertEqual(capacity.read_bytes(), b"invalid trial settings")
+
+    def test_unresolved_proxy_stop_still_checks_kuna_without_clearing_sockets(self) -> None:
+        live = {"MainPID": "5", "ActiveState": "active", "ControlGroup": "/owned/proxy"}
+        gone = {"MainPID": "0", "ActiveState": "inactive", "ControlGroup": ""}
+        evidence: dict[str, object] = {}
+        with (
+            patch(
+                "test_installed_package.command",
+                side_effect=[subprocess.TimeoutExpired("stop", 1), b""],
+            ) as command,
+            patch("test_installed_package.unit_state", side_effect=[live, gone]),
+            patch("test_installed_package.clear_endpoints") as clear,
+            self.assertRaisesRegex(RuntimeError, "retirement unresolved"),
+        ):
+            stop_and_clear(evidence=evidence)
+        self.assertEqual([call.args[0][-1] for call in command.call_args_list], list(UNITS))
+        clear.assert_not_called()
+        self.assertEqual(
+            evidence[UNITS[0]],
+            {"state": live, "stop_error": "TimeoutExpired", "retirement_error": "RuntimeError"},
+        )
+        self.assertEqual(evidence[UNITS[1]], {"state": gone})
+
+    def test_failed_install_keeps_retirement_evidence_when_reporting_fails(self) -> None:
+        for report_blocked in (False, True):
+            with (
+                self.subTest(report_blocked=report_blocked),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                output = root / "observations.json"
+                if report_blocked:
+                    output.mkdir()
+                trial = InstalledTrial(root / "archive", "0" * 64, root)
+                trial.owned_units.append("kuna.service")
+                state = {"MainPID": "4", "ControlGroup": "/owned/kuna", "ActiveState": "active"}
+                stderr = io.StringIO()
+                with (
+                    patch.object(trial, "provision", side_effect=ValueError("trial failed")),
+                    patch("test_installed_package.command") as command,
+                    patch("test_installed_package.unit_state", return_value=state),
+                    patch.object(trial, "save_journal") as journal,
+                    redirect_stderr(stderr),
+                    self.assertRaisesRegex(ValueError, "trial failed"),
+                ):
+                    trial.run()
+                command.assert_called_once_with(["systemctl", "stop", "kuna.service"])
+                journal.assert_called_once()
+                self.assertFalse((root / "completed.json").exists())
+                if report_blocked:
+                    report = json.loads(stderr.getvalue())
+                    self.assertEqual(report["observations_write_error"], "IsADirectoryError")
+                else:
+                    report = json.loads(output.read_text())
+                    self.assertEqual(report["failure_chain"], ["ValueError"])
+                    self.assertEqual(report["cleanup_errors"], ["RuntimeError"])
+                self.assertEqual(
+                    report["final_retirement"],
+                    {"kuna.service": {"state": state, "retirement_error": "RuntimeError"}},
+                )
 
     def test_operator_credential_negatives_cannot_pass_as_route_checks(self) -> None:
         for incorrect_role in (None, "reader", "writer"):

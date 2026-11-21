@@ -62,27 +62,34 @@ sudo env KUNA_ISOLATED_PACKAGE_TEST=1 python3 /opt/kuna-package-check/test_insta
 
 Retain exit success, `completed.json` and `service-journal.log`. The observer verifies outer and
 inner checksums, records the exact binary, observer/configuration hashes and runtime versions, then
-installs that archive without rebuilding. Trial-only capacity is 32 entries, 16 MiB logical bytes
-and an 8 MiB Core-pool ceiling, not defaults or process-RAM limits. It reuses the standalone
-permission observer's certificate issuer and kernel probes.
+installs that archive without rebuilding. The smoke settings are 32 entries, 16 MiB logical bytes
+and an 8 MiB Core-pool ceiling. The observer verifies the running binary and capacity arguments. It
+reuses the standalone permission observer's certificate issuer and kernel probes.
+
+The smoke check does not qualify sustained capacity. The
+[standalone capacity runner](measurements.md#run-the-sustained-capacity-trial) checks the workload
+without installing systemd services. For an installed capacity claim, prepare and review a separate
+exact-archive run against the
+[fixed criteria](artifact-qualification.md#standalone-final-qualification-criteria). Keep its recipe
+and results with the tested archive. An earlier archive's result does not qualify a new one.
 
 The check reads the stored bytes independently of the authenticated PUT/GET. It tests all three
 operator credential refusals, requests on the wrong listener, attempts to bypass the proxy via the
 filesystem or sockets, and the actual process IDs and listeners.
 
-It then drives systemd: inspect under full data slots, stop and restart, interrupt and recover.
-Invalid settings, wrong ownership, a foreign endpoint, unavailable storage and a replacement that
-fails to exec must fail safely. Replacing the service with the same artifact and removing it must
-leave the store intact. A clean `systemd-analyze verify` can't establish any of this.
+It then drives systemd: restart an empty store, inspect under full data slots, rotate the operator
+credential, and interrupt and recover a populated store. Invalid settings, wrong ownership, a
+foreign endpoint, unavailable storage and a replacement that fails to exec must fail safely.
+Replacing the service with the same artifact and removing it must leave the store intact. A clean
+`systemd-analyze verify` can't establish any of this.
 
 Require both services to have exited before reporting success. On failure, keep the installation for
 diagnosis. Don't repair unknown files, remove storage or rerun a fresh-install test on a failed
 layout. A stop timeout does not mean the process exited. The guest supervisor must independently
 confirm VM retirement and keep its state and evidence.
 
-Signals interrupt Kuna rather than draining it. This check doesn't cover older-version upgrades or
-downgrades, boot enablement, sustained capacity, compiler reuse, power loss or cancellation of a
-stuck syscall.
+Signals interrupt Kuna rather than draining it. These checks don't cover older-version upgrades or
+downgrades, boot enablement, compiler reuse, power loss or cancellation of a stuck syscall.
 
 ### First verified compiler reuse
 
