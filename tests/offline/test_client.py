@@ -702,65 +702,43 @@ class ClientTests(unittest.TestCase):
 
 
 class CommandLifecycleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        environment = patch.dict(os.environ, SCCACHE_BINARY="/fixture/sccache")
+        environment.start()
+        self.addCleanup(environment.stop)
+
     def test_timeout_and_interruption_retire_command_tree_not_managed_daemon(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             commands = ClientCommands(root, root)
             daemon = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
             try:
-                real_popen = subprocess.Popen
                 for index, interruption in enumerate(
                     (None, RuntimeError("observation interrupted"), KeyboardInterrupt())
                 ):
                     pid_record = root / f"pids-{index}"
                     pids: list[int] = []
-                    with ExitStack() as cleanup:
+                    with self.subTest(index=index):
 
-                        def start(
-                            arguments: list[str],
-                            *,
-                            cwd: Path,
-                            env: dict[str, str],
-                            stdout: BinaryIO,
-                            stderr: int,
-                            start_new_session: bool,
+                        def wait(
+                            leader: int,
+                            timeout: float,
                             pid_record: Path = pid_record,
-                            pids: list[int] = pids,
                             interruption: BaseException | None = interruption,
-                            cleanup: ExitStack = cleanup,
-                        ) -> subprocess.Popen[bytes]:
-                            process = real_popen(
-                                arguments,
-                                cwd=cwd,
-                                env=env,
-                                stdout=stdout,
-                                stderr=stderr,
-                                start_new_session=start_new_session,
-                            )
-                            original_wait = process.wait
-                            first = True
-
-                            def wait(timeout: float | None = None) -> int:
-                                nonlocal first
-                                if first:
-                                    first = False
-                                    deadline = time.monotonic() + 5
-                                    while not pid_record.exists() or not pid_record.read_text():
-                                        if time.monotonic() >= deadline:
-                                            self.fail("command tree did not start")
-                                        time.sleep(0.01)
-                                    pids.extend(map(int, pid_record.read_text().split()))
-                                    if interruption is not None:
-                                        raise interruption
-                                return original_wait(timeout=timeout)
-
-                            cleanup.enter_context(patch.object(process, "wait", side_effect=wait))
-                            return process
+                        ) -> None:
+                            deadline = time.monotonic() + 5
+                            while not pid_record.exists() or not pid_record.read_text():
+                                if time.monotonic() >= deadline:
+                                    self.fail("command tree did not start")
+                                time.sleep(0.01)
+                            if interruption is not None:
+                                raise interruption
+                            self.fail("no interruption requested")
 
                         with (
-                            patch(
-                                "kuna_tooling.client_command.subprocess.Popen", side_effect=start
-                            ),
+                            patch("kuna_tooling.client_command._await_exit", side_effect=wait)
+                            if interruption is not None
+                            else nullcontext(),
                             self.assertRaises(
                                 type(interruption) if interruption else subprocess.TimeoutExpired
                             ),
@@ -779,6 +757,7 @@ class CommandLifecycleTests(unittest.TestCase):
                                 environment=dict(os.environ),
                                 timeout_seconds=1,
                             )
+                    pids.extend(map(int, pid_record.read_text().split()))
                     self.assertEqual(len(pids), 2)
                     for pid in pids:
                         deadline = time.monotonic() + 5
@@ -803,6 +782,104 @@ class CommandLifecycleTests(unittest.TestCase):
             finally:
                 daemon.kill()
                 daemon.wait(timeout=5)
+
+    def test_leader_exit_retires_child_before_dependent_root_removal(self) -> None:
+        script = Path(__file__).resolve().parents[1] / "fixtures/command_tree.py"
+        for status, expected_success in ((0, True), (7, True), (7, False)):
+            with FixtureResources() as cleanup:
+                root = cleanup.directory(prefix="kuna-command-")
+                fixture = ClientFixture(root, root, mode="direct", backend_port=12345)
+                cleanup.callback(fixture.close)
+                record = root / "pids"
+                with (
+                    self.assertRaisesRegex(RuntimeError, "status 7")
+                    if status and expected_success
+                    else nullcontext()
+                ):
+                    fixture.commands.run(
+                        [
+                            sys.executable,
+                            str(script),
+                            "parent",
+                            str(record),
+                            "--exit-status",
+                            str(status),
+                        ],
+                        "leader",
+                        environment=dict(os.environ),
+                        expect_success=expected_success,
+                    )
+                child = record.read_text().split()[1]
+                self.assertTrue(record.with_suffix(".ready").exists())
+                record.with_suffix(".release").touch()
+                state = subprocess.run(
+                    ["ps", "-o", "stat=", "-p", child], capture_output=True, text=True, timeout=5
+                ).stdout.strip()
+                self.assertTrue(not state or state.startswith("Z"), state)
+                self.assertFalse(record.with_suffix(".witness").exists())
+            self.assertFalse(root.exists())
+
+    def test_sigint_after_launch_before_registration_retires_the_live_group(self) -> None:
+        with FixtureResources() as cleanup:
+            root = cleanup.directory(prefix="kuna-command-")
+            fixture = ClientFixture(root, root, mode="direct", backend_port=12345)
+            cleanup.callback(fixture.close)
+            leaders: list[int] = []
+
+            def launch(
+                arguments: list[str],
+                *,
+                cwd: Path,
+                env: dict[str, str],
+                stdout: BinaryIO,
+                stderr: int,
+                start_new_session: bool,
+            ) -> subprocess.Popen[bytes]:
+                process = subprocess.Popen(
+                    arguments,
+                    cwd=cwd,
+                    env=env,
+                    stdout=stdout,
+                    stderr=stderr,
+                    start_new_session=start_new_session,
+                )
+                leaders.append(process.pid)
+                signal.raise_signal(signal.SIGINT)
+                return process
+
+            with (
+                patch("kuna_tooling.client_command.Popen", side_effect=launch),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                fixture.commands.run(
+                    [sys.executable, "-c", "import time; time.sleep(5)"],
+                    "acquire",
+                    environment=dict(os.environ),
+                )
+            self.assertEqual(len(leaders), 1)
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(leaders[0], os.WNOHANG)
+            self.assertTrue(root.exists())
+        self.assertFalse(root.exists())
+
+    def test_failed_group_observation_keeps_root_and_waitable_leader_for_retry(self) -> None:
+        cleanup = FixtureResources()
+        root = cleanup.directory(prefix="kuna-command-")
+        fixture = ClientFixture(root, root, mode="direct", backend_port=12345)
+        cleanup.callback(fixture.close)
+        self.addCleanup(cleanup.close)
+        with patch(
+            "kuna_tooling.client_command._group_retired", side_effect=RuntimeError("no inventory")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no inventory"):
+                fixture.commands.run(
+                    [sys.executable, "-c", "pass"], "proof", environment=dict(os.environ)
+                )
+            with self.assertRaisesRegex(RuntimeError, "no inventory"):
+                cleanup.close()
+        self.assertTrue(root.exists())
+        cleanup.close()
+        self.assertFalse(root.exists())
 
     def test_healthy_command_has_own_session_selected_source_root_and_is_reaped(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -1,5 +1,7 @@
 """Protected qualification must fail rather than accept absent tools or skipped tests."""
 
+from __future__ import annotations
+
 import os
 import subprocess
 import sys
@@ -9,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import test_protected_access
 from test_protected_access import main
 
 
@@ -97,25 +100,56 @@ class ProtectedEntrypointTests(unittest.TestCase):
 
     def test_empty_skipped_or_failed_tests_cannot_qualify(self) -> None:
         tools = dict.fromkeys(("NGINX_BINARY", "HTPASSWD_BINARY", "OPENSSL_BINARY"), sys.executable)
-        for state, expected in (("passed", 0), ("empty", 1), ("skipped", 1), ("failed", 1)):
-            result = unittest.TestResult()
-            case = unittest.FunctionTestCase(lambda: None)
-            if state != "empty":
-                result.startTest(case)
-            if state == "skipped":
-                result.addSkip(case, "control")
-            elif state == "failed":
-                result.failures.append((case, "controlled failure"))
+        cases = test_protected_access.ProtectedAccessTests
+        names = unittest.defaultTestLoader.getTestCaseNames(cases)
+        lost_reply = "test_upstream_headers_keepalive_and_lost_reply_are_not_retried"
+        for state, expected in (
+            ("passed", 0),
+            ("missing", 1),
+            ("substituted", 1),
+            ("skipped", 1),
+            ("failed", 1),
+        ):
+            suite = unittest.TestSuite()
+            for name in names:
+                if name == lost_reply and state == "missing":
+                    continue
+                case = cases(name)
+                action = patch.object(case, name)
+                method = action.start()
+                self.addCleanup(action.stop)
+                if name == lost_reply:
+                    if state == "skipped":
+                        method.side_effect = unittest.SkipTest("control")
+                    elif state == "failed":
+                        method.side_effect = AssertionError("control")
+                    elif state == "substituted":
+                        identity = patch.object(case, "id", return_value="unrelated.case")
+                        identity.start()
+                        self.addCleanup(identity.stop)
+                suite.addTest(case)
+
+            def execute(
+                *,
+                testRunner: unittest.TextTestRunner,
+                exit: bool,
+                suite: unittest.TestSuite = suite,
+            ) -> SimpleNamespace:
+                return SimpleNamespace(result=testRunner.run(suite))
+
             with (
                 self.subTest(state=state),
                 patch.dict(os.environ, tools),
+                patch.object(cases, "__unittest_skip__", False, create=True),
+                patch.object(cases, "setUp"),
+                patch.object(cases, "tearDown"),
                 patch(
                     "test_protected_access.subprocess.run",
                     return_value=subprocess.CompletedProcess([], 0, "OpenSSL 3.5.0\n"),
                 ),
                 patch(
                     "test_protected_access.unittest.main",
-                    return_value=SimpleNamespace(result=result),
+                    side_effect=execute,
                 ),
             ):
                 self.assertEqual(main(), expected)

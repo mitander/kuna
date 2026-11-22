@@ -1,6 +1,7 @@
 """Offline rendering checks. Actual access enforcement belongs to the opt-in nginx suite."""
 
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from kuna_tooling.protected_access import ProtectedNginx, render_config
 from kuna_tooling.protected_client import reject_retained_credentials
+from kuna_tooling.run import QualificationRun
 
 
 class ProfileRenderingTests(unittest.TestCase):
@@ -110,6 +112,32 @@ class CredentialEvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "redacted"):
                 reject_retained_credentials(evidence, ["synthetic-password"])
             self.assertEqual(log.read_bytes(), b"before [REDACTED FIXTURE SECRET] after")
+
+    def test_command_failure_does_not_copy_protected_output_into_phase_log(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            artifacts = Path(directory)
+            evidence = artifacts / "protected-client"
+            run = QualificationRun(root, artifacts, ["protected"])
+            with self.assertRaises(subprocess.CalledProcessError):
+                run.phase(
+                    "protected-client",
+                    [sys.executable, str(root / "tests/fixtures/protected_command_failure.py")],
+                    evidence=evidence,
+                    environment={
+                        "SENTINEL": "synthetic-test-password",
+                        "SCCACHE_BINARY": "/fixture/sccache",
+                    },
+                )
+            self.assertIn(
+                "compile exited with status 7", (artifacts / "protected-client.log").read_text()
+            )
+            self.assertIn("stats: exit 0", (artifacts / "protected-client.log").read_text())
+            self.assertIn("REDACTED", (evidence / "results.json").read_text())
+            self.assertIn("REDACTED", (evidence / "compile.log").read_text())
+            for path in artifacts.rglob("*"):
+                if path.is_file():
+                    self.assertNotIn(b"synthetic-test-password", path.read_bytes(), path)
 
     def test_clean_evidence_is_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

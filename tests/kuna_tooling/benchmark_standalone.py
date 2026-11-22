@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import TypedDict
+from typing import Protocol, TypedDict
 
 from kuna_tooling.benchmark_workload import (
     ExpectedValue,
@@ -55,6 +55,9 @@ class Operation(TypedDict):
     version: int
     body_bytes: int
     status: int | None
+    request_sha256: str | None
+    response_bytes: int | None
+    response_sha256: str | None
     outcome: str
     elapsed_ms: float
 
@@ -106,9 +109,15 @@ def require_store(root: Path, expected: dict[str, Value]) -> dict[str, object]:
     return dict(snapshot)
 
 
+class ProtectedRoute(Protocol):
+    def authorization(self, role: str) -> str: ...
+
+    def connection(self, *, operator: bool = False) -> http.client.HTTPConnection: ...
+
+
 class Window:
     def __init__(
-        self, proxy: ProtectedNginx, phase: str, deadline: float, observations: list[Operation]
+        self, proxy: ProtectedRoute, phase: str, deadline: float, observations: list[Operation]
     ) -> None:
         self.proxy = proxy
         self.phase = phase
@@ -123,7 +132,7 @@ class Window:
         payload = value.payload()
         expected = ExpectedValue(value.size_bytes, hashlib.sha256(payload).digest())
         started = time.monotonic() if due is None else due
-        status = None
+        status = response_bytes = response_sha256 = None
         try:
             remaining = min(started + 5, self.deadline) - time.monotonic()
             if remaining <= 0:
@@ -141,6 +150,8 @@ class Window:
                 timeout_seconds=remaining,
             )
             status = response.status
+            response_bytes = response.body_bytes
+            response_sha256 = response.body_sha256.hex()
             outcome = response_outcome(method, response, expected)
             if method == "PUT" and response.body_bytes:
                 outcome = "error"
@@ -155,6 +166,9 @@ class Window:
             "version": value.version,
             "body_bytes": value.size_bytes,
             "status": status,
+            "request_sha256": expected.body_sha256.hex() if method == "PUT" else None,
+            "response_bytes": response_bytes,
+            "response_sha256": response_sha256,
             "outcome": outcome,
             "elapsed_ms": (time.monotonic() - started) * 1000,
         }

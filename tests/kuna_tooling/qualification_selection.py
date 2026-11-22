@@ -54,6 +54,7 @@ SHARED = (
     "pyrightconfig.json",
 )
 CLIENT = (
+    "tests/fixtures/command_tree.py",
     "tests/kuna_tooling/client*.py",
     "tests/kuna_tooling/compiler_probe.py",
     "tests/kuna_tooling/ripgrep*.py",
@@ -64,6 +65,8 @@ CLIENT = (
 )
 BENCHMARK = ("tests/kuna_tooling/benchmark*.py", "tests/offline/test_benchmark*.py")
 PROTECTED = (
+    "tests/kuna_tooling/benchmark_workload.py",
+    "tests/fixtures/protected_command_failure.py",
     "config/protected.nginx.conf",
     "tests/kuna_tooling/protected*.py",
     "tests/setup-protected.sh",

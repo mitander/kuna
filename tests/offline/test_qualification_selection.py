@@ -34,6 +34,7 @@ class OwnerSelectionTests(unittest.TestCase):
                     "tests/offline/test_sccache.py",
                 ),
             ),
+            ({"bench", "protected"}, ("tests/kuna_tooling/benchmark_workload.py",)),
             (
                 {"bench"},
                 (

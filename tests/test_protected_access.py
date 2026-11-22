@@ -374,8 +374,44 @@ def main() -> int:
     ).stdout
     if not version.startswith("OpenSSL 3."):
         raise RuntimeError("protected qualification requires OpenSSL 3")
-    result = unittest.main(exit=False).result
-    return 0 if result.wasSuccessful() and result.testsRun > 0 and not result.skipped else 1
+    # Include inherited transport cases. A filtered unittest run is not qualification.
+    required = {
+        "test_complete_bytes_roles_routes_framing_and_replacement",
+        "test_proxy_body_limit_with_independent_upstream_byte_count",
+        "test_upstream_headers_keepalive_and_lost_reply_are_not_retried",
+        "test_absent_stalled_and_incomplete_upstream_have_distinct_outcomes",
+        "test_partial_downstream_upload_streams_and_cleans_up_without_traffic",
+        "test_downstream_closure_and_stalled_response_body",
+        "test_downstream_disconnect_closes_upstream",
+        "test_interrupted_upload_and_lost_publication_reply_preserve_physical_truth",
+        "test_tls_trust_operator_paging_and_credential_stripping",
+        "test_saturated_operator_authentication_and_healthy_reuse",
+        "test_explicit_response_closure_on_both_listeners",
+        "test_stalled_upstream_writes_close_without_consuming_the_full_body",
+        "test_rotation_rejects_previous_credentials_at_the_same_endpoints",
+    }
+    completed: list[str] = []
+
+    class Result(unittest.TextTestResult):
+        def addSuccess(self, test: unittest.TestCase) -> None:
+            completed.append(test.id())
+            super().addSuccess(test)
+
+    class Runner(unittest.TextTestRunner):
+        def _makeResult(self) -> Result:
+            return Result(self.stream, self.descriptions, self.verbosity)
+
+    runner = Runner(verbosity=2)
+    result = unittest.main(exit=False, testRunner=runner).result
+    expected = {f"{__name__}.ProtectedAccessTests.{case}" for case in required}
+    if set(completed) != expected or len(completed) != len(expected):
+        print(
+            "protected inventory mismatch:",
+            sorted(expected - set(completed)),
+            sorted(set(completed) - expected),
+        )
+        return 1
+    return 0 if result.wasSuccessful() and not result.skipped else 1
 
 
 if __name__ == "__main__":

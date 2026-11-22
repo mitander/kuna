@@ -4,7 +4,6 @@ Workloads and scenarios own their ordering and acceptance. This fixture knows no
 Cargo build or compiler probe. Close it before removing its work and socket roots.
 """
 
-import json
 from collections.abc import Mapping
 from contextlib import ExitStack
 from pathlib import Path
@@ -118,11 +117,13 @@ class ClientFixture:
     def save_result(self, name: str, result: CommandResult) -> None:
         self.results.append({"name": name, **result})
         write_json(self.evidence / "results.json", self.results)
-        print(name, json.dumps(result), flush=True)
+        # Arguments and tool-supplied statistics belong only in the redacted evidence tree.
+        print(f"{name}: exit {result['exit_code']}", flush=True)
 
     def close(self) -> None:
         """Attempt every owned retirement even if another resource fails to stop."""
         with ExitStack() as cleanup:
+            cleanup.callback(self.commands.close)
             if self.proxy:
                 cleanup.callback(self.proxy.stop)
             cleanup.callback(self.stop_backend)

@@ -1,23 +1,95 @@
-"""Own transient client commands, their logs and command-tree retirement.
-
-Each command gets a new process session. Failure kills that group and reaps its
-leader, not the separately managed sccache daemon. The session owns that daemon's
-explicit shutdown and physical retirement. Client resource sampling is not a gate.
-"""
+"""Own client command sessions until their transient process groups retire."""
 
 import os
 import signal
 import subprocess
+import threading
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
+from subprocess import Popen
+from types import FrameType
 
 from kuna_tooling.client_records import CommandResult
+
+
+@contextmanager
+def _register_before_interrupt() -> Generator[None, None, None]:
+    # Python delivers SIGINT on the main thread. Deferring its handler here, rather
+    # than masking the signal, leaves the executed command's signal mask unchanged.
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    pending = False
+
+    def defer(_signum: int, _frame: FrameType | None) -> None:
+        nonlocal pending
+        pending = True
+
+    previous = signal.signal(signal.SIGINT, defer)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        if pending:
+            signal.raise_signal(signal.SIGINT)
+
+
+def _await_exit(pid: int, timeout: float) -> None:
+    # Leave the leader waitable. Its PID still pins the group identity during retirement.
+    deadline = time.monotonic() + timeout
+    while not os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG):
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired("client command", timeout)
+        time.sleep(0.01)
+
+
+def _group_retired(leader: int) -> bool:
+    rows = subprocess.run(
+        ["ps", "-A", "-o", "pid=,pgid=,stat="],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    ).stdout
+    found_leader = False
+    for row in rows.splitlines():
+        pid, group, state = row.split()
+        if int(group) == leader:
+            found_leader |= int(pid) == leader
+            if not state.startswith("Z"):
+                return False
+    if not found_leader:
+        raise RuntimeError("cannot observe owned command group leader")
+    return True
 
 
 class ClientCommands:
     def __init__(self, source_root: Path, evidence: Path) -> None:
         self.source_root = source_root.resolve()
         self.evidence = evidence
+        self._owned: set[subprocess.Popen[bytes]] = set()
+
+    def _retire(self, process: subprocess.Popen[bytes]) -> None:
+        if process.returncode is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (PermissionError, ProcessLookupError):
+                # Darwin may refuse a signal to a group containing only zombies.
+                if not _group_retired(process.pid):
+                    raise
+            deadline = time.monotonic() + 10
+            while not _group_retired(process.pid):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("command group did not retire")
+                time.sleep(0.01)
+            process.wait(timeout=5)
+        self._owned.remove(process)
+
+    def close(self) -> None:
+        for process in self._owned.copy():
+            self._retire(process)
 
     def run(
         self,
@@ -31,29 +103,30 @@ class ClientCommands:
         started = time.monotonic()
         log_path = self.evidence / f"{name}.log"
         with log_path.open("wb") as log:
-            process = subprocess.Popen(
-                arguments,
-                cwd=self.source_root,
-                env=environment,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+            process = None
             try:
-                process.wait(timeout=timeout_seconds)
-            except BaseException:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait(timeout=10)
-                raise
+                with _register_before_interrupt():
+                    process = Popen(
+                        arguments,
+                        cwd=self.source_root,
+                        env=environment,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                    self._owned.add(process)
+                _await_exit(process.pid, timeout_seconds)
+            finally:
+                if process is not None:
+                    self._retire(process)
 
+        if process is None or process.returncode is None:
+            raise RuntimeError(f"{name} has no settled command status")
         result: CommandResult = {
             "argv": arguments,
             "exit_code": process.returncode,
             "seconds": time.monotonic() - started,
         }
         if expect_success and process.returncode:
-            raise RuntimeError(f"{name} failed: {log_path.read_text(errors='replace')[-4000:]}")
+            raise RuntimeError(f"{name} exited with status {process.returncode}. Log: {log_path}")
         return result
