@@ -112,11 +112,15 @@ selected work ran. See [reading a completed run](testing/evidence.md#read-comple
 ## Hosted CI
 
 On pushes and pull requests, the [Checks workflow](../.github/workflows/check.yml) runs `ci`,
-release-executable replay and `native` on Ubuntu and macOS. On failure, look for
-`check-failure-OS-ATTEMPT` (seven days). It keeps the last 1 MiB of available combined check logs,
-replay stderr and replay JSON. The reproduction record is flushed before seeded execution, so it can
-survive a panic. Early failures may leave only workflow logs. Save a full log if its tail isn't
-enough.
+release-executable replay and `native` on Ubuntu and macOS. The replay producer publishes its JSON
+through the just-built Kuna on loopback. A later step opens the same job-local store with a fresh
+Kuna process, fetches the replay and checks its bytes against the producer's SHA-256. Download
+`verified-replay-OS-ATTEMPT` for the fetched copy (seven days). No service spans jobs.
+
+On failure, look for `check-failure-OS-ATTEMPT` (seven days). It keeps the last 1 MiB of available
+combined check logs, replay stderr and replay JSON. The reproduction record is flushed before seeded
+execution, so it can survive a panic. Early failures may leave only workflow logs. Save a full log
+if its tail isn't enough.
 
 ### Request Linux qualification
 
