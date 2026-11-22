@@ -18,6 +18,7 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
+from ci_replay import publish, restore
 from kuna_tooling.benchmark_workload import request_with_deadline
 from kuna_tooling.resources import FixtureResources, retire_thread
 from kuna_tooling.server import CoreSnapshot, Daemon, binary_path, object_path, unused_port
@@ -198,6 +199,23 @@ class NativeServerTests(unittest.TestCase):
 
         self.key = hashlib.sha256(b"compiler inputs, not payload").hexdigest()
         self.path = object_path(self.key)
+
+    def test_replay_handoff_rejects_same_length_replacement(self) -> None:
+        directory = self.resources.directory(prefix="kuna-replay-")
+        source = directory / "original.json"
+        fetched = directory / "fetched.json"
+        source.write_bytes(b'{"seed":7}\n')
+        digest = publish(self.daemon, self.path, source)
+        source.unlink()
+        self.daemon.stop()
+        self.daemon.start()
+        restore(self.daemon, self.path, fetched, digest)
+        self.assertEqual(fetched.read_bytes(), b'{"seed":7}\n')
+        fetched.unlink()
+        self.assertEqual(self.daemon.request("PUT", self.path, b'{"seed":8}\n')[0], 201)
+        with self.assertRaisesRegex(ValueError, "producer SHA-256"):
+            restore(self.daemon, self.path, fetched, digest)
+        self.assertFalse(fetched.exists())
 
     def test_fixture_inspection_identifies_its_tcp_child(self) -> None:
         process = self.daemon.process
