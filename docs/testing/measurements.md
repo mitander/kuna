@@ -23,8 +23,9 @@ It doesn't qualify a release. See [Linux prerequisites](../TESTING.md#run-linux-
 
 Use the
 [fixed qualification criteria](artifact-qualification.md#standalone-final-qualification-criteria)
-for this run, not the exploratory baseline below. On the selected Debian guest, prepare the
-protected tools as below and use a fresh results directory:
+for this run. On the selected Debian guest, prepare the unprivileged protected tools with
+`bash tests/setup-protected.sh NEW_TOOL_DIR /etc/apt/sources.list`, substituting the guest's actual
+apt source-list path. Export the generated `tools.env` and use a fresh results directory:
 
 ```sh
 KUNA_BENCH_STANDALONE=capacity cargo xtask experiment bench --output .build/capacity-results
@@ -79,78 +80,29 @@ Qualification source manifest SHA-256:
 `e00c6acee130dacd3164b20ff04162903a84f3c884e297478da704e7681e81f6`. Tested executable SHA-256:
 `ecff7c8ccb4d3a1dfafad14051b9fbeb688024a689e420de91f28bdfd01907b5`.
 
-## Standalone operating-envelope baseline
+## Historical standalone operating-envelope baseline
 
-The proposed v0.1 profile starts at the current defaults: 256 entries, 1 GiB of logical storage and
-a 64 MiB Core-pool ceiling. The service route is nginx 1.26.3 with TLS, bcrypt cost 12 and separate
-reader, writer and operator credentials, over private data/operator Unix sockets. All writers are
-trusted for the whole cache. The candidate host has two x86-64 CPUs, 2 GiB RAM and local ext4 SSD
-storage without external writers. This baseline selected inputs for the
-[sustained trial](#sustained-trial-result), not host minimums. The larger 32-GiB/65,536-entry
-candidate is not selected.
+The retired closed-loop study selected inputs for the [sustained trial](#sustained-trial-result). It
+asked whether the server could return correct mixed-size values near its limits, clean up after a
+disconnect and restart a populated store in time. It didn't measure sustained demand. A slow request
+delayed the next batch. The ordinary HTTP benchmark also used a different workload, so the whole
+timing difference can't be attributed to TLS.
 
-Provision the existing unprivileged protected tools with
-`bash tests/setup-protected.sh NEW_TOOL_DIR` and export its `tools.env`. The default source list is
-Ubuntu's `/etc/apt/sources.list.d/ubuntu.sources`. On Debian, pass the distribution source-list file
-explicitly as the second argument, for example `/etc/apt/sources.list`. Indexes, extracted packages
-and builds stay in the owned tool directory. No system packages or services are installed. Then run
-the maintained command with this explicit workload extension:
+The candidate profile used 256 entries, 1 GiB logical storage and a 64 MiB Core-pool ceiling.
+Readers, trusted writers and operators used separate credentials over nginx 1.26.3 with TLS, cost-12
+bcrypt and private data/operator Unix sockets. The target was two x86-64 CPUs, 2 GiB RAM and local
+ext4 SSD storage. See the actual host conditions below. The larger 32-GiB/65,536-entry candidate
+wasn't selected.
 
-```sh
-KUNA_BENCH_STANDALONE=1 cargo xtask experiment bench --output .build/standalone-results
-```
-
-The ordinary three-repetition HTTP workload still runs completely. The extension retains
-`standalone-identity.json`, per-operation/physical observations in `standalone-baseline.json` and
-post-acceptance/retirement completion in `standalone-completed.json`. No installed service is
-started.
-
-### Declare the study before execution
-
-The baseline came first. Could the server return correct mixed-size values near its limits, clean up
-after a disconnect and restart a populated store in time? It measured those costs, not application
-demand or sustained capacity. The direct-loopback HTTP benchmark gives a comparison without the
-proxy, but also uses a different workload. Don't attribute the whole timing difference to TLS.
-
-Use two fresh stores and two repetitions of this fixed protected-route sequence:
-
-| Phase              | Required work per repetition                                                                                                                                   | Independent observation                                                                                                         |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| Populate           | 240 successful PUTs: 112 × 8 MiB, 96 × 1 MiB, 16 × 64 KiB, 16 × 4 KiB                                                                                          | Deterministic key/version-specific bytes, then read and hash every stored file                                                  |
-| Near-full service  | 32 rounds at concurrency 1, then 32 at concurrency 4. Each round offers two GETs, one new PUT and one replacement PUT, followed by GETs of both written values | All 384 operations succeed with exact bytes. Read and write latency groups remain separate                                      |
-| Retention          | Read the last 16 newly inserted keys after arrivals stop                                                                                                       | 16/16 exact values, with no intervening writes                                                                                  |
-| Pinned replacement | Hold an 8-MiB old reader, replace it, finish that reader, then GET the replacement                                                                             | Old descriptor returns old bytes. New GET returns new bytes. Pin/charge observations supplement, not replace, byte observations |
-| Interrupted upload | Disconnect after a partial body, then stop arrivals                                                                                                            | Physical private files disappear and reservations/read/operation owners settle within 5 seconds                                 |
-| Recovery           | Kill and restart the same daemon once, retaining its settled store                                                                                             | Readiness within 30 seconds, identical independently hashed retained inventory, then 16 successful retained GETs                |
-
-Population starts at 993.0625 MiB plus 240 independently specified 48-byte envelopes, about 97% of
-the logical limit. Payloads are generated one operation at a time, not retained as a GiB-sized
-client buffer. Required GETs name recent writes, not arbitrary old values that eviction may discard.
-Retention is a workload-specific observation, not an LRU promise. HTTP can't stop a rename between
-execution and metadata application. Use the native pinned-reader and unknown-outcome tests for those
-intervals.
-
-Before execution, retain the exact source manifest, binary/configuration/proxy digests, compiler,
-OS, CPU affinity and actual store filesystem. Restrict the workload and its children to two
-available CPUs. Record host RAM and cgroup limits. An unconstrained host is not a demonstrated 2-GiB
-host. Capture Kuna and nginx CPU/RSS/high-water separately at phase boundaries, plus physical
-allocated bytes, available filesystem bytes/inodes and inspection latency. The single-process nginx
-fixture has no unobserved worker process. Neither logical charges nor Rust allocation counts
-establish these physical costs. Page cache is uncontrolled. File hashing is outside timed request
-windows and can warm subsequent reads. Closed-loop batches are not an open-loop capacity or
-production-tail test.
-
-Allow two repetitions, at most 1,500 protected requests and 20 minutes including fixture setup,
-observation and shutdown. Budget for the ordinary benchmark and build checks separately. Stop at the
-first wrong byte, unexpected result, missing observation, resource breach or time limit. Keep the
-raw data on failure and don't write a completion marker. Reap the fixture processes even on timeout.
-If you can't confirm they exited, retain their directories. Investigate bottlenecks after the run
-rather than changing the experiment midway.
-
-Use `native` for faults that need precise control over an open descriptor, held completion or failed
-cleanup. Use the ordinary HTTP windows for direct transfer timings. The baseline adds near-full
-traffic through nginx, process and filesystem measurements, and a timed restart to the same
-benchmark command.
+Each of two fresh stores received 112 × 8 MiB, 96 × 1 MiB, 16 × 64 KiB and 16 × 4 KiB values, plus
+one 48-byte envelope per value. After hashing all 240 files, the client ran 32 rounds at concurrency
+one, then 32 at concurrency four. Each round read two recent values, inserted and replaced one value
+each and read both writes. After arrivals stopped it read the last 16 inserts, held an 8-MiB reader
+across replacement, checked both versions and interrupted a partial upload. After one crash restart
+it compared the whole settled file inventory and read the 16 inserts again. The study allowed five
+seconds for each request and for cleanup, 30 seconds for readiness and 20 minutes and 1,500
+protected requests across both repetitions. File hashing outside the timed windows could warm later
+reads.
 
 ### Baseline observations and decision
 

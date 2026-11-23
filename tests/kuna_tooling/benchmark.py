@@ -177,8 +177,10 @@ def main() -> None:
         raise ValueError("KUNA_BENCH_REPETITIONS must be between 1 and 5")
 
     standalone = os.environ.get("KUNA_BENCH_STANDALONE", "0")
-    if standalone not in {"0", "1", "capacity"}:
-        raise ValueError("KUNA_BENCH_STANDALONE must be 0, 1 or capacity")
+    if standalone == "1":
+        raise ValueError("KUNA_BENCH_STANDALONE=1 selected the retired closed-loop baseline")
+    if standalone not in {"0", "capacity"}:
+        raise ValueError("KUNA_BENCH_STANDALONE must be 0 or capacity")
 
     configuration: dict[str, object] = {
         "repetitions": repetition_count,
@@ -186,8 +188,8 @@ def main() -> None:
         "pressure_quota_bytes": PRESSURE_QUOTA_BYTES,
         "response_hashing": True,
     }
-    if standalone != "0":
-        configuration["standalone"] = True if standalone == "1" else standalone
+    if standalone == "capacity":
+        configuration["standalone"] = standalone
     write_json(evidence / "benchmark-identity.json", measurement_identity(evidence, configuration))
 
     repetitions: list[list[WorkloadResult | InspectionPairResult]] = []
@@ -199,11 +201,7 @@ def main() -> None:
     # Acceptance uses the actual observations, after all daemons and stores retire.
     # Saved windows remain measurement output, not another acceptance input.
     verify_benchmark(repetitions, configuration)
-    if standalone == "1":
-        from kuna_tooling.benchmark_standalone import baseline
-
-        baseline(evidence)
-    elif standalone == "capacity":
+    if standalone == "capacity":
         from kuna_tooling.benchmark_capacity import capacity
 
         capacity(evidence)

@@ -3,7 +3,7 @@
 import hashlib
 from typing import Literal
 
-from kuna_tooling.benchmark_standalone import Value
+from kuna_tooling.benchmark_capacity_fixture import Value
 from kuna_tooling.evidence_json import count, number, object_record, require
 
 Pressure = Literal["byte", "entry"]

@@ -19,7 +19,7 @@ from kuna_tooling.benchmark_capacity_evidence import (
     check_resources,
     check_windows,
 )
-from kuna_tooling.benchmark_standalone import (
+from kuna_tooling.benchmark_capacity_fixture import (
     Operation,
     ProtectedRoute,
     Value,

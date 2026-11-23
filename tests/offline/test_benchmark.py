@@ -200,8 +200,13 @@ class BenchmarkCommandTests(unittest.TestCase):
             verify_benchmark(repetitions, configuration)
             accepted.append(len(repetitions))
 
-        with patch("kuna_tooling.benchmark.verify_benchmark", side_effect=accept):
+        with (
+            patch("kuna_tooling.benchmark.verify_benchmark", side_effect=accept),
+            patch("kuna_tooling.benchmark_capacity.capacity") as capacity,
+        ):
+            del os.environ["KUNA_BENCH_STANDALONE"]
             evidence = self.run_command()
+        capacity.assert_not_called()
 
         self.assertEqual(accepted, [1])
         self.assertEqual(
@@ -214,20 +219,27 @@ class BenchmarkCommandTests(unittest.TestCase):
         self.assertEqual(windows[-1]["comparison"], "inspection_pair")
         self.assertTrue((repetition / "inspection-True-capture.json").exists())
 
-    def test_standalone_extension_runs_before_completion_and_cannot_be_skipped_on_failure(
-        self,
-    ) -> None:
+    def test_retired_baseline_fails_before_work(self) -> None:
         with (
             patch.dict(os.environ, {"KUNA_BENCH_STANDALONE": "1"}),
-            patch("kuna_tooling.benchmark_standalone.baseline") as baseline,
+            self.assertRaisesRegex(ValueError, "retired closed-loop baseline"),
         ):
-            evidence = self.run_command("standalone")
-            baseline.assert_called_once_with(evidence.resolve())
-            self.assertTrue((evidence / "benchmark-completed.json").exists())
-            baseline.side_effect = RuntimeError("baseline failed")
-            with self.assertRaisesRegex(RuntimeError, "baseline failed"):
-                self.run_command("failed-standalone")
-            self.assertFalse((self.root / "failed-standalone/benchmark-completed.json").exists())
+            self.run_command("retired")
+        self.daemon.assert_not_called()
+        self.assertEqual(list((self.root / "retired").iterdir()), [])
+
+    def test_capacity_extension_finishes_before_completion(self) -> None:
+        def extension(evidence: Path) -> None:
+            self.assertEqual(self.daemon.return_value.stop.call_count, 4)
+            self.assertFalse((evidence / "benchmark-completed.json").exists())
+
+        with (
+            patch.dict(os.environ, {"KUNA_BENCH_STANDALONE": "capacity"}),
+            patch("kuna_tooling.benchmark_capacity.capacity", side_effect=extension) as capacity,
+        ):
+            evidence = self.run_command("capacity")
+        capacity.assert_called_once_with(evidence.resolve())
+        self.assertTrue((evidence / "benchmark-completed.json").exists())
 
     def test_failed_capacity_window_prevents_benchmark_completion(self) -> None:
         with (

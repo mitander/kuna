@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from kuna_tooling.benchmark_capacity import capacity, save_workload_plan, workload
 from kuna_tooling.benchmark_capacity_evidence import check_plan, check_windows
-from kuna_tooling.benchmark_standalone import Operation
+from kuna_tooling.benchmark_capacity_fixture import Operation
 from kuna_tooling.benchmark_steady import (
     Pressure,
     Work,

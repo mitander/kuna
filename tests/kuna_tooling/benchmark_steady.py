@@ -7,7 +7,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Literal, Protocol
 
 from kuna_tooling.benchmark_capacity_evidence import check_resources, check_round
-from kuna_tooling.benchmark_standalone import Operation, ProtectedRoute, Value
+from kuna_tooling.benchmark_capacity_fixture import Operation, ProtectedRoute, Value
 from kuna_tooling.benchmark_workload import bounded_connection
 from kuna_tooling.evidence_json import object_record, require
 
