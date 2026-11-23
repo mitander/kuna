@@ -91,6 +91,9 @@ def stop(units: tuple[str, ...] = UNITS, *, evidence: dict[str, object] | None =
     for name in units:
         details: dict[str, object] = {}
         if evidence is not None:
+            if name in evidence:
+                # Final cleanup can retry a unit whose pre-removal stop failed.
+                details["previous_attempt"] = evidence[name]
             evidence[name] = details
         try:
             command(["systemctl", "stop", name])
@@ -577,7 +580,7 @@ class InstalledTrial:
             and access.effective_uid(proxy_pid) == pwd.getpwnam("kunaproxy").pw_uid,
             "service identities differ",
         )
-        arguments = self.check_running_binary(backend_pid)
+        arguments = self.check_running_binary(backend_pid, self.release)
         access.require(not access.tcp_listeners(backend_pid), "backend exposed TCP")
         proxy_listeners = access.tcp_listeners(proxy_pid)
         expected_listeners = sorted(f"0100007F:{port:04X}" for port in (DATA_PORT, OPERATOR_PORT))
@@ -592,7 +595,7 @@ class InstalledTrial:
             }
         )
 
-    def check_running_binary(self, pid: int) -> list[str]:
+    def check_running_binary(self, pid: int, release: Path) -> list[str]:
         process = Path(f"/proc/{pid}")
         arguments = (process / "cmdline").read_bytes().rstrip(b"\x00").decode().split("\x00")
         expected_arguments = [
@@ -614,6 +617,7 @@ class InstalledTrial:
             digest(process / "exe") == self.observations["binary_sha256"],
             "running service is not the installed binary",
         )
+        access.require((process / "exe").samefile(release / "bin/kuna"), "running release differs")
         return arguments
 
     def check_value(self) -> None:
@@ -763,10 +767,14 @@ class InstalledTrial:
             access.require(bool(list(STORE.glob(".upload-*"))), "no interrupted private upload")
             command(["systemctl", "kill", "--kill-whom=main", "--signal=KILL", "kuna.service"])
 
+        self.restart_after_interruption(inventory_before)
+
+    def restart_after_interruption(self, inventory_before: dict[str, str]) -> None:
         stop_and_clear()
         self.start()
         self.check_value()
         access.require(not list(STORE.glob(".upload-*")), "recovery retained private upload")
+        access.require(inventory() == inventory_before, "recovery changed storage")
         stop_and_clear()
         self.observations["stop_restart_and_interruption_recovery"] = True
 
@@ -790,7 +798,7 @@ class InstalledTrial:
             access.require(not (RUNTIME / "data.sock").exists(), f"{label} exposed socket")
         self.observations[label] = state
 
-    def replace_and_remove(self) -> None:
+    def replace_and_remove(self, final_retirement: dict[str, object]) -> None:
         replacement = self.release.with_name(self.archive_sha256 + "-replacement-trial")
         shutil.copytree(self.release, replacement)
         self.verify_release(replacement)
@@ -806,8 +814,10 @@ class InstalledTrial:
         self.verify_release(replacement)
         _switch_current(next_link, release=replacement)
         self.start()
+        backend_pid = int(unit_state("kuna.service")["MainPID"])
+        self.check_running_binary(backend_pid, replacement)
         self.check_value()
-        stop_and_clear()
+        stop_and_clear(evidence=final_retirement)
 
         access.require(inventory() == inventory_before, "replacement or final stop changed storage")
         foreign = INSTANCE.parent / "unrelated.keep"
@@ -862,6 +872,7 @@ class InstalledTrial:
         self.observations["same_artifact_replacement_and_storage_preserving_removal"] = True
 
     def run(self) -> None:
+        final_retirement: dict[str, object] = {}
         failure: BaseException | None = None
         try:
             self.provision()
@@ -870,7 +881,7 @@ class InstalledTrial:
             self.check_saturation()
             self.rotate_operator()
             self.check_lifecycle()
-            self.replace_and_remove()
+            self.replace_and_remove(final_retirement)
         except BaseException as error:
             failure = error
             chain: list[str] = []
@@ -881,7 +892,6 @@ class InstalledTrial:
             self.observations["failure_chain"] = chain
             raise
         finally:
-            final_retirement: dict[str, object] = {}
             cleanup_errors: list[Exception] = []
             try:
                 stop(

@@ -33,10 +33,36 @@ class BenchmarkOutcomeTests(unittest.TestCase):
             {"offered": True},
             {"latency_ms": {"success": {"count": 2}}},
             {"statuses": {"204": 2}},
-            {"pressure": True, "successful": 0},
         ):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 verify_benchmark_outcomes({**healthy_window(), **fields})
+
+    def test_pressure_allows_partial_but_not_zero_progress(self) -> None:
+        for successful, pressure, accepted in (
+            (1, True, True),
+            (1, False, False),
+            (0, True, False),
+        ):
+            rejected = 2 - successful
+            window = {
+                **healthy_window(),
+                "pressure": pressure,
+                "successful": successful,
+                "rejected": rejected,
+                "admitted": {"confirmed": successful, "unknown": 0},
+                "statuses": {"201": successful, "503": rejected},
+                "latency_ms": {
+                    "success": {"count": successful},
+                    "rejection": {"count": rejected},
+                    **{group: {"count": 0} for group in ("miss", "error", "timeout")},
+                },
+            }
+            with self.subTest(successful=successful, pressure=pressure):
+                if accepted:
+                    verify_benchmark_outcomes(window)
+                else:
+                    with self.assertRaisesRegex(ValueError, "lacks required healthy progress"):
+                        verify_benchmark_outcomes(window)
 
     def test_pressure_statuses_preserve_errors_and_507_ambiguity(self) -> None:
         # The live response observer owns the body-dependent 507 decision. This

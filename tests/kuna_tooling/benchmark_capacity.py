@@ -502,6 +502,35 @@ def multi_victim(
     record["final"] = resources(daemon, proxy)
 
 
+def exercise_recovered_store(
+    window: Window, stored: dict[str, object], expected: dict[str, Value], fresh: Value
+) -> None:
+    keys = sorted(stored)
+    first = len(window.observations)
+    for start in range(0, len(keys), 4):
+        window.batch([("GET", expected[key]) for key in keys[start : start + 4]], 4)
+
+    # A successful GET proves nothing about a settled key the driver forgot to request.
+    reads = window.observations[first:]
+    received = {
+        row["key"]: {"body_bytes": row["response_bytes"], "sha256": row["response_sha256"]}
+        for row in reads
+        if row["method"] == "GET" and row["status"] == 200 and row["outcome"] == "success"
+    }
+    require(
+        len(reads) == len(stored) and received == stored,
+        "recovery GETs differ from settled inventory",
+    )
+
+    first_fresh = len(window.observations)
+    window.batch([("PUT", fresh)], 1)
+    window.batch([("GET", fresh)], 1)
+    required = [("PUT", fresh), ("GET", fresh)]
+    fresh_rows = window.observations[first_fresh:]
+    check_operations(required, fresh_rows)
+    check_body_digests(required, fresh_rows)
+
+
 def trial(
     daemon: Daemon,
     proxy: ProtectedNginx,
@@ -576,21 +605,17 @@ def trial(
 
         recovery = Window(proxy, "recovered", campaign_deadline_at_seconds, auxiliary_operations)
         # File equality alone would pass if the rebuilt live index were empty.
-        recovered_keys = sorted(object_record(before["objects"]))
+        recovered = object_record(before["objects"])
         _, live_entry_count, live_charge_bytes, _ = inventory(daemon, time.monotonic() + 2)
         require(
-            live_entry_count == len(recovered_keys)
-            and live_charge_bytes == before["charged_bytes"],
+            live_entry_count == len(recovered) and live_charge_bytes == before["charged_bytes"],
             "recovered index disagrees with files",
         )
 
         # Read every settled key before the first new write can legitimately evict one.
-        for start in range(0, len(recovered_keys), 4):
-            recovery.batch([("GET", expected[key]) for key in recovered_keys[start : start + 4]], 4)
-        value = Value(22000 + i, 65536)
-        for method in ("PUT", "GET"):
-            recovery.batch([(method, value)], 1)
-        expected[value.key] = value
+        fresh = Value(22000 + i, 65536)
+        exercise_recovered_store(recovery, recovered, expected, fresh)
+        expected[fresh.key] = fresh
 
     quiet(daemon)
     resources(daemon, proxy)

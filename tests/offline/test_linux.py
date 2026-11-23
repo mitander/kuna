@@ -34,7 +34,8 @@ class QualificationRunTests(unittest.TestCase):
     def simulate_command(
         self, arguments: list[str], *, stdout: BinaryIO, **_options: object
     ) -> subprocess.CompletedProcess[bytes]:
-        stdout.write(b"fixture output\n")
+        # Make each retained phase log or replay identify the invocation that produced it.
+        stdout.write(json.dumps(arguments).encode() + b"\n")
         return subprocess.CompletedProcess(arguments, 0)
 
     def test_prepare_once_and_check_before_passing_the_selected_work(self) -> None:
@@ -94,6 +95,16 @@ class QualificationRunTests(unittest.TestCase):
                     [record["name"] for record in records(summary["phases"])],
                     common_phase_names + suite_phase_names,
                 )
+                explore = [str(artifacts / "kuna"), "explore", "--seed", "7", "--events", "1000"]
+                for output, expected_command in (
+                    ("ci.log", ["cargo", "xtask", "ci"]),
+                    ("native.log", ["cargo", "xtask", "native"]),
+                    ("replay.json", explore),
+                    ("replay-again.json", explore),
+                ):
+                    self.assertEqual(
+                        json.loads((artifacts / output).read_bytes()), expected_command, output
+                    )
                 self.assertEqual(summary["suite"], suite)
                 self.assertEqual(statuses_at_verification, ["running"])
                 self.assertEqual(summary["status"], "passed")
@@ -144,7 +155,12 @@ class QualificationRunTests(unittest.TestCase):
                             str(artifacts / "source-sha256.txt"),
                         )
                 elif suite == "bench":
-                    self.assertNotIn("SCCACHE_BINARY", commands.call_args.kwargs["env"])
+                    call = commands.call_args
+                    self.assertEqual(call.args[0][1:], ["-m", "kuna_tooling.benchmark"])
+                    self.assertEqual(
+                        call.kwargs["env"]["KUNA_ARTIFACT_DIR"], str(artifacts / "bench")
+                    )
+                    self.assertNotIn("SCCACHE_BINARY", call.kwargs["env"])
 
     def test_failure_cannot_complete_and_retains_command_observations(self) -> None:
         for failure_case in (

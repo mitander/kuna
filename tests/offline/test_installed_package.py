@@ -8,9 +8,10 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
 from pathlib import Path
-from unittest.mock import patch
+from typing import BinaryIO
+from unittest.mock import create_autospec, patch
 
 from test_installed_package import (
     TARGET,
@@ -18,6 +19,7 @@ from test_installed_package import (
     InstalledTrial,
     check_archive,
     main,
+    stop,
     stop_and_clear,
 )
 
@@ -91,27 +93,38 @@ class InstalledPackageTests(unittest.TestCase):
                 package.addfile(member, io.BytesIO(b"value"))
             archive_sha256 = hashlib.sha256(source_archive.read_bytes()).hexdigest()
 
+            def arguments(output: Path) -> list[str]:
+                return [
+                    "check",
+                    "--archive",
+                    str(source_archive),
+                    "--archive-sha256",
+                    archive_sha256,
+                    "--output",
+                    str(output),
+                ]
+
+            def short_copy(source: BinaryIO, destination: BinaryIO) -> None:
+                destination.write(source.read(16))
+
             with (
                 patch("test_installed_package.preflight"),
                 patch("test_installed_package.InstalledTrial") as trial_type,
-                patch(
-                    "sys.argv",
-                    [
-                        "check",
-                        "--archive",
-                        str(source_archive),
-                        "--archive-sha256",
-                        archive_sha256,
-                        "--output",
-                        str(evidence_directory),
-                    ],
-                ),
             ):
-                main()
+                with (
+                    patch("sys.argv", arguments(root / "rejected")),
+                    patch("test_installed_package.shutil.copyfileobj", side_effect=short_copy),
+                    self.assertRaisesRegex(RuntimeError, "outer archive digest differs"),
+                ):
+                    main()
+                trial_type.assert_not_called()
+                with patch("sys.argv", arguments(evidence_directory)):
+                    main()
 
             private_archive = evidence_directory / "input.tar.gz"
             trial_type.assert_called_once_with(private_archive, archive_sha256, evidence_directory)
-            source_archive.write_bytes(b"replaced transferred input")
+            trial_type.return_value.run.assert_called_once_with()
+            self.assertFalse(private_archive.samefile(source_archive))
             self.assertEqual(
                 hashlib.sha256(private_archive.read_bytes()).hexdigest(), archive_sha256
             )
@@ -185,6 +198,72 @@ class InstalledPackageTests(unittest.TestCase):
                     stop_service.assert_called_once()
                     clear_endpoints.assert_called_once()
 
+    def test_recovered_store_rejects_an_extra_non_upload_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory)
+            trial = InstalledTrial(store / "unused-archive", "0" * 64, store / "unused-results")
+            (store / ("a" * 64)).write_bytes(b"value")
+            before = {"a" * 64: hashlib.sha256(b"value").hexdigest()}
+            extra = store / ("c" * 64)
+            extra.touch()
+
+            with (
+                patch("test_installed_package.STORE", store),
+                patch.object(trial, "start"),
+                patch.object(trial, "check_value"),
+                patch("test_installed_package.stop_and_clear"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "recovery changed storage"):
+                    trial.restart_after_interruption(before)
+                self.assertNotIn("stop_restart_and_interruption_recovery", trial.observations)
+                extra.unlink()
+                trial.restart_after_interruption(before)
+                self.assertIs(trial.observations["stop_restart_and_interruption_recovery"], True)
+
+    def test_running_binary_distinguishes_same_artifact_releases(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            current = root / "current"
+            original, replacement = root / "original", root / "replacement"
+            for release in (original, replacement):
+                (release / "bin").mkdir(parents=True)
+                (release / "bin/kuna").write_bytes(b"same executable bytes")
+            current.symlink_to(original)
+            trial = InstalledTrial(root / "archive", "0" * 64, root / "results")
+            trial.observations["binary_sha256"] = hashlib.sha256(
+                b"same executable bytes"
+            ).hexdigest()
+            proc = root / "proc-main"
+            proc.mkdir()
+            arguments = [
+                str(current / "bin/kuna"),
+                "/var/lib/kuna",
+                "--unix-socket",
+                "/run/kuna/data.sock",
+                "--operator-socket",
+                "/run/kuna/operator.sock",
+                "--entries-max",
+                "32",
+                "--disk-bytes-max",
+                "16777216",
+                "--core-pool-bytes-max",
+                "8388608",
+            ]
+            (proc / "cmdline").write_bytes(("\0".join(arguments) + "\0").encode())
+            exe = proc / "exe"
+            exe.symlink_to(original / "bin/kuna")
+
+            with (
+                patch("test_installed_package.CURRENT", current),
+                patch("test_installed_package.Path", return_value=proc) as process_path,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "running release differs"):
+                    trial.check_running_binary(321, replacement)
+                process_path.assert_called_once_with("/proc/321")
+                exe.unlink()
+                exe.symlink_to(replacement / "bin/kuna")
+                self.assertEqual(trial.check_running_binary(321, replacement), arguments)
+
     def test_final_stop_cannot_reset_the_removal_inventory(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -196,22 +275,36 @@ class InstalledPackageTests(unittest.TestCase):
             store.mkdir()
             value = store / ("a" * 64)
             value.write_bytes(b"saved")
+            evidence: dict[str, object] = {}
+            stopped = {unit: {"state": {"InvocationID": unit}} for unit in UNITS}
+
+            def stop_and_lose_value(*, evidence: dict[str, object]) -> None:
+                evidence.update(stopped)
+                value.unlink()
 
             with (
                 patch("test_installed_package.CURRENT", root / "current"),
                 patch("test_installed_package.STORE", store),
                 patch("test_installed_package.INSTANCE", root / "instance"),
-                patch("test_installed_package.UNITS", ()),
+                patch(
+                    "test_installed_package.unit_state", return_value={"MainPID": "321"}
+                ) as state,
                 patch("test_installed_package.command") as command,
                 patch.object(trial, "verify_release"),
                 patch.object(trial, "failed_start"),
                 patch.object(trial, "start"),
+                patch.object(trial, "check_running_binary") as check_running,
                 patch.object(trial, "check_value"),
-                patch("test_installed_package.stop_and_clear", side_effect=value.unlink),
+                patch("test_installed_package.stop_and_clear", side_effect=stop_and_lose_value),
                 self.assertRaisesRegex(RuntimeError, "final stop changed storage"),
             ):
-                trial.replace_and_remove()
+                trial.replace_and_remove(evidence)
 
+            check_running.assert_called_once_with(
+                321, root / (trial.archive_sha256 + "-replacement-trial")
+            )
+            state.assert_called_once_with("kuna.service")
+            self.assertEqual(evidence, stopped)
             command.assert_not_called()
             self.assertFalse((root / "unrelated.keep").exists())
 
@@ -244,7 +337,7 @@ class InstalledPackageTests(unittest.TestCase):
 
             self.assertEqual(capacity.read_bytes(), b"invalid trial settings")
 
-    def test_unresolved_proxy_stop_still_checks_kuna_without_clearing_sockets(self) -> None:
+    def test_failed_proxy_stop_checks_the_backend_and_survives_a_retry(self) -> None:
         proxy_state = {"MainPID": "5", "ActiveState": "active", "ControlGroup": "/owned/proxy"}
         kuna_state = {"MainPID": "0", "ActiveState": "inactive", "ControlGroup": ""}
         evidence: dict[str, object] = {}
@@ -260,17 +353,68 @@ class InstalledPackageTests(unittest.TestCase):
         ):
             stop_and_clear(evidence=evidence)
 
-        self.assertEqual([call.args[0][-1] for call in command.call_args_list], list(UNITS))
-        clear_endpoints.assert_not_called()
         self.assertEqual(
-            evidence[UNITS[0]],
-            {
+            [call.args[0] for call in command.call_args_list],
+            [["systemctl", "stop", "kuna-proxy.service"], ["systemctl", "stop", "kuna.service"]],
+        )
+        clear_endpoints.assert_not_called()
+        first_attempt = {
+            "kuna-proxy.service": {
                 "state": proxy_state,
                 "stop_error": "TimeoutExpired",
                 "retirement_error": "RuntimeError",
             },
-        )
-        self.assertEqual(evidence[UNITS[1]], {"state": kuna_state})
+            "kuna.service": {"state": kuna_state},
+        }
+        self.assertEqual(evidence, first_attempt)
+
+        # A successful retry must not erase why the first stop failed.
+        with (
+            patch("test_installed_package.command"),
+            patch("test_installed_package.unit_state", return_value=kuna_state),
+        ):
+            stop(evidence=evidence)
+        for unit, previous_attempt in first_attempt.items():
+            self.assertEqual(
+                evidence[unit], {"state": kuna_state, "previous_attempt": previous_attempt}
+            )
+
+    def test_trial_reports_pre_removal_evidence_on_success_and_failure(self) -> None:
+        states = {unit: {"state": {"InvocationID": unit}} for unit in UNITS}
+        for failed in (False, True):
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as directory:
+                # Exercise the report writer, not the privileged installation steps.
+                trial = create_autospec(InstalledTrial, instance=True)
+                root = Path(directory)
+                trial.evidence_directory = root
+                trial.observations = {}
+                trial.owned_units = [UNITS[0]] if failed else []
+
+                def remove(evidence: dict[str, object], *, fail: bool = failed) -> None:
+                    evidence.update(states)
+                    if fail:
+                        raise RuntimeError("removal failed")
+
+                trial.replace_and_remove.side_effect = remove
+                retired = {"MainPID": "0", "ActiveState": "inactive", "ControlGroup": ""}
+                with (
+                    patch("test_installed_package.command") as command,
+                    patch("test_installed_package.unit_state", return_value=retired),
+                    self.assertRaisesRegex(RuntimeError, "removal failed")
+                    if failed
+                    else nullcontext(),
+                ):
+                    InstalledTrial.run(trial)
+                self.assertEqual((root / "completed.json").exists(), not failed)
+                report = json.loads(
+                    (root / ("observations.json" if failed else "completed.json")).read_bytes()
+                )
+                expected: dict[str, object] = dict(states)
+                if failed:
+                    expected[UNITS[0]] = {"state": retired, "previous_attempt": states[UNITS[0]]}
+                else:
+                    command.assert_not_called()
+                self.assertEqual(report["final_retirement"], expected)
 
     def test_failed_install_keeps_retirement_evidence_when_reporting_fails(self) -> None:
         for report_blocked in (False, True):

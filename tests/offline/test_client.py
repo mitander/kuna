@@ -68,8 +68,9 @@ class ClientTests(unittest.TestCase):
                 suite = ClientSuite(self.fixture, backend=12345)
 
                 def observe(
-                    name: str, *, defect: str | None = defect, **_options: object
+                    name: str, *, defect: str | None = defect, cached: bool = True
                 ) -> dict[str, object]:
+                    self.assertEqual(cached, name != "uncached-clean")
                     record = build(name, hits=33 if name in ("warm", "crash-restart") else 0)
                     if defect == "empty":
                         record["artifact_manifest"] = {}
@@ -116,6 +117,19 @@ class ClientTests(unittest.TestCase):
             def exercise(
                 writer_suite: ClientSuite, second_worker: ClientFixture, _evidence: Path
             ) -> Mock:
+                if defect is None:
+                    observed_roots: set[Path] = set()
+                    for worker in (writer_suite.fixture, second_worker):
+                        worker.commands.run(
+                            [sys.executable, "-c", "import os; print(os.getcwd())"],
+                            "cwd",
+                            environment=worker.session.environment(),
+                        )
+                        cwd = Path((worker.evidence / "cwd.log").read_text().rstrip("\n"))
+                        self.assertEqual(cwd, worker.source_root)
+                        self.assertTrue((cwd / ".git").exists(), f"not a worker checkout: {cwd}")
+                        observed_roots.add(cwd)
+                    self.assertEqual(len(observed_roots), 2)
                 for worker in (writer_suite.fixture, second_worker):
                     socket_root = Path(worker.session.environment()["SCCACHE_SERVER_UDS"]).parent
                     worker_roots.extend((socket_root, worker.source_root))
@@ -237,8 +251,13 @@ class ClientTests(unittest.TestCase):
                     *,
                     defect: str | None = defect,
                     reader_fixture: Mock = reader_fixture,
-                    **_options: object,
+                    cached: bool = True,
+                    rustflags: str | None = None,
                 ) -> dict[str, object]:
+                    self.assertEqual(cached, name != "reader-miss-control")
+                    self.assertEqual(
+                        rustflags, None if name == "reader-warm" else "--cfg=access_reader_miss"
+                    )
                     record = build(
                         name,
                         hits=33 if name == "reader-warm" else 0,
@@ -610,30 +629,60 @@ class ClientTests(unittest.TestCase):
                 self.session.stats("invalid", {})
 
     def test_workload_collects_full_outputs_and_retains_failed_acceptance_statistics(self) -> None:
-        workload = RipgrepWorkload(self.fixture)
+        with patch.dict(os.environ, RUSTC_WRAPPER="inherited", RUSTC_WORKSPACE_WRAPPER="inherited"):
+            fixture = ClientFixture(
+                self.root, self.root, cache_endpoint=self.fixture.cache_endpoint
+            )
+        self.addCleanup(fixture.close)
+        workload = RipgrepWorkload(fixture)
+        executable_bytes = b'#!/bin/sh\nexec grep -F -c "$4" "$5"\n'
+
+        def build_command(
+            arguments: list[str], name: str, *, environment: dict[str, str], **_options: object
+        ) -> dict[str, object]:
+            self.assertEqual(
+                arguments, ["cargo", "build", "--locked", "--offline", "-j", "4", "--bin", "rg"]
+            )
+            self.assertNotIn("RUSTC_WORKSPACE_WRAPPER", environment)
+            if name == "failed-conformance":
+                self.assertEqual(environment["RUSTC_WRAPPER"], "/fixture/sccache")
+            else:
+                self.assertNotIn("RUSTC_WRAPPER", environment)
+            self.assertEqual(
+                environment.get("RUSTFLAGS"), "--cfg=selected" if name == "variant" else None
+            )
+            self.assertEqual(Path(environment["CARGO_TARGET_DIR"]), self.root / "target")
+            debug = self.root / "target/debug"
+            (debug / "deps").mkdir(parents=True)
+            (debug / "deps/crate.rlib").write_bytes(b"archive")
+            binary = debug / "rg"
+            binary.write_bytes(
+                b"#!/bin/sh\necho 1\n" if name == "wrong-count" else executable_bytes
+            )
+            binary.chmod(0o700)
+            return {"exit_code": 0, "seconds": 1, "argv": arguments}
+
         with (
+            patch.object(fixture.commands, "run", side_effect=build_command),
+            patch.object(fixture.session, "start"),
             patch.object(
-                self.session, "command", return_value={"exit_code": 0, "seconds": 1, "argv": []}
-            ) as command,
-            patch.object(workload, "verify_binary", return_value="a" * 64),
-            patch(
-                "kuna_tooling.ripgrep.artifact_manifest", return_value={"crate.rlib": "b" * 64}
-            ) as inventory,
-            patch.object(self.fixture, "start_cache", return_value={}),
-            patch.object(self.session, "stats", return_value={"stats": {"cache_write_errors": 7}}),
-            patch.object(self.session, "stop"),
+                fixture.session, "stats", return_value={"stats": {"cache_write_errors": 7}}
+            ),
             patch("builtins.print"),
         ):
             workload.build("variant", cached=False, rustflags="--cfg=selected")
-            workload.build("baseline", cached=False)
+            baseline = workload.build("baseline", cached=False)
             result = workload.build("failed-conformance")
-        self.assertEqual(inventory.call_count, 3)
-        self.assertEqual(
-            command.call_args_list[0].kwargs["environment"]["RUSTFLAGS"], "--cfg=selected"
-        )
-        self.assertNotIn("RUSTFLAGS", command.call_args_list[1].kwargs["environment"])
+            with self.assertRaisesRegex(RuntimeError, "wrong executable output"):
+                workload.build("wrong-count", cached=False)
+        for record in (baseline, result):
+            self.assertEqual(record["binary_sha256"], hashlib.sha256(executable_bytes).hexdigest())
+            self.assertEqual(
+                record["artifact_manifest"],
+                {"debug/deps/crate.rlib": hashlib.sha256(b"archive").hexdigest()},
+            )
         retained = json.loads((self.root / "results.json").read_text())
-        self.assertEqual(retained[-1]["stats"], result["stats"])
+        self.assertEqual(retained[-1]["stats"], {"stats": {"cache_write_errors": 7}})
         self.assertNotIn("client_tree", retained[-1])
 
     def test_invalid_probe_restores_source_even_when_command_fails(self) -> None:
@@ -653,6 +702,22 @@ class CommandLifecycleTests(unittest.TestCase):
         environment = patch.dict(os.environ, SCCACHE_BINARY="/fixture/sccache")
         environment.start()
         self.addCleanup(environment.stop)
+
+    def process_retired(self, pid: int) -> bool:
+        observation = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "stat="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if observation.stdout.strip():
+            observation.check_returncode()
+            return observation.stdout.strip().startswith("Z")
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        self.fail(f"ps did not report the state of existing process {pid}: {observation.stderr}")
 
     def test_timeout_and_interruption_retire_command_tree_not_managed_daemon(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -712,15 +777,7 @@ class CommandLifecycleTests(unittest.TestCase):
                         for pid in command_pids:
                             deadline = time.monotonic() + 5
                             while True:
-                                observation = subprocess.run(
-                                    ["ps", "-o", "stat=", "-p", str(pid)],
-                                    capture_output=True,
-                                    text=True,
-                                    timeout=5,
-                                    check=False,
-                                )
-                                state = observation.stdout.strip()
-                                if not state or state.startswith("Z"):
+                                if self.process_retired(pid):
                                     break
                                 if time.monotonic() >= deadline:
                                     os.kill(pid, signal.SIGKILL)
@@ -748,7 +805,7 @@ class CommandLifecycleTests(unittest.TestCase):
                     if status and expected_success
                     else nullcontext()
                 ):
-                    fixture.commands.run(
+                    result = fixture.commands.run(
                         [
                             sys.executable,
                             str(script),
@@ -762,16 +819,12 @@ class CommandLifecycleTests(unittest.TestCase):
                         expect_success=expected_success,
                     )
 
-                child_pid = record.read_text().split()[1]
+                    self.assertEqual(result["exit_code"], status)
+
+                child_pid = int(record.read_text().split()[1])
                 self.assertTrue(record.with_suffix(".ready").exists())
                 record.with_suffix(".release").touch()
-                state = subprocess.run(
-                    ["ps", "-o", "stat=", "-p", child_pid],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                ).stdout.strip()
-                self.assertTrue(not state or state.startswith("Z"), state)
+                self.assertTrue(self.process_retired(child_pid))
                 self.assertFalse(record.with_suffix(".witness").exists())
             self.assertFalse(root.exists())
 

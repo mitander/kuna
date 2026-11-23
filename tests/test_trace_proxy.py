@@ -3,6 +3,7 @@
 import hashlib
 import http.client
 import json
+import queue
 import socket
 import tempfile
 import threading
@@ -112,11 +113,22 @@ class ProxyFaultScheduleTests(unittest.TestCase):
             case.resources.close()
 
     def test_client_retirement_failure_still_closes_proxy_listener_and_thread(self) -> None:
+        started: queue.Queue[threading.Thread] = queue.Queue()
+        serve_forever = TraceProxy.serve_forever
+
+        def serve(proxy: TraceProxy) -> None:
+            started.put(threading.current_thread())
+            serve_forever(proxy)
+
         with tempfile.TemporaryDirectory() as directory:
-            with patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}):
+            with (
+                patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}),
+                patch.object(TraceProxy, "serve_forever", serve),
+            ):
                 fixture = ClientFixture(Path(directory), Path(directory))
                 fixture.start_trace(12345)
             try:
+                serving_thread = started.get(timeout=5)
                 proxy = fixture.proxy
                 if proxy is None:
                     self.fail("trace fixture did not start its owned route")
@@ -128,6 +140,7 @@ class ProxyFaultScheduleTests(unittest.TestCase):
                 ):
                     fixture.close()
                 self.assertEqual(proxy.socket.fileno(), -1)
+                self.assertFalse(serving_thread.is_alive())
             finally:
                 fixture.close()
 
@@ -183,7 +196,6 @@ class TraceProxyTests(unittest.TestCase):
         self.assertIsNotNone(proxy)
         if proxy is None:
             self.fail("trace fixture has no proxy")
-        self.assertEqual(proxy.backend_port, self.backend.server_port)
 
         connection = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=5)
         try:
@@ -329,14 +341,15 @@ class TraceProxyTests(unittest.TestCase):
         self.proxy.should_interrupt_next_put = True
         connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=5)
         try:
-            connection.request("PUT", "/prefix/a/b/c/abcdef", b"x" * 128)
+            connection.request("PUT", "/prefix/a/b/c/abcdef", bytes(range(128)))
             with self.assertRaises(http.client.RemoteDisconnected):
                 connection.getresponse()
         finally:
             connection.close()
 
         self.assertTrue(self.backend.put_read_finished.wait(5))
-        self.assertEqual(self.backend.received_put_body, b"x" * 64)
+        self.assertEqual(self.backend.declared_put_body_bytes, 128)
+        self.assertEqual(self.backend.received_put_body, bytes(range(64)))
         self.assertFalse(self.proxy.should_interrupt_next_put)
 
         event = self.recorded_event()

@@ -270,6 +270,16 @@ class ClientObservationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "uncached control"):
             verify_faults(changed, uncached_reference, [fault], b"error[E0425]")
 
+        changed_reference = {
+            **uncached_reference,
+            "artifact_manifest": {
+                "libcache_probe.rlib": "c" * 64,
+                "cache_probe.d": "e" * 64,
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "uncached control"):
+            verify_faults(records, changed_reference, [fault], b"error[E0425]")
+
         for observed, log in (([], b"E0425"), ([fault], b"backend error")):
             with self.assertRaises(ValueError):
                 verify_faults(records, uncached_reference, observed, log)
@@ -279,14 +289,14 @@ class ClientObservationTests(unittest.TestCase):
     def test_reader_exception_does_not_relax_writers_or_allow_changed_artifacts(self) -> None:
         records = [
             build("reader-warm", hits=33),
-            build("reader-miss-control"),
-            build("reader-miss", errors=33),
+            build("reader-miss-control", worker="b"),
+            build("reader-miss", worker="b", errors=33),
         ]
         verify_reader(records, build("writer-reference"))
-        records[2]["binary_sha256"] = "b" * 64
-        with self.assertRaises(ValueError):
+        records[2] = build("reader-miss", worker="a", errors=33)
+        with self.assertRaisesRegex(ValueError, "uncached control"):
             verify_reader(records, build("writer-reference"))
-        records[2] = build("reader-miss", errors=32)
+        records[2] = build("reader-miss", worker="b", errors=32)
         with self.assertRaises(ValueError):
             verify_reader(records, build("writer-reference"))
         writer = self.writer()

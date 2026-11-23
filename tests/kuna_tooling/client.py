@@ -34,6 +34,14 @@ from kuna_tooling.server import Daemon, unused_port
 BACKEND_CAPACITY_BYTES = 1024 * 1048576
 
 
+def _build_reference_populate_and_warm(workload: RipgrepWorkload) -> BuildResult:
+    # Each worker needs its own direct build, even when the other root has populated the cache.
+    reference = workload.build("uncached-clean", cached=False)
+    workload.build("populate")
+    workload.build("warm")
+    return reference
+
+
 class ClientSuite:
     def __init__(
         self,
@@ -96,9 +104,7 @@ class ClientSuite:
         """Run and check the writer recipe, leaving its backend available for readers."""
         fixture = self.fixture
         self.start_backend("cache")
-        uncached_reference = self.workload.build("uncached-clean", cached=False)
-        self.workload.build("populate")
-        self.workload.build("warm")
+        uncached_reference = _build_reference_populate_and_warm(self.workload)
         self.capture("warm")
 
         self.stop_backend()
@@ -263,10 +269,7 @@ def _exercise_workers(
 
     writer_suite.run()
 
-    second_workload = RipgrepWorkload(second_worker)
-    second_workload.build("uncached-clean", cached=False)
-    second_workload.build("populate")
-    second_workload.build("warm")
+    _build_reference_populate_and_warm(RipgrepWorkload(second_worker))
     verify_worker(second_worker.results)
 
     _start_simultaneous_probes(writer_worker, second_worker)

@@ -185,7 +185,7 @@ class CoverageTests(unittest.TestCase):
         with patch.object(run, "command"), self.assertRaisesRegex(ValueError, "missing coverage"):
             run.reports()
 
-    def test_coverage_keeps_the_ordinary_native_selection_without_opt_in_proxy_work(self) -> None:
+    def test_coverage_selects_native_and_discovers_root_and_offline_tests(self) -> None:
         run = CoverageRun(self.root, self.output)
         instrumented_binary = self.root / "instrumented-kuna"
         instrumented_binary.write_bytes(b"instrumented executable")
@@ -225,6 +225,35 @@ class CoverageTests(unittest.TestCase):
             ],
         )
 
+        tests = self.root / "tests"
+        (tests / "offline").mkdir(parents=True)
+        (tests / "offline/__init__.py").touch()
+        for module in ("test_server", "offline/test_observer"):
+            (tests / f"{module}.py").write_text(
+                "from unittest import TestCase\n"
+                "class Sentinel(TestCase):\n"
+                "    def test_selected(self):\n"
+                "        print(__name__)\n"
+            )
+
+        python_call = next(
+            call for call in command.call_args_list if call.args[0] == "python-tests"
+        )
+        arguments: list[str] = python_call.args[1]
+        selection = arguments[arguments.index("unittest") - 1 :]
+        discovered = subprocess.run(
+            [sys.executable, *selection],
+            cwd=self.root,
+            env=python_call.kwargs["environment"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        self.assertCountEqual(
+            discovered.stdout.splitlines(), ["test_server", "offline.test_observer"]
+        )
+
     def test_command_failure_keeps_log_and_failed_phase(self) -> None:
         run = CoverageRun(self.root, self.output)
         with redirect_stdout(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
@@ -238,14 +267,14 @@ class CoverageTests(unittest.TestCase):
         self.assertIn("failure detail", (self.output / "broken.log").read_text())
 
     def test_collection_needs_current_pid_profiles_and_nonzero_parser_execution(self) -> None:
-        for defect in (
-            None,
-            "zero-counters",
-            "missing-killed-profile",
-            "missing-native",
-            "empty-native-filter",
-            "empty-simulation-filter",
-            "empty-executable-profile",
+        for defect, rejection in (
+            (None, None),
+            ("zero-counters", "no executed Rust lines"),
+            ("missing-killed-profile", "missing or ambiguous profile after kill"),
+            ("missing-native", "no native coverage profiles"),
+            ("wrong-native-family", "no executed functions matching native_"),
+            ("empty-simulation-filter", "no executed functions matching sim_"),
+            ("empty-executable-profile", "no executed functions matching protocol"),
         ):
             with self.subTest(defect=defect), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -253,14 +282,31 @@ class CoverageTests(unittest.TestCase):
                 output.mkdir()
                 run = CoverageRun(root, output)
                 run.instrumented_target_dir.mkdir(parents=True)
-                profile_prefixes = ["rust", "native", "python", "probe-term-123", "probe-kill-123"]
+                profiles = {
+                    "rust-1": "_Runit_checks",
+                    "rust-2": "_Rsim_history",
+                    "native-3": "_Rnative_storage",
+                    "python-4": "_Rprotocol_parse",
+                    "probe-term-123": "17",
+                    "probe-kill-456": "29",
+                }
                 if defect == "missing-native":
-                    profile_prefixes.remove("native")
-                if defect == "missing-killed-profile":
-                    profile_prefixes.remove("probe-kill-123")
-                for prefix in profile_prefixes:
-                    profile_path = run.instrumented_target_dir / f"{prefix}-fixture.profraw"
-                    profile_path.write_bytes(b"profile fixture")
+                    del profiles["native-3"]
+                elif defect == "missing-killed-profile":
+                    profiles["probe-kill-123"] = profiles.pop("probe-kill-456")
+                elif defect == "zero-counters":
+                    profiles["probe-kill-456"] = "0"
+                elif defect == "wrong-native-family":
+                    profiles["native-3"], profiles["python-4"] = (
+                        profiles["python-4"],
+                        profiles["native-3"],
+                    )
+                elif defect == "empty-simulation-filter":
+                    profiles["rust-2"] = "_Rallocation"
+                elif defect == "empty-executable-profile":
+                    profiles["python-4"] = "_Rallocation"
+                for prefix, contents in profiles.items():
+                    (run.instrumented_target_dir / f"{prefix}-fixture.profraw").write_text(contents)
 
                 def fake_command(
                     name: str,
@@ -269,42 +315,41 @@ class CoverageTests(unittest.TestCase):
                     output: str | None = None,
                     environment: dict[str, str] | None = None,
                     run: CoverageRun = run,
-                    defect: str | None = defect,
                 ) -> Path:
                     stdout_path = run.output / (output or name + ".log")
-                    if name.startswith("probe-"):
-                        stdout_path.write_text(json.dumps({"pid": 123}))
-                    elif name.startswith("inspect-"):
-                        stdout_path.write_text(
-                            json.dumps(
-                                rust_report(
-                                    "/checkout/crates/kuna-server/src/protocol.rs",
-                                    0 if defect == "zero-counters" else 17,
-                                )
-                            )
+                    if arguments[1:3] == ["-m", "kuna_tooling.coverage_probe"]:
+                        pid = {"term": 123, "kill": 456}[arguments[3]]
+                        stdout_path.write_text(json.dumps({"pid": pid}))
+                    elif arguments[1] == "merge":
+                        # Carry only the selected raw inputs into the requested index.
+                        raw_paths = arguments[3 : arguments.index("-o")]
+                        Path(arguments[-1]).write_text(
+                            "\n".join(Path(p).read_text() for p in raw_paths)
                         )
-                    elif name.startswith("covered-family-"):
-                        covered_functions = [
-                            "_Runit_checks",
-                            "_Rsim_history",
-                            "_Rnative_storage",
-                            "_Rprotocol_parse",
-                        ]
-                        if defect == "empty-native-filter":
-                            covered_functions.remove("_Rnative_storage")
-                        if defect == "empty-simulation-filter":
-                            covered_functions.remove("_Rsim_history")
-                        if defect == "empty-executable-profile":
-                            covered_functions.remove("_Rprotocol_parse")
-                        stdout_path.write_text("\n".join([*covered_functions, "_Rallocation"]))
+                    elif arguments[1] == "export":
+                        index = Path(arguments[arguments.index("--instr-profile") + 1])
+                        report = rust_report(
+                            "/checkout/crates/kuna-server/src/protocol.rs", int(index.read_text())
+                        )
+                        stdout_path.write_text(json.dumps(report))
+                    elif arguments[1:3] == ["show", "--covered"]:
+                        stdout_path.write_text(Path(arguments[-1]).read_text())
+                    else:
+                        self.fail(f"unexpected command: {arguments}")
                     return stdout_path
 
                 with patch.object(run, "command", side_effect=fake_command):
-                    if defect is None:
+                    if rejection is None:
                         run.verify_collection(root / "llvm", root / "kuna")
-                        self.assertTrue((output / "collection.json").is_file())
+                        self.assertEqual(
+                            json.loads((output / "collection.json").read_text()),
+                            [
+                                {"termination": "term", "pid": 123, "parser_lines": 17},
+                                {"termination": "kill", "pid": 456, "parser_lines": 29},
+                            ],
+                        )
                     else:
-                        with self.assertRaises(ValueError):
+                        with self.assertRaisesRegex(ValueError, rejection):
                             run.verify_collection(root / "llvm", root / "kuna")
 
     def test_changed_source_cannot_receive_a_passing_summary(self) -> None:

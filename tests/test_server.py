@@ -79,6 +79,7 @@ class RequestDeadlineTests(unittest.TestCase):
                     )
 
                 elapsed_seconds = time.monotonic() - started_at
+                self.assertGreaterEqual(elapsed_seconds, 0.20)
                 self.assertLess(elapsed_seconds, 1)
                 self.assertGreater(len(sent_bytes), 2)
 
@@ -294,6 +295,30 @@ class NativeServerTests(unittest.TestCase):
             finally:
                 response.close()
 
+    def test_open_get_finishes_old_value_after_same_length_replacement(self) -> None:
+        body_bytes = 16 * 1024 * 1024
+        old_value = b"A" * body_bytes
+        new_value = b"B" * body_bytes
+        self.assertEqual(self.daemon.request("PUT", self.path, old_value)[0], 201)
+        with socket.socket() as connection:
+            # Negotiate the receive window before connecting; don't let TCP absorb all of A.
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+            connection.settimeout(15)
+            connection.connect(("127.0.0.1", self.daemon.port))
+            connection.sendall(f"GET {self.path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+            with http.client.HTTPResponse(connection) as response:
+                response.begin()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(self.daemon.request("PUT", self.path, new_value)[0], 201)
+                self.assertEqual(self.daemon.request("GET", self.path), (200, new_value))
+                status, body = self.daemon.request("GET", "/_inspect")
+                self.assertEqual(status, 200)
+                readers = [row for row in json.loads(body)["connections"] if row and row["reader"]]
+                self.assertEqual(len(readers), 1)
+                self.assertEqual(readers[0]["phase"], "send")
+                self.assertLess(readers[0]["transferred_bytes"], body_bytes)
+                self.assertEqual(response.read(), old_value)
+
     def test_failed_publication_releases_charge_and_allows_healthy_retry(self) -> None:
         # A directory at the destination forces the real rename to fail, including as root.
         # This is a test-owned fault, not support for external writers in a live store.
@@ -495,6 +520,15 @@ class NativeServerTests(unittest.TestCase):
             upload_connection.sendall(
                 f"PUT {self.path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\npartial".encode()
             )
+
+            admission_deadline = time.monotonic() + 2
+            while not (
+                self.daemon.snapshot()["reserved_bytes"] == 1048
+                and any(path.is_file() for path in self.root.glob(".upload-*"))
+            ):
+                if time.monotonic() >= admission_deadline:
+                    self.fail("replacement never held its full reservation and private file")
+                time.sleep(0.01)
 
         snapshot: CoreSnapshot | None = None
         for _ in range(300):
@@ -856,6 +890,20 @@ class UnixServingTests(unittest.TestCase):
         startup = self.daemon.log.read()
         self.assertIn(b"listening unix ", startup)
         self.assertNotIn(str(self.work).encode(), startup)
+
+        self.daemon.stop(remove_socket=True)
+        self.assertIsNotNone(process.poll())
+        self.assertFalse(self.endpoint.exists())
+
+    def test_requested_socket_cleanup_preserves_a_different_file(self) -> None:
+        self.daemon.start()
+        self.daemon.stop()
+        replacement = self.runtime / "other-file"
+        replacement.write_bytes(b"separately owned")
+        replacement.replace(self.endpoint)
+        with self.assertRaisesRegex(RuntimeError, "endpoint was replaced"):
+            self.daemon.stop(remove_socket=True)
+        self.assertEqual(self.endpoint.read_bytes(), b"separately owned")
 
     def test_existing_and_stale_endpoints_are_never_replaced(self) -> None:
         self.daemon.start()

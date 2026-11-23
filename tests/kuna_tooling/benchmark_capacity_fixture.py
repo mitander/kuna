@@ -4,12 +4,15 @@ import concurrent.futures
 import hashlib
 import http.client
 import json
+import signal
+import threading
 import time
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from types import FrameType
 from typing import Protocol, TypedDict
 
 from kuna_tooling.benchmark_workload import (
@@ -89,6 +92,32 @@ class ProtectedRoute(Protocol):
     def connection(self, *, operator: bool = False) -> http.client.HTTPConnection: ...
 
 
+@contextmanager
+def _register_before_interrupt() -> Generator[None, None, None]:
+    # ThreadPoolExecutor starts a thread before registering it for shutdown. Don't
+    # let the campaign alarm or Ctrl-C unwind that interval on the Python main thread.
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    pending: list[int] = []
+
+    def defer(signum: int, _frame: FrameType | None) -> None:
+        pending.append(signum)
+
+    try:
+        with ExitStack() as restore:
+            for signum in (signal.SIGALRM, signal.SIGINT):
+                previous = signal.getsignal(signum)
+                if callable(previous):
+                    restore.callback(signal.signal, signum, previous)
+                    signal.signal(signum, defer)
+            yield
+    finally:
+        for signum in pending:
+            signal.raise_signal(signum)
+
+
 class Window:
     def __init__(
         self,
@@ -142,7 +171,7 @@ class Window:
             response_bytes = response.body_bytes
             response_sha256 = response.body_sha256.hex()
             outcome = response_outcome(method, response, expected)
-            if method == "PUT" and response.body_bytes:
+            if method == "PUT" and outcome == "success" and response.body_bytes:
                 outcome = "error"
         except TimeoutError:
             outcome = "timeout"
@@ -164,13 +193,33 @@ class Window:
         }
 
     def batch(self, items: list[tuple[str, Value]], concurrency: int) -> None:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as workers:
-            completed_operations = list(workers.map(self.operation, items))
+        # A submit can fail before it hands back a future. Let each issued request
+        # deposit its own observation, leaving requests that never returned unknown.
+        rows: list[Operation | None] = [None] * len(items)
 
-        self.observations.extend(completed_operations)
+        def observe(index: int, item: tuple[str, Value]) -> None:
+            rows[index] = self.operation(item)
+
+        issued: list[concurrent.futures.Future[None]] = []
+        workers = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
+        try:
+            with workers:
+                for index, item in enumerate(items):
+                    with _register_before_interrupt():
+                        issued.append(workers.submit(observe, index, item))
+                for future in issued:
+                    future.result()
+        except BaseException:
+            # The campaign alarm can interrupt shutdown itself. Wait for the requests,
+            # not just the thread joins, before the caller can retire their route.
+            concurrent.futures.wait(issued)
+            workers.shutdown(wait=True)
+            raise
+        finally:
+            self.observations.extend(row for row in rows if row is not None)
+
         if any(
-            result["outcome"] != "success" or result["elapsed_ms"] > 5000
-            for result in completed_operations
+            row is None or row["outcome"] != "success" or row["elapsed_ms"] > 5000 for row in rows
         ):
             raise RuntimeError("capacity trial lacks required successful work or exact bytes")
 

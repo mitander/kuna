@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from pathlib import Path
@@ -28,7 +29,6 @@ from kuna_tooling.benchmark_evidence import verify_benchmark
 from kuna_tooling.benchmark_workload import (
     ExpectedValue,
     WorkloadResult,
-    request,
     response_outcome,
     workload,
 )
@@ -462,6 +462,30 @@ class ResponsePolicyTests(unittest.TestCase):
             request_connection(connection, "GET", "/", None)
         connection.close.assert_called_once()
 
+    def test_request_counts_and_hashes_streamed_bytes(self) -> None:
+        source = io.BytesIO(b"abc")
+
+        def short_read(size: int) -> bytes:
+            self.assertGreater(size, 0)
+            self.assertLessEqual(size, 64 * 1024)
+            return source.read(min(size, 1))
+
+        connection = Mock()
+        response = connection.getresponse.return_value
+        response.status, response.length = 200, 0
+        response.read.side_effect = short_read
+
+        status, response_body_bytes, response_body_digest = request_connection(
+            connection, "GET", "/value", None
+        )
+
+        self.assertEqual((status, response_body_bytes), (200, 3))
+        self.assertEqual(
+            response_body_digest.hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )
+        connection.close.assert_called_once()
+
     def test_unexpected_success_statuses_are_not_admissions(self) -> None:
         for method, status in [
             ("GET", 201),
@@ -480,7 +504,7 @@ class BenchmarkObserverTests(unittest.TestCase):
     def setUp(self) -> None:
         self.values: dict[str, bytes] = {}
         self.connections: list[Mock] = []
-        self.responses: list[Mock] = []
+        self.requests: list[tuple[str, str]] = []
         self.get_status = 200
         self.put_status = 201
         self.get_body: Callable[[str, bytes], bytes] = lambda _path, body: body
@@ -512,6 +536,7 @@ class BenchmarkObserverTests(unittest.TestCase):
             method: str, path: str, body: bytes | None, _headers: dict[str, str] | None = None
         ) -> None:
             nonlocal request_arguments
+            self.requests.append((method, path))
             request_arguments = method, path, body
 
         def receive() -> Mock:
@@ -530,7 +555,6 @@ class BenchmarkObserverTests(unittest.TestCase):
 
             response = Mock(status=status, length=0)
             response.read.side_effect = io.BytesIO(payload).read
-            self.responses.append(response)
             return response
 
         connection.request.side_effect = send
@@ -571,21 +595,6 @@ class BenchmarkObserverTests(unittest.TestCase):
             ):
                 workload(0, 0, 64, concurrency, operation_count, method, key_count=key_count)
         self.assertEqual(self.connections, [])
-
-    def test_request_counts_and_hashes_streamed_bytes(self) -> None:
-        self.values["/value"] = b"abc"
-
-        status, response_body_bytes, response_body_digest = request(0, "GET", "/value", None)
-
-        self.assertEqual((status, response_body_bytes), (200, 3))
-        self.assertEqual(
-            response_body_digest.hex(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-        )
-        self.assertTrue(
-            all(call.args == (65536,) for call in self.responses[0].read.call_args_list)
-        )
-        self.connections[0].close.assert_called_once()
 
     def test_healthy_downloads_use_distinct_expected_values(self) -> None:
         result = self.run_workload("GET")
@@ -643,19 +652,49 @@ class BenchmarkObserverTests(unittest.TestCase):
         self.assertEqual(result["latency_ms"]["rejection"]["count"], 2)
 
     def test_reuse_reports_independent_cardinality_and_payload_cost(self) -> None:
-        result = workload(0, 0, 64, 1, 6, "GET", key_count=2)
-        self.assertEqual(result["offered"], 6)
-        self.assertEqual(result["successful"], 6)
-        self.assertEqual(result["admitted"], {"confirmed": 6, "unknown": 0})
-        self.assertEqual(result["workload"]["unique_keys"], 2)
-        self.assertEqual(result["workload"]["reused_operations"], 4)
-        self.assertEqual(result["workload"]["retained_payload_bytes"], 128)
-        self.assertEqual(len(self.values), 2)
+        for method in ("GET", "PUT"):
+            with self.subTest(method=method):
+                self.requests.clear()
+                self.values.clear()
 
-    def test_inspection_uses_the_same_request_contract(self) -> None:
-        result = self.run_workload("PUT", pressure=True, include_inspection=True)
-        self.assertEqual(result["statuses"], {"201": 2})
-        self.assertIsNotNone(result["inspection_p99_ms"])
+                result = workload(0, 0, 64, 1, 6, method, key_count=2)
+
+                self.assertEqual(result["offered"], 6)
+                self.assertEqual(result["successful"], 6)
+                self.assertEqual(result["admitted"], {"confirmed": 6, "unknown": 0})
+                self.assertEqual(result["workload"]["unique_keys"], 2)
+                self.assertEqual(result["workload"]["reused_operations"], 4)
+                self.assertEqual(result["workload"]["retained_payload_bytes"], 128)
+                self.assertEqual(len(self.values), 2)
+
+                preparation_count = 2 if method == "GET" else 0
+                if method == "GET":
+                    self.assertCountEqual(
+                        self.requests[:2], [("PUT", path) for path in self.values]
+                    )
+                self.assertEqual(
+                    Counter(self.requests[preparation_count:]),
+                    {(method, path): 3 for path in self.values},
+                )
+
+    def test_pressure_inspection_follows_every_put_attempt_only_when_enabled(self) -> None:
+        for status in (201, 503):
+            with self.subTest(status=status):
+                self.put_status = status
+                self.requests.clear()
+                without_inspection = self.run_workload("PUT", pressure=True)
+                puts = self.requests.copy()
+                self.assertIsNone(without_inspection["inspection_p99_ms"])
+                self.assertEqual(without_inspection["statuses"], {str(status): 2})
+                self.assertEqual([method for method, _ in puts], ["PUT", "PUT"])
+
+                self.requests.clear()
+                with_inspection = self.run_workload("PUT", pressure=True, include_inspection=True)
+                self.assertIsNotNone(with_inspection["inspection_p99_ms"])
+                self.assertEqual(with_inspection["statuses"], {str(status): 2})
+                self.assertEqual(
+                    self.requests, [puts[0], ("GET", "/_inspect"), puts[1], ("GET", "/_inspect")]
+                )
 
 
 if __name__ == "__main__":

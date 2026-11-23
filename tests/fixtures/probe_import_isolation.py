@@ -27,11 +27,11 @@ def main() -> None:
         try:
             with patch.object(fixture.session, "command", side_effect=compile_probe):
                 uncached_reference = CompilerProbe(fixture).reference()
-            if set(uncached_reference["artifact_manifest"]) != {
-                "libcache_probe.rlib",
-                "cache_probe.d",
+            if uncached_reference["artifact_manifest"] != {
+                "libcache_probe.rlib": "0eb3e36bfb24dcd9bb1d1bece1531216b59539a8fde17ee80224af0653c92aa3",
+                "cache_probe.d": "2188dfc2d889b53230f6891977d505642d718b940aa3eec23985afb379141dcd",
             }:
-                raise RuntimeError("probe lost an output")
+                raise RuntimeError("probe output hashes differ")
         finally:
             fixture.close()
 

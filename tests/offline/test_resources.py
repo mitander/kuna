@@ -123,28 +123,26 @@ class FixtureResourceTests(unittest.TestCase):
 
     def test_failed_root_removal_still_removes_independent_roots_and_can_retry(self) -> None:
         resources = FixtureResources()
-        removable = resources.directory(prefix="removable-", parent=self.root)
-        retained = resources.directory(prefix="retained-", parent=self.root)
+        roots = [resources.directory(prefix="owned-", parent=self.root) for _ in range(2)]
         remove_tree = shutil.rmtree
-        attempted_removals: list[Path] = []
+        failed_root: Path | None = None
 
-        def remove_unless_retained(root: Path) -> None:
-            attempted_removals.append(root)
-            if root == retained:
+        def fail_first_removal(root: Path) -> None:
+            nonlocal failed_root
+            if failed_root is None:
+                failed_root = root
                 raise PermissionError("root removal failed")
             remove_tree(root)
 
         with (
-            patch("kuna_tooling.resources.shutil.rmtree", side_effect=remove_unless_retained),
+            patch("kuna_tooling.resources.shutil.rmtree", side_effect=fail_first_removal),
             self.assertRaisesRegex(PermissionError, "root removal failed"),
         ):
             resources.close()
-        self.assertEqual(attempted_removals, [retained, removable])
-        self.assertTrue(retained.is_dir())
-        self.assertFalse(removable.exists())
+        self.assertEqual([root for root in roots if root.exists()], [failed_root])
 
         resources.close()
-        self.assertFalse(retained.exists())
+        self.assertFalse(any(root.exists() for root in roots))
 
     def test_native_composition_retains_its_live_child_root_after_cleanup_failure(self) -> None:
         for unresolved in (False, True):
