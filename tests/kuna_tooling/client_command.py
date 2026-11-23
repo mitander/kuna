@@ -6,7 +6,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from subprocess import Popen
 from types import FrameType
@@ -88,8 +88,9 @@ class ClientCommands:
         self._owned.remove(process)
 
     def close(self) -> None:
-        for process in self._owned.copy():
-            self._retire(process)
+        with ExitStack() as cleanup:
+            for process in self._owned:
+                cleanup.callback(self._retire, process)
 
     def run(
         self,

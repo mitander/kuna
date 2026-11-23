@@ -13,11 +13,8 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        with (
-            patch.dict(os.environ, {"SCCACHE_BINARY": "/fixture/sccache"}),
-            patch("kuna_tooling.client_fixture.unused_port", return_value=12345),
-        ):
-            fixture = ClientFixture(root, root, mode="direct")
+        with patch.dict(os.environ, {"SCCACHE_BINARY": "/fixture/sccache"}):
+            fixture = ClientFixture(root, root)
 
         def compile_probe(arguments: list[str], name: str, **kwargs: object) -> dict[str, int]:
             if arguments[0] != "rustc":

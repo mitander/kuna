@@ -17,7 +17,7 @@ class SuccessfulResult(CommandResult):
 if __name__ == "__main__":
     evidence = Path(os.environ["KUNA_ARTIFACT_DIR"])
     with FixtureResources() as cleanup:
-        fixture = ClientFixture(evidence, evidence, mode="direct", backend_port=12345)
+        fixture = ClientFixture(evidence, evidence, cache_endpoint="http://127.0.0.1:12345")
         cleanup.callback(lambda: reject_retained_credentials(evidence, [os.environ["SENTINEL"]]))
         cleanup.callback(fixture.close)
         result: SuccessfulResult = {

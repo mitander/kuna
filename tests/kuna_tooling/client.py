@@ -22,38 +22,70 @@ from kuna_tooling.client_evidence import (
     verify_workers,
     verify_writer,
 )
-from kuna_tooling.client_fixture import BACKEND_CAPACITY_BYTES, ClientFixture
+from kuna_tooling.client_fixture import ClientFixture
 from kuna_tooling.client_records import BuildResult, ProbeResult
 from kuna_tooling.compiler_probe import CompilerProbe
 from kuna_tooling.evidence_files import EvidenceFiles
 from kuna_tooling.measurement import measurement_identity, write_json
 from kuna_tooling.resources import FixtureResources
 from kuna_tooling.ripgrep import BUILD_JOBS, RipgrepWorkload
+from kuna_tooling.server import Daemon, unused_port
+
+BACKEND_CAPACITY_BYTES = 1024 * 1048576
 
 
 class ClientSuite:
-    def __init__(self, fixture: ClientFixture) -> None:
+    def __init__(
+        self,
+        fixture: ClientFixture,
+        *,
+        backend: int | Path,
+        operator_socket: Path | None = None,
+    ) -> None:
+        self.backend = backend
+        self.operator_socket = operator_socket
+        self.daemon: Daemon | None = None
         self.fixture = fixture
         self.workload = RipgrepWorkload(fixture)
         self.probe = CompilerProbe(fixture)
 
+    def start_backend(self, root_name: str) -> None:
+        if self.daemon is not None:
+            raise RuntimeError("previous backend has not retired")
+        root = self.fixture.work / root_name
+        root.mkdir(mode=0o700, exist_ok=True)
+        self.daemon = Daemon(
+            root,
+            disk_bytes_max=BACKEND_CAPACITY_BYTES,
+            unix_socket=self.backend if isinstance(self.backend, Path) else None,
+            operator_socket=self.operator_socket,
+        )
+        if isinstance(self.backend, int):
+            self.daemon.port = self.backend
+        self.daemon.start()
+        if self.daemon.process is None:
+            raise RuntimeError("backend is not running")
+
+    def stop_backend(self) -> None:
+        if self.daemon is not None:
+            self.daemon.stop(crash=True, remove_socket=isinstance(self.backend, Path))
+            self.daemon = None
+
     def capture(self, name: str) -> None:
-        fixture = self.fixture
-        if fixture.daemon is None:
+        if self.daemon is None:
             raise RuntimeError("diagnostic capture requires a running backend")
-        status, body = fixture.daemon.request("GET", "/_inspect")
+        status, body = self.daemon.request("GET", "/_inspect")
         if status != 200:
             raise RuntimeError("diagnostic capture failed")
-        write_json(fixture.evidence / f"{name}-capture.json", json.loads(body))
+        write_json(self.fixture.evidence / f"{name}-capture.json", json.loads(body))
 
     def wait_for_interrupted_upload(self) -> None:
-        fixture = self.fixture
-        if fixture.daemon is None:
+        if self.daemon is None:
             raise RuntimeError("interrupted upload cleanup requires a running backend")
         # Client failure does not settle backend work. Observe physical cleanup before
         # the single repair, never retrying a compiler against its previous outputs.
         deadline_seconds = time.monotonic() + 2
-        while any(fixture.daemon.root.glob(".upload-*")):
+        while any(self.daemon.root.glob(".upload-*")):
             if time.monotonic() >= deadline_seconds:
                 raise RuntimeError("interrupted upload did not retire before repair")
             time.sleep(0.01)
@@ -61,16 +93,16 @@ class ClientSuite:
     def run(self) -> BuildResult:
         """Run and check the writer recipe, leaving its backend available for readers."""
         fixture = self.fixture
-        fixture.start_backend("cache")
+        self.start_backend("cache")
         reference = self.workload.build("uncached-clean", cached=False)
         self.workload.build("populate")
         self.workload.build("warm")
         self.capture("warm")
-        fixture.stop_backend()
-        fixture.start_backend("cache")
+        self.stop_backend()
+        self.start_backend("cache")
         self.workload.build("crash-restart")
-        fixture.stop_backend()
-        fixture.start_backend("empty-cache")
+        self.stop_backend()
+        self.start_backend("empty-cache")
         self.workload.build("empty-restart")
         verify_writer(fixture.results)
         return reference
@@ -79,14 +111,14 @@ class ClientSuite:
         fixture = self.fixture
         reference = self.probe.reference()
         environment = fixture.start_cache("interrupted", overrides=self.probe.compiler_settings())
-        if fixture.proxy is None or fixture.daemon is None:
+        if fixture.proxy is None or self.daemon is None:
             raise RuntimeError("client faults require a proxy and Kuna backend")
         fixture.proxy.should_interrupt_next_put = True
         self.probe.run("interrupted", environment=environment)
         upload_faults = [record for record in fixture.proxy.records if record.get("fault")]
         if len(upload_faults) != 1:
             raise RuntimeError("expected one interrupted upload")
-        status, body = fixture.daemon.request("GET", upload_faults[0]["path"])
+        status, body = self.daemon.request("GET", upload_faults[0]["path"])
         if status != 404:
             raise RuntimeError(f"incomplete object was visible: {status}, {len(body)} bytes")
         self.capture("interrupted")
@@ -99,11 +131,11 @@ class ClientSuite:
         environment = fixture.start_cache(
             "unavailable-runtime", overrides=self.probe.compiler_settings()
         )
-        fixture.stop_backend()
+        self.stop_backend()
         self.probe.run("unavailable-runtime", environment=environment)
         startup = fixture.session.start(
             "unavailable-startup",
-            fixture.cache_endpoint(),
+            fixture.cache_endpoint,
             overrides=self.probe.compiler_settings(),
             expect_success=False,
         )
@@ -112,11 +144,10 @@ class ClientSuite:
 
 
 def prepare_workers(
-    fixture: Path, evidence: Path, cleanup: FixtureResources
+    fixture: Path, evidence: Path, cleanup: FixtureResources, backend_port: int
 ) -> list[ClientFixture]:
     worker_workspace = cleanup.directory(prefix="client-workers-", parent=fixture.parent)
     workers: list[ClientFixture] = []
-    backend_port: int | None = None
     for worker_name in ("a", "b"):
         source_root = worker_workspace / worker_name / "ripgrep"
         source_root.parent.mkdir()
@@ -134,11 +165,9 @@ def prepare_workers(
             worker_evidence,
             source_root=source_root,
             socket_path=socket_root / "sccache.sock",
-            backend_port=backend_port,
         )
         cleanup.callback(worker.close)
-        worker.start()
-        backend_port = worker.backend_port
+        worker.start_trace(backend_port)
         workers.append(worker)
     return workers
 
@@ -160,63 +189,68 @@ def simultaneous_probes(a: ClientFixture, b: ClientFixture) -> None:
         worker.session.stop("simultaneous-probe")
 
 
-def run(evidence: Path) -> None:
-    with FixtureResources() as cleanup:
-        a, b = prepare_workers(Path.cwd().resolve(), evidence, cleanup)
-        layouts: list[dict[str, object]] = []
-        for worker in (a, b):
-            environment = worker.session.environment(RipgrepWorkload(worker).compiler_settings())
-            layouts.append(
-                {
-                    "source_root": str(worker.source_root),
-                    "source_commit": subprocess.check_output(
-                        ["git", "rev-parse", "HEAD"], cwd=worker.source_root, text=True
-                    ).strip(),
-                    "lockfile_sha256": hashlib.sha256(
-                        (worker.source_root / "Cargo.lock").read_bytes()
-                    ).hexdigest(),
-                    "target": environment["CARGO_TARGET_DIR"],
-                    "client_socket": environment["SCCACHE_SERVER_UDS"],
-                    "client_configuration": environment["SCCACHE_CONF"],
-                    "environment": {
-                        name: environment.get(name)
-                        for name in (
-                            "CARGO_HOME",
-                            "CARGO_TARGET_DIR",
-                            "CARGO_INCREMENTAL",
-                            "RUSTUP_TOOLCHAIN",
-                            "RUSTFLAGS",
-                            "CARGO_ENCODED_RUSTFLAGS",
-                        )
-                    },
-                }
-            )
-        verify_workers(layouts)
-        write_json(
-            evidence / "client-identity.json",
-            measurement_identity(
-                evidence,
-                {
-                    "build_jobs": BUILD_JOBS,
-                    "incremental": False,
-                    "backend_quota_bytes": BACKEND_CAPACITY_BYTES,
-                    "key_prefix": "rust-ci/v1",
-                    "sccache_sha256": hashlib.sha256(
-                        Path(a.session.binary).read_bytes()
-                    ).hexdigest(),
-                    "workers": layouts,
+def exercise_workers(suite: ClientSuite, b: ClientFixture, evidence: Path) -> ProbeResult:
+    a = suite.fixture
+    layouts: list[dict[str, object]] = []
+    for worker in (a, b):
+        environment = worker.session.environment(RipgrepWorkload(worker).compiler_settings())
+        layouts.append(
+            {
+                "source_root": str(worker.source_root),
+                "source_commit": subprocess.check_output(
+                    ["git", "rev-parse", "HEAD"], cwd=worker.source_root, text=True
+                ).strip(),
+                "lockfile_sha256": hashlib.sha256(
+                    (worker.source_root / "Cargo.lock").read_bytes()
+                ).hexdigest(),
+                "target": environment["CARGO_TARGET_DIR"],
+                "client_socket": environment["SCCACHE_SERVER_UDS"],
+                "client_configuration": environment["SCCACHE_CONF"],
+                "environment": {
+                    name: environment.get(name)
+                    for name in (
+                        "CARGO_HOME",
+                        "CARGO_TARGET_DIR",
+                        "CARGO_INCREMENTAL",
+                        "RUSTUP_TOOLCHAIN",
+                        "RUSTFLAGS",
+                        "CARGO_ENCODED_RUSTFLAGS",
+                    )
                 },
-            ),
+            }
         )
-        suite = ClientSuite(a)
-        suite.run()
-        workload = RipgrepWorkload(b)
-        workload.build("uncached-clean", cached=False)
-        workload.build("populate")
-        workload.build("warm")
-        verify_worker(b.results)
-        simultaneous_probes(a, b)
-        reference = suite.faults()
+    verify_workers(layouts)
+    write_json(
+        evidence / "client-identity.json",
+        measurement_identity(
+            evidence,
+            {
+                "build_jobs": BUILD_JOBS,
+                "incremental": False,
+                "backend_quota_bytes": BACKEND_CAPACITY_BYTES,
+                "key_prefix": "rust-ci/v1",
+                "sccache_sha256": hashlib.sha256(Path(a.session.binary).read_bytes()).hexdigest(),
+                "workers": layouts,
+            },
+        ),
+    )
+    suite.run()
+    workload = RipgrepWorkload(b)
+    workload.build("uncached-clean", cached=False)
+    workload.build("populate")
+    workload.build("warm")
+    verify_worker(b.results)
+    simultaneous_probes(a, b)
+    return suite.faults()
+
+
+def run(source_root: Path, evidence: Path) -> None:
+    with FixtureResources() as cleanup:
+        backend_port = unused_port()
+        a, b = prepare_workers(source_root, evidence, cleanup, backend_port)
+        suite = ClientSuite(a, backend=backend_port)
+        cleanup.callback(suite.stop_backend)
+        reference = exercise_workers(suite, b, evidence)
 
     # The independent final inventory also catches omitted work. No completion can
     # precede client/backend/proxy retirement or bypass these live observations.
@@ -233,7 +267,7 @@ def main() -> None:
     argparse.ArgumentParser(description=__doc__).parse_args()
     evidence = Path(os.environ["KUNA_ARTIFACT_DIR"]).resolve()
     evidence.mkdir(parents=True, exist_ok=True)
-    run(evidence)
+    run(Path.cwd().resolve(), evidence)
 
 
 if __name__ == "__main__":

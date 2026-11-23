@@ -54,10 +54,10 @@ class ProxyFaultScheduleTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "startup is unresolved"),
                 FixtureResources() as resources,
             ):
-                fixture = ClientFixture(Path(directory), Path(directory), backend_port=12345)
+                fixture = ClientFixture(Path(directory), Path(directory))
                 resources.callback(fixture.close)
                 with self.assertRaisesRegex(RuntimeError, "thread start failed"):
-                    fixture.start()
+                    fixture.start_trace(12345)
         self.assertEqual(len(opened), 1)
         self.assertEqual(opened[0].socket.fileno(), -1)
 
@@ -110,20 +110,20 @@ class ProxyFaultScheduleTests(unittest.TestCase):
             case.backend.server_close()
             case.resources.close()
 
-    def test_backend_retirement_failure_still_closes_proxy_listener_and_thread(self) -> None:
+    def test_client_retirement_failure_still_closes_proxy_listener_and_thread(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             with patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}):
-                fixture = ClientFixture(Path(directory), Path(directory), backend_port=12345)
-                fixture.start()
+                fixture = ClientFixture(Path(directory), Path(directory))
+                fixture.start_trace(12345)
             try:
                 proxy = fixture.proxy
                 if proxy is None:
                     self.fail("trace fixture did not start its owned route")
                 with (
                     patch.object(
-                        fixture, "stop_backend", side_effect=RuntimeError("backend stop failed")
+                        fixture.session, "stop", side_effect=RuntimeError("client stop failed")
                     ),
-                    self.assertRaisesRegex(RuntimeError, "backend stop failed"),
+                    self.assertRaisesRegex(RuntimeError, "client stop failed"),
                 ):
                     fixture.close()
                 self.assertEqual(proxy.socket.fileno(), -1)
@@ -152,9 +152,9 @@ class TraceProxyTests(unittest.TestCase):
         self.resources.callback(retire_backend)
         thread.start()
         with patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}):
-            fixture = ClientFixture(self.root, self.root, backend_port=self.backend.server_port)
+            fixture = ClientFixture(self.root, self.root)
         self.resources.callback(fixture.close)
-        fixture.start()
+        fixture.start_trace(self.backend.server_port)
         if fixture.proxy is None:
             self.fail("client fixture did not start its trace route")
         self.proxy = fixture.proxy
@@ -173,17 +173,10 @@ class TraceProxyTests(unittest.TestCase):
         root.mkdir()
         evidence = root / "evidence"
         evidence.mkdir()
-        with (
-            patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}),
-            patch(
-                "kuna_tooling.client_fixture.unused_port",
-                side_effect=AssertionError("unexpected backend allocation"),
-            ),
-        ):
-            fixture = ClientFixture(root, evidence, backend_port=self.backend.server_port)
+        with patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}):
+            fixture = ClientFixture(root, evidence)
         self.resources.callback(fixture.close)
-        fixture.start()
-        self.assertEqual(fixture.backend_port, self.backend.server_port)
+        fixture.start_trace(self.backend.server_port)
         proxy = fixture.proxy
         self.assertIsNotNone(proxy)
         if proxy is None:

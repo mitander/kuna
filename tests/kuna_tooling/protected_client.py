@@ -69,28 +69,29 @@ def run(evidence: Path) -> None:
                 },
             ),
         )
+        endpoint = f"https://127.0.0.1:{proxy.port}"
         fixture = ClientFixture(
             work,
             evidence,
-            mode="direct",
-            backend_socket=proxy.upstream_socket,
-            backend_operator_socket=proxy.operator_socket,
-            cache_endpoint=f"https://127.0.0.1:{proxy.port}",
+            cache_endpoint=endpoint,
             webdav_credentials=("writer", proxy.passwords["writer"]),
             tls_ca=proxy.ca_certificate,
         )
         resources.callback(fixture.close)
-        writer_reference = ClientSuite(fixture).run()
-        if fixture.daemon is None or fixture.daemon.process is None:
+        writer = ClientSuite(
+            fixture, backend=proxy.upstream_socket, operator_socket=proxy.operator_socket
+        )
+        resources.callback(writer.stop_backend)
+        writer_reference = writer.run()
+        if writer.daemon is None or writer.daemon.process is None:
             raise RuntimeError("protected reader journey requires the populated backend")
-        before = store_snapshot(fixture.daemon.root)
+        before = store_snapshot(writer.daemon.root)
         reader_evidence = evidence / "reader"
         reader_evidence.mkdir()
         reader = ClientFixture(
             work,
             reader_evidence,
-            mode="direct",
-            cache_endpoint=f"https://127.0.0.1:{proxy.port}",
+            cache_endpoint=endpoint,
             webdav_credentials=("reader", proxy.passwords["reader"]),
             webdav_read_only=True,
             tls_ca=proxy.ca_certificate,
@@ -109,7 +110,7 @@ def run(evidence: Path) -> None:
         # READ_ONLY misses report local put_raw refusals, not writer success.
         # The shared observer keeps that exception out of strict writer acceptance.
         verify_reader(reader.results, writer_reference)
-        if store_snapshot(fixture.daemon.root) != before:
+        if store_snapshot(writer.daemon.root) != before:
             raise RuntimeError("read-only client changed independently observed stored values")
         write_json(
             evidence / "reader-store-observation.json",

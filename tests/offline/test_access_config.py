@@ -1,12 +1,16 @@
 """Offline rendering checks. Actual access enforcement belongs to the opt-in nginx suite."""
 
+import io
+import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from kuna_tooling.cli import main
 from kuna_tooling.protected_access import ProtectedNginx, render_config
 from kuna_tooling.protected_client import reject_retained_credentials
 from kuna_tooling.run import QualificationRun
@@ -118,8 +122,8 @@ class CredentialEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             artifacts = Path(directory)
             evidence = artifacts / "protected-client"
-            run = QualificationRun(root, artifacts, ["protected"])
-            with self.assertRaises(subprocess.CalledProcessError):
+
+            def exercise(run: QualificationRun) -> None:
                 run.phase(
                     "protected-client",
                     [sys.executable, str(root / "tests/fixtures/protected_command_failure.py")],
@@ -129,6 +133,20 @@ class CredentialEvidenceTests(unittest.TestCase):
                         "SCCACHE_BINARY": "/fixture/sccache",
                     },
                 )
+
+            console = io.StringIO()
+            with (
+                patch.object(QualificationRun, "execute", exercise),
+                patch("kuna_tooling.cli.platform.system", return_value="Linux"),
+                patch("kuna_tooling.cli.platform.machine", return_value="x86_64"),
+                redirect_stdout(console),
+                redirect_stderr(console),
+            ):
+                self.assertEqual(main(["qualify", "protected", "--output", directory]), 1)
+            self.assertNotIn("synthetic-test-password", console.getvalue())
+            summary = json.loads((artifacts / "summary.json").read_text())
+            self.assertEqual(summary["status"], "failed")
+            self.assertIn("non-zero exit status", summary["error"])
             self.assertIn(
                 "compile exited with status 7", (artifacts / "protected-client.log").read_text()
             )
