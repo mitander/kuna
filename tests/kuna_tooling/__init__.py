@@ -1,5 +1,5 @@
 """External Kuna fixtures, experiments and retained-evidence verification.
 
-The run coordinator owns preparation and suite selection. Scenario modules own
-ordered workloads and independent observations, not qualification policy.
+Hosted routing selects jobs. The run coordinator executes the selected work and
+requires independent evidence checks before reporting success.
 """

@@ -208,38 +208,38 @@ class ClientObservationTests(unittest.TestCase):
             verify_startup(traces)
 
     def test_faults_use_uncached_probe_not_mutual_agreement_and_reject_invalid_output(self) -> None:
-        reference = {
+        uncached_reference = {
             "exit_code": 0,
             "artifact_sha256": "c" * 64,
             "artifact_manifest": {"libcache_probe.rlib": "c" * 64, "cache_probe.d": "d" * 64},
         }
-        records = self.writer()
-        for name in (
-            "interrupted",
-            "repaired",
-            "probe-warm",
-            "invalid-source",
-            "unavailable-runtime",
-            "unavailable-startup",
+        writer_builds = self.writer()
+        probes: dict[str, dict[str, object]] = {}
+        for name, hits, misses, writes, write_errors in (
+            ("interrupted", 0, 1, 0, 1),
+            ("repaired", 0, 1, 1, 0),
+            ("probe-warm", 1, 0, 0, 0),
+            ("invalid-source", 0, 1, 0, 0),
+            ("unavailable-runtime", 0, 1, 0, 0),
+            ("unavailable-startup", 0, 1, 0, 0),
         ):
-            records.append(
-                {
-                    "name": name,
-                    **deepcopy(reference),
+            probes[name] = {
+                "name": name,
+                **deepcopy(uncached_reference),
+                "stats": {
                     "stats": {
-                        "stats": {
-                            "cache_hits": {"counts": {"Rust": int(name == "probe-warm")}},
-                            "cache_write_errors": int(name == "interrupted"),
-                            "cache_misses": {"counts": {"Rust": int(name != "probe-warm")}},
-                            "cache_writes": int(name == "repaired"),
-                        }
-                    },
-                }
-            )
-        records[8].update(
+                        "cache_hits": {"counts": {"Rust": hits}},
+                        "cache_write_errors": write_errors,
+                        "cache_misses": {"counts": {"Rust": misses}},
+                        "cache_writes": writes,
+                    }
+                },
+            }
+        probes["invalid-source"].update(
             exit_code=1, artifact_sha256=None, artifact_manifest={"cache_probe.d": "d" * 64}
         )
-        records[10]["exit_code"] = 1
+        probes["unavailable-startup"]["exit_code"] = 1
+        records = [*writer_builds, *probes.values()]
         fault = {
             "fault": "interrupted_upstream_put",
             "method": "PUT",
@@ -247,7 +247,8 @@ class ClientObservationTests(unittest.TestCase):
             "forwarded_bytes": 1,
             "request_bytes": 2,
         }
-        verify_faults(records, reference, [fault], b"error[E0425]")
+        verify_faults(records, uncached_reference, [fault], b"error[E0425]")
+
         for change in (
             {"exit_code": 0},
             {"artifact_sha256": "c" * 64},
@@ -255,20 +256,25 @@ class ClientObservationTests(unittest.TestCase):
             {"stats": {"stats": {"cache_hits": {"counts": {"Rust": 1}}}}},
         ):
             changed = deepcopy(records)
-            changed[8].update(change)
+            invalid_source = next(
+                record for record in changed if record["name"] == "invalid-source"
+            )
+            invalid_source.update(change)
             with self.subTest(change=change), self.assertRaises(ValueError):
-                verify_faults(changed, reference, [fault], b"error[E0425]")
+                verify_faults(changed, uncached_reference, [fault], b"error[E0425]")
+
         changed = deepcopy(records)
-        for record in changed[5:]:
+        for record in changed[len(writer_builds) :]:
             if record["name"] in ("interrupted", "repaired", "probe-warm", "unavailable-runtime"):
                 record["artifact_sha256"] = "e" * 64
         with self.assertRaisesRegex(ValueError, "uncached control"):
-            verify_faults(changed, reference, [fault], b"error[E0425]")
+            verify_faults(changed, uncached_reference, [fault], b"error[E0425]")
+
         for observed, log in (([], b"E0425"), ([fault], b"backend error")):
             with self.assertRaises(ValueError):
-                verify_faults(records, reference, observed, log)
+                verify_faults(records, uncached_reference, observed, log)
         with self.assertRaisesRegex(ValueError, "inventory"):
-            verify_faults(records[:-1], reference, [fault], b"E0425")
+            verify_faults(records[:-1], uncached_reference, [fault], b"E0425")
 
     def test_reader_exception_does_not_relax_writers_or_allow_changed_artifacts(self) -> None:
         records = [

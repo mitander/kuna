@@ -16,18 +16,21 @@ def main() -> None:
         with patch.dict(os.environ, {"SCCACHE_BINARY": "/fixture/sccache"}):
             fixture = ClientFixture(root, root)
 
-        def compile_probe(arguments: list[str], name: str, **kwargs: object) -> dict[str, int]:
+        def compile_probe(arguments: list[str], _name: str, **_options: object) -> dict[str, int]:
             if arguments[0] != "rustc":
                 raise RuntimeError("uncached probe did not use rustc")
-            output = Path(arguments[-1])
-            (output / "libcache_probe.rlib").write_bytes(b"archive")
-            (output / "cache_probe.d").write_bytes(b"dependencies")
+            output_root = Path(arguments[-1])
+            (output_root / "libcache_probe.rlib").write_bytes(b"archive")
+            (output_root / "cache_probe.d").write_bytes(b"dependencies")
             return {"exit_code": 0}
 
         try:
             with patch.object(fixture.session, "command", side_effect=compile_probe):
-                reference = CompilerProbe(fixture).reference()
-            if set(reference["artifact_manifest"]) != {"libcache_probe.rlib", "cache_probe.d"}:
+                uncached_reference = CompilerProbe(fixture).reference()
+            if set(uncached_reference["artifact_manifest"]) != {
+                "libcache_probe.rlib",
+                "cache_probe.d",
+            }:
                 raise RuntimeError("probe lost an output")
         finally:
             fixture.close()

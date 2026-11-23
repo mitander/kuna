@@ -16,6 +16,7 @@ from typing import BinaryIO
 from kuna_tooling.evidence_json import object_record, require
 
 JSON_BYTES_MAX = 4 * 1024 * 1024
+RETAINED_BINARY_BYTES_MAX = 128 * 1024 * 1024
 TOTAL_BYTES_MAX = 512 * 1024 * 1024
 FILES_MAX = 4000
 
@@ -38,6 +39,7 @@ class EvidenceFiles:
             and all(character.isprintable() for character in relative),
             "unsafe evidence path",
         )
+
         self.file_read_count += 1
         require(self.file_read_count <= FILES_MAX, "evidence file count exceeds bound")
 
@@ -53,6 +55,7 @@ class EvidenceFiles:
                 path_parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd
             )
             opened_descriptors.callback(os.close, file_fd)
+
             file_stat_before = os.fstat(file_fd)
             require(
                 stat.S_ISREG(file_stat_before.st_mode) and file_stat_before.st_nlink == 1,
@@ -63,8 +66,12 @@ class EvidenceFiles:
             require(
                 self.budgeted_bytes <= TOTAL_BYTES_MAX, "evidence reads exceed total byte bound"
             )
+
+            # The stream closes its duplicate; the original descriptor still identifies
+            # the same file for the post-read check.
             with os.fdopen(os.dup(file_fd), "rb") as stream:
                 yield stream, file_stat_before.st_size
+
             file_stat_after = os.fstat(file_fd)
             require(
                 (
@@ -82,9 +89,9 @@ class EvidenceFiles:
 
     def read(self, relative: str) -> bytes:
         with self.file(relative) as (stream, file_size_bytes):
-            file_contents = stream.read(file_size_bytes + 1)
-            require(len(file_contents) == file_size_bytes, "evidence file size changed")
-            return file_contents
+            contents_bytes = stream.read(file_size_bytes + 1)
+            require(len(contents_bytes) == file_size_bytes, "evidence file size changed")
+            return contents_bytes
 
     def sha256(self, relative: str, limit_bytes: int = JSON_BYTES_MAX) -> str:
         with self.file(relative, limit_bytes) as (stream, file_size_bytes):
@@ -102,6 +109,6 @@ class EvidenceFiles:
         return object_record(json.loads(self.read(relative)))
 
     def completed(self, relative: str) -> dict[str, object]:
-        value = self.json(relative)
-        require(value.get("completed") is True, "missing completion in " + relative)
-        return value
+        completion_record = self.json(relative)
+        require(completion_record.get("completed") is True, "missing completion in " + relative)
+        return completion_record

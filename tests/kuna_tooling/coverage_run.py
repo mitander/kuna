@@ -42,6 +42,12 @@ class CoverageSummary(CoverageIdentity, total=False):
     elapsed_seconds: float
 
 
+class _TerminationObservation(TypedDict):
+    termination: str
+    pid: int
+    parser_lines: int
+
+
 def profiling_flags(system: str) -> str:
     if system == "Linux":
         # ELF continuous profiling relocates instrumented counters into the mapped profile.
@@ -58,6 +64,7 @@ def parse_environment(output: str) -> dict[str, str]:
         if key in environment:
             raise ValueError("duplicate cargo-llvm-cov environment assignment")
         environment[key] = value
+
     if environment.get("CARGO_LLVM_COV") != "1" or "RUSTC_WRAPPER" not in environment:
         raise ValueError("cargo-llvm-cov did not enable instrumentation")
     return environment
@@ -65,12 +72,13 @@ def parse_environment(output: str) -> dict[str, str]:
 
 def executed_lines(report: object, suffix: str) -> int:
     for dataset in records(object_record(report)["data"]):
-        for record in records(dataset["files"]):
-            if text(record["filename"]).endswith("/" + suffix):
-                lines = object_record(object_record(record["summary"])["lines"])
-                covered = integer(lines["covered"])
-                if covered > 0:
-                    return covered
+        for file_record in records(dataset["files"]):
+            if text(file_record["filename"]).endswith("/" + suffix):
+                summary = object_record(file_record["summary"])
+                lines = object_record(summary["lines"])
+                covered_line_count = integer(lines["covered"])
+                if covered_line_count > 0:
+                    return covered_line_count
     raise ValueError(f"no executed Rust lines in {suffix}")
 
 
@@ -83,17 +91,18 @@ def check_covered_functions(output: str, markers: tuple[str, ...]) -> None:
 
 
 def check_python_report(report: object) -> None:
-    data = object_record(report)
-    if object_record(data["meta"]).get("branch_coverage") is not True:
+    report_record = object_record(report)
+    if object_record(report_record["meta"]).get("branch_coverage") is not True:
         raise ValueError("Python branch coverage was not collected")
-    files = object_record(data["files"])
+
+    files = object_record(report_record["files"])
     for path in (
         "tests/kuna_tooling/verify_evidence.py",
         "tests/kuna_tooling/run.py",
         "tests/kuna_tooling/coverage_run.py",
     ):
-        lines = array(object_record(files[path])["executed_lines"])
-        if not lines or any(integer(line) <= 0 for line in lines):
+        line_numbers = array(object_record(files[path])["executed_lines"])
+        if not line_numbers or any(integer(line_number) <= 0 for line_number in line_numbers):
             raise ValueError(f"no executed Python lines in {path}")
 
 
@@ -101,11 +110,12 @@ class CoverageRun:
     def __init__(self, root: Path, output: Path) -> None:
         self.root = root
         self.output = output
-        self.target = root / ".build/coverage-target"
+        self.instrumented_target_dir = root / ".build/coverage-target"
         self.llvm_cov = str(root / ".dev-tools/bin/cargo-llvm-cov")
-        self.environment = dict(os.environ)
+
         # Coverage owns its compiler flags, wrappers and output paths. Don't inherit flags from
         # another coverage run or a compiler cache. The parent shell is unchanged.
+        self.environment = dict(os.environ)
         for key in tuple(self.environment):
             if key.startswith(("CARGO_LLVM_COV", "__CARGO_LLVM_COV", "LLVM_")) or key in (
                 "RUSTC_WRAPPER",
@@ -115,9 +125,9 @@ class CoverageRun:
             ):
                 del self.environment[key]
         self.environment.update(
-            CARGO_TARGET_DIR=str(self.target),
-            CARGO_LLVM_COV_TARGET_DIR=str(self.target),
-            CARGO_LLVM_COV_BUILD_DIR=str(self.target),
+            CARGO_TARGET_DIR=str(self.instrumented_target_dir),
+            CARGO_LLVM_COV_TARGET_DIR=str(self.instrumented_target_dir),
+            CARGO_LLVM_COV_BUILD_DIR=str(self.instrumented_target_dir),
             CARGO_LLVM_COV_SETUP="no",
             CARGO_NET_OFFLINE="true",
             CARGO_INCREMENTAL="0",
@@ -128,6 +138,7 @@ class CoverageRun:
             COVERAGE_FILE=str(output / "python/.coverage"),
             COVERAGE_RCFILE=str(root / ".coveragerc"),
         )
+
         self.summary: CoverageSummary = {
             "status": "running",
             "platform": platform.platform(),
@@ -156,13 +167,15 @@ class CoverageRun:
         }
         self.summary["phases"].append(phase)
         self.save()
-        print(f"+ {name}. Log: {self.output / phase['log']}", flush=True)
-        started = time.monotonic()
-        destination = self.output / (output or phase["log"])
+        log_path = self.output / phase["log"]
+        print(f"+ {name}. Log: {log_path}", flush=True)
+        phase_started_at_seconds = time.monotonic()
+        stdout_path = self.output / output if output else log_path
+
         try:
-            with ExitStack() as opened:
-                log = opened.enter_context((self.output / phase["log"]).open("wb"))
-                stdout = opened.enter_context(destination.open("wb")) if output else log
+            with ExitStack() as command_files:
+                log = command_files.enter_context(log_path.open("wb"))
+                stdout = command_files.enter_context(stdout_path.open("wb")) if output else log
                 subprocess.run(
                     arguments,
                     cwd=self.root,
@@ -175,38 +188,40 @@ class CoverageRun:
         finally:
             if phase["status"] == "running":
                 phase["status"] = "failed"
-            phase["elapsed_seconds"] = round(time.monotonic() - started, 3)
+            phase["elapsed_seconds"] = round(time.monotonic() - phase_started_at_seconds, 3)
             self.save()
-        return destination
+        return stdout_path
 
     def profile_environment(self, prefix: str, *, continuous: bool = False) -> dict[str, str]:
         environment = dict(self.environment)
-        marker = "%c" if continuous else ""
-        environment["LLVM_PROFILE_FILE"] = str(self.target / f"{prefix}-%p-%m{marker}.profraw")
+        continuous_marker = "%c" if continuous else ""
+        profile_pattern = f"{prefix}-%p-%m{continuous_marker}.profraw"
+        environment["LLVM_PROFILE_FILE"] = str(self.instrumented_target_dir / profile_pattern)
         return environment
 
     def prepare(self) -> tuple[Path, str]:
         manifest = source_manifest(self.root)
         (self.output / "source-sha256.txt").write_text(manifest)
         self.summary["source_manifest_sha256"] = hashlib.sha256(manifest.encode()).hexdigest()
+
         self.command("rust-version", ["rustc", "-vV"])
         self.command("cargo-version", ["cargo", "-vV"])
         self.command("python-version", [sys.executable, "--version"])
         self.command("llvm-cov-version", [self.llvm_cov, "llvm-cov", "--version"])
         self.command("coverage-version", [sys.executable, "-m", "coverage", "--version"])
-        library = (
-            self.command("llvm-path", ["rustc", "--print", "target-libdir"]).read_text().strip()
-        )
-        llvm_bin = Path(library).parent / "bin"
-        exported = self.command(
+        rust_libdir_path = self.command("llvm-path", ["rustc", "--print", "target-libdir"])
+        llvm_bin = Path(rust_libdir_path.read_text().strip()).parent / "bin"
+
+        instrumentation_path = self.command(
             "instrumentation", [self.llvm_cov, "llvm-cov", "show-env", "--no-cfg-coverage"]
         )
-        self.environment.update(parse_environment(exported.read_text()))
+        self.environment.update(parse_environment(instrumentation_path.read_text()))
+        # Raw profiles share the instrumented target; clean it under the coverage lock.
         self.command("clean", [self.llvm_cov, "llvm-cov", "clean", "--workspace"])
         return llvm_bin, manifest
 
-    def build_and_test(self) -> Path:
-        messages = self.command(
+    def _build_instrumented_binary(self) -> Path:
+        messages_path = self.command(
             "build",
             [
                 "cargo",
@@ -223,8 +238,9 @@ class CoverageRun:
             output="build-messages.jsonl",
             environment=self.profile_environment("build"),
         )
+
         binaries: list[Path] = []
-        for line in messages.read_text().splitlines():
+        for line in messages_path.read_text().splitlines():
             message = object_record(json.loads(line))
             if (
                 message.get("reason") == "compiler-artifact"
@@ -234,9 +250,13 @@ class CoverageRun:
                 binaries.append(Path(text(message["executable"])))
         if len(binaries) != 1:
             raise ValueError("Cargo did not report exactly one instrumented Kuna executable")
-        binary = binaries[0]
-        self.summary["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
-        self.environment["KUNA_BINARY"] = str(binary)
+        return binaries[0]
+
+    def build_and_test(self) -> Path:
+        instrumented_binary = self._build_instrumented_binary()
+        self.summary["binary_sha256"] = hashlib.sha256(instrumented_binary.read_bytes()).hexdigest()
+        self.environment["KUNA_BINARY"] = str(instrumented_binary)
+
         self.command(
             "rust-tests",
             ["cargo", "test", "--offline", "--locked", "--release", "--workspace"],
@@ -261,6 +281,8 @@ class CoverageRun:
             ],
             environment=self.profile_environment("native"),
         )
+
+        # Trace Python tests while their Kuna children write continuous Rust profiles.
         (self.output / "python").mkdir()
         self.command(
             "python-tests",
@@ -280,34 +302,50 @@ class CoverageRun:
             ],
             environment=self.profile_environment("python", continuous=True),
         )
-        return binary
+        return instrumented_binary
+
+    def _merge_rust_profiles(
+        self,
+        llvm_bin: Path,
+        phase_name: str,
+        raw_profiles: list[Path],
+        indexed_profile: Path,
+    ) -> None:
+        self.command(
+            phase_name,
+            [
+                str(llvm_bin / "llvm-profdata"),
+                "merge",
+                "-sparse",
+                *map(str, raw_profiles),
+                "-o",
+                str(indexed_profile),
+            ],
+        )
 
     def verify_collection(self, llvm_bin: Path, binary: Path) -> None:
-        observations: list[dict[str, object]] = []
+        observations: list[_TerminationObservation] = []
         for termination in ("term", "kill"):
-            result = self.command(
-                "probe-" + termination,
+            probe_prefix = "probe-" + termination
+            probe_result_path = self.command(
+                probe_prefix,
                 [sys.executable, "-m", "kuna_tooling.coverage_probe", termination],
-                output=f"probe-{termination}.json",
-                environment=self.profile_environment("probe-" + termination, continuous=True),
+                output=f"{probe_prefix}.json",
+                environment=self.profile_environment(probe_prefix, continuous=True),
             )
-            pid = integer(object_record(json.loads(result.read_text()))["pid"])
-            profiles = list(self.target.glob(f"probe-{termination}-{pid}-*.profraw"))
-            if len(profiles) != 1:
+            probe_result = object_record(json.loads(probe_result_path.read_text()))
+            pid = integer(probe_result["pid"])
+            raw_profiles = list(
+                self.instrumented_target_dir.glob(f"{probe_prefix}-{pid}-*.profraw")
+            )
+            if len(raw_profiles) != 1:
                 raise ValueError(f"missing or ambiguous profile after {termination}")
-            indexed = self.output / f"probe-{termination}.profdata"
-            self.command(
-                "merge-" + termination,
-                [
-                    str(llvm_bin / "llvm-profdata"),
-                    "merge",
-                    "-sparse",
-                    str(profiles[0]),
-                    "-o",
-                    str(indexed),
-                ],
+
+            indexed_profile = self.output / f"{probe_prefix}.profdata"
+            self._merge_rust_profiles(
+                llvm_bin, "merge-" + termination, raw_profiles, indexed_profile
             )
-            exported = self.command(
+            parser_report_path = self.command(
                 "inspect-" + termination,
                 [
                     str(llvm_bin / "llvm-cov"),
@@ -316,47 +354,43 @@ class CoverageRun:
                     "--skip-functions",
                     "--skip-expansions",
                     "--instr-profile",
-                    str(indexed),
+                    str(indexed_profile),
                 ],
-                output=f"probe-{termination}-coverage.json",
+                output=f"{probe_prefix}-coverage.json",
             )
-            covered = executed_lines(
-                json.loads(exported.read_text()), "crates/kuna-server/src/protocol.rs"
+            parser_line_count = executed_lines(
+                json.loads(parser_report_path.read_text()), "crates/kuna-server/src/protocol.rs"
             )
-            observations.append({"termination": termination, "pid": pid, "parser_lines": covered})
+            observations.append(
+                {"termination": termination, "pid": pid, "parser_lines": parser_line_count}
+            )
 
-        counts: dict[str, int] = {}
+        profile_counts: dict[str, int] = {}
         for prefix, markers in (
             ("rust", ("unit_", "sim_")),
             ("native", ("native_",)),
             ("python", ("protocol",)),
         ):
-            profiles = sorted(self.target.glob(prefix + "-*.profraw"))
-            if not profiles:
+            raw_profiles = sorted(self.instrumented_target_dir.glob(prefix + "-*.profraw"))
+            if not raw_profiles:
                 raise ValueError(f"no {prefix} coverage profiles")
-            counts[prefix] = len(profiles)
-            indexed = self.output / f"{prefix}.profdata"
-            self.command(
-                "merge-family-" + prefix,
-                [
-                    str(llvm_bin / "llvm-profdata"),
-                    "merge",
-                    "-sparse",
-                    *map(str, profiles),
-                    "-o",
-                    str(indexed),
-                ],
+            profile_counts[prefix] = len(raw_profiles)
+
+            indexed_profile = self.output / f"{prefix}.profdata"
+            self._merge_rust_profiles(
+                llvm_bin, "merge-family-" + prefix, raw_profiles, indexed_profile
             )
-            covered = self.command(
+            covered_functions_path = self.command(
                 "covered-family-" + prefix,
-                [str(llvm_bin / "llvm-profdata"), "show", "--covered", str(indexed)],
+                [str(llvm_bin / "llvm-profdata"), "show", "--covered", str(indexed_profile)],
             )
-            check_covered_functions(covered.read_text(), markers)
-        self.summary["profiles"] = counts
+            check_covered_functions(covered_functions_path.read_text(), markers)
+
+        self.summary["profiles"] = profile_counts
         (self.output / "collection.json").write_text(json.dumps(observations, indent=2) + "\n")
 
     def reports(self) -> None:
-        rust = self.output / "rust"
+        rust_report_dir = self.output / "rust"
         self.command(
             "rust-html",
             [
@@ -370,27 +404,32 @@ class CoverageRun:
                 r"/xtask/|/simulation(\.rs$|/)|/replay\.rs$|/native_tests/|/files/faults\.rs$",
                 "--html",
                 "--output-dir",
-                str(rust),
+                str(rust_report_dir),
             ],
         )
-        python = self.output / "python"
+
+        python_report_dir = self.output / "python"
         self.command(
-            "python-html", [sys.executable, "-m", "coverage", "html", "-d", str(python / "html")]
+            "python-html",
+            [sys.executable, "-m", "coverage", "html", "-d", str(python_report_dir / "html")],
         )
+        python_report_path = python_report_dir / "coverage.json"
         self.command(
-            "python-json",
-            [sys.executable, "-m", "coverage", "json", "-o", str(python / "coverage.json")],
+            "python-json", [sys.executable, "-m", "coverage", "json", "-o", str(python_report_path)]
         )
-        check_python_report(json.loads((python / "coverage.json").read_text()))
-        for path in (rust / "html/index.html", python / "html/index.html"):
-            if not path.is_file() or path.stat().st_size == 0:
-                raise ValueError(f"missing coverage report: {path}")
+
+        check_python_report(json.loads(python_report_path.read_text()))
+        for report_dir in (rust_report_dir, python_report_dir):
+            html_index_path = report_dir / "html/index.html"
+            if not html_index_path.is_file() or html_index_path.stat().st_size == 0:
+                raise ValueError(f"missing coverage report: {html_index_path}")
 
     def execute(self) -> None:
         llvm_bin, manifest = self.prepare()
-        binary = self.build_and_test()
-        self.verify_collection(llvm_bin, binary)
+        instrumented_binary = self.build_and_test()
+        self.verify_collection(llvm_bin, instrumented_binary)
         self.reports()
+
         if source_manifest(self.root) != manifest:
             raise ValueError("source changed during coverage collection")
         self.summary["status"] = "passed"
@@ -419,7 +458,7 @@ def main(arguments: list[str] | None = None) -> int:
 
     (ROOT / ".build").mkdir(exist_ok=True)
     run = CoverageRun(ROOT, output)
-    started = time.monotonic()
+    run_started_at_seconds = time.monotonic()
     with (ROOT / ".build/coverage.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -439,8 +478,9 @@ def main(arguments: list[str] | None = None) -> int:
             print(f"FAILED: {error}. See {output / 'summary.json'}", file=sys.stderr)
             return 1
         finally:
-            run.summary["elapsed_seconds"] = round(time.monotonic() - started, 3)
+            run.summary["elapsed_seconds"] = round(time.monotonic() - run_started_at_seconds, 3)
             run.save()
+
     print(f"Rust coverage: {output / 'rust/html/index.html'}")
     print(f"Python coverage: {output / 'python/html/index.html'}")
     return 0

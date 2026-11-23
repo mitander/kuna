@@ -61,7 +61,7 @@ class TraceProxy(http.server.ThreadingHTTPServer):
             self.address_family = socket.AF_UNIX
         self._serving_thread: threading.Thread | None = None
         self._handler_lock = threading.Lock()
-        self._handlers: list[threading.Thread] = []
+        self._handler_threads: list[threading.Thread] = []
         super().__init__(("127.0.0.1", 0), TraceHandler)
         self.backend_port = backend_port
         self.trace_path = trace_path
@@ -79,10 +79,10 @@ class TraceProxy(http.server.ThreadingHTTPServer):
             raise RuntimeError("trace proxy is already started")
         if self.socket.fileno() < 0:
             raise RuntimeError("trace proxy listener is closed")
-        thread = threading.Thread(target=self.serve_forever, daemon=True)
-        self._serving_thread = thread
+        serving_thread = threading.Thread(target=self.serve_forever, daemon=True)
+        self._serving_thread = serving_thread
         try:
-            thread.start()
+            serving_thread.start()
         except BaseException:
             self.server_close()
             # An interrupted start can create a thread before its identity is observable.
@@ -92,18 +92,20 @@ class TraceProxy(http.server.ThreadingHTTPServer):
     def process_request(self, request: object, client_address: object) -> None:
         if not isinstance(request, socket.socket):
             raise TypeError("trace proxy requires a stream socket")
-        # Register before start, so stopping the serving loop also stops handler admission.
-        # Daemon threads still need explicit retirement before diagnostic/root release.
-        thread = threading.Thread(
+
+        # An interrupted start may leave a handler running, so register it before issuing start.
+        handler_thread = threading.Thread(
             target=self.process_request_thread, args=(request, client_address), daemon=True
         )
         with self._handler_lock:
-            self._handlers = [
-                item for item in self._handlers if item.ident is None or item.is_alive()
+            self._handler_threads = [
+                thread
+                for thread in self._handler_threads
+                if thread.ident is None or thread.is_alive()
             ]
-            self._handlers.append(thread)
+            self._handler_threads.append(handler_thread)
         try:
-            thread.start()
+            handler_thread.start()
         except BaseException:
             self.shutdown_request(request)
             raise
@@ -118,17 +120,19 @@ class TraceProxy(http.server.ThreadingHTTPServer):
 
     def _retire_handlers(self) -> None:
         with self._handler_lock:
-            handlers = list(self._handlers)
-        deadline = time.monotonic() + RETIREMENT_SECONDS
+            handler_threads = list(self._handler_threads)
+        retirement_deadline = time.monotonic() + RETIREMENT_SECONDS
 
-        def retire(thread: threading.Thread) -> None:
-            retire_thread(thread, timeout_seconds=max(0, deadline - time.monotonic()))
+        def retire_within_budget(thread: threading.Thread) -> None:
+            remaining_seconds = max(0, retirement_deadline - time.monotonic())
+            retire_thread(thread, timeout_seconds=remaining_seconds)
 
-        with ExitStack() as cleanup:
-            for thread in handlers:
-                cleanup.callback(retire, thread)
+        with ExitStack() as retirements:
+            for thread in handler_threads:
+                retirements.callback(retire_within_budget, thread)
+
         with self._handler_lock:
-            self._handlers.clear()
+            self._handler_threads.clear()
 
     def stop(self) -> None:
         """Stop admission, then drain every owned thread without inventing request settlement.
@@ -174,7 +178,6 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
             return None
 
         request_body = self.rfile.read(declared_body_bytes)
-
         event: TraceEvent = {
             "phase": proxy.phase,
             "time": time.time(),
@@ -205,22 +208,26 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
         if request is not None:
             self.forward_request(*request)
 
+    def _disconnect_client(self) -> None:
+        self.close_connection = True
+        self.connection.shutdown(socket.SHUT_RDWR)
+
     def forward_request(self, request_body: bytes, event: TraceEvent) -> None:
         """Forward and record one parsed request, including maintained upload interruption."""
         proxy = self.server
         if not isinstance(proxy, TraceProxy):
             raise RuntimeError("trace handler requires its owning proxy")
-        upstream = (
+        backend_connection = (
             UnixHTTPConnection(proxy.backend_socket)
             if proxy.backend_socket is not None
             else http.client.HTTPConnection("127.0.0.1", proxy.backend_port, timeout=20)
         )
-        upstream_headers = {
+        backend_headers = {
             key: value
             for key, value in self.headers.items()
             if key.lower() not in {"host", "connection", "transfer-encoding"}
         }
-        upstream_headers["Connection"] = "close"
+        backend_headers["Connection"] = "close"
 
         with proxy.lock:
             should_interrupt_put = (
@@ -233,17 +240,17 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
 
         try:
             if should_interrupt_put:
-                upstream.putrequest(self.command, self.path)
-                for key, value in upstream_headers.items():
-                    upstream.putheader(key, value)
-                upstream.endheaders()
+                backend_connection.putrequest(self.command, self.path)
+                for key, value in backend_headers.items():
+                    backend_connection.putheader(key, value)
+                backend_connection.endheaders()
 
                 partial_request_body = request_body[: max(1, len(request_body) // 2)]
-                upstream.send(partial_request_body)
-                if upstream.sock is None:
+                backend_connection.send(partial_request_body)
+                if backend_connection.sock is None:
                     raise RuntimeError("upstream disconnected before upload interruption")
-                upstream.sock.shutdown(socket.SHUT_RDWR)
-                upstream.close()
+                backend_connection.sock.shutdown(socket.SHUT_RDWR)
+                backend_connection.close()
 
                 event.update(
                     status=None,
@@ -251,51 +258,51 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
                     forwarded_bytes=len(partial_request_body),
                     response_bytes=0,
                 )
-                self.close_connection = True
-                self.connection.shutdown(socket.SHUT_RDWR)
+                self._disconnect_client()
                 return
 
-            upstream.request(self.command, self.path, body=request_body, headers=upstream_headers)
-            upstream_response = upstream.getresponse()
-            upstream_body = upstream_response.read()
+            backend_connection.request(
+                self.command, self.path, body=request_body, headers=backend_headers
+            )
+            backend_response = backend_connection.getresponse()
+            response_body = backend_response.read()
 
             event.update(
-                status=upstream_response.status,
+                status=backend_response.status,
                 forwarded_bytes=len(request_body),
-                response_bytes=len(upstream_body),
-                response_sha256=hashlib.sha256(upstream_body).hexdigest(),
+                response_bytes=len(response_body),
+                response_sha256=hashlib.sha256(response_body).hexdigest(),
                 response_headers={
-                    name: upstream_response.getheader(name)
+                    name: backend_response.getheader(name)
                     for name in ("Content-Type", "Content-Length", "Content-Range", "ETag")
-                    if upstream_response.getheader(name) is not None
+                    if backend_response.getheader(name) is not None
                 },
             )
 
             # Retain collection XML, not binary cache payloads.
             if self.command == "PROPFIND":
-                event["response_xml"] = upstream_body.decode("utf-8", errors="replace")
+                event["response_xml"] = response_body.decode("utf-8", errors="replace")
 
             with proxy.lock:
-                drop_reply = proxy.should_drop_next_put_reply and self.command == "PUT"
-                if drop_reply:
+                should_drop_reply = proxy.should_drop_next_put_reply and self.command == "PUT"
+                if should_drop_reply:
                     proxy.should_drop_next_put_reply = False
-            if drop_reply:
+            if should_drop_reply:
                 # The backend result is already observed. Losing its reply cannot imply failure.
                 event["fault"] = "lost_put_reply"
-                self.close_connection = True
-                self.connection.shutdown(socket.SHUT_RDWR)
+                self._disconnect_client()
                 return
 
-            self.send_response(upstream_response.status)
-            for key, value in upstream_response.getheaders():
+            self.send_response(backend_response.status)
+            for key, value in backend_response.getheaders():
                 if key.lower() not in {"connection", "transfer-encoding", "content-length"}:
                     self.send_header(key, value)
-            self.send_header("Content-Length", str(len(upstream_body)))
+            self.send_header("Content-Length", str(len(response_body)))
             self.send_header("Connection", "close")
             self.end_headers()
 
             if self.command != "HEAD":
-                self.wfile.write(upstream_body)
+                self.wfile.write(response_body)
             self.close_connection = True
         except (OSError, http.client.HTTPException) as error:
             event.update(status=502, error=type(error).__name__, response_bytes=0)
@@ -305,7 +312,7 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.close_connection = True
         finally:
-            upstream.close()
+            backend_connection.close()
             proxy.record(event)
 
     do_GET = handle_request

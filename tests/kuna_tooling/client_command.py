@@ -1,4 +1,4 @@
-"""Own client command sessions until their transient process groups retire."""
+"""Own transient client command groups through retirement, not the managed sccache daemon."""
 
 import os
 import signal
@@ -36,16 +36,16 @@ def _register_before_interrupt() -> Generator[None, None, None]:
             signal.raise_signal(signal.SIGINT)
 
 
-def _await_exit(pid: int, timeout: float) -> None:
+def _await_exit(leader_pid: int, timeout_seconds: float) -> None:
     # Leave the leader waitable. Its PID still pins the group identity during retirement.
-    deadline = time.monotonic() + timeout
-    while not os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG):
+    deadline = time.monotonic() + timeout_seconds
+    while not os.waitid(os.P_PID, leader_pid, os.WEXITED | os.WNOWAIT | os.WNOHANG):
         if time.monotonic() >= deadline:
-            raise subprocess.TimeoutExpired("client command", timeout)
+            raise subprocess.TimeoutExpired("client command", timeout_seconds)
         time.sleep(0.01)
 
 
-def _group_retired(leader: int) -> bool:
+def _group_retired(leader_pid: int) -> bool:
     rows = subprocess.run(
         ["ps", "-A", "-o", "pid=,pgid=,stat="],
         capture_output=True,
@@ -55,9 +55,9 @@ def _group_retired(leader: int) -> bool:
     ).stdout
     found_leader = False
     for row in rows.splitlines():
-        pid, group, state = row.split()
-        if int(group) == leader:
-            found_leader |= int(pid) == leader
+        pid, group_id, state = row.split()
+        if int(group_id) == leader_pid:
+            found_leader |= int(pid) == leader_pid
             if not state.startswith("Z"):
                 return False
     if not found_leader:
@@ -79,12 +79,14 @@ class ClientCommands:
                 # Darwin may refuse a signal to a group containing only zombies.
                 if not _group_retired(process.pid):
                     raise
+
             deadline = time.monotonic() + 10
             while not _group_retired(process.pid):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("command group did not retire")
                 time.sleep(0.01)
             process.wait(timeout=5)
+
         self._owned.remove(process)
 
     def close(self) -> None:
@@ -101,7 +103,7 @@ class ClientCommands:
         expect_success: bool = True,
         timeout_seconds: int = 600,
     ) -> CommandResult:
-        started = time.monotonic()
+        started_at_seconds = time.monotonic()
         log_path = self.evidence / f"{name}.log"
         with log_path.open("wb") as log:
             process = None
@@ -126,7 +128,7 @@ class ClientCommands:
         result: CommandResult = {
             "argv": arguments,
             "exit_code": process.returncode,
-            "seconds": time.monotonic() - started,
+            "seconds": time.monotonic() - started_at_seconds,
         }
         if expect_success and process.returncode:
             raise RuntimeError(f"{name} exited with status {process.returncode}. Log: {log_path}")

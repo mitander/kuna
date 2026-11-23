@@ -91,25 +91,40 @@ class ProtectedRoute(Protocol):
 
 class Window:
     def __init__(
-        self, proxy: ProtectedRoute, phase: str, deadline: float, observations: list[Operation]
+        self,
+        proxy: ProtectedRoute,
+        phase: str,
+        campaign_deadline_at_seconds: float,
+        observations: list[Operation],
     ) -> None:
         self.proxy = proxy
         self.phase = phase
-        self.deadline = deadline
+        self.campaign_deadline_at_seconds = campaign_deadline_at_seconds
         self.observations = observations
 
-    def operation(self, item: tuple[str, Value], *, due: float | None = None) -> Operation:
-        if time.monotonic() >= self.deadline:
+    def operation(
+        self, item: tuple[str, Value], *, scheduled_at_seconds: float | None = None
+    ) -> Operation:
+        worker_started_at_seconds = time.monotonic()
+        if worker_started_at_seconds >= self.campaign_deadline_at_seconds:
             raise RuntimeError("capacity trial exhausted its execution budget")
+
         method, value = item
-        # Scheduled offers charge payload preparation to their slot.
         payload = value.payload()
         expected = ExpectedValue(value.size_bytes, hashlib.sha256(payload).digest())
-        started = time.monotonic() if due is None else due
+        # Time scheduled work from its slot, including pre-start delay and payload preparation.
+        # Auxiliary requests time only the request path.
+        latency_origin_at_seconds = (
+            time.monotonic() if scheduled_at_seconds is None else scheduled_at_seconds
+        )
+
         status = response_bytes = response_sha256 = None
         try:
-            remaining = min(started + 5, self.deadline) - time.monotonic()
-            if remaining <= 0:
+            request_deadline_at_seconds = min(
+                latency_origin_at_seconds + 5, self.campaign_deadline_at_seconds
+            )
+            remaining_seconds = request_deadline_at_seconds - time.monotonic()
+            if remaining_seconds <= 0:
                 raise TimeoutError("missed request deadline")
             response = request_with_deadline(
                 self.proxy.connection(),
@@ -121,7 +136,7 @@ class Window:
                         "writer" if method == "PUT" else "reader"
                     )
                 },
-                timeout_seconds=remaining,
+                timeout_seconds=remaining_seconds,
             )
             status = response.status
             response_bytes = response.body_bytes
@@ -133,6 +148,7 @@ class Window:
             outcome = "timeout"
         except (OSError, http.client.HTTPException, RuntimeError):
             outcome = "error"
+
         return {
             "phase": self.phase,
             "method": method,
@@ -144,14 +160,18 @@ class Window:
             "response_bytes": response_bytes,
             "response_sha256": response_sha256,
             "outcome": outcome,
-            "elapsed_ms": (time.monotonic() - started) * 1000,
+            "elapsed_ms": (time.monotonic() - latency_origin_at_seconds) * 1000,
         }
 
     def batch(self, items: list[tuple[str, Value]], concurrency: int) -> None:
         with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as workers:
-            results = list(workers.map(self.operation, items))
-        self.observations.extend(results)
-        if any(result["outcome"] != "success" or result["elapsed_ms"] > 5000 for result in results):
+            completed_operations = list(workers.map(self.operation, items))
+
+        self.observations.extend(completed_operations)
+        if any(
+            result["outcome"] != "success" or result["elapsed_ms"] > 5000
+            for result in completed_operations
+        ):
             raise RuntimeError("capacity trial lacks required successful work or exact bytes")
 
 
@@ -161,6 +181,7 @@ def profile(executable: Path) -> Generator[tuple[Daemon, ProtectedNginx], None, 
         store = resources.directory(prefix="kuna-profile-", parent=Path(".build").resolve())
         sockets = resources.directory(prefix="kuna-profile-sockets-")
         workspace = resources.directory(prefix="kuna-profile-nginx-")
+
         daemon = Daemon(
             store,
             entries_max=256,
@@ -170,6 +191,7 @@ def profile(executable: Path) -> Generator[tuple[Daemon, ProtectedNginx], None, 
         )
         resources.callback(partial(daemon.stop, remove_socket=True))
         daemon.start()
+
         proxy = ProtectedNginx(
             executable, sockets / "data", operator_socket=sockets / "operator", workspace=workspace
         )

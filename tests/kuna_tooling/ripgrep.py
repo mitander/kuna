@@ -1,8 +1,8 @@
 """Build the pinned parallel workload and observe its complete compiler outputs.
 
-Every build has a fresh target directory. The executable's literal search result
-is checked here. Client evidence compares all output bytes with uncached references
-and independently specifies artifact counts, required builds and cache outcomes.
+Every build has a fresh target directory. `cached` selects sccache, not a cache hit.
+The executable's literal search result is checked here. Client evidence compares all output bytes
+with uncached references and independently specifies artifact counts, builds and cache outcomes.
 """
 
 import hashlib
@@ -73,6 +73,7 @@ class RipgrepWorkload:
         target_root = fixture.work / "target"
         if target_root.exists():
             shutil.rmtree(target_root)
+
         settings = self.compiler_settings(rustflags)
         environment = fixture.session.environment(settings)
         if cached:
@@ -80,13 +81,15 @@ class RipgrepWorkload:
             environment["RUSTC_WRAPPER"] = fixture.session.binary
         if fixture.proxy:
             fixture.proxy.phase = name
-        command = fixture.session.command(
+
+        command_result = fixture.session.command(
             ["cargo", "build", "--locked", "--offline", "-j", str(BUILD_JOBS), "--bin", "rg"],
             name,
             environment=environment,
         )
+
         result: BuildResult = {
-            **command,
+            **command_result,
             "binary_sha256": self.verify_binary(name),
             "artifact_manifest": artifact_manifest(target_root),
             "build_jobs": BUILD_JOBS,
@@ -96,6 +99,7 @@ class RipgrepWorkload:
         if cached:
             result["stats"] = fixture.session.stats(name, environment, successful_compilation=True)
             fixture.session.stop(name)
+
         # Retain failed conformance observations too. The live observer, not this
         # workload, decides whether these statistics and artifacts are acceptable.
         fixture.save_result(name, result)

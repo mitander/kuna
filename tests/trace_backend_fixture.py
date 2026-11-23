@@ -13,11 +13,11 @@ class RecordingBackend(http.server.BaseHTTPRequestHandler):
         if not isinstance(server, RecordingServer):
             raise RuntimeError("recording handler requires its owning server")
         server.received_get.set()
-        body = b"independent complete backend value" * 4
+        response_body = b"independent complete backend value" * 4
         self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(response_body)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(response_body)
 
     def do_PUT(self) -> None:
         declared_body_bytes = int(self.headers["Content-Length"])
@@ -25,9 +25,10 @@ class RecordingBackend(http.server.BaseHTTPRequestHandler):
         if not isinstance(server, RecordingServer):
             raise RuntimeError("recording handler requires its owning server")
 
-        server.received = self.rfile.read(declared_body_bytes)
-        server.finished.set()
-        if len(server.received) < declared_body_bytes:
+        server.received_put_body = self.rfile.read(declared_body_bytes)
+        # A short read also completes the observation, without sending a success response.
+        server.put_read_finished.set()
+        if len(server.received_put_body) < declared_body_bytes:
             return
 
         self.send_response(201)
@@ -38,6 +39,6 @@ class RecordingBackend(http.server.BaseHTTPRequestHandler):
 class RecordingServer(http.server.ThreadingHTTPServer):
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), RecordingBackend)
-        self.finished = threading.Event()
+        self.put_read_finished = threading.Event()
         self.received_get = threading.Event()
-        self.received: bytes | None = None
+        self.received_put_body: bytes | None = None

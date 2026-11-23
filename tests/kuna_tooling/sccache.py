@@ -1,11 +1,10 @@
 """Own a concrete fixture-local sccache session, independent of workloads.
 
 The Unix socket identifies this session's processes. Work and socket roots must be created during
-the current fixture process's lifetime, never adopted with a pre-existing daemon. Stop waits for physical
-retirement before clearing ownership. Statistics wait for asynchronous cache writes,
-not merely for compiler output. Socket identity and client options are selected at
-construction. Compiler operations receive copies with local overrides, not a mutable
-session baseline. Callers must stop the session before removing its roots.
+the current fixture process's lifetime, never adopted with a pre-existing daemon. Stop waits for
+physical retirement before clearing ownership. Statistics wait for asynchronous cache writes, not
+merely for compiler output. Compiler operations receive a copy of the session baseline with local
+overrides. Callers must stop the session before removing its roots.
 """
 
 import json
@@ -43,7 +42,7 @@ def client_processes(socket_path: str) -> list[int]:
     candidates born during its lifetime are unknown, not absent. Retry permission failures
     for at most one second, then fail closed. Other users' environments are not read.
     """
-    deadline_seconds = time.monotonic() + 1
+    deadline = time.monotonic() + 1
     while True:
         try:
             return _client_process_inventory(socket_path)
@@ -51,7 +50,7 @@ def client_processes(socket_path: str) -> list[int]:
             # Concurrent exec/exit can temporarily deny proc access. A retry must collect
             # the whole inventory again, including UID and birth checks, not assume absence
             # or reuse partial results. Persistent uncertainty must still retain ownership.
-            if time.monotonic() >= deadline_seconds:
+            if time.monotonic() >= deadline:
                 raise
             time.sleep(0.01)
 
@@ -113,7 +112,7 @@ class SccacheSession:
             )
 
         self._socket_path = str(socket_path if socket_path is not None else work / "sccache.sock")
-        self._environment = {
+        self._base_environment = {
             key: value
             for key, value in os.environ.items()
             if not key.startswith("SCCACHE_")
@@ -125,7 +124,7 @@ class SccacheSession:
                 "CARGO_ENCODED_RUSTFLAGS",
             }
         }
-        self._environment.update(
+        self._base_environment.update(
             SCCACHE_SERVER_UDS=self._socket_path,
             SCCACHE_CONF=str(work / "sccache.toml"),
             SCCACHE_CACHED_CONF=str(work / "cached-config"),
@@ -135,21 +134,21 @@ class SccacheSession:
         )
         if webdav_credentials is not None:
             username, password = webdav_credentials
-            self._environment.update(
+            self._base_environment.update(
                 SCCACHE_WEBDAV_USERNAME=username,
                 SCCACHE_WEBDAV_PASSWORD=password,
             )
         if webdav_read_only:
-            self._environment["SCCACHE_WEBDAV_RW_MODE"] = "READ_ONLY"
+            self._base_environment["SCCACHE_WEBDAV_RW_MODE"] = "READ_ONLY"
         if tls_ca is not None:
-            self._environment["SSL_CERT_FILE"] = str(tls_ca.resolve())
+            self._base_environment["SSL_CERT_FILE"] = str(tls_ca.resolve())
         (work / "sccache.toml").write_text("")
 
     def environment(self, overrides: Mapping[str, str] | None = None) -> dict[str, str]:
         """Copy the baseline with operation-local compiler settings, never session configuration."""
         if overrides and any(name.startswith("SCCACHE_") for name in overrides):
             raise ValueError("sccache configuration belongs to session construction")
-        return {**self._environment, **(overrides or {})}
+        return {**self._base_environment, **(overrides or {})}
 
     def command(
         self,
@@ -194,33 +193,36 @@ class SccacheSession:
         """
         environment = self.cache_environment(endpoint, overrides)
         self._needs_stop = True
-        result = self.command(
+        startup_result = self.command(
             [self.binary, "--start-server"],
             name,
             environment=environment,
             expect_success=expect_success,
         )
-        if result["exit_code"] == 0 and not client_processes(self._socket_path):
+        if startup_result["exit_code"] == 0 and not client_processes(self._socket_path):
             raise RuntimeError("cannot observe this fixture's sccache process")
-        return result
+        return startup_result
 
     def stop(self, phase: str) -> None:
         """Prove physical absence before clearing ownership, retaining it after failures."""
-        if self._needs_stop:
-            # Attempt shutdown even when startup could not be observed. A nonzero command
-            # can mean no server, but only the independent inventory can settle ownership.
-            self.command(
-                [self.binary, "--stop-server"],
-                phase + "-stop",
-                timeout_seconds=60,
-                expect_success=False,
-            )
-            retirement_deadline_seconds = time.monotonic() + 60
-            while client_processes(self._socket_path):
-                if time.monotonic() >= retirement_deadline_seconds:
-                    raise RuntimeError(f"{phase}: fixture-owned client processes did not retire")
-                time.sleep(0.01)
-            self._needs_stop = False
+        if not self._needs_stop:
+            return
+
+        # Attempt shutdown even when startup could not be observed. A nonzero command
+        # can mean no server, but only the independent inventory can settle ownership.
+        self.command(
+            [self.binary, "--stop-server"],
+            phase + "-stop",
+            timeout_seconds=60,
+            expect_success=False,
+        )
+
+        retirement_deadline = time.monotonic() + 60
+        while client_processes(self._socket_path):
+            if time.monotonic() >= retirement_deadline:
+                raise RuntimeError(f"{phase}: fixture-owned client processes did not retire")
+            time.sleep(0.01)
+        self._needs_stop = False
 
     def stats(
         self, name: str, environment: dict[str, str], *, successful_compilation: bool = False

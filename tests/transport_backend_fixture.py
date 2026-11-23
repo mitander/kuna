@@ -26,9 +26,9 @@ class Upstream:
         self.cancelled = threading.Event()
         self.attempts = 0
         self.has_authorization = False
-        self.has_compression = False
-        self.declared_bytes = 0
-        self.received_bytes = 0
+        self.has_accept_encoding = False
+        self.declared_body_bytes = 0
+        self.received_body_bytes = 0
         self.close_seconds: float | None = None
         self.error: BaseException | None = None
         self.thread = threading.Thread(target=self.serve)
@@ -58,41 +58,39 @@ class Upstream:
                 with peer:
                     peer.settimeout(4)
                     self.attempts += 1
-                    request = b""
-                    while b"\r\n\r\n" not in request and len(request) < 16384:
+
+                    request_prefix = b""
+                    while b"\r\n\r\n" not in request_prefix and len(request_prefix) < 16384:
                         part = peer.recv(4096)
                         if not part:
                             break
-                        request += part
-                    head, _, initial = request.partition(b"\r\n\r\n")
+                        request_prefix += part
+
+                    request_head, _, initial_body = request_prefix.partition(b"\r\n\r\n")
+                    lower_head = request_head.lower()
                     self.has_authorization |= any(
-                        header in head.lower()
+                        header in lower_head
                         for header in (b"\r\nauthorization:", b"\r\nproxy-authorization:")
                     )
-                    self.has_compression |= b"\r\naccept-encoding:" in head.lower()
-                    for line in head.split(b"\r\n")[1:]:
+                    self.has_accept_encoding |= b"\r\naccept-encoding:" in lower_head
+                    for line in request_head.split(b"\r\n")[1:]:
                         name, _, value = line.partition(b":")
                         if name.lower() == b"content-length":
-                            self.declared_bytes = int(value)
-                    self.received_bytes = len(initial)
+                            self.declared_body_bytes = int(value)
+                    self.received_body_bytes = len(initial_body)
+
                     if self.mode == "write_stall":
-                        # Do not drain queued body bytes: doing so would let the proxy keep writing
-                        # and renew its timeout. Poll closure independently of readable body data.
-                        flags = select.POLLHUP | select.POLLERR | getattr(select, "POLLRDHUP", 0)
-                        observer = select.poll()
-                        observer.register(peer, flags)
-                        started = time.monotonic()
-                        self.started.set()
-                        if any(event & flags for _, event in observer.poll(4000)):
-                            self.close_seconds = time.monotonic() - started
-                            self.cancelled.set()
+                        self._observe_write_stall(peer)
                         continue
-                    while self.received_bytes < self.declared_bytes:
-                        part = peer.recv(min(65536, self.declared_bytes - self.received_bytes))
+                    while self.received_body_bytes < self.declared_body_bytes:
+                        part = peer.recv(
+                            min(65536, self.declared_body_bytes - self.received_body_bytes)
+                        )
                         if not part:
                             break
-                        self.received_bytes += len(part)
+                        self.received_body_bytes += len(part)
                     self.started.set()
+
                     if self.mode == "lost_reply":
                         continue
                     if self.mode == "short_get":
@@ -105,6 +103,7 @@ class Upstream:
                         peer.sendall(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n" + b"a" * 8192
                         )
+
                     deadline = time.monotonic() + 3
                     peer.settimeout(0.1)
                     while not self.stop.is_set() and time.monotonic() < deadline:
@@ -119,6 +118,18 @@ class Upstream:
                             break
         except BaseException as error:
             self.error = error
+
+    def _observe_write_stall(self, peer: socket.socket) -> None:
+        # Do not drain queued body bytes: doing so would let the proxy keep writing
+        # and renew its timeout. Poll closure independently of readable body data.
+        flags = select.POLLHUP | select.POLLERR | getattr(select, "POLLRDHUP", 0)
+        observer = select.poll()
+        observer.register(peer, flags)
+        started = time.monotonic()
+        self.started.set()
+        if any(event & flags for _, event in observer.poll(4000)):
+            self.close_seconds = time.monotonic() - started
+            self.cancelled.set()
 
     def close(self) -> None:
         self.stop.set()

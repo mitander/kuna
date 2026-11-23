@@ -53,6 +53,7 @@ def run(evidence: Path) -> None:
         proxy.start()
         if proxy.ca_certificate is None:
             raise RuntimeError("protected client requires its fixture trust root")
+
         write_json(
             evidence / "identity.json",
             measurement_identity(
@@ -69,28 +70,30 @@ def run(evidence: Path) -> None:
                 },
             ),
         )
+
         endpoint = f"https://127.0.0.1:{proxy.port}"
-        fixture = ClientFixture(
+        writer_fixture = ClientFixture(
             work,
             evidence,
             cache_endpoint=endpoint,
             webdav_credentials=("writer", proxy.passwords["writer"]),
             tls_ca=proxy.ca_certificate,
         )
-        resources.callback(fixture.close)
-        writer = ClientSuite(
-            fixture, backend=proxy.upstream_socket, operator_socket=proxy.operator_socket
+        resources.callback(writer_fixture.close)
+        writer_suite = ClientSuite(
+            writer_fixture, backend=proxy.upstream_socket, operator_socket=proxy.operator_socket
         )
-        resources.callback(writer.stop_backend)
-        writer_reference = writer.run()
-        if writer.daemon is None or writer.daemon.process is None:
+        resources.callback(writer_suite.stop_backend)
+        writer_reference = writer_suite.run()
+        if writer_suite.daemon is None or writer_suite.daemon.process is None:
             raise RuntimeError("protected reader journey requires the populated backend")
-        before = store_snapshot(writer.daemon.root)
-        if not before["objects"]:
+        writer_store_before = store_snapshot(writer_suite.daemon.root)
+        if not writer_store_before["objects"]:
             raise RuntimeError("protected reader requires stored writer objects")
+
         reader_evidence = evidence / "reader"
         reader_evidence.mkdir()
-        reader = ClientFixture(
+        reader_fixture = ClientFixture(
             work,
             reader_evidence,
             cache_endpoint=endpoint,
@@ -98,21 +101,23 @@ def run(evidence: Path) -> None:
             webdav_read_only=True,
             tls_ca=proxy.ca_certificate,
         )
+
         # The explicit close is the observation barrier. Keep an idempotent fallback
         # registered so failed reader retirement cannot lose its work or trust roots.
-        resources.callback(reader.close)
+        resources.callback(reader_fixture.close)
         try:
-            workload = RipgrepWorkload(reader)
-            workload.build("reader-warm")
-            flags = "--cfg=access_reader_miss"
-            workload.build("reader-miss-control", cached=False, rustflags=flags)
-            workload.build("reader-miss", rustflags=flags)
+            reader_workload = RipgrepWorkload(reader_fixture)
+            reader_workload.build("reader-warm")
+            miss_rustflags = "--cfg=access_reader_miss"
+            reader_workload.build("reader-miss-control", cached=False, rustflags=miss_rustflags)
+            reader_workload.build("reader-miss", rustflags=miss_rustflags)
         finally:
-            reader.close()
+            reader_fixture.close()
+
         # READ_ONLY misses report local put_raw refusals, not writer success.
         # The shared observer keeps that exception out of strict writer acceptance.
-        verify_reader(reader.results, writer_reference)
-        if store_snapshot(writer.daemon.root) != before:
+        verify_reader(reader_fixture.results, writer_reference)
+        if store_snapshot(writer_suite.daemon.root) != writer_store_before:
             raise RuntimeError("read-only client changed independently observed stored values")
         write_json(
             evidence / "reader-store-observation.json",
@@ -127,7 +132,7 @@ def run(evidence: Path) -> None:
             },
         )
 
-        started = time.monotonic()
+        started_at_seconds = time.monotonic()
         connection = proxy.connection(operator=True)
         try:
             connection.request(
@@ -136,20 +141,22 @@ def run(evidence: Path) -> None:
                 headers={"Authorization": proxy.authorization("operator")},
             )
             response = connection.getresponse()
-            capture = response.read()
+            capture_bytes = response.read()
             if response.status != 200:
                 raise RuntimeError("protected operator capture failed")
         finally:
             connection.close()
+
         write_json(
             evidence / "operator-observation.json",
             {
-                "seconds": time.monotonic() - started,
-                "capture_bytes": len(capture),
+                "seconds": time.monotonic() - started_at_seconds,
+                "capture_bytes": len(capture_bytes),
                 "scope": "one end-to-end authenticated TLS observation, including authentication, not metadata-only or saturation cost",
             },
         )
-        write_json(evidence / "operator-capture.json", json.loads(capture))
+        write_json(evidence / "operator-capture.json", json.loads(capture_bytes))
+
     write_json(
         evidence / "completed.json",
         {"completed": True, "transport": "nginx-tls-unix", "roles": ["writer", "reader"]},

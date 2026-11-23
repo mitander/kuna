@@ -66,22 +66,24 @@ class ImmediateWorkers:
 
 class HeldWorkers:
     def __init__(self) -> None:
-        self.pending: list[tuple[Future[Operation], Operation]] = []
+        self.held_completions: list[tuple[Future[Operation], Operation]] = []
 
     def __enter__(self) -> "HeldWorkers":
         return self
 
-    def submit(self, job: Callable[..., Operation], item: Work, *, due: float) -> Future[Operation]:
+    def submit(
+        self, job: Callable[..., Operation], item: Work, *, scheduled_at_seconds: float
+    ) -> Future[Operation]:
         future: Future[Operation] = Future()
-        self.pending.append((future, job(item, due=due)))
+        self.held_completions.append((future, job(item, scheduled_at_seconds=scheduled_at_seconds)))
         return future
 
     def complete_first(self) -> None:
-        future, observation = self.pending.pop(0)
+        future, observation = self.held_completions.pop(0)
         future.set_result(observation)
 
     def __exit__(self, *_exception: object) -> None:
-        while self.pending:
+        while self.held_completions:
             self.complete_first()
 
 
@@ -105,20 +107,20 @@ def timing_observation(item: Work) -> Operation:
 class ConsumerFixture:
     def __init__(self, clock: ManualClock) -> None:
         self.clock = clock
-        self.attempts: list[tuple[Work, float | None, float]] = []
+        self.started_operations: list[tuple[Work, float | None, float]] = []
 
-    def operation(self, item: Work, *, due: float | None = None) -> Operation:
-        self.attempts.append((item, due, self.clock.now))
+    def operation(self, item: Work, *, scheduled_at_seconds: float | None = None) -> Operation:
+        self.started_operations.append((item, scheduled_at_seconds, self.clock.now))
         return timing_observation(item)
 
 
 class ObserverFixture:
-    def __init__(self, clock: ManualClock, replacement_delay: float = 0) -> None:
+    def __init__(self, clock: ManualClock, replacement_delay_seconds: float = 0) -> None:
         self.clock = clock
-        self.replacement_delay = replacement_delay
+        self.replacement_delay_seconds = replacement_delay_seconds
         self.rounds: list[tuple[Pressure, float, float]] = []
         self.replacements: list[tuple[str, float]] = []
-        self.quiet_deadline: float | None = None
+        self.quiet_deadline_at_seconds: float | None = None
 
     def resources(self) -> dict[str, object]:
         return {
@@ -131,8 +133,10 @@ class ObserverFixture:
             "free_inodes": 5000,
         }
 
-    def sample(self, pressure: Pressure, due: float, initial_cpu: float) -> dict[str, object]:
-        self.rounds.append((pressure, due, initial_cpu))
+    def sample(
+        self, pressure: Pressure, scheduled_at_seconds: float, initial_cpu_seconds: float
+    ) -> dict[str, object]:
+        self.rounds.append((pressure, scheduled_at_seconds, initial_cpu_seconds))
         return {
             **self.resources(),
             "live_bytes": 2**30,
@@ -140,12 +144,12 @@ class ObserverFixture:
             "operator_seconds": 0.1,
         }
 
-    def observe_replacement_offer(self, key: str, deadline: float) -> None:
-        self.replacements.append((key, deadline))
-        self.clock.sleep(self.replacement_delay)
+    def observe_replacement_offer(self, key: str, deadline_at_seconds: float) -> None:
+        self.replacements.append((key, deadline_at_seconds))
+        self.clock.sleep(self.replacement_delay_seconds)
 
-    def quiet(self, deadline: float) -> None:
-        self.quiet_deadline = deadline
+    def quiet(self, deadline_at_seconds: float) -> None:
+        self.quiet_deadline_at_seconds = deadline_at_seconds
 
 
 class CapacityPlanTests(unittest.TestCase):
@@ -202,9 +206,9 @@ class CapacityPlanTests(unittest.TestCase):
             blob = output.read_bytes()
         self.assertEqual(digest, hashlib.sha256(blob).hexdigest())
         decoded = json.loads(blob)
-        for pressure, n in (("byte", 127), ("entry", 256)):
+        for pressure, population_count in (("byte", 127), ("entry", 256)):
             window = decoded["windows"][pressure]
-            self.assertEqual(len(window["population"]), n)
+            self.assertEqual(len(window["population"]), population_count)
             self.assertEqual(len(window["retention"]), 16)
             self.assertEqual(
                 [(row["sequence"], row["scheduled_seconds"]) for row in window["steady"]],
@@ -227,7 +231,8 @@ class CapacityPlanTests(unittest.TestCase):
         ):
             steady(consumer, observer, "entry", plan, record)
         self.assertEqual(
-            consumer.attempts, [(item, 10 + i / 2, 10 + i / 2) for i, item in enumerate(plan)]
+            consumer.started_operations,
+            [(item, 10 + i / 2, 10 + i / 2) for i, item in enumerate(plan)],
         )
         offers = [object_record(row) for row in array(record["offered"])]
         self.assertEqual(
@@ -244,9 +249,9 @@ class CapacityPlanTests(unittest.TestCase):
             observer.replacements,
             [(plan[i][1].key, 10 + (i + 1) / 2) for i in range(3, 1200, 6)],
         )
-        if observer.quiet_deadline is None:
+        if observer.quiet_deadline_at_seconds is None:
             self.fail("window did not require settlement")
-        self.assertAlmostEqual(observer.quiet_deadline, 614.6)
+        self.assertAlmostEqual(observer.quiet_deadline_at_seconds, 614.6)
 
     def test_missing_or_below_floor_sample_fails_the_running_window(self) -> None:
         _, plan, _ = workload("entry")
@@ -261,8 +266,8 @@ class CapacityPlanTests(unittest.TestCase):
                 self.assertRaises(ValueError),
             ):
                 steady(consumer, observer, "entry", plan, {})
-            self.assertLess(len(consumer.attempts), 12)
-            self.assertIsNone(observer.quiet_deadline)
+            self.assertLess(len(consumer.started_operations), 12)
+            self.assertIsNone(observer.quiet_deadline_at_seconds)
 
     def test_entry_round_floor_of_256(self) -> None:
         row = ObserverFixture(ManualClock()).sample("entry", 13, 42)
@@ -339,7 +344,7 @@ class CapacityPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "wrong or unsuccessful"):
             check_operations(plan, [result] * 16)
 
-    def test_offer_five_requires_a_free_worker(self) -> None:
+    def test_fifth_offer_is_recorded_but_not_submitted_with_four_unfinished_requests(self) -> None:
         _, plan, _ = workload("entry")
 
         def run(free_one: bool) -> None:
@@ -351,10 +356,10 @@ class CapacityPlanTests(unittest.TestCase):
 
             def advance(seconds: float) -> None:
                 sleep(seconds)
-                if free_one and clock.now == 12 and len(data.pending) == 4:
+                if free_one and clock.now == 12 and len(data.held_completions) == 4:
                     data.complete_first()
 
-            accepted = 5 if free_one else 4
+            submitted_count = 5 if free_one else 4
             with (
                 patch.object(clock, "sleep", advance),
                 patch("kuna_tooling.benchmark_steady.time", clock),
@@ -362,23 +367,29 @@ class CapacityPlanTests(unittest.TestCase):
                     "kuna_tooling.benchmark_steady.ThreadPoolExecutor",
                     side_effect=[ImmediateWorkers(1), data],
                 ),
-                self.assertRaisesRegex(ValueError, f"missed offer {accepted}"),
+                self.assertRaisesRegex(ValueError, f"missed offer {submitted_count}"),
             ):
                 steady(consumer, observer, "entry", plan, record)
+
             self.assertEqual(
-                consumer.attempts, [(plan[i], 10 + i / 2, 10 + i / 2) for i in range(accepted)]
+                consumer.started_operations,
+                [(plan[i], 10 + i / 2, 10 + i / 2) for i in range(submitted_count)],
             )
             offers = [object_record(row) for row in array(record["offered"])]
             self.assertEqual(
-                [row["submitted"] for row in offers], [i / 2 for i in range(accepted)] + [None]
+                [row["submitted"] for row in offers],
+                [i / 2 for i in range(submitted_count)] + [None],
             )
-            self.assertEqual(["result" in row for row in offers], [True] * accepted + [False])
-            self.assertFalse(data.pending)
+            self.assertEqual(
+                ["result" in row for row in offers], [True] * submitted_count + [False]
+            )
+            self.assertFalse(data.held_completions)
             self.assertNotIn("final", record)
-            self.assertIsNone(observer.quiet_deadline)
+            self.assertIsNone(observer.quiet_deadline_at_seconds)
 
-        run(False)
-        run(True)
+        for free_one in (False, True):
+            with self.subTest(slot_freed=free_one):
+                run(free_one)
 
     def test_worker_exception_preserves_later_results_and_initiating_failure(self) -> None:
         _, plan, _ = workload("entry")
@@ -392,15 +403,15 @@ class CapacityPlanTests(unittest.TestCase):
 
             def advance(seconds: float) -> None:
                 sleep(seconds)
-                if fail_while_polling and len(data.pending) == 4:
-                    future, _ = data.pending.pop(0)
+                if fail_while_polling and len(data.held_completions) == 4:
+                    future, _ = data.held_completions.pop(0)
                     future.set_exception(RuntimeError("synthetic-worker-text"))
 
             complete_first = data.complete_first
 
             def retire_first() -> None:
-                if len(data.pending) == 3:
-                    future, _ = data.pending.pop(0)
+                if len(data.held_completions) == 3:
+                    future, _ = data.held_completions.pop(0)
                     future.set_exception(RuntimeError("synthetic-worker-text"))
                 else:
                     complete_first()
@@ -419,13 +430,13 @@ class CapacityPlanTests(unittest.TestCase):
             ):
                 steady(consumer, observer, "entry", plan, record)
             offers = [object_record(row) for row in array(record["offered"])]
-            self.assertEqual(len(consumer.attempts), 4)
+            self.assertEqual(len(consumer.started_operations), 4)
             for i in range(4):
                 if i == 1 or (i == 0 and fail_while_polling):
                     self.assertEqual(offers[i]["worker_failure"], "exception")
                 else:
                     self.assertEqual(offers[i]["result"], timing_observation(plan[i]))
-            self.assertFalse(data.pending)
+            self.assertFalse(data.held_completions)
             self.assertNotIn("synthetic-worker-text", json.dumps(record))
 
         check(False)
@@ -434,7 +445,10 @@ class CapacityPlanTests(unittest.TestCase):
     def test_late_replacement_observation_cannot_move_the_offer(self) -> None:
         _, plan, _ = workload("byte")
         clock = ManualClock()
-        consumer, observer = ConsumerFixture(clock), ObserverFixture(clock, replacement_delay=0.5)
+        consumer, observer = (
+            ConsumerFixture(clock),
+            ObserverFixture(clock, replacement_delay_seconds=0.5),
+        )
         record: dict[str, object] = {}
         with (
             patch("kuna_tooling.benchmark_steady.time", clock),
@@ -442,8 +456,8 @@ class CapacityPlanTests(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "missed offer 3"),
         ):
             steady(consumer, observer, "byte", plan, record)
-        self.assertEqual(len(consumer.attempts), 3)
+        self.assertEqual(len(consumer.started_operations), 3)
         offers = [object_record(row) for row in array(record["offered"])]
         self.assertEqual([row["submitted"] for row in offers], [0, 0.5, 1, None])
         self.assertNotIn("final", record)
-        self.assertIsNone(observer.quiet_deadline)
+        self.assertIsNone(observer.quiet_deadline_at_seconds)

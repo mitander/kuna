@@ -52,10 +52,11 @@ class ClientSuite:
     def start_backend(self, root_name: str) -> None:
         if self.daemon is not None:
             raise RuntimeError("previous backend has not retired")
-        root = self.fixture.work / root_name
-        root.mkdir(mode=0o700, exist_ok=True)
+
+        cache_root = self.fixture.work / root_name
+        cache_root.mkdir(mode=0o700, exist_ok=True)
         self.daemon = Daemon(
-            root,
+            cache_root,
             disk_bytes_max=BACKEND_CAPACITY_BYTES,
             unix_socket=self.backend if isinstance(self.backend, Path) else None,
             operator_socket=self.operator_socket,
@@ -74,19 +75,20 @@ class ClientSuite:
     def capture(self, name: str) -> None:
         if self.daemon is None:
             raise RuntimeError("diagnostic capture requires a running backend")
-        status, body = self.daemon.request("GET", "/_inspect")
+        status, body_bytes = self.daemon.request("GET", "/_inspect")
         if status != 200:
             raise RuntimeError("diagnostic capture failed")
-        write_json(self.fixture.evidence / f"{name}-capture.json", json.loads(body))
+        write_json(self.fixture.evidence / f"{name}-capture.json", json.loads(body_bytes))
 
     def wait_for_interrupted_upload(self) -> None:
         if self.daemon is None:
             raise RuntimeError("interrupted upload cleanup requires a running backend")
+
         # Client failure does not settle backend work. Observe physical cleanup before
         # the single repair, never retrying a compiler against its previous outputs.
-        deadline_seconds = time.monotonic() + 2
+        deadline = time.monotonic() + 2
         while any(self.daemon.root.glob(".upload-*")):
-            if time.monotonic() >= deadline_seconds:
+            if time.monotonic() >= deadline:
                 raise RuntimeError("interrupted upload did not retire before repair")
             time.sleep(0.01)
 
@@ -94,33 +96,40 @@ class ClientSuite:
         """Run and check the writer recipe, leaving its backend available for readers."""
         fixture = self.fixture
         self.start_backend("cache")
-        reference = self.workload.build("uncached-clean", cached=False)
+        uncached_reference = self.workload.build("uncached-clean", cached=False)
         self.workload.build("populate")
         self.workload.build("warm")
         self.capture("warm")
+
         self.stop_backend()
         self.start_backend("cache")
         self.workload.build("crash-restart")
+
         self.stop_backend()
         self.start_backend("empty-cache")
         self.workload.build("empty-restart")
+
         verify_writer(fixture.results)
-        return reference
+        return uncached_reference
 
     def faults(self) -> ProbeResult:
         fixture = self.fixture
-        reference = self.probe.reference()
-        environment = fixture.start_cache("interrupted", overrides=self.probe.compiler_settings())
+        uncached_reference = self.probe.reference()
+
+        interrupted_environment = fixture.start_cache(
+            "interrupted", overrides=self.probe.compiler_settings()
+        )
         if fixture.proxy is None or self.daemon is None:
             raise RuntimeError("client faults require a proxy and Kuna backend")
         fixture.proxy.should_interrupt_next_put = True
-        self.probe.run("interrupted", environment=environment)
+        self.probe.run("interrupted", environment=interrupted_environment)
+
         upload_faults = [record for record in fixture.proxy.records if record.get("fault")]
         if len(upload_faults) != 1:
             raise RuntimeError("expected one interrupted upload")
-        status, body = self.daemon.request("GET", upload_faults[0]["path"])
+        status, body_bytes = self.daemon.request("GET", upload_faults[0]["path"])
         if status != 404:
-            raise RuntimeError(f"incomplete object was visible: {status}, {len(body)} bytes")
+            raise RuntimeError(f"incomplete object was visible: {status}, {len(body_bytes)} bytes")
         self.capture("interrupted")
         self.wait_for_interrupted_upload()
 
@@ -128,34 +137,44 @@ class ClientSuite:
         self.probe.run("repaired")
         self.probe.run("probe-warm")
         self.probe.invalid_source()
-        environment = fixture.start_cache(
+
+        runtime_environment = fixture.start_cache(
             "unavailable-runtime", overrides=self.probe.compiler_settings()
         )
         self.stop_backend()
-        self.probe.run("unavailable-runtime", environment=environment)
-        startup = fixture.session.start(
+        self.probe.run("unavailable-runtime", environment=runtime_environment)
+
+        startup_result = fixture.session.start(
             "unavailable-startup",
             fixture.cache_endpoint,
             overrides=self.probe.compiler_settings(),
             expect_success=False,
         )
-        fixture.save_result("unavailable-startup", startup)
-        return reference
+        fixture.save_result("unavailable-startup", startup_result)
+        return uncached_reference
 
 
-def prepare_workers(
-    fixture: Path, evidence: Path, cleanup: FixtureResources, backend_port: int
+def _prepare_workers(
+    source_root: Path, evidence: Path, cleanup: FixtureResources, backend_port: int
 ) -> list[ClientFixture]:
-    worker_workspace = cleanup.directory(prefix="client-workers-", parent=fixture.parent)
+    worker_workspace = cleanup.directory(prefix="client-workers-", parent=source_root.parent)
     workers: list[ClientFixture] = []
     for worker_name in ("a", "b"):
-        source_root = worker_workspace / worker_name / "ripgrep"
-        source_root.parent.mkdir()
+        worker_source_root = worker_workspace / worker_name / "ripgrep"
+        worker_source_root.parent.mkdir()
         subprocess.run(
-            ["git", "clone", "--quiet", "--no-hardlinks", str(fixture), str(source_root)],
+            [
+                "git",
+                "clone",
+                "--quiet",
+                "--no-hardlinks",
+                str(source_root),
+                str(worker_source_root),
+            ],
             check=True,
         )
-        runtime_root = source_root / ".kuna-client"
+
+        runtime_root = worker_source_root / ".kuna-client"
         runtime_root.mkdir()
         worker_evidence = evidence / worker_name
         worker_evidence.mkdir()
@@ -163,7 +182,7 @@ def prepare_workers(
         worker = ClientFixture(
             runtime_root,
             worker_evidence,
-            source_root=source_root,
+            source_root=worker_source_root,
             socket_path=socket_root / "sccache.sock",
         )
         cleanup.callback(worker.close)
@@ -172,27 +191,32 @@ def prepare_workers(
     return workers
 
 
-def simultaneous_probes(a: ClientFixture, b: ClientFixture) -> None:
+def _start_simultaneous_probes(writer_worker: ClientFixture, second_worker: ClientFixture) -> None:
     barrier = threading.Barrier(2)
 
-    def start(fixture: ClientFixture) -> dict[str, str]:
+    def start_session(worker: ClientFixture) -> dict[str, str]:
         barrier.wait(timeout=5)
-        return fixture.start_cache(
-            "simultaneous-probe", overrides=CompilerProbe(fixture).compiler_settings()
+        return worker.start_cache(
+            "simultaneous-probe", overrides=CompilerProbe(worker).compiler_settings()
         )
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        startups = [executor.submit(start, worker) for worker in (a, b)]
+        startups = [
+            executor.submit(start_session, worker) for worker in (writer_worker, second_worker)
+        ]
         for startup in startups:
             startup.result(timeout=20)
-    for worker in (a, b):
+
+    for worker in (writer_worker, second_worker):
         worker.session.stop("simultaneous-probe")
 
 
-def exercise_workers(suite: ClientSuite, b: ClientFixture, evidence: Path) -> ProbeResult:
-    a = suite.fixture
+def _exercise_workers(
+    writer_suite: ClientSuite, second_worker: ClientFixture, evidence: Path
+) -> ProbeResult:
+    writer_worker = writer_suite.fixture
     layouts: list[dict[str, object]] = []
-    for worker in (a, b):
+    for worker in (writer_worker, second_worker):
         environment = worker.session.environment(RipgrepWorkload(worker).compiler_settings())
         layouts.append(
             {
@@ -229,37 +253,47 @@ def exercise_workers(suite: ClientSuite, b: ClientFixture, evidence: Path) -> Pr
                 "incremental": False,
                 "backend_quota_bytes": BACKEND_CAPACITY_BYTES,
                 "key_prefix": "rust-ci/v1",
-                "sccache_sha256": hashlib.sha256(Path(a.session.binary).read_bytes()).hexdigest(),
+                "sccache_sha256": hashlib.sha256(
+                    Path(writer_worker.session.binary).read_bytes()
+                ).hexdigest(),
                 "workers": layouts,
             },
         ),
     )
-    suite.run()
-    workload = RipgrepWorkload(b)
-    workload.build("uncached-clean", cached=False)
-    workload.build("populate")
-    workload.build("warm")
-    verify_worker(b.results)
-    simultaneous_probes(a, b)
-    return suite.faults()
+
+    writer_suite.run()
+
+    second_workload = RipgrepWorkload(second_worker)
+    second_workload.build("uncached-clean", cached=False)
+    second_workload.build("populate")
+    second_workload.build("warm")
+    verify_worker(second_worker.results)
+
+    _start_simultaneous_probes(writer_worker, second_worker)
+    return writer_suite.faults()
 
 
 def run(source_root: Path, evidence: Path) -> None:
     with FixtureResources() as cleanup:
         backend_port = unused_port()
-        a, b = prepare_workers(source_root, evidence, cleanup, backend_port)
-        suite = ClientSuite(a, backend=backend_port)
-        cleanup.callback(suite.stop_backend)
-        reference = exercise_workers(suite, b, evidence)
+        writer_worker, second_worker = _prepare_workers(
+            source_root, evidence, cleanup, backend_port
+        )
+        writer_suite = ClientSuite(writer_worker, backend=backend_port)
+        cleanup.callback(writer_suite.stop_backend)
+        uncached_probe_reference = _exercise_workers(writer_suite, second_worker, evidence)
 
     # The independent final inventory also catches omitted work. No completion can
     # precede client/backend/proxy retirement or bypass these live observations.
-    if a.proxy is None or b.proxy is None:
+    if writer_worker.proxy is None or second_worker.proxy is None:
         raise RuntimeError("client journey requires both observed routes")
     verify_faults(
-        a.results, reference, a.proxy.records, EvidenceFiles(a.evidence).read("invalid-source.log")
+        writer_worker.results,
+        uncached_probe_reference,
+        writer_worker.proxy.records,
+        EvidenceFiles(writer_worker.evidence).read("invalid-source.log"),
     )
-    verify_startup([a.proxy.records, b.proxy.records])
+    verify_startup([writer_worker.proxy.records, second_worker.proxy.records])
     write_json(evidence / "client-completed.json", {"completed": True})
 
 

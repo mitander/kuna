@@ -20,19 +20,19 @@ class DaemonLifecycleTests(unittest.TestCase):
         self.log = io.BytesIO(b"startup failed\n")
         self.addCleanup(self.log.close)
 
-        cleanup = ExitStack()
-        self.addCleanup(cleanup.close)
-        cleanup.enter_context(patch("kuna_tooling.server.unused_port", return_value=12345))
-        cleanup.enter_context(
+        patches = ExitStack()
+        self.addCleanup(patches.close)
+        patches.enter_context(patch("kuna_tooling.server.unused_port", return_value=12345))
+        patches.enter_context(
             patch("kuna_tooling.server.binary_path", return_value=Path("/fixture/kuna"))
         )
-        cleanup.enter_context(
+        patches.enter_context(
             patch("kuna_tooling.server.tempfile.TemporaryFile", return_value=self.log)
         )
-        self.spawn = cleanup.enter_context(
+        self.spawn = patches.enter_context(
             patch("kuna_tooling.server.subprocess.Popen", return_value=self.process)
         )
-        self.sleep = cleanup.enter_context(patch("kuna_tooling.server.time.sleep"))
+        self.sleep = patches.enter_context(patch("kuna_tooling.server.time.sleep"))
 
         self.daemon = Daemon(Path("unused"), startup_attempts=2)
         self.addCleanup(self.daemon.stop, crash=True)
@@ -87,11 +87,12 @@ class DaemonLifecycleTests(unittest.TestCase):
             *((200, json.dumps(value).encode()) for value in invalid_inspections),
         ]
 
-        for status, body in invalid_responses:
-            with self.subTest(status=status, body=body), io.BytesIO() as log:
+        for status, response_body in invalid_responses:
+            with self.subTest(status=status, body=response_body), io.BytesIO() as log:
                 daemon = Daemon(Path("unused"), startup_attempts=2)
                 self.addCleanup(daemon.stop, crash=True)
-                daemon.request = Mock(return_value=(status, body))
+                daemon.request = Mock(return_value=(status, response_body))
+
                 with (
                     patch("kuna_tooling.server.tempfile.TemporaryFile", return_value=log),
                     self.assertRaises((RuntimeError, ValueError)),
@@ -103,29 +104,23 @@ class DaemonLifecycleTests(unittest.TestCase):
                 self.assertIs(daemon.process, self.process)
                 self.assertIs(daemon.log, log)
                 self.assertFalse(log.closed)
+
                 daemon.stop(crash=True)
                 self.assertIsNone(daemon.process)
                 self.assertTrue(log.closed)
 
     def test_owned_inspection_succeeds_after_connection_failure(self) -> None:
+        inspection = {
+            "process_id": 24680,
+            "core": {
+                "reserved_bytes": 0,
+                "stored_bytes": 51,
+                "disk_bytes_max": 1024,
+            },
+            "unconsumed": ["future observations"],
+        }
         self.daemon.request = Mock(
-            side_effect=[
-                ConnectionRefusedError,
-                (
-                    200,
-                    json.dumps(
-                        {
-                            "process_id": 24680,
-                            "core": {
-                                "reserved_bytes": 0,
-                                "stored_bytes": 51,
-                                "disk_bytes_max": 1024,
-                            },
-                            "unconsumed": ["future observations"],
-                        }
-                    ).encode(),
-                ),
-            ]
+            side_effect=[ConnectionRefusedError, (200, json.dumps(inspection).encode())]
         )
 
         self.daemon.start()
@@ -229,7 +224,7 @@ class InspectionValidationTests(unittest.TestCase):
 </D:multistatus>
 """
 
-        def exercise(owner: str, *, mutate: bool) -> None:
+        def exercise(owner: str, *, mutate_during_discovery: bool) -> None:
             operations: list[object] = [None]
             readers: list[object] = [None]
             close_debt = 0
@@ -259,19 +254,19 @@ class InspectionValidationTests(unittest.TestCase):
                 nonlocal inspection_count, discovery_started
                 if (method, path) == ("GET", "/_inspect"):
                     inspection_count += 1
-                    pending = inspection_count == 1
+                    has_pending_owner = inspection_count == 1
                     revision = 8
-                    if pending:
+                    if has_pending_owner:
                         revision = 7
-                    elif discovery_started and mutate:
+                    elif discovery_started and mutate_during_discovery:
                         revision = 9
                     observation = {
-                        "engine": {"operations": operations if pending else [None]},
-                        "close_debt": close_debt if pending else 0,
+                        "engine": {"operations": operations if has_pending_owner else [None]},
+                        "close_debt": close_debt if has_pending_owner else 0,
                         "core": {
                             **core,
                             "revision": revision,
-                            "readers": readers if pending else [None],
+                            "readers": readers if has_pending_owner else [None],
                         },
                     }
                     return 200, json.dumps(observation).encode()
@@ -299,9 +294,9 @@ class InspectionValidationTests(unittest.TestCase):
 
         for owner in ("operation", "close_debt", "reader"):
             with self.subTest(owner=owner):
-                exercise(owner, mutate=False)
+                exercise(owner, mutate_during_discovery=False)
                 with self.assertRaises(AssertionError):
-                    exercise(owner, mutate=True)
+                    exercise(owner, mutate_during_discovery=True)
 
     def test_core_snapshot_preserves_unconsumed_observations(self) -> None:
         core = {

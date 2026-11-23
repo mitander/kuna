@@ -18,10 +18,12 @@ def main() -> None:
     parser.add_argument("--socket", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     arguments = parser.parse_args()
+
+    operator_socket = arguments.socket
     proxy = ProtectedNginx(
         Path(os.environ["NGINX_BINARY"]),
-        arguments.socket.with_name("unused-data.sock"),
-        operator_socket=arguments.socket,
+        operator_socket.with_name("unused-data.sock"),
+        operator_socket=operator_socket,
     )
     try:
         proxy.start()
@@ -32,22 +34,24 @@ def main() -> None:
                 "GET", "/_inspect", headers={"Authorization": proxy.authorization("operator")}
             )
             response = connection.getresponse()
-            body = response.read()
-            elapsed = time.monotonic() - started
-            if response.status != 200 or elapsed >= 2:
+            capture_bytes = response.read()
+            elapsed_seconds = time.monotonic() - started
+            if response.status != 200 or elapsed_seconds >= 2:
                 raise RuntimeError("protected native capture failed its status/time bound")
         finally:
             connection.close()
-        if any(secret.encode() in body for secret in proxy.sensitive_values()):
+
+        if any(secret.encode() in capture_bytes for secret in proxy.sensitive_values()):
             raise RuntimeError("protected native capture exposed a fixture secret")
-        capture: object = json.loads(body)
+        capture: object = json.loads(capture_bytes)
         if not isinstance(capture, dict):
             raise RuntimeError("protected capture must be an object")
     finally:
         proxy.stop()
+
     # Write only after the proxy is reaped and its captured diagnostics pass redaction checks.
     arguments.output.write_text(
-        json.dumps({"seconds": elapsed, "capture": capture}, indent=2) + "\n"
+        json.dumps({"seconds": elapsed_seconds, "capture": capture}, indent=2) + "\n"
     )
 
 

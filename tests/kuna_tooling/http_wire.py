@@ -71,23 +71,25 @@ def bounded_connection(
     """Retain the deadline across split header, prefix and body observations."""
     if connection.host != "127.0.0.1" or timeout_seconds <= 0:
         raise ValueError("deadline requests require numeric loopback and a positive budget")
-    deadline = time.monotonic() + timeout_seconds
+
+    deadline_at_seconds = time.monotonic() + timeout_seconds
     connection.timeout = timeout_seconds / 2
     try:
         connection.connect()
         if connection.sock is None:
             raise RuntimeError("deadline request did not acquire its transport")
-        remaining_seconds = deadline - time.monotonic()
+        remaining_seconds = deadline_at_seconds - time.monotonic()
         if remaining_seconds <= 0:
             raise TimeoutError("absolute request deadline expired during connection")
         connection.sock.settimeout(remaining_seconds)
-        with socket.socket(fileno=os.dup(connection.sock.fileno())) as cancellation:
-            expired = threading.Event()
+
+        with socket.socket(fileno=os.dup(connection.sock.fileno())) as shutdown_socket:
+            deadline_expired = threading.Event()
 
             def expire() -> None:
-                expired.set()
+                deadline_expired.set()
                 try:
-                    cancellation.shutdown(socket.SHUT_RDWR)
+                    shutdown_socket.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     # A peer may already have closed. The request still owns closure and the error.
                     pass
@@ -98,7 +100,7 @@ def bounded_connection(
                 try:
                     yield connection
                 finally:
-                    if expired.is_set():
+                    if deadline_expired.is_set():
                         raise TimeoutError("absolute request deadline expired")
             finally:
                 watchdog.cancel()

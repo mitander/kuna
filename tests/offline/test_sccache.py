@@ -3,6 +3,7 @@
 import os
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,9 +32,10 @@ class ClientProcessObservationTests(unittest.TestCase):
         (self.root / "self").mkdir()
         (self.root / "self/environ").write_bytes(b"observer")
         (self.root / "self/stat").write_bytes(process_stat(os.getpid(), 100))
-        proc = patch("kuna_tooling.sccache.Path", return_value=self.root)
-        proc.start()
-        self.addCleanup(proc.stop)
+
+        proc_path_patch = patch("kuna_tooling.sccache.Path", return_value=self.root)
+        proc_path_patch.start()
+        self.addCleanup(proc_path_patch.stop)
 
     def process(
         self,
@@ -94,38 +96,41 @@ class ClientProcessObservationTests(unittest.TestCase):
     def test_permission_retry_recollects_identity_and_never_accepts_partial_inventory(self) -> None:
         read_bytes = Path.read_bytes
         for outcome in ("matching", "unrelated", "gone", "older", "other-user"):
-            first = self.process(101, b"SCCACHE_SERVER_UDS=/owned.sock\0")
-            second = self.process(102, b"SCCACHE_SERVER_UDS=/owned.sock\0")
+            first_candidate = self.process(101, b"SCCACHE_SERVER_UDS=/owned.sock\0")
+            denied_candidate = self.process(102, b"SCCACHE_SERVER_UDS=/owned.sock\0")
+            candidates = (first_candidate, denied_candidate)
             denied = False
 
             def transient_permission(
-                path: Path, *, first: Path = first, second: Path = second, outcome: str = outcome
+                path: Path,
+                *,
+                first_candidate: Path = first_candidate,
+                denied_candidate: Path = denied_candidate,
+                outcome: str = outcome,
             ) -> bytes:
                 nonlocal denied
-                if path == second / "environ" and not denied:
+                if path == denied_candidate / "environ" and not denied:
                     denied = True
                     # Change the already observed candidate too. A successful retry must
                     # not retain its stale PID from the interrupted scan.
-                    (first / "environ").write_bytes(b"unrelated\0")
+                    (first_candidate / "environ").write_bytes(b"unrelated\0")
                     if outcome == "unrelated":
                         path.write_bytes(b"unrelated\0")
                     elif outcome == "gone":
                         path.unlink()
                     elif outcome == "older":
-                        (second / "stat").write_bytes(process_stat(102, 99))
+                        (denied_candidate / "stat").write_bytes(process_stat(102, 99))
                     elif outcome == "other-user":
                         uid = os.getuid() + 1
-                        (second / "status").write_bytes(f"Uid:\t{uid} {uid} {uid} {uid}\n".encode())
+                        (denied_candidate / "status").write_bytes(
+                            f"Uid:\t{uid} {uid} {uid} {uid}\n".encode()
+                        )
                     raise PermissionError("transient proc access")
                 return read_bytes(path)
 
             with (
                 self.subTest(outcome=outcome),
-                patch.object(
-                    Path,
-                    "iterdir",
-                    side_effect=lambda first=first, second=second: iter([first, second]),
-                ),
+                patch.object(Path, "iterdir", side_effect=partial(iter, candidates)),
                 patch.object(Path, "read_bytes", autospec=True, side_effect=transient_permission),
                 patch("kuna_tooling.sccache.time.monotonic", side_effect=[10, 10.1]),
                 patch("kuna_tooling.sccache.time.sleep") as wait,

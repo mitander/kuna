@@ -109,12 +109,17 @@ class Daemon:
                 raise RuntimeError("fixture Unix endpoint must be unused")
         self.log = tempfile.TemporaryFile()
 
-        endpoint = (
+        listen_arguments = (
             ["--unix-socket", str(self.unix_socket)]
             if self.unix_socket is not None
             else [str(self.port)]
         )
-        arguments = [str(binary_path()), str(self.root), *endpoint, str(self.disk_bytes_max)]
+        arguments = [
+            str(binary_path()),
+            str(self.root),
+            *listen_arguments,
+            str(self.disk_bytes_max),
+        ]
         if self.operator_socket is not None:
             arguments.extend(("--operator-socket", str(self.operator_socket)))
         if self.entries_max is not None:
@@ -132,6 +137,7 @@ class Daemon:
                 process_id = inspection["process_id"]
                 if type(process_id) is not int or process_id != self.process.pid:
                     raise RuntimeError("inspection does not identify the owned Kuna process")
+
                 for endpoint in (self.unix_socket, self.operator_socket):
                     if endpoint is not None:
                         metadata = endpoint.stat()
@@ -159,6 +165,7 @@ class Daemon:
         if self.log is not None:
             self.log.close()
             self.log = None
+
         if remove_socket:
             for endpoint, identity in list(self._socket_identities.items()):
                 metadata = endpoint.lstat()
@@ -208,11 +215,11 @@ class Daemon:
         return self._inspection()["core"]
 
     def _inspection(self) -> _Inspection:
-        status, body = self.request("GET", "/_inspect")
+        status, response_body = self.request("GET", "/_inspect")
         if status != 200:
             raise RuntimeError(f"inspection returned {status}")
 
-        inspection_record: object = json.loads(body)
+        inspection_record: object = json.loads(response_body)
         if not _is_core_inspection(inspection_record):
             raise RuntimeError("inspection is missing its core snapshot")
 

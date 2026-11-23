@@ -63,7 +63,7 @@ def require_output(result: BinaryOutput, expected_sha256: str) -> None:
 def store_snapshot(root: Path) -> StoreSnapshot:
     objects: dict[str, StoredObject] = {}
     probe: StoredObject | None = None
-    file_allocated_bytes = 0
+    allocated_file_bytes = 0
 
     for path in sorted(root.iterdir()):
         if path.name == ".kuna":
@@ -72,56 +72,65 @@ def store_snapshot(root: Path) -> StoreSnapshot:
             raise RuntimeError("store has unsettled or unexpected files")
 
         with path.open("rb") as source:
-            envelope_header = source.read(48)
-            if len(envelope_header) != 48:
+            # Decode the literal on-disk format independently of the server's encoder.
+            envelope = source.read(48)
+            if len(envelope) != 48:
                 raise RuntimeError("store has a short envelope")
+            envelope_magic = envelope[:8]
+            declared_body_bytes = int.from_bytes(envelope[8:16], "little")
+            expected_body_digest = envelope[16:]
 
-            envelope_magic = envelope_header[:8]
-            body_bytes = int.from_bytes(envelope_header[8:16], "little")
-            expected_digest = envelope_header[16:]
             body_digest = hashlib.sha256()
-            received_body_bytes = 0
-            while block := source.read(65536):
-                received_body_bytes += len(block)
-                body_digest.update(block)
+            body_bytes = 0
+            while chunk := source.read(65536):
+                body_bytes += len(chunk)
+                body_digest.update(chunk)
 
         if (
             envelope_magic != b"KUNA0001"
-            or body_bytes != received_body_bytes
-            or body_digest.digest() != expected_digest
+            or declared_body_bytes != body_bytes
+            or body_digest.digest() != expected_body_digest
         ):
             raise RuntimeError("store has an invalid envelope or body")
 
         file_metadata = path.stat()
-        file_allocated_bytes += file_metadata.st_blocks * 512
-        stored_object: StoredObject = {"body_bytes": body_bytes, "sha256": body_digest.hexdigest()}
+        allocated_file_bytes += file_metadata.st_blocks * 512
+        stored_object: StoredObject = {
+            "body_bytes": declared_body_bytes,
+            "sha256": body_digest.hexdigest(),
+        }
         if path.name == "probe":
             probe = stored_object
         else:
             objects[path.name] = stored_object
 
-    stored_objects = [*objects.values(), *([probe] if probe is not None else [])]
+    stored_objects = list(objects.values())
+    if probe is not None:
+        stored_objects.append(probe)
+
     return {
         "objects": objects,
         "probe": probe,
         "metadata_records": len(stored_objects),
         "body_bytes": sum(stored_object["body_bytes"] for stored_object in stored_objects),
         "charged_bytes": sum(stored_object["body_bytes"] + 48 for stored_object in stored_objects),
-        "allocated_file_bytes": file_allocated_bytes,
+        "allocated_file_bytes": allocated_file_bytes,
     }
 
 
 def process_usage(pid: int) -> ProcessUsage:
-    stat_fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    # The parenthesized command name can itself contain spaces and closing parentheses.
+    fields_after_command = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     ticks_per_second = os.sysconf("SC_CLK_TCK")
     user_ticks, system_ticks, children_user_ticks, children_system_ticks = map(
-        int, stat_fields[11:15]
+        int, fields_after_command[11:15]
     )
     usage: ProcessUsage = {
         "cpu_seconds": (user_ticks + system_ticks) / ticks_per_second,
         "reaped_children_cpu_seconds": (children_user_ticks + children_system_ticks)
         / ticks_per_second,
     }
+
     for line in Path(f"/proc/{pid}/status").read_text().splitlines():
         field_name, _, field_value = line.partition(":")
         if field_name == "VmRSS":
@@ -136,16 +145,17 @@ def process_usage(pid: int) -> ProcessUsage:
 
 
 def measurement_identity(evidence: Path, configuration: object) -> MeasurementIdentity:
-    binary = binary_path()
+    executable_path = binary_path()
     if explicit := os.environ.get("KUNA_SOURCE_MANIFEST"):
-        manifest = Path(explicit)
+        source_manifest_path = Path(explicit)
     else:
-        manifest = evidence / "source-sha256.txt"
-        if not manifest.exists():
-            manifest = evidence.parent / "source-sha256.txt"
+        source_manifest_path = evidence / "source-sha256.txt"
+        if not source_manifest_path.exists():
+            source_manifest_path = evidence.parent / "source-sha256.txt"
+
     return {
-        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
-        "source_manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+        "binary_sha256": hashlib.sha256(executable_path.read_bytes()).hexdigest(),
+        "source_manifest_sha256": hashlib.sha256(source_manifest_path.read_bytes()).hexdigest(),
         "configuration": configuration,
         "configuration_sha256": hashlib.sha256(
             json.dumps(configuration, sort_keys=True).encode()

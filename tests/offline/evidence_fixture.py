@@ -7,9 +7,7 @@ import unittest
 from contextlib import ExitStack
 from pathlib import Path
 
-from kuna_tooling.evidence_json import (
-    object_record,
-)
+from kuna_tooling.evidence_json import object_record
 
 
 def sha256(data: bytes) -> str:
@@ -21,10 +19,9 @@ class EvidenceFixture(unittest.TestCase):
         cleanup = ExitStack()
         self.addCleanup(cleanup.close)
         self.directory = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
-        self.source = self.directory / "source"
-        self.run_root = self.directory / "artifacts"
-        self.run_root.mkdir()
-        self.artifacts = self.run_root
+        self.source_root = self.directory / "source"
+        self.artifacts = self.directory / "artifacts"
+        self.artifacts.mkdir()
 
         self.inputs = {
             path: (path + " contents\n").encode()
@@ -50,7 +47,7 @@ class EvidenceFixture(unittest.TestCase):
         self.inputs["pyrightconfig.json"] = b'{"typeCheckingMode":"strict"}\n'
 
         for relative_path, source_bytes in self.inputs.items():
-            path = self.source / relative_path
+            path = self.source_root / relative_path
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(source_bytes)
 
@@ -58,10 +55,10 @@ class EvidenceFixture(unittest.TestCase):
             f"{sha256(source_bytes)}  {relative_path}\n"
             for relative_path, source_bytes in sorted(self.inputs.items())
         ).encode()
-        self.source_sha256 = sha256(manifest_bytes)
-        replay_hasher = hashlib.sha256()
+        self.source_manifest_sha256 = sha256(manifest_bytes)
 
-        # Use the bookmark's path order, including a file and directory with the same name prefix.
+        # List the bookmark order independently: a file and directory share a name prefix.
+        replay_hasher = hashlib.sha256()
         for relative_path in [
             ".cargo/config.toml",
             "Cargo.lock",
@@ -80,9 +77,9 @@ class EvidenceFixture(unittest.TestCase):
             )
 
         self.binary_sha256 = sha256(b"retained executable")
-        self.write("source-sha256.txt", manifest_bytes)
-        self.write("kuna", b"retained executable")
-        self.write("binary-sha256.txt", f"{self.binary_sha256}  kuna\n".encode())
+        self.write_bytes("source-sha256.txt", manifest_bytes)
+        self.write_bytes("kuna", b"retained executable")
+        self.write_bytes("binary-sha256.txt", f"{self.binary_sha256}  kuna\n".encode())
 
         self.replay: dict[str, object] = {
             "status": "passed",
@@ -98,30 +95,30 @@ class EvidenceFixture(unittest.TestCase):
         }
         self.write_replays(self.replay)
 
-    def write(self, name: str, data: bytes) -> None:
-        path = self.artifacts / name
+    def write_bytes(self, relative_path: str, data: bytes) -> None:
+        path = self.artifacts / relative_path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
 
-    def json(self, name: str, value: object) -> None:
-        self.write(name, json.dumps(value).encode())
+    def write_json(self, relative_path: str, value: object) -> None:
+        self.write_bytes(relative_path, json.dumps(value).encode())
 
     def write_replays(self, capture: object) -> None:
-        for name in ("replay.json", "replay-again.json"):
-            self.json(name, capture)
+        for relative_path in ("replay.json", "replay-again.json"):
+            self.write_json(relative_path, capture)
 
-    def read_json(self, name: str) -> object:
-        return json.loads((self.artifacts / name).read_bytes())
+    def read_json(self, relative_path: str) -> object:
+        return json.loads((self.artifacts / relative_path).read_bytes())
 
-    def read_record(self, name: str) -> dict[str, object]:
-        return object_record(self.read_json(name))
+    def read_record(self, relative_path: str) -> dict[str, object]:
+        return object_record(self.read_json(relative_path))
 
-    def identity(self, name: str, configuration: dict[str, object]) -> None:
-        self.json(
-            name,
+    def write_identity(self, relative_path: str, configuration: dict[str, object]) -> None:
+        self.write_json(
+            relative_path,
             {
                 "binary_sha256": self.binary_sha256,
-                "source_manifest_sha256": self.source_sha256,
+                "source_manifest_sha256": self.source_manifest_sha256,
                 "configuration": configuration,
                 "configuration_sha256": sha256(json.dumps(configuration, sort_keys=True).encode()),
             },

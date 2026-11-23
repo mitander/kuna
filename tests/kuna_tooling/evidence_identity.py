@@ -5,20 +5,26 @@ import json
 from collections.abc import Mapping
 from pathlib import Path
 
-from kuna_tooling.evidence_files import FILES_MAX, TOTAL_BYTES_MAX, EvidenceFiles
+from kuna_tooling.evidence_files import (
+    FILES_MAX,
+    RETAINED_BINARY_BYTES_MAX,
+    TOTAL_BYTES_MAX,
+    EvidenceFiles,
+)
 from kuna_tooling.evidence_json import digest, object_record, records, require, text
 from kuna_tooling.source import source_paths
 
 
 def measurement(
-    files: EvidenceFiles, name: str, binary_sha256: str, source_sha256: str
+    files: EvidenceFiles, relative_path: str, binary_sha256: str, source_manifest_sha256: str
 ) -> dict[str, object]:
-    measurement_identity = files.json(name)
+    measurement_identity = files.json(relative_path)
     require(
         measurement_identity["binary_sha256"] == binary_sha256
-        and measurement_identity["source_manifest_sha256"] == source_sha256,
+        and measurement_identity["source_manifest_sha256"] == source_manifest_sha256,
         "measurement source/binary identity differs",
     )
+
     configuration = object_record(measurement_identity["configuration"])
     configuration_sha256 = hashlib.sha256(
         json.dumps(configuration, sort_keys=True).encode()
@@ -38,19 +44,26 @@ def verify_source(
         hashlib.sha256(manifest_bytes).hexdigest() == digest(summary["source_manifest_sha256"]),
         "source manifest digest differs",
     )
-    source_checksums: dict[str, str] = {}
+
+    source_sha256_by_path: dict[str, str] = {}
     for line in manifest_bytes.decode().splitlines():
-        checksum, separator, relative = line.partition("  ")
+        checksum, separator, relative_path = line.partition("  ")
         require(
-            bool(separator) and relative not in source_checksums, "invalid/duplicate source record"
+            bool(separator) and relative_path not in source_sha256_by_path,
+            "invalid/duplicate source record",
         )
-        source_checksums[relative] = digest(checksum)
-    require(0 < len(source_checksums) <= FILES_MAX, "source manifest count exceeds bound")
+        source_sha256_by_path[relative_path] = digest(checksum)
+
+    require(0 < len(source_sha256_by_path) <= FILES_MAX, "source manifest count exceeds bound")
     require(
-        set(source_checksums) == set(source_paths(source.root)), "source path inventory differs"
+        set(source_sha256_by_path) == set(source_paths(source.root)),
+        "source path inventory differs",
     )
-    for relative, expected_sha256 in source_checksums.items():
-        require(source.sha256(relative) == expected_sha256, "source contents differ: " + relative)
+    for relative_path, expected_sha256 in source_sha256_by_path.items():
+        require(
+            source.sha256(relative_path) == expected_sha256,
+            "source contents differ: " + relative_path,
+        )
 
 
 def replay_integer(value: object, bits: int) -> int:
@@ -73,11 +86,11 @@ def replay_source_sha256(source: EvidenceFiles) -> str:
         "ruff.toml",
     }
     source_hasher = hashlib.sha256()
-    for relative in sorted(source_paths(source.root), key=lambda path: Path(path).parts):
-        if relative.startswith("crates/") or relative in configuration_paths:
-            source_hasher.update(relative.encode())
+    for relative_path in sorted(source_paths(source.root), key=lambda path: Path(path).parts):
+        if relative_path.startswith("crates/") or relative_path in configuration_paths:
+            source_hasher.update(relative_path.encode())
             source_hasher.update(b"\0")
-            source_hasher.update(source.read(relative))
+            source_hasher.update(source.read(relative_path))
             source_hasher.update(b"\0")
     return source_hasher.hexdigest()
 
@@ -87,6 +100,7 @@ def verify_replay(files: EvidenceFiles, source: EvidenceFiles) -> None:
     require(replay_bytes == files.read("replay-again.json"), "exact-artifact replay differs")
     capture = object_record(json.loads(replay_bytes))
     require(capture["status"] == "passed", "incomplete or failed replay capture")
+
     # Rust owns simulation semantics and debug-page layouts. Retained verification only binds
     # equal captures to the requested replay and selected source inputs.
     bookmark = object_record(capture["bookmark"])
@@ -110,27 +124,33 @@ def verify_replay(files: EvidenceFiles, source: EvidenceFiles) -> None:
 
 
 def verify_run_files(
-    files: EvidenceFiles, source_root: Path, summary: Mapping[str, object], phases: list[str]
+    files: EvidenceFiles,
+    source_root: Path,
+    summary: Mapping[str, object],
+    expected_phase_names: list[str],
 ) -> str:
+    phase_records = records(summary["phases"])
     require(
-        [phase["name"] for phase in records(summary["phases"])] == phases,
+        [record["name"] for record in phase_records] == expected_phase_names,
         "phase inventory differs",
     )
-    for phase in records(summary["phases"]):
+    for record in phase_records:
         require(
-            phase["status"] == "passed" and phase["log"] == text(phase["name"]) + ".log",
+            record["status"] == "passed" and record["log"] == text(record["name"]) + ".log",
             "incomplete phase or log identity differs",
         )
-        if phase["name"] in ("replay", "replay-again"):
+        if record["name"] in ("replay", "replay-again"):
             require(
-                phase.get("output") == text(phase["name"]) + ".json",
+                record.get("output") == text(record["name"]) + ".json",
                 "replay output identity differs",
             )
-        with files.file(text(phase["log"]), TOTAL_BYTES_MAX):
+        with files.file(text(record["log"]), TOTAL_BYTES_MAX):
             pass
+
     source = EvidenceFiles(source_root)
     verify_source(files, source, summary)
-    binary_sha256 = files.sha256("kuna", 128 * 1024 * 1024)
+
+    binary_sha256 = files.sha256("kuna", RETAINED_BINARY_BYTES_MAX)
     require(
         binary_sha256 == digest(summary["binary_sha256"])
         and files.read("binary-sha256.txt") == f"{binary_sha256}  kuna\n".encode(),

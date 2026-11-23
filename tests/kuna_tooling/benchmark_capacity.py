@@ -49,22 +49,28 @@ GIB = 1024**3
 
 
 def workload(pressure: Pressure) -> Workload:
-    sizes = [8 * MIB] * 124 + [MIB, 65536, 4096] if pressure == "byte" else [65536] * 256
-    seed = [Value(i, size) for i, size in enumerate(sizes)]
-    mix = (8 * MIB, 8 * MIB, 8 * MIB, MIB) if pressure == "byte" else (4096, 65536, MIB)
-    arrivals = [Value(1000 + i, mix[i % len(mix)]) for i in range(200)]
+    seed_sizes_bytes = [8 * MIB] * 124 + [MIB, 65536, 4096] if pressure == "byte" else [65536] * 256
+    seed = [Value(index, body_bytes) for index, body_bytes in enumerate(seed_sizes_bytes)]
+    arrival_cycle_bytes = (
+        (8 * MIB, 8 * MIB, 8 * MIB, MIB) if pressure == "byte" else (4096, 65536, MIB)
+    )
+    arrivals = [
+        Value(1000 + turn, arrival_cycle_bytes[turn % len(arrival_cycle_bytes)])
+        for turn in range(200)
+    ]
     history = seed + arrivals
+
     plan: list[Work] = []
-    for i, new in enumerate(arrivals, len(seed)):
-        a, b = history[i - 4], history[i - 5]
+    for position, arrival in enumerate(arrivals, len(seed)):
+        recent, earlier = history[position - 4], history[position - 5]
         plan.extend(
             [
-                ("GET", a),
-                ("GET", b),
-                ("PUT", new),
-                ("PUT", replace(history[i - 8], version=1)),
-                ("GET", a),
-                ("GET", b),
+                ("GET", recent),
+                ("GET", earlier),
+                ("PUT", arrival),
+                ("PUT", replace(history[position - 8], version=1)),
+                ("GET", recent),
+                ("GET", earlier),
             ]
         )
     # The last eight arrivals haven't reached their replacement turn when offers stop.
@@ -107,38 +113,43 @@ def save_workload_plan(path: Path, workloads: dict[Pressure, Workload]) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def inventory(daemon: Daemon, deadline: float) -> tuple[dict[str, object], int, int, int]:
-    """Count only live entries and their charges, across pages at one Core event position."""
-    while time.monotonic() < deadline:
-        first = inspection(daemon)
-        position = count(object_record(first["core"])["event_position"])
-        live = charged = temporary = 0
-        for slot in range(0, 256, 16):
-            core = object_record((inspection(daemon, slot) if slot else first)["core"])
-            if count(core["event_position"]) != position:
+def inventory(
+    daemon: Daemon, deadline_at_seconds: float
+) -> tuple[dict[str, object], int, int, int]:
+    """Sample live charges and count live and temporary entries at one Core event position."""
+    while time.monotonic() < deadline_at_seconds:
+        first_page = inspection(daemon)
+        event_position = count(object_record(first_page["core"])["event_position"])
+        live_entry_count = live_charge_bytes = temporary_entry_count = 0
+        for first_slot in range(0, 256, 16):
+            page = inspection(daemon, first_slot) if first_slot else first_page
+            core = object_record(page["core"])
+            if count(core["event_position"]) != event_position:
                 break
-            entries = [object_record(v) for v in array(core["entries"])]
+
+            entries = [object_record(entry) for entry in array(core["entries"])]
             require(
-                [v["slot"] for v in entries] == list(range(slot, slot + 16))
-                and core["next_slot"] == (slot + 16 if slot < 240 else None),
+                [entry["slot"] for entry in entries] == list(range(first_slot, first_slot + 16))
+                and core["next_slot"] == (first_slot + 16 if first_slot < 240 else None),
                 "incomplete capacity inventory",
             )
-            for v in entries:
-                if v["state"] == "live":
-                    live += 1
-                    charged += count(v["body_bytes"]) + 48
-                elif v["state"] != "free":
-                    temporary += 1
+            for entry in entries:
+                if entry["state"] == "live":
+                    live_entry_count += 1
+                    live_charge_bytes += count(entry["body_bytes"]) + 48
+                elif entry["state"] != "free":
+                    temporary_entry_count += 1
         else:
-            if time.monotonic() <= deadline:
-                return first, live, charged, temporary
+            if time.monotonic() <= deadline_at_seconds:
+                return first_page, live_entry_count, live_charge_bytes, temporary_entry_count
     raise RuntimeError("could not sample a consistent entry inventory in time")
 
 
-def quiet(daemon: Daemon, deadline: float | None = None) -> None:
-    deadline = time.monotonic() + 5 if deadline is None else deadline
-    while time.monotonic() < deadline:
-        record, _, charged, temporary = inventory(daemon, deadline)
+def quiet(daemon: Daemon, deadline_at_seconds: float | None = None) -> None:
+    if deadline_at_seconds is None:
+        deadline_at_seconds = time.monotonic() + 5
+    while time.monotonic() < deadline_at_seconds:
+        record, _, live_charge_bytes, temporary_entry_count = inventory(daemon, deadline_at_seconds)
         core, engine = object_record(record["core"]), object_record(record["engine"])
         owners = (
             engine["operations"],
@@ -148,8 +159,8 @@ def quiet(daemon: Daemon, deadline: float | None = None) -> None:
             record["connections"],
         )
         if (
-            not temporary
-            and core["stored_bytes"] == charged
+            not temporary_entry_count
+            and core["stored_bytes"] == live_charge_bytes
             and core["reserved_bytes"] == 0
             and engine["pressure_admission"] is None
             and engine["available"] == engine["buffers_available"] == 8
@@ -176,31 +187,45 @@ def resources(
             "unmeasured child process",
         )
         processes[name] = process_usage(pid)
-    fs = os.statvfs(daemon.root)
-    free = fs.f_bavail * fs.f_frsize
+
+    filesystem = os.statvfs(daemon.root)
+    free_bytes = filesystem.f_bavail * filesystem.f_frsize
     row: dict[str, object] = {
         "time": time.monotonic(),
         "processes": processes,
-        "cpu": sum(p["cpu_seconds"] for p in processes.values()),
-        "free_bytes": free,
-        "free_inodes": fs.f_favail,
+        "cpu": sum(usage["cpu_seconds"] for usage in processes.values()),
+        "free_bytes": free_bytes,
+        "free_inodes": filesystem.f_favail,
     }
     check_resources(row, population=population)
     return row
 
 
 def sample(
-    daemon: Daemon, proxy: ProtectedNginx, pressure: Pressure, due: float, initial_cpu: float
+    daemon: Daemon,
+    proxy: ProtectedNginx,
+    pressure: Pressure,
+    scheduled_at_seconds: float,
+    initial_cpu_seconds: float,
 ) -> dict[str, object]:
     row = resources(daemon, proxy)
-    require(number(row["cpu"]) - initial_cpu <= 900, "steady service CPU exceeded 1.5 cores")
+    require(
+        number(row["cpu"]) - initial_cpu_seconds <= 900, "steady service CPU exceeded 1.5 cores"
+    )
+
     # The next round starts with two reads. Finish the boundary sample before its first write.
-    _, entries, charged, _ = inventory(daemon, due + 1)
-    check_occupancy(pressure, entries, charged)
+    _, live_entry_count, live_charge_bytes, _ = inventory(daemon, scheduled_at_seconds + 1)
+    check_occupancy(pressure, live_entry_count, live_charge_bytes)
+
     if daemon.process is None:
         raise RuntimeError("lost owned daemon before protected inspection")
-    elapsed = protected_inspection_seconds(proxy, daemon.process.pid, due)
-    return {**row, "live_entries": entries, "live_bytes": charged, "operator_seconds": elapsed}
+    operator_seconds = protected_inspection_seconds(proxy, daemon.process.pid, scheduled_at_seconds)
+    return {
+        **row,
+        "live_entries": live_entry_count,
+        "live_bytes": live_charge_bytes,
+        "operator_seconds": operator_seconds,
+    }
 
 
 @dataclass(frozen=True)
@@ -211,17 +236,19 @@ class LoopbackObserver:
     def resources(self) -> dict[str, object]:
         return resources(self.daemon, self.proxy)
 
-    def sample(self, pressure: Pressure, due: float, initial_cpu: float) -> dict[str, object]:
-        return sample(self.daemon, self.proxy, pressure, due, initial_cpu)
+    def sample(
+        self, pressure: Pressure, scheduled_at_seconds: float, initial_cpu_seconds: float
+    ) -> dict[str, object]:
+        return sample(self.daemon, self.proxy, pressure, scheduled_at_seconds, initial_cpu_seconds)
 
-    def observe_replacement_offer(self, key: str, deadline: float) -> None:
+    def observe_replacement_offer(self, key: str, deadline_at_seconds: float) -> None:
         require(
-            time.monotonic() < deadline and (self.daemon.root / key).is_file(),
+            time.monotonic() < deadline_at_seconds and (self.daemon.root / key).is_file(),
             "replacement target missing at offer",
         )
 
-    def quiet(self, deadline: float) -> None:
-        quiet(self.daemon, deadline)
+    def quiet(self, deadline_at_seconds: float) -> None:
+        quiet(self.daemon, deadline_at_seconds)
 
 
 def populate(window: Window, values: list[Value]) -> None:
@@ -230,11 +257,11 @@ def populate(window: Window, values: list[Value]) -> None:
 
 
 def send_prefix(
-    conn: http.client.HTTPConnection, proxy: ProtectedRoute, v: Value, prefix: bytes
+    conn: http.client.HTTPConnection, proxy: ProtectedRoute, value: Value, prefix: bytes
 ) -> None:
-    conn.putrequest("PUT", object_path(v.key))
+    conn.putrequest("PUT", object_path(value.key))
     conn.putheader("Authorization", proxy.authorization("writer"))
-    conn.putheader("Content-Length", str(v.size_bytes))
+    conn.putheader("Content-Length", str(value.size_bytes))
     conn.endheaders(prefix)
 
 
@@ -243,64 +270,79 @@ def partial_put(
 ) -> dict[str, object]:
     quiet(daemon)
     prefix = value.payload()[:7]
-    charge = value.size_bytes + 48
-    mode = daemon.root.stat().st_mode & 0o777
+    charge_bytes = value.size_bytes + 48
+    directory_mode = daemon.root.stat().st_mode & 0o777
     try:
         with bounded_connection(proxy.connection(), 5) as conn:
             send_prefix(conn, proxy, value, prefix)
-            deadline = time.monotonic() + 2
+            prefix_deadline_at_seconds = time.monotonic() + 2
             while True:
-                paths = list(daemon.root.glob(".upload-*"))
-                if len(paths) == 1 and paths[0].stat().st_size >= 48 + len(prefix):
+                upload_paths = list(daemon.root.glob(".upload-*"))
+                if len(upload_paths) == 1 and upload_paths[0].stat().st_size >= 48 + len(prefix):
                     break
-                require(time.monotonic() < deadline, "partial PUT did not reach storage")
+                require(
+                    time.monotonic() < prefix_deadline_at_seconds,
+                    "partial PUT did not reach storage",
+                )
                 time.sleep(0.005)
-            private = paths[0]
-            with private.open("rb") as f:
-                f.seek(48)
-                require(f.read(len(prefix)) == prefix, "wrong private prefix")
+
+            with upload_paths[0].open("rb") as upload:
+                upload.seek(48)
+                require(upload.read(len(prefix)) == prefix, "wrong private prefix")
             before = inspection(daemon)
             require(
-                object_record(before["core"])["reserved_bytes"] == charge,
+                object_record(before["core"])["reserved_bytes"] == charge_bytes,
                 "missing full private reservation",
             )
             if obstruct:
                 # Deny unlink in this fixture-owned directory without ever moving the inode.
                 # The unprivileged daemon still owns its open writable file.
-                daemon.root.chmod(mode & ~0o222)
+                daemon.root.chmod(directory_mode & ~0o222)
+
         result: dict[str, object] = {
-            "reserved_bytes": charge,
+            "reserved_bytes": charge_bytes,
             "prefix_sha256": hashlib.sha256(prefix).hexdigest(),
         }
         if obstruct:
-            deadline = time.monotonic() + 2
+            unlink_failure_deadline_at_seconds = time.monotonic() + 2
             while True:
                 failed = inspection(daemon)
                 if count(failed["io_failure_count"]) > count(before["io_failure_count"]):
                     break
-                require(time.monotonic() < deadline, "private unlink failure not observed")
+                require(
+                    time.monotonic() < unlink_failure_deadline_at_seconds,
+                    "private unlink failure not observed",
+                )
                 time.sleep(0.01)
-            live = sum(p.stat().st_size for p in daemon.root.iterdir() if len(p.name) == 64)
+
+            live_file_bytes = sum(
+                path.stat().st_size for path in daemon.root.iterdir() if len(path.name) == 64
+            )
             core = object_record(failed["core"])
             require(
-                core["reserved_bytes"] == 0 and core["stored_bytes"] == live + charge,
+                core["reserved_bytes"] == 0
+                and core["stored_bytes"] == live_file_bytes + charge_bytes,
                 "failed unlink released charge",
             )
             result.update(
                 before_failures=before["io_failure_count"],
                 failures=failed["io_failure_count"],
                 stored_bytes=core["stored_bytes"],
-                live_bytes=live,
+                live_bytes=live_file_bytes,
             )
     finally:
         if obstruct:
-            daemon.root.chmod(mode)
-    started = time.monotonic()
+            daemon.root.chmod(directory_mode)
+
+    settlement_started_at_seconds = time.monotonic()
     while any(daemon.root.glob(".upload-*")):
-        require(time.monotonic() - started < 5, "private prefix did not retire without traffic")
+        require(
+            time.monotonic() - settlement_started_at_seconds < 5,
+            "private prefix did not retire without traffic",
+        )
         time.sleep(0.01)
-    quiet(daemon, started + 5)
-    result["settlement_seconds"] = time.monotonic() - started
+    quiet(daemon, settlement_started_at_seconds + 5)
+    result["settlement_seconds"] = time.monotonic() - settlement_started_at_seconds
     return result
 
 
@@ -369,9 +411,9 @@ def faults(
 
     try:
         process.send_signal(signal.SIGSTOP)
-        deadline = time.monotonic() + 1
+        pause_deadline_at_seconds = time.monotonic() + 1
         while Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "T":
-            require(time.monotonic() < deadline, "owned daemon did not pause")
+            require(time.monotonic() < pause_deadline_at_seconds, "owned daemon did not pause")
             time.sleep(0.005)
         stalled = window.operation(("GET", new))
         record["paused_get"] = stalled
@@ -402,42 +444,53 @@ def faults(
 
 
 def multi_victim(
-    daemon: Daemon, proxy: ProtectedNginx, deadline: float, record: dict[str, object]
+    daemon: Daemon,
+    proxy: ProtectedNginx,
+    campaign_deadline_at_seconds: float,
+    record: dict[str, object],
 ) -> None:
     # A 4-MiB charge per seed fills both limits. An 8-MiB body needs three victims, not two.
     seed = [Value(20000 + i, 4 * MIB - 48) for i in range(256)]
     expected = {v.key: v for v in seed}
-    ops: list[Operation] = []
-    record["operations"] = ops
-    window = Window(proxy, "multi-victim", deadline, ops)
+    operations: list[Operation] = []
+    record["operations"] = operations
+    window = Window(proxy, "multi-victim", campaign_deadline_at_seconds, operations)
     populate(window, seed)
     quiet(daemon)
+
     before = require_store(daemon.root, expected)
     resources(daemon, proxy)
     require(before["metadata_records"] == 256 and before["charged_bytes"] == GIB, "store not full")
+
     value = Value(21000, 8 * MIB)
     body = value.payload()
     with bounded_connection(proxy.connection(), 5) as conn:
         send_prefix(conn, proxy, value, body[:7])
-        until = time.monotonic() + 2
+        reservation_deadline_at_seconds = time.monotonic() + 2
         while not any(daemon.root.glob(".upload-*")):
-            require(time.monotonic() < until, "multi-victim reservation not reached")
+            require(
+                time.monotonic() < reservation_deadline_at_seconds,
+                "multi-victim reservation not reached",
+            )
             time.sleep(0.005)
+
         core = object_record(inspection(daemon)["core"])
-        names = [p for p in daemon.root.iterdir() if p.name in expected]
+        surviving_paths = [path for path in daemon.root.iterdir() if path.name in expected]
         require(
-            len(names) == 253
-            and sum(p.stat().st_size for p in names) == 253 * 4 * MIB
+            len(surviving_paths) == 253
+            and sum(path.stat().st_size for path in surviving_paths) == 253 * 4 * MIB
             and core["reserved_bytes"] == len(body) + 48
             and core["stored_bytes"] == 253 * 4 * MIB,
             "incorrect multi-victim reservation",
         )
+
         conn.send(body[7:])
         with conn.getresponse() as response:
             require(
                 response.status == 201 and response.read(1) == b"" and response.length in (None, 0),
                 "multi-victim PUT failed",
             )
+
     window.batch([("GET", value)], 1)
     quiet(daemon)
     expected[value.key] = value
@@ -454,68 +507,84 @@ def trial(
     daemon: Daemon,
     proxy: ProtectedNginx,
     pressure: Pressure,
-    deadline: float,
+    campaign_deadline_at_seconds: float,
     record: dict[str, object],
     planned: Workload,
 ) -> None:
     seed, plan, retained = planned
     expected = {v.key: v for v in seed}
-    ops: list[Operation] = []
-    record["auxiliary"] = ops
-    window = Window(proxy, "populate", deadline, ops)
+    auxiliary_operations: list[Operation] = []
+    record["auxiliary"] = auxiliary_operations
+    window = Window(proxy, "populate", campaign_deadline_at_seconds, auxiliary_operations)
     populate(window, seed)
     quiet(daemon)
     population = [("PUT", value) for value in seed]
-    check_operations(population, ops)
-    check_body_digests(population, ops)
+    check_operations(population, auxiliary_operations)
+    check_body_digests(population, auxiliary_operations)
     require(
         require_store(daemon.root, expected)["metadata_records"] == len(seed),
         "incomplete population",
     )
-    results = steady(
-        Window(proxy, "steady", deadline, ops),
+
+    completed_operations = steady(
+        Window(proxy, "steady", campaign_deadline_at_seconds, auxiliary_operations),
         LoopbackObserver(daemon, proxy),
         pressure,
         plan,
         record,
     )
-    check_body_digests(plan, results)
+    check_body_digests(plan, completed_operations)
+
     expected.update((v.key, v) for method, v in plan if method == "PUT")
     retention = [("GET", value) for value in retained]
-    Window(proxy, "retention", deadline, ops).batch(retention, 4)
-    check_operations(retention, ops[len(seed) :])
-    check_body_digests(retention, ops[len(seed) :])
+    Window(proxy, "retention", campaign_deadline_at_seconds, auxiliary_operations).batch(
+        retention, 4
+    )
+    check_operations(retention, auxiliary_operations[len(seed) :])
+    check_body_digests(retention, auxiliary_operations[len(seed) :])
+
     physical = require_store(daemon.root, expected)
-    _, live, charged, _ = inventory(daemon, time.monotonic() + 2)
+    _, live_entry_count, live_charge_bytes, _ = inventory(daemon, time.monotonic() + 2)
     require(
-        (live, charged) == (physical["metadata_records"], physical["charged_bytes"]),
+        (live_entry_count, live_charge_bytes)
+        == (physical["metadata_records"], physical["charged_bytes"]),
         "logical inventory differs from settled files",
     )
     if pressure == "byte":
-        faults(daemon, Window(proxy, "faults", deadline, ops), expected, record)
-    restarts: list[float] = []
-    record["restart_seconds"] = restarts
+        faults(
+            daemon,
+            Window(proxy, "faults", campaign_deadline_at_seconds, auxiliary_operations),
+            expected,
+            record,
+        )
+
+    restart_durations_seconds: list[float] = []
+    record["restart_seconds"] = restart_durations_seconds
     for i in range(2 if pressure == "byte" else 1):
         quiet(daemon)
         before = require_store(daemon.root, expected)
         resources(daemon, proxy)
         require(count(before["metadata_records"]) > 0, "no settled inventory to recover")
+
         daemon.stop(crash=True, remove_socket=True)
-        started = time.monotonic()
+        restart_started_at_seconds = time.monotonic()
         daemon.start()
-        restarts.append(time.monotonic() - started)
+        restart_durations_seconds.append(time.monotonic() - restart_started_at_seconds)
         require(
-            restarts[-1] <= 30 and require_store(daemon.root, expected) == before,
+            restart_durations_seconds[-1] <= 30 and require_store(daemon.root, expected) == before,
             "restart lost inventory or missed readiness budget",
         )
-        recovery = Window(proxy, "recovered", deadline, ops)
+
+        recovery = Window(proxy, "recovered", campaign_deadline_at_seconds, auxiliary_operations)
         # File equality alone would pass if the rebuilt live index were empty.
         recovered_keys = sorted(object_record(before["objects"]))
-        _, entries, charged, _ = inventory(daemon, time.monotonic() + 2)
+        _, live_entry_count, live_charge_bytes, _ = inventory(daemon, time.monotonic() + 2)
         require(
-            entries == len(recovered_keys) and charged == before["charged_bytes"],
+            live_entry_count == len(recovered_keys)
+            and live_charge_bytes == before["charged_bytes"],
             "recovered index disagrees with files",
         )
+
         # Read every settled key before the first new write can legitimately evict one.
         for start in range(0, len(recovered_keys), 4):
             recovery.batch([("GET", expected[key]) for key in recovered_keys[start : start + 4]], 4)
@@ -523,6 +592,7 @@ def trial(
         for method in ("PUT", "GET"):
             recovery.batch([(method, value)], 1)
         expected[value.key] = value
+
     quiet(daemon)
     resources(daemon, proxy)
 
@@ -541,7 +611,7 @@ def capacity(evidence: Path) -> None:
         for k, v in [line.split(":", 1)]
         if k in ("MemTotal", "SwapTotal")
     }
-    disk = subprocess.check_output(
+    filesystem_type = subprocess.check_output(
         ["findmnt", "-n", "-o", "FSTYPE", "-T", ".build"], text=True, timeout=5
     ).strip()
     require(
@@ -549,12 +619,13 @@ def capacity(evidence: Path) -> None:
         and release["ID"] == "debian"
         and release["VERSION_ID"] == "13"
         and platform.machine() == "x86_64"
-        and disk == "ext4"
+        and filesystem_type == "ext4"
         and len(os.sched_getaffinity(0)) == 2
         and 0 < memory["MemTotal"] <= 2 * GIB
         and memory["SwapTotal"] == 0,
         "wrong capacity guest profile",
     )
+
     workload_sha256 = save_workload_plan(evidence / "capacity-workload.json", workloads)
     write_json(
         evidence / "capacity-identity.json",
@@ -572,21 +643,23 @@ def capacity(evidence: Path) -> None:
             ),
             "memory": memory,
             "os": release,
-            "filesystem": disk,
+            "filesystem": filesystem_type,
             "nginx_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
             "template_sha256": hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
         },
     )
-    deadline = time.monotonic() + 5400
+
+    campaign_duration_seconds = 5400
+    campaign_deadline_at_seconds = time.monotonic() + campaign_duration_seconds
 
     def expired(_signal: int, _frame: FrameType | None) -> None:
         # Optional HTTP timeouts become observations. Campaign expiry must unwind the fixture.
         raise KeyboardInterrupt("capacity exceeded its 90-minute budget")
 
     previous = signal.signal(signal.SIGALRM, expired)
-    signal.alarm(5400)
+    signal.alarm(campaign_duration_seconds)
     try:
-        retired: list[tuple[int, Pressure]] = []
+        retired_windows: list[tuple[int, Pressure]] = []
         trials: list[tuple[int | None, Pressure]] = [(None, "byte")]
         trials.extend((rep, p) for rep in range(3) for p in pressures)
         for repetition, pressure in trials:
@@ -606,19 +679,30 @@ def capacity(evidence: Path) -> None:
                         "wrong effective pool budget",
                     )
                     if name == "multi-victim":
-                        multi_victim(daemon, proxy, deadline, record)
+                        multi_victim(daemon, proxy, campaign_deadline_at_seconds, record)
                     else:
-                        trial(daemon, proxy, pressure, deadline, record, workloads[pressure])
+                        trial(
+                            daemon,
+                            proxy,
+                            pressure,
+                            campaign_deadline_at_seconds,
+                            record,
+                            workloads[pressure],
+                        )
                 record["retired"] = True
                 if repetition is not None:
-                    retired.append((repetition, pressure))
+                    retired_windows.append((repetition, pressure))
             except BaseException as error:
                 record["failure"] = type(error).__name__
                 raise
             finally:
                 write_json(evidence / f"capacity-{name}.json", record)
-        check_windows(retired)
-        require(time.monotonic() <= deadline, "capacity exceeded its 90-minute budget")
+
+        check_windows(retired_windows)
+        require(
+            time.monotonic() <= campaign_deadline_at_seconds,
+            "capacity exceeded its 90-minute budget",
+        )
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)

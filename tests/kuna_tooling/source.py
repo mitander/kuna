@@ -1,4 +1,4 @@
-"""Workspace-relative qualification input inventory, independent of Git HEAD."""
+"""Inventory and hash qualification inputs relative to the workspace, independent of Git HEAD."""
 
 import hashlib
 from pathlib import Path
@@ -28,17 +28,17 @@ def source_paths(root: Path) -> list[str]:
         if (package_root / "build.rs").is_file():
             input_paths.append(str((package_root / "build.rs").relative_to(root)))
 
-    source_roots = [
+    input_directories = [
         *root.glob("crates/*/src"),
         root / "xtask/src",
         root / "tests",
         root / "config",
         root / ".github/workflows",
     ]
-    for source_root in source_roots:
+    for directory in input_directories:
         input_paths.extend(
             str(path.relative_to(root))
-            for path in source_root.rglob("*")
+            for path in directory.rglob("*")
             if path.is_file() and "__pycache__" not in path.parts
         )
     return sorted(input_paths)

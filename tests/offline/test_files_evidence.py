@@ -1,4 +1,4 @@
-"""Test evidence verification with independent saved files, without Linux lanes or clients."""
+"""Exercise bounded evidence reads and JSON narrowing with disposable artifacts."""
 
 import json
 import os
@@ -11,13 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from kuna_tooling.evidence_files import EvidenceFiles
-from kuna_tooling.evidence_json import (
-    array,
-    object_record,
-)
-from kuna_tooling.evidence_json import (
-    records as object_records,
-)
+from kuna_tooling.evidence_json import array, object_record, records
 
 
 class EvidenceFileTests(unittest.TestCase):
@@ -28,13 +22,13 @@ class EvidenceFileTests(unittest.TestCase):
         self.artifacts = self.directory / "artifacts"
         self.artifacts.mkdir()
 
-    def write(self, name: str, data: bytes) -> None:
-        path = self.artifacts / name
+    def write_bytes(self, relative_path: str, data: bytes) -> None:
+        path = self.artifacts / relative_path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
 
-    def json(self, name: str, value: object) -> None:
-        self.write(name, json.dumps(value).encode())
+    def write_json(self, relative_path: str, value: object) -> None:
+        self.write_bytes(relative_path, json.dumps(value).encode())
 
     def test_reader_import_does_not_load_capability_acceptance(self) -> None:
         result = subprocess.run(
@@ -56,7 +50,7 @@ class EvidenceFileTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_repeated_reads_share_the_cumulative_budget(self) -> None:
-        self.write("small", b"123")
+        self.write_bytes("small", b"123")
         files = EvidenceFiles(self.artifacts)
         with patch("kuna_tooling.evidence_files.TOTAL_BYTES_MAX", 5):
             self.assertEqual(files.read("small"), b"123")
@@ -72,22 +66,21 @@ class EvidenceFileTests(unittest.TestCase):
         values = [record]
         self.assertIs(object_record(record), record)
         self.assertIs(array(values), values)
-        self.assertIs(object_records(values)[0], record)
+        self.assertIs(records(values)[0], record)
 
     def test_json_boundaries_reject_wrong_container_shapes(self) -> None:
         files = EvidenceFiles(self.artifacts)
         malformed_objects: list[object] = [None, False, 1, "object", []]
         for value in malformed_objects:
             with self.subTest(value=value):
-                self.json("shape.json", value)
+                self.write_json("shape.json", value)
                 with self.assertRaises(ValueError):
                     files.json("shape.json")
 
         malformed_arrays: list[object] = [None, {}, [None], [1], ["record"], [[]]]
         for value in malformed_arrays:
-            with self.subTest(value=value):
-                with self.assertRaises(ValueError):
-                    object_records(value)
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                records(value)
 
     def test_paths_links_special_files_and_bounds(self) -> None:
         files = EvidenceFiles(self.artifacts)
@@ -115,21 +108,23 @@ class EvidenceFileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "standalone regular"):
             files.read("link")
 
-        self.write("bounded", b"12345")
+        self.write_bytes("bounded", b"12345")
+        with self.assertRaisesRegex(ValueError, "byte bound"), files.file("bounded", 4):
+            self.fail("oversized file accepted")
 
-        with self.assertRaisesRegex(ValueError, "byte bound"):
-            with files.file("bounded", 4):
-                self.fail("oversized file accepted")
-
-        with patch("kuna_tooling.evidence_files.TOTAL_BYTES_MAX", 4):
-            with self.assertRaisesRegex(ValueError, "total byte bound"):
-                EvidenceFiles(self.artifacts).read("bounded")
-        with patch("kuna_tooling.evidence_files.FILES_MAX", 0):
-            with self.assertRaisesRegex(ValueError, "file count"):
-                EvidenceFiles(self.artifacts).read("bounded")
+        with (
+            patch("kuna_tooling.evidence_files.TOTAL_BYTES_MAX", 4),
+            self.assertRaisesRegex(ValueError, "total byte bound"),
+        ):
+            EvidenceFiles(self.artifacts).read("bounded")
+        with (
+            patch("kuna_tooling.evidence_files.FILES_MAX", 0),
+            self.assertRaisesRegex(ValueError, "file count"),
+        ):
+            EvidenceFiles(self.artifacts).read("bounded")
 
     def test_directory_links_and_changing_evidence_fail(self) -> None:
-        self.write("nested/value", b"before")
+        self.write_bytes("nested/value", b"before")
         directory = self.artifacts / "nested"
         directory.rename(self.artifacts / "saved")
         directory.symlink_to(self.artifacts / "saved", target_is_directory=True)

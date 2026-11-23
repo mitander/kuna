@@ -14,28 +14,28 @@ _WRITER_BUILDS = ("uncached-clean", "populate", "warm", "crash-restart", "empty-
 
 
 def require_output(result: Mapping[str, object], reference: Mapping[str, object]) -> None:
-    expected = object_record(reference["artifact_manifest"])
+    expected_artifacts = object_record(reference["artifact_manifest"])
     # Equality alone accepts two empty inventories. These counts belong to the pinned
     # workload, independently of the producer's artifact discovery and compiler counters.
     require(
         all(
-            sum(name.endswith(suffix) for name in expected) == expected_count
+            sum(name.endswith(suffix) for name in expected_artifacts) == expected_count
             for suffix, expected_count in ((".rlib", 33), (".rmeta", 33), (".d", 34))
         ),
         "client artifact inventory differs",
     )
-    for value in expected.values():
+    for value in expected_artifacts.values():
         digest(value)
     require(
         result["exit_code"] == 0
         and result["argv"] == ["cargo", "build", "--locked", "--offline", "-j", "4", "--bin", "rg"]
         and digest(result["binary_sha256"]) == digest(reference["binary_sha256"])
-        and object_record(result["artifact_manifest"]) == expected,
+        and object_record(result["artifact_manifest"]) == expected_artifacts,
         "client output differs from this worker's uncached control",
     )
 
 
-def _writer_counts(result: Mapping[str, object], expected_hits: int | None) -> None:
+def _verify_cached_build_counts(result: Mapping[str, object], expected_hits: int | None) -> None:
     statistics = client_statistics(result)
     hit_count = hits(result)
     miss_count = sum(count(value) for value in client_counts(statistics, "cache_misses").values())
@@ -53,11 +53,13 @@ def verify_writer(records: Sequence[Mapping[str, object]]) -> None:
         [record["name"] for record in records] == list(_WRITER_BUILDS),
         "writer build inventory differs",
     )
-    reference = records[0]
+    uncached_reference = records[0]
     for record in records:
-        require_output(record, reference)
-    for record in records[1:]:
-        _writer_counts(record, 33 if record["name"] in ("warm", "crash-restart") else 0)
+        require_output(record, uncached_reference)
+
+    for cached_build in records[1:]:
+        expected_hits = 33 if cached_build["name"] in ("warm", "crash-restart") else 0
+        _verify_cached_build_counts(cached_build, expected_hits)
 
 
 def verify_worker(records: Sequence[Mapping[str, object]]) -> None:
@@ -65,12 +67,14 @@ def verify_worker(records: Sequence[Mapping[str, object]]) -> None:
         [record["name"] for record in records] == ["uncached-clean", "populate", "warm"],
         "second worker build inventory differs",
     )
+    uncached_reference = records[0]
     for record in records:
-        require_output(record, records[0])
+        require_output(record, uncached_reference)
+
     # Shared-store population may reuse another root's keys. No portability or hit-rate
     # claim follows. Only its subsequent same-root warm build has a fixed hit count.
-    _writer_counts(records[1], None)
-    _writer_counts(records[2], 33)
+    _verify_cached_build_counts(records[1], None)
+    _verify_cached_build_counts(records[2], 33)
 
 
 def verify_workers(layouts: Sequence[Mapping[str, object]]) -> None:
@@ -115,7 +119,9 @@ def verify_faults(
         ],
         "client fault inventory differs",
     )
-    verify_writer(records[:5])
+    writer_build_count = len(_WRITER_BUILDS)
+    verify_writer(records[:writer_build_count])
+
     artifacts = object_record(reference["artifact_manifest"])
     require(
         reference["exit_code"] == 0
@@ -125,7 +131,8 @@ def verify_faults(
     )
     for value in artifacts.values():
         digest(value)
-    probes = {record["name"]: record for record in records[5:]}
+
+    probes = {record["name"]: record for record in records[writer_build_count:]}
     for name in ("interrupted", "repaired", "probe-warm", "unavailable-runtime"):
         result = probes[name]
         require(
@@ -134,6 +141,7 @@ def verify_faults(
             and result["artifact_manifest"] == artifacts,
             "probe output differs from its uncached control",
         )
+
     for name, expected_hits, expected_writes, expected_errors in (
         ("interrupted", 0, 0, 1),
         ("repaired", 0, 1, 0),
@@ -148,6 +156,7 @@ def verify_faults(
             and count(statistics["cache_write_errors"]) == expected_errors,
             "missing interruption/repair control",
         )
+
     invalid = probes["invalid-source"]
     require(
         count(invalid["exit_code"]) > 0
@@ -161,6 +170,7 @@ def verify_faults(
         "invalid source control differs",
     )
     require(count(probes["unavailable-startup"]["exit_code"]) > 0, "missing startup rejection")
+
     faults = [record for record in trace if record.get("fault")]
     require(
         len(faults) == 1
@@ -174,8 +184,8 @@ def verify_faults(
 
 def verify_startup(traces: Sequence[Sequence[Mapping[str, object]]]) -> None:
     require(len(traces) == 2, "missing simultaneous workers")
-    writes: list[tuple[int, Mapping[str, object]]] = []
-    for worker, trace in enumerate(traces):
+    put_attempts: list[tuple[int, Mapping[str, object]]] = []
+    for worker_index, trace in enumerate(traces):
         probes = [
             record
             for record in trace
@@ -189,18 +199,23 @@ def verify_startup(traces: Sequence[Sequence[Mapping[str, object]]]) -> None:
                 "missing simultaneous worker probes or unexpected response",
             )
             if method == "PUT":
-                writes.extend((worker, record) for record in attempts)
+                put_attempts.extend((worker_index, record) for record in attempts)
+
     published = {
-        (worker, count(record["request_bytes"]), digest(record["request_sha256"]))
-        for worker, record in writes
+        (worker_index, count(record["request_bytes"]), digest(record["request_sha256"]))
+        for worker_index, record in put_attempts
         if record["status"] in {200, 201, 204}
     }
     require(bool(published), "missing successful simultaneous probe write")
-    for worker, record in writes:
+    for worker_index, record in put_attempts:
         if record["status"] == 409:
+            matching_write = (
+                1 - worker_index,
+                count(record["request_bytes"]),
+                digest(record["request_sha256"]),
+            )
             require(
-                (1 - worker, count(record["request_bytes"]), digest(record["request_sha256"]))
-                in published,
+                matching_write in published,
                 "simultaneous probe conflict has no matching successful write",
             )
 
@@ -213,10 +228,11 @@ def verify_reader(
         == ["reader-warm", "reader-miss-control", "reader-miss"],
         "reader build inventory differs",
     )
-    warm, control, miss = records
+    warm, uncached_miss_reference, miss = records
     require_output(warm, writer_reference)
-    require_output(control, control)
-    require_output(miss, control)
+    require_output(uncached_miss_reference, uncached_miss_reference)
+    require_output(miss, uncached_miss_reference)
+
     warm_statistics = client_statistics(warm)
     miss_statistics = client_statistics(miss)
     require(

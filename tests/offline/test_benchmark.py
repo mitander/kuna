@@ -62,8 +62,16 @@ class BenchmarkScheduleTests(unittest.TestCase):
             "application_allocated_bytes": 1256,
         }
 
-        def successful(*arguments: object, **_options: object) -> dict[str, object]:
-            return {"successful": arguments[4]}
+        def successful(
+            _port: int,
+            _pid: int,
+            _size_bytes: int,
+            _concurrency: int,
+            operation_count: int,
+            _method: str,
+            **_options: object,
+        ) -> dict[str, object]:
+            return {"successful": operation_count}
 
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory)
@@ -91,18 +99,20 @@ class BenchmarkScheduleTests(unittest.TestCase):
             "application_allocations": 100,
             "application_allocated_bytes": 1000,
         }
-        for calls, requested_bytes in ((0, 0), (3, 192), (4, 256)):
-            with self.subTest(calls=calls, requested_bytes=requested_bytes):
+        for allocation_count_delta, allocated_bytes_delta in ((0, 0), (3, 192), (4, 256)):
+            with self.subTest(
+                count_delta=allocation_count_delta, bytes_delta=allocated_bytes_delta
+            ):
                 require_bounded_allocations(
                     initial,
                     {
-                        "application_allocations": 100 + calls,
-                        "application_allocated_bytes": 1000 + requested_bytes,
+                        "application_allocations": 100 + allocation_count_delta,
+                        "application_allocated_bytes": 1000 + allocated_bytes_delta,
                     },
                 )
-        for calls, requested_bytes in ((5, 256), (4, 257), (-1, 0), (0, -1)):
+        for allocation_count_delta, allocated_bytes_delta in ((5, 256), (4, 257), (-1, 0), (0, -1)):
             with (
-                self.subTest(calls=calls, requested_bytes=requested_bytes),
+                self.subTest(count_delta=allocation_count_delta, bytes_delta=allocated_bytes_delta),
                 self.assertRaisesRegex(
                     RuntimeError, "allocator delta outside bounded runtime budget"
                 ),
@@ -110,8 +120,8 @@ class BenchmarkScheduleTests(unittest.TestCase):
                 require_bounded_allocations(
                     initial,
                     {
-                        "application_allocations": 100 + calls,
-                        "application_allocated_bytes": 1000 + requested_bytes,
+                        "application_allocations": 100 + allocation_count_delta,
+                        "application_allocated_bytes": 1000 + allocated_bytes_delta,
                     },
                 )
 
@@ -150,7 +160,7 @@ class BenchmarkCommandTests(unittest.TestCase):
     ) -> dict[str, object]:
         # Reflect one requested workload, not another campaign inventory. The real
         # driver chooses work and the independent observer decides what was required.
-        keys = operation_count if key_count is None else key_count
+        unique_key_count = operation_count if key_count is None else key_count
         return {
             "method": method,
             "size_bytes": size_bytes,
@@ -168,14 +178,16 @@ class BenchmarkCommandTests(unittest.TestCase):
                 for name in ("success", "rejection", "miss", "error", "timeout")
             },
             "workload": {
-                "unique_keys": keys,
-                "size_distribution": [{"body_bytes": size_bytes, "objects": keys}],
-                "unique_body_bytes": size_bytes * keys,
-                "retained_payload_bytes": size_bytes * keys,
-                "expected_digest_bytes": keys * 32,
-                "reused_operations": operation_count - keys,
-                "first_offered_put_keys": keys if method == "PUT" else 0,
-                "repeated_put_attempts": operation_count - keys if method == "PUT" else 0,
+                "unique_keys": unique_key_count,
+                "size_distribution": [{"body_bytes": size_bytes, "objects": unique_key_count}],
+                "unique_body_bytes": size_bytes * unique_key_count,
+                "retained_payload_bytes": size_bytes * unique_key_count,
+                "expected_digest_bytes": unique_key_count * 32,
+                "reused_operations": operation_count - unique_key_count,
+                "first_offered_put_keys": unique_key_count if method == "PUT" else 0,
+                "repeated_put_attempts": operation_count - unique_key_count
+                if method == "PUT"
+                else 0,
                 "page_advice_files": 1 if cold_pages_root is not None else 0,
             },
         }

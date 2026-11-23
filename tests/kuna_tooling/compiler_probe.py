@@ -1,8 +1,8 @@
 """Exercise a tiny Rust compilation independently of any Cargo workload.
 
-Cached output, including dep-info, is compared with a local uncached control.
-Scenarios arrange faults after session startup, then pass that environment to run.
-The probe does not choose faults or stop the backend.
+Probe output from sccache, including dep-info, is compared with a local uncached reference.
+`cached` selects sccache, even when the backend is unavailable. Scenarios pass an existing
+session environment to arrange faults after startup without the probe choosing when to inject them.
 """
 
 import hashlib
@@ -25,6 +25,7 @@ class CompilerProbe:
         return {"CARGO_TARGET_DIR": str(self.fixture.work / "target"), "CARGO_INCREMENTAL": "0"}
 
     def reference(self) -> ProbeResult:
+        """Write the valid source and compile it without sccache."""
         (self.fixture.work / "probe.rs").write_text(PROBE_SOURCE)
         return self.run("probe-uncached-reference", cached=False)
 
@@ -79,6 +80,7 @@ class CompilerProbe:
         if output_root.exists():
             shutil.rmtree(output_root)
         output_root.mkdir()
+
         if environment is None:
             settings = self.compiler_settings()
             environment = (
@@ -101,13 +103,14 @@ class CompilerProbe:
         ]
         if cached:
             arguments.insert(0, fixture.session.binary)
-        probe_command = fixture.session.command(
+        command_result = fixture.session.command(
             arguments, name, environment=environment, expect_success=expect_success
         )
+
         statistics = fixture.session.stats(name, environment) if cached else None
         artifact_path = output_root / "libcache_probe.rlib"
         probe_result: ProbeResult = {
-            **probe_command,
+            **command_result,
             "artifact_sha256": (
                 hashlib.sha256(artifact_path.read_bytes()).hexdigest()
                 if artifact_path.exists()
@@ -121,6 +124,7 @@ class CompilerProbe:
         }
         if statistics is not None:
             probe_result["stats"] = statistics
+
         if cached:
             fixture.session.stop(name)
             fixture.save_result(name, probe_result)

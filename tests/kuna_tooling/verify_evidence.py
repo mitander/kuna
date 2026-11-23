@@ -21,37 +21,42 @@ def verify_assembled_data(
     File readers remain bounded because subprocess observations are still inputs.
     """
     suite = summary["suite"]
-    expected_phases = ["bootstrap", "setup", "ci", "native", "replay", "replay-again", "versions"]
-    if suite in ("client", "protected"):
-        expected_phases += ["client-clone", "client-identity", "client-prepare"]
-        expected_phases += (
-            ["client-journey"] if suite == "client" else ["protected-transport", "protected-client"]
-        )
-    elif suite == "bench":
-        expected_phases.append("benchmark")
-    elif suite is not None:
-        raise ValueError("unknown suite")
+    expected_phase_names = _expected_phase_names(suite)
 
     files = EvidenceFiles(artifacts)
-    binary_sha256 = verify_run_files(files, source_root, summary, expected_phases)
-    source_sha256 = digest(summary["source_manifest_sha256"])
+    binary_sha256 = verify_run_files(files, source_root, summary, expected_phase_names)
+    source_manifest_sha256 = digest(summary["source_manifest_sha256"])
+
     if suite == "client":
-        # Client semantics are checked live, including through protected and prepared
-        # entry points. This outer boundary binds identity and post-retirement completion,
-        # not a second interpretation of the client's diagnostic result files.
-        measurement(files, "client/client-identity.json", binary_sha256, source_sha256)
+        # The live entry point owns client semantics. Bind identity and post-retirement
+        # completion without reinterpreting diagnostic files.
+        measurement(files, "client/client-identity.json", binary_sha256, source_manifest_sha256)
         files.completed("client/client-completed.json")
     elif suite == "protected":
         # This entry point calls ClientSuite directly and owns completion after both
         # writer/reader observation and retirement. It does not run the client CLI.
-        measurement(files, "protected/client/identity.json", binary_sha256, source_sha256)
+        measurement(files, "protected/client/identity.json", binary_sha256, source_manifest_sha256)
         files.completed("protected/client/completed.json")
     elif suite == "bench":
         configuration = measurement(
-            files, "bench/benchmark-identity.json", binary_sha256, source_sha256
+            files, "bench/benchmark-identity.json", binary_sha256, source_manifest_sha256
         )
         completion = files.completed("bench/benchmark-completed.json")
         require(
             count(completion["repetitions"]) == count(configuration["repetitions"]),
             "benchmark repetition count differs",
         )
+
+
+def _expected_phase_names(suite: object) -> list[str]:
+    phase_names = ["bootstrap", "setup", "ci", "native", "replay", "replay-again", "versions"]
+    if suite in ("client", "protected"):
+        phase_names += ["client-clone", "client-identity", "client-prepare"]
+        phase_names += (
+            ["client-journey"] if suite == "client" else ["protected-transport", "protected-client"]
+        )
+    elif suite == "bench":
+        phase_names.append("benchmark")
+    elif suite is not None:
+        raise ValueError("unknown suite")
+    return phase_names

@@ -21,15 +21,20 @@ class ResourceObservationTests(unittest.TestCase):
             root = Path(directory)
             dependencies = root / "debug/deps"
             dependencies.mkdir(parents=True)
-            values = {"lib.rlib": b"archive", "lib.rmeta": b"metadata", "lib.d": b"dependencies"}
-            for name, value in values.items():
-                (dependencies / name).write_bytes(value)
+            restorable_outputs = {
+                "lib.rlib": b"archive",
+                "lib.rmeta": b"metadata",
+                "lib.d": b"dependencies",
+            }
+            for name, content in restorable_outputs.items():
+                (dependencies / name).write_bytes(content)
             (dependencies / "ignored.so").write_bytes(b"ignored")
+
             self.assertEqual(
                 artifact_manifest(root),
                 {
-                    "debug/deps/" + name: hashlib.sha256(value).hexdigest()
-                    for name, value in values.items()
+                    "debug/deps/" + name: hashlib.sha256(content).hexdigest()
+                    for name, content in restorable_outputs.items()
                 },
             )
 
@@ -41,27 +46,28 @@ class ResourceObservationTests(unittest.TestCase):
             envelope = struct.pack("<8sQ32s", b"KUNA0001", len(body), hashlib.sha256(body).digest())
             path = root / ("a" * 64)
             path.write_bytes(envelope + body)
+
             snapshot = store_snapshot(root)
             self.assertEqual(
                 snapshot["objects"],
                 {"a" * 64: {"body_bytes": 17, "sha256": hashlib.sha256(body).hexdigest()}},
             )
             self.assertEqual(snapshot["charged_bytes"], 65)
+
             path.write_bytes(envelope + b"wrong output")
             with self.assertRaises(RuntimeError):
                 store_snapshot(root)
+
             path.unlink()
             (root / ".upload-pending").write_bytes(b"")
             with self.assertRaises(RuntimeError):
                 store_snapshot(root)
 
     def test_shared_benchmark_process_observer_preserves_cpu_and_memory(self) -> None:
-        stat = "42 (compiler with spaces) " + " ".join(["0"] * 11 + ["100", "50", "30", "20"])
+        stat_line = "42 (compiler with spaces) " + " ".join(["0"] * 11 + ["100", "50", "30", "20"])
+        status_text = "VmRSS: 3 kB\nVmHWM: 7 kB\n"
         with (
-            patch(
-                "kuna_tooling.measurement.Path.read_text",
-                side_effect=[stat, "VmRSS: 3 kB\nVmHWM: 7 kB\n"],
-            ),
+            patch("kuna_tooling.measurement.Path.read_text", side_effect=[stat_line, status_text]),
             patch("kuna_tooling.measurement.os.sysconf", return_value=100),
         ):
             self.assertEqual(
@@ -93,12 +99,13 @@ class StoreObserverTests(unittest.TestCase):
                 snapshot["objects"][path.name], {"body_bytes": 3, "sha256": digest.hex()}
             )
 
-            for broken in (
-                envelope + b"abd",
-                envelope + b"ab",
-                b"wrong!!!" + envelope[8:] + b"abc",
-            ):
-                path.write_bytes(broken)
+            invalid_contents = (
+                envelope + b"abd",  # Same length, wrong digest.
+                envelope + b"ab",  # Short body.
+                b"wrong!!!" + envelope[8:] + b"abc",  # Wrong magic, valid body.
+            )
+            for content in invalid_contents:
+                path.write_bytes(content)
                 with self.assertRaisesRegex(RuntimeError, "invalid envelope or body"):
                     store_snapshot(root)
 

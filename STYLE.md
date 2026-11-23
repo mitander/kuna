@@ -122,10 +122,20 @@ multiline template. Tiny compiler probes and short declarations can stay inline.
 ## Python tooling
 
 Annotate cross-module interfaces and meaningful records. Use `TypedDict` for serialized records,
-small dataclasses for owned values and narrow protocols for genuinely shared lifecycles. Validate
-JSON and subprocess output before narrowing types. In particular, the checker that accepts a run
-shouldn't derive its expected schema from the producer. Prefer a local, explained exception to mass
-`Any`, unchecked casts or blanket suppressions.
+small dataclasses for owned values and narrow protocols for genuinely shared dependencies. Use an
+underscore for helpers that aren't part of the module's interface. Keep command entry points safe to
+import.
+
+Validate JSON and subprocess output before narrowing types. In particular, the checker that accepts
+a run shouldn't derive its expected schema from the producer. Prefer a local, explained exception to
+mass `Any`, unchecked casts or blanket suppressions.
+
+Use [`resources.py`](tests/kuna_tooling/resources.py) as a reference for grouping ordered work. Its
+cleanup code keeps retirement and directory removal in separate phases, and its docstring explains
+why callbacks must be safe to retry. [`evidence_json.py`](tests/kuna_tooling/evidence_json.py) shows
+how to check a value before returning it with a narrower type. For tests with a shared setup and a
+small variation per case, see
+[`test_benchmark_evidence.py`](tests/offline/test_benchmark_evidence.py).
 
 ## Formatting and lints
 

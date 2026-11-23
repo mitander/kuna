@@ -17,17 +17,24 @@ def main() -> None:
         daemon = Daemon(resources.directory(prefix="kuna-coverage-probe-"))
         resources.callback(daemon.stop)
         daemon.start()
+        # Keep the handle for the exit observation: stop reaps it and clears daemon.process.
         process = daemon.process
         if process is None:
             raise RuntimeError("server did not start")
-        if daemon.request("PUT", "/rust-ci/v1/.sccache_check", b"coverage probe") != (201, b""):
+
+        probe_path = "/rust-ci/v1/.sccache_check"
+        body_bytes = b"coverage probe"
+        if daemon.request("PUT", probe_path, body_bytes) != (201, b""):
             raise RuntimeError("probe upload failed")
-        if daemon.request("GET", "/rust-ci/v1/.sccache_check") != (200, b"coverage probe"):
+        if daemon.request("GET", probe_path) != (200, body_bytes):
             raise RuntimeError("probe read failed")
-        daemon.stop(crash=termination == "kill")
-        expected_signal = signal.SIGKILL if termination == "kill" else signal.SIGTERM
+
+        kill_requested = termination == "kill"
+        daemon.stop(crash=kill_requested)
+        expected_signal = signal.SIGKILL if kill_requested else signal.SIGTERM
         if process.returncode != -expected_signal:
             raise RuntimeError("probe did not exit from the requested signal")
+
     print(json.dumps({"pid": process.pid, "termination": termination}))
 
 

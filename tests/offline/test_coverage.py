@@ -24,10 +24,9 @@ from kuna_tooling.coverage_run import (
 from kuna_tooling.evidence_json import object_record
 
 
-def rust_report(filename: str, covered: int) -> dict[str, object]:
-    return {
-        "data": [{"files": [{"filename": filename, "summary": {"lines": {"covered": covered}}}]}]
-    }
+def rust_report(filename: str, covered_line_count: int) -> dict[str, object]:
+    file_record = {"filename": filename, "summary": {"lines": {"covered": covered_line_count}}}
+    return {"data": [{"files": [file_record]}]}
 
 
 class CoverageTests(unittest.TestCase):
@@ -38,6 +37,7 @@ class CoverageTests(unittest.TestCase):
         self.output = self.root / "reports"
         self.output.mkdir()
         (self.root / ".build").mkdir()
+
         system = patch("kuna_tooling.coverage_run.platform.system", return_value="Linux")
         system.start()
         self.addCleanup(system.stop)
@@ -56,15 +56,16 @@ class CoverageTests(unittest.TestCase):
         self.assertFalse((self.root / "unsupported").exists())
 
     def test_exported_environment_preserves_quoting_without_shell_evaluation(self) -> None:
-        result = parse_environment(
+        environment = parse_environment(
             "CARGO_LLVM_COV=1 RUSTC_WRAPPER='/a path/cargo-llvm-cov' "
             "__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS='-C\x1finstrument-coverage' EMPTY=''"
         )
-        self.assertEqual(result["RUSTC_WRAPPER"], "/a path/cargo-llvm-cov")
+        self.assertEqual(environment["RUSTC_WRAPPER"], "/a path/cargo-llvm-cov")
         self.assertEqual(
-            result["__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS"], "-C\x1finstrument-coverage"
+            environment["__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS"], "-C\x1finstrument-coverage"
         )
-        self.assertEqual(result["EMPTY"], "")
+        self.assertEqual(environment["EMPTY"], "")
+
         for invalid in (
             "RUSTC_WRAPPER=tool",
             "CARGO_LLVM_COV=1 RUSTC_WRAPPER=tool; exit",
@@ -75,17 +76,19 @@ class CoverageTests(unittest.TestCase):
                 parse_environment(invalid)
 
     def test_execution_check_rejects_existing_but_zero_or_unrelated_profiles(self) -> None:
-        suffix = "crates/kuna-server/src/protocol.rs"
-        self.assertEqual(executed_lines(rust_report("/checkout/" + suffix, 9), suffix), 9)
-        reports: list[dict[str, object]] = [
-            rust_report("/checkout/" + suffix, 0),
+        parser_suffix = "crates/kuna-server/src/protocol.rs"
+        parser_filename = "/checkout/" + parser_suffix
+        self.assertEqual(executed_lines(rust_report(parser_filename, 9), parser_suffix), 9)
+
+        invalid_reports: list[dict[str, object]] = [
+            rust_report(parser_filename, 0),
             rust_report("/checkout/other.rs", 99),
             {"data": []},
-            rust_report("/checkout/" + suffix, -1),
+            rust_report(parser_filename, -1),
         ]
-        for report in reports:
+        for report in invalid_reports:
             with self.subTest(report=report), self.assertRaises(ValueError):
-                executed_lines(report, suffix)
+                executed_lines(report, parser_suffix)
 
     def test_empty_test_filters_cannot_be_hidden_by_allocator_counters(self) -> None:
         check_covered_functions("_Runit_checks\n_Rsim_history\n_Rallocation", ("unit_", "sim_"))
@@ -101,6 +104,7 @@ class CoverageTests(unittest.TestCase):
         }
         report = {"meta": {"branch_coverage": True}, "files": files}
         check_python_report(report)
+
         with self.assertRaises(ValueError):
             check_python_report({"meta": {"branch_coverage": False}, "files": files})
         files["tests/kuna_tooling/verify_evidence.py"] = {"executed_lines": []}
@@ -108,7 +112,7 @@ class CoverageTests(unittest.TestCase):
             check_python_report(report)
 
     def test_instrumentation_is_isolated_from_normal_builds_and_parent_environment(self) -> None:
-        parent = {
+        parent_environment = {
             "CARGO_TARGET_DIR": "/ordinary/builds",
             "RUSTFLAGS": "-C opt-level=0",
             "RUSTC_WRAPPER": "/compiler-cache",
@@ -116,7 +120,7 @@ class CoverageTests(unittest.TestCase):
             "LLVM_COV_FLAGS": "--ignore-filename-regex=.*",
             "CARGO_LLVM_COV_SETUP": "yes",
         }
-        with patch.dict(os.environ, parent):
+        with patch.dict(os.environ, parent_environment):
             run = CoverageRun(self.root, self.output)
             self.assertEqual(
                 run.environment["CARGO_TARGET_DIR"], str(self.root / ".build/coverage-target")
@@ -126,10 +130,13 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual(run.environment["RUSTUP_AUTO_INSTALL"], "0")
             self.assertNotIn("RUSTC_WRAPPER", run.environment)
             self.assertNotIn("LLVM_COV_FLAGS", run.environment)
-            profile = run.profile_environment("python", continuous=True)
-            self.assertTrue(profile["LLVM_PROFILE_FILE"].endswith("/python-%p-%m%c.profraw"))
+
+            profile_environment = run.profile_environment("python", continuous=True)
+            self.assertTrue(
+                profile_environment["LLVM_PROFILE_FILE"].endswith("/python-%p-%m%c.profraw")
+            )
             self.assertNotIn("LLVM_PROFILE_FILE", run.environment)
-            for key, value in parent.items():
+            for key, value in parent_environment.items():
                 self.assertEqual(os.environ[key], value)
         self.assertFalse((self.root / ".build/binary-path").exists())
 
@@ -137,8 +144,9 @@ class CoverageTests(unittest.TestCase):
         run = CoverageRun(self.root, self.output)
         with patch.object(run, "command") as command, self.assertRaises(FileNotFoundError):
             run.reports()
-        arguments = command.call_args_list[0].args[1]
-        pattern = re.compile(arguments[arguments.index("--ignore-filename-regex") + 1])
+        rust_report_arguments = command.call_args_list[0].args[1]
+        regex_index = rust_report_arguments.index("--ignore-filename-regex") + 1
+        exclusion_pattern = re.compile(rust_report_arguments[regex_index])
         for path in (
             "xtask/src/main.rs",
             "crates/kuna-server/src/simulation.rs",
@@ -148,7 +156,7 @@ class CoverageTests(unittest.TestCase):
             "crates/kuna-server/src/files/faults.rs",
         ):
             with self.subTest(excluded=path):
-                self.assertIsNotNone(pattern.search("/checkout/" + path))
+                self.assertIsNotNone(exclusion_pattern.search("/checkout/" + path))
         for path in (
             "crates/kuna-core/src/lib.rs",
             "crates/kuna-engine/src/read.rs",
@@ -156,13 +164,13 @@ class CoverageTests(unittest.TestCase):
             "crates/kuna-server/src/files.rs",
         ):
             with self.subTest(included=path):
-                self.assertIsNone(pattern.search("/checkout/" + path))
+                self.assertIsNone(exclusion_pattern.search("/checkout/" + path))
 
     def test_missing_html_report_fails_collection(self) -> None:
         run = CoverageRun(self.root, self.output)
-        python = self.output / "python"
-        python.mkdir()
-        (python / "coverage.json").write_text(
+        python_report_dir = self.output / "python"
+        python_report_dir.mkdir()
+        (python_report_dir / "coverage.json").write_text(
             json.dumps(
                 {
                     "meta": {"branch_coverage": True},
@@ -173,29 +181,34 @@ class CoverageTests(unittest.TestCase):
                 }
             )
         )
+
         with patch.object(run, "command"), self.assertRaisesRegex(ValueError, "missing coverage"):
             run.reports()
 
     def test_coverage_keeps_the_ordinary_native_selection_without_opt_in_proxy_work(self) -> None:
         run = CoverageRun(self.root, self.output)
-        binary = self.root / "instrumented-kuna"
-        binary.write_bytes(b"instrumented executable")
-        messages = self.output / "build-messages.jsonl"
-        messages.write_text(
+        instrumented_binary = self.root / "instrumented-kuna"
+        instrumented_binary.write_bytes(b"instrumented executable")
+        messages_path = self.output / "build-messages.jsonl"
+        messages_path.write_text(
             json.dumps(
                 {
                     "reason": "compiler-artifact",
                     "target": {"name": "kuna"},
-                    "executable": str(binary),
+                    "executable": str(instrumented_binary),
                 }
             )
             + "\n"
         )
-        with patch.object(run, "command", return_value=messages) as command:
-            self.assertEqual(run.build_and_test(), binary)
-        native = next(call for call in command.call_args_list if call.args[0] == "native-tests")
+
+        with patch.object(run, "command", return_value=messages_path) as command:
+            self.assertEqual(run.build_and_test(), instrumented_binary)
+
+        native_call = next(
+            call for call in command.call_args_list if call.args[0] == "native-tests"
+        )
         self.assertEqual(
-            native.args[1],
+            native_call.args[1],
             [
                 "cargo",
                 "test",
@@ -218,6 +231,7 @@ class CoverageTests(unittest.TestCase):
             run.command(
                 "broken", [sys.executable, "-c", "print('failure detail'); raise SystemExit(7)"]
             )
+
         summary = object_record(json.loads((self.output / "summary.json").read_text()))
         self.assertEqual(summary["status"], "running")
         self.assertEqual(run.summary["phases"][0]["status"], "failed")
@@ -238,15 +252,17 @@ class CoverageTests(unittest.TestCase):
                 output = root / "reports"
                 output.mkdir()
                 run = CoverageRun(root, output)
-                run.target.mkdir(parents=True)
-                for prefix in ("rust", "native", "python", "probe-term-123", "probe-kill-123"):
-                    if (defect == "missing-native" and prefix == "native") or (
-                        defect == "missing-killed-profile" and prefix == "probe-kill-123"
-                    ):
-                        continue
-                    (run.target / f"{prefix}-fixture.profraw").write_bytes(b"profile fixture")
+                run.instrumented_target_dir.mkdir(parents=True)
+                profile_prefixes = ["rust", "native", "python", "probe-term-123", "probe-kill-123"]
+                if defect == "missing-native":
+                    profile_prefixes.remove("native")
+                if defect == "missing-killed-profile":
+                    profile_prefixes.remove("probe-kill-123")
+                for prefix in profile_prefixes:
+                    profile_path = run.instrumented_target_dir / f"{prefix}-fixture.profraw"
+                    profile_path.write_bytes(b"profile fixture")
 
-                def command(
+                def fake_command(
                     name: str,
                     arguments: list[str],
                     *,
@@ -255,11 +271,11 @@ class CoverageTests(unittest.TestCase):
                     run: CoverageRun = run,
                     defect: str | None = defect,
                 ) -> Path:
-                    result = run.output / (output or name + ".log")
+                    stdout_path = run.output / (output or name + ".log")
                     if name.startswith("probe-"):
-                        result.write_text(json.dumps({"pid": 123}))
+                        stdout_path.write_text(json.dumps({"pid": 123}))
                     elif name.startswith("inspect-"):
-                        result.write_text(
+                        stdout_path.write_text(
                             json.dumps(
                                 rust_report(
                                     "/checkout/crates/kuna-server/src/protocol.rs",
@@ -268,22 +284,22 @@ class CoverageTests(unittest.TestCase):
                             )
                         )
                     elif name.startswith("covered-family-"):
-                        names = [
+                        covered_functions = [
                             "_Runit_checks",
                             "_Rsim_history",
                             "_Rnative_storage",
                             "_Rprotocol_parse",
                         ]
                         if defect == "empty-native-filter":
-                            names.remove("_Rnative_storage")
+                            covered_functions.remove("_Rnative_storage")
                         if defect == "empty-simulation-filter":
-                            names.remove("_Rsim_history")
+                            covered_functions.remove("_Rsim_history")
                         if defect == "empty-executable-profile":
-                            names.remove("_Rprotocol_parse")
-                        result.write_text("\n".join([*names, "_Rallocation"]))
-                    return result
+                            covered_functions.remove("_Rprotocol_parse")
+                        stdout_path.write_text("\n".join([*covered_functions, "_Rallocation"]))
+                    return stdout_path
 
-                with patch.object(run, "command", side_effect=command):
+                with patch.object(run, "command", side_effect=fake_command):
                     if defect is None:
                         run.verify_collection(root / "llvm", root / "kuna")
                         self.assertTrue((output / "collection.json").is_file())
@@ -302,6 +318,7 @@ class CoverageTests(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "source changed"),
         ):
             run.execute()
+
         self.assertNotEqual(run.summary["status"], "passed")
         self.assertFalse((self.output / "index.html").exists())
 
@@ -316,6 +333,7 @@ class CoverageTests(unittest.TestCase):
             failed = self.root / "failed"
             with patch.object(CoverageRun, "execute", side_effect=ValueError("missing profiles")):
                 self.assertEqual(main(["--output", str(failed)]), 1)
+
         summary = object_record(json.loads((failed / "summary.json").read_text()))
         self.assertEqual(summary["status"], "failed")
         self.assertIn("missing profiles", str(summary["error"]))

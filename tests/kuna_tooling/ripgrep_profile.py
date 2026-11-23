@@ -51,7 +51,9 @@ def prepare(root: Path, artifacts: Path, phase: PreparationPhase) -> PreparedRip
         [
             "sh",
             "-ec",
-            'test "$(git rev-parse HEAD)" = e89fff89ac9af12e8d4ce9d5fd07beb408ca730f; printf "%s  Cargo.lock\\n" 7a7d39cda8a03930e578f1dbb724e055771901842eca239e03b01e19da946a64 | sha256sum --check',
+            'test "$(git rev-parse HEAD)" = e89fff89ac9af12e8d4ce9d5fd07beb408ca730f; '
+            'printf "%s  Cargo.lock\\n" '
+            "7a7d39cda8a03930e578f1dbb724e055771901842eca239e03b01e19da946a64 | sha256sum --check",
         ],
         cwd=source_root,
     )

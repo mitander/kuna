@@ -42,6 +42,7 @@ class InstalledPackageTests(unittest.TestCase):
             )
             credential = b"Basic " + base64.b64encode(f"operator:{password}".encode())
             self.assertEqual(trial.credentials["operator"], credential.decode())
+
         for password, hashed in ((b"first", b"$2y$12$first"), (b"second", b"$2b$12$second")):
             self.assertIn(password, trial.secret_values)
             self.assertIn(hashed, trial.secret_values)
@@ -69,24 +70,27 @@ class InstalledPackageTests(unittest.TestCase):
                         else:
                             member.linkname = "/etc/shadow"
                             output.addfile(member)
-                    expected = hashlib.sha256(archive.read_bytes()).hexdigest()
+                    archive_sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()
+
                     if name == "kuna-linux-x86_64/bin/kuna":
-                        check_archive(archive, expected)
+                        check_archive(archive, archive_sha256)
                     else:
                         with self.assertRaisesRegex(RuntimeError, "unsupported archive"):
-                            check_archive(archive, expected)
+                            check_archive(archive, archive_sha256)
                     with self.assertRaisesRegex(RuntimeError, "digest differs"):
                         check_archive(archive, "0" * 64)
 
     def test_installation_receives_a_private_checked_archive_copy(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            archive, output = root / "package.tar.gz", root / "results"
-            with tarfile.open(archive, "w:gz") as package:
+            source_archive = root / "package.tar.gz"
+            evidence_directory = root / "results"
+            with tarfile.open(source_archive, "w:gz") as package:
                 member = tarfile.TarInfo("kuna-linux-x86_64/bin/kuna")
                 member.size = 5
                 package.addfile(member, io.BytesIO(b"value"))
-            expected = hashlib.sha256(archive.read_bytes()).hexdigest()
+            archive_sha256 = hashlib.sha256(source_archive.read_bytes()).hexdigest()
+
             with (
                 patch("test_installed_package.preflight"),
                 patch("test_installed_package.InstalledTrial") as trial_type,
@@ -95,21 +99,24 @@ class InstalledPackageTests(unittest.TestCase):
                     [
                         "check",
                         "--archive",
-                        str(archive),
+                        str(source_archive),
                         "--archive-sha256",
-                        expected,
+                        archive_sha256,
                         "--output",
-                        str(output),
+                        str(evidence_directory),
                     ],
                 ),
             ):
                 main()
-            snapshot = output / "input.tar.gz"
-            trial_type.assert_called_once_with(snapshot, expected, output)
-            archive.write_bytes(b"replaced transferred input")
-            self.assertEqual(hashlib.sha256(snapshot.read_bytes()).hexdigest(), expected)
-            self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(output.stat().st_mode & 0o777, 0o700)
+
+            private_archive = evidence_directory / "input.tar.gz"
+            trial_type.assert_called_once_with(private_archive, archive_sha256, evidence_directory)
+            source_archive.write_bytes(b"replaced transferred input")
+            self.assertEqual(
+                hashlib.sha256(private_archive.read_bytes()).hexdigest(), archive_sha256
+            )
+            self.assertEqual(private_archive.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(evidence_directory.stat().st_mode & 0o777, 0o700)
 
     def test_output_cannot_create_a_reserved_layout_even_through_an_alias(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -117,6 +124,7 @@ class InstalledPackageTests(unittest.TestCase):
             stores = root / "campaign-stores"
             alias = root / "alias"
             alias.symlink_to(stores)
+
             for output in (stores, stores / "results", alias / "results"):
                 with (
                     self.subTest(output=output),
@@ -156,11 +164,12 @@ class InstalledPackageTests(unittest.TestCase):
                 trial = InstalledTrial(store / "unused-archive", "0" * 64, store / "unused-results")
                 for name in contents:
                     (store / name).touch()
+
                 with (
                     patch("test_installed_package.STORE", store),
                     patch.object(trial, "start") as start,
                     patch("test_installed_package.stop") as stop_service,
-                    patch("test_installed_package.clear_endpoints") as clear,
+                    patch("test_installed_package.clear_endpoints") as clear_endpoints,
                     patch.object(trial, "request", return_value=(status, b"")) as request,
                 ):
                     if error is None:
@@ -171,9 +180,10 @@ class InstalledPackageTests(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, error):
                             trial.check_empty_restart()
                         self.assertNotIn("empty_store_restart", trial.observations)
+
                     self.assertEqual(start.call_count, 2)
                     stop_service.assert_called_once()
-                    clear.assert_called_once()
+                    clear_endpoints.assert_called_once()
 
     def test_final_stop_cannot_reset_the_removal_inventory(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -186,6 +196,7 @@ class InstalledPackageTests(unittest.TestCase):
             store.mkdir()
             value = store / ("a" * 64)
             value.write_bytes(b"saved")
+
             with (
                 patch("test_installed_package.CURRENT", root / "current"),
                 patch("test_installed_package.STORE", store),
@@ -200,6 +211,7 @@ class InstalledPackageTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "final stop changed storage"),
             ):
                 trial.replace_and_remove()
+
             command.assert_not_called()
             self.assertFalse((root / "unrelated.keep").exists())
 
@@ -213,6 +225,7 @@ class InstalledPackageTests(unittest.TestCase):
             template.write_bytes(b"invalid trial settings")
             trial = InstalledTrial(root / "archive", "0" * 64, root / "output")
             trial.release = root
+
             with (
                 patch("test_installed_package.CAPACITY", capacity),
                 patch("test_installed_package.stop"),
@@ -228,29 +241,36 @@ class InstalledPackageTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "unresolved retirement"),
             ):
                 trial.check_lifecycle()
+
             self.assertEqual(capacity.read_bytes(), b"invalid trial settings")
 
     def test_unresolved_proxy_stop_still_checks_kuna_without_clearing_sockets(self) -> None:
-        live = {"MainPID": "5", "ActiveState": "active", "ControlGroup": "/owned/proxy"}
-        gone = {"MainPID": "0", "ActiveState": "inactive", "ControlGroup": ""}
+        proxy_state = {"MainPID": "5", "ActiveState": "active", "ControlGroup": "/owned/proxy"}
+        kuna_state = {"MainPID": "0", "ActiveState": "inactive", "ControlGroup": ""}
         evidence: dict[str, object] = {}
+
         with (
             patch(
                 "test_installed_package.command",
                 side_effect=[subprocess.TimeoutExpired("stop", 1), b""],
             ) as command,
-            patch("test_installed_package.unit_state", side_effect=[live, gone]),
-            patch("test_installed_package.clear_endpoints") as clear,
+            patch("test_installed_package.unit_state", side_effect=[proxy_state, kuna_state]),
+            patch("test_installed_package.clear_endpoints") as clear_endpoints,
             self.assertRaisesRegex(RuntimeError, "retirement unresolved"),
         ):
             stop_and_clear(evidence=evidence)
+
         self.assertEqual([call.args[0][-1] for call in command.call_args_list], list(UNITS))
-        clear.assert_not_called()
+        clear_endpoints.assert_not_called()
         self.assertEqual(
             evidence[UNITS[0]],
-            {"state": live, "stop_error": "TimeoutExpired", "retirement_error": "RuntimeError"},
+            {
+                "state": proxy_state,
+                "stop_error": "TimeoutExpired",
+                "retirement_error": "RuntimeError",
+            },
         )
-        self.assertEqual(evidence[UNITS[1]], {"state": gone})
+        self.assertEqual(evidence[UNITS[1]], {"state": kuna_state})
 
     def test_failed_install_keeps_retirement_evidence_when_reporting_fails(self) -> None:
         for report_blocked in (False, True):
@@ -259,13 +279,14 @@ class InstalledPackageTests(unittest.TestCase):
                 tempfile.TemporaryDirectory() as directory,
             ):
                 root = Path(directory)
-                output = root / "observations.json"
+                observations_path = root / "observations.json"
                 if report_blocked:
-                    output.mkdir()
+                    observations_path.mkdir()
                 trial = InstalledTrial(root / "archive", "0" * 64, root)
                 trial.owned_units.append("kuna.service")
                 state = {"MainPID": "4", "ControlGroup": "/owned/kuna", "ActiveState": "active"}
                 stderr = io.StringIO()
+
                 with (
                     patch.object(trial, "provision", side_effect=ValueError("trial failed")),
                     patch("test_installed_package.command") as command,
@@ -275,6 +296,7 @@ class InstalledPackageTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "trial failed"),
                 ):
                     trial.run()
+
                 command.assert_called_once_with(["systemctl", "stop", "kuna.service"])
                 journal.assert_called_once()
                 self.assertFalse((root / "completed.json").exists())
@@ -282,7 +304,7 @@ class InstalledPackageTests(unittest.TestCase):
                     report = json.loads(stderr.getvalue())
                     self.assertEqual(report["observations_write_error"], "IsADirectoryError")
                 else:
-                    report = json.loads(output.read_text())
+                    report = json.loads(observations_path.read_text())
                     self.assertEqual(report["failure_chain"], ["ValueError"])
                     self.assertEqual(report["cleanup_errors"], ["RuntimeError"])
                 self.assertEqual(
@@ -305,9 +327,8 @@ class InstalledPackageTests(unittest.TestCase):
                     incorrectly_allowed_role: str | None = incorrect_role,
                 ) -> tuple[int, bytes]:
                     if operator and path == "/_inspect":
-                        return (
-                            200 if role in ("operator", incorrectly_allowed_role) else 401
-                        ), b"{}"
+                        status = 200 if role in ("operator", incorrectly_allowed_role) else 401
+                        return status, b"{}"
                     if (method, path) == ("PUT", TARGET):
                         return (401 if role == "reader" else 201), b""
                     if path == TARGET and not operator and role is None:

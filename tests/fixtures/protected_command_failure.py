@@ -14,12 +14,14 @@ class SuccessfulResult(CommandResult):
     stats: dict[str, str]
 
 
-if __name__ == "__main__":
+def main() -> None:
     evidence = Path(os.environ["KUNA_ARTIFACT_DIR"])
-    with FixtureResources() as cleanup:
+    with FixtureResources() as resources:
         fixture = ClientFixture(evidence, evidence, cache_endpoint="http://127.0.0.1:12345")
-        cleanup.callback(lambda: reject_retained_credentials(evidence, [os.environ["SENTINEL"]]))
-        cleanup.callback(fixture.close)
+        # Register redaction first so it also sees evidence written during retirement.
+        resources.callback(lambda: reject_retained_credentials(evidence, [os.environ["SENTINEL"]]))
+        resources.callback(fixture.close)
+
         result: SuccessfulResult = {
             "argv": ["fixture"],
             "exit_code": 0,
@@ -27,6 +29,7 @@ if __name__ == "__main__":
             "stats": {"extra": os.environ["SENTINEL"]},
         }
         fixture.save_result("stats", result)
+
         try:
             fixture.commands.run(
                 [
@@ -40,3 +43,7 @@ if __name__ == "__main__":
         except RuntimeError as error:
             print(error, file=sys.stderr)
             raise
+
+
+if __name__ == "__main__":
+    main()

@@ -33,36 +33,42 @@ class RequestDeadlineTests(unittest.TestCase):
                 listener.bind(("127.0.0.1", 0))
                 listener.listen()
                 listener.settimeout(2)
-                stop = threading.Event()
-                sent: list[int] = []
+                stop_sending = threading.Event()
+                sent_bytes: list[int] = []
 
                 def respond(
-                    listener: socket.socket, stop: threading.Event, sent: list[int], phase: str
+                    listener: socket.socket,
+                    stop_sending: threading.Event,
+                    sent_bytes: list[int],
+                    phase: str,
                 ) -> None:
-                    with listener.accept()[0] as peer:
-                        peer.settimeout(2)
-                        peer.recv(8192)
-                        header = (
+                    with listener.accept()[0] as connection:
+                        connection.settimeout(2)
+                        connection.recv(8192)
+                        response_head = (
                             b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n"
                         )
                         if phase == "body":
-                            peer.sendall(header)
-                        payload = header if phase == "headers" else b"x" * 200
+                            connection.sendall(response_head)
+                        trickled_bytes = response_head if phase == "headers" else b"x" * 200
                         try:
-                            for byte in payload:
-                                if stop.wait(0.02):
+                            for byte in trickled_bytes:
+                                if stop_sending.wait(0.02):
                                     break
-                                peer.sendall(bytes([byte]))
-                                sent.append(byte)
+                                connection.sendall(bytes([byte]))
+                                sent_bytes.append(byte)
                         except OSError:
-                            # Deadline shutdown can retire the peer during its next tiny write.
+                            # Deadline shutdown can close the peer during the next tiny write.
                             pass
 
-                worker = threading.Thread(target=respond, args=(listener, stop, sent, phase))
-                resources.callback(partial(retire_thread, worker))
-                resources.callback(stop.set)
-                worker.start()
-                started = time.monotonic()
+                responder = threading.Thread(
+                    target=respond, args=(listener, stop_sending, sent_bytes, phase)
+                )
+                resources.callback(partial(retire_thread, responder))
+                resources.callback(stop_sending.set)
+                responder.start()
+
+                started_at = time.monotonic()
                 with self.assertRaises(TimeoutError):
                     request_with_deadline(
                         http.client.HTTPConnection("127.0.0.1", listener.getsockname()[1]),
@@ -71,8 +77,10 @@ class RequestDeadlineTests(unittest.TestCase):
                         None,
                         timeout_seconds=0.25,
                     )
-                self.assertLess(time.monotonic() - started, 1)
-                self.assertGreater(len(sent), 2)
+
+                elapsed_seconds = time.monotonic() - started_at
+                self.assertLess(elapsed_seconds, 1)
+                self.assertGreater(len(sent_bytes), 2)
 
 
 class ReplayEvidenceTests(unittest.TestCase):
@@ -134,35 +142,38 @@ class FixtureReadinessTests(unittest.TestCase):
                 endpoint = root / "http.sock" if transport == "unix" else None
                 daemon = Daemon(root, unix_socket=endpoint)
                 resources.callback(daemon.stop)
-                observed: list[tuple[int, bytes]] = []
+                inspection_responses: list[tuple[int, bytes]] = []
 
                 def reject_inspection(
                     daemon: Daemon,
-                    observed: list[tuple[int, bytes]],
+                    inspection_responses: list[tuple[int, bytes]],
                     method: str,
                     path: str,
                     body: bytes | None = None,
                     headers: dict[str, str] | None = None,
                 ) -> tuple[int, bytes]:
                     response = Daemon.request(daemon, method, path, body, headers)
-                    observed.append(response)
+                    inspection_responses.append(response)
                     return 500, b"broken inspection"
 
                 with (
                     patch.object(
-                        daemon, "request", side_effect=partial(reject_inspection, daemon, observed)
+                        daemon,
+                        "request",
+                        side_effect=partial(reject_inspection, daemon, inspection_responses),
                     ),
                     self.assertRaisesRegex(RuntimeError, "inspection returned 500"),
                 ):
                     daemon.start()
 
-                self.assertEqual(len(observed), 1)
-                self.assertEqual(observed[0][0], 200)
+                self.assertEqual(len(inspection_responses), 1)
+                inspection_status, inspection_body = inspection_responses[0]
+                self.assertEqual(inspection_status, 200)
                 process = daemon.process
                 log = daemon.log
                 if process is None or log is None:
                     self.fail("failed startup lost its child or log")
-                self.assertEqual(json.loads(observed[0][1])["process_id"], process.pid)
+                self.assertEqual(json.loads(inspection_body)["process_id"], process.pid)
                 self.assertIsNone(process.poll())
                 self.assertFalse(log.closed)
 
@@ -205,16 +216,18 @@ class NativeServerTests(unittest.TestCase):
         source = directory / "original.json"
         fetched = directory / "fetched.json"
         source.write_bytes(b'{"seed":7}\n')
-        digest = publish(self.daemon, self.path, source)
+
+        producer_sha256 = publish(self.daemon, self.path, source)
         source.unlink()
         self.daemon.stop()
         self.daemon.start()
-        restore(self.daemon, self.path, fetched, digest)
+        restore(self.daemon, self.path, fetched, producer_sha256)
         self.assertEqual(fetched.read_bytes(), b'{"seed":7}\n')
+
         fetched.unlink()
         self.assertEqual(self.daemon.request("PUT", self.path, b'{"seed":8}\n')[0], 201)
         with self.assertRaisesRegex(ValueError, "producer SHA-256"):
-            restore(self.daemon, self.path, fetched, digest)
+            restore(self.daemon, self.path, fetched, producer_sha256)
         self.assertFalse(fetched.exists())
 
     def test_fixture_inspection_identifies_its_tcp_child(self) -> None:
@@ -245,30 +258,30 @@ class NativeServerTests(unittest.TestCase):
 
         # A small receive window holds the verified reader before it can finish.
         # Change only this test-owned file to force a read EOF after the response headers.
-        payload_bytes = 8 * 1024 * 1024
-        self.assertEqual(self.daemon.request("PUT", self.path, b"x" * payload_bytes)[0], 201)
-        with socket.create_connection(("127.0.0.1", self.daemon.port), timeout=15) as client:
-            client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
-            client.sendall(f"GET {self.path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
-            response = http.client.HTTPResponse(client)
+        body_bytes = 8 * 1024 * 1024
+        self.assertEqual(self.daemon.request("PUT", self.path, b"x" * body_bytes)[0], 201)
+        with socket.create_connection(("127.0.0.1", self.daemon.port), timeout=15) as connection:
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+            connection.sendall(f"GET {self.path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+            response = http.client.HTTPResponse(connection)
             try:
                 response.begin()
                 self.assertEqual(response.status, 200)
                 inspection_before_truncation = json.loads(
                     self.daemon.request("GET", "/_inspect")[1]
                 )
-                active_readers = [
-                    active
-                    for active in inspection_before_truncation["connections"]
-                    if active and active["reader"]
+                reader_connections = [
+                    connection_state
+                    for connection_state in inspection_before_truncation["connections"]
+                    if connection_state and connection_state["reader"]
                 ]
-                self.assertEqual(len(active_readers), 1)
-                self.assertEqual(active_readers[0]["phase"], "send")
-                self.assertLess(active_readers[0]["transferred_bytes"], payload_bytes)
+                self.assertEqual(len(reader_connections), 1)
+                self.assertEqual(reader_connections[0]["phase"], "send")
+                self.assertLess(reader_connections[0]["transferred_bytes"], body_bytes)
 
                 with (self.root / self.key).open("r+b") as stored:
                     stored.truncate(48)
-                client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+                connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
                 with self.assertRaises(http.client.IncompleteRead):
                     response.read()
 
@@ -286,16 +299,20 @@ class NativeServerTests(unittest.TestCase):
         # This is a test-owned fault, not support for external writers in a live store.
         destination = self.root / self.key
         destination.mkdir()
-        before = json.loads(self.daemon.request("GET", "/_inspect")[1])
+        inspection_before = json.loads(self.daemon.request("GET", "/_inspect")[1])
 
         self.assertEqual(
             self.daemon.request("PUT", self.path, b"not published"),
             (507, b"publication failed\n"),
         )
-        after = json.loads(self.daemon.request("GET", "/_inspect")[1])
-        self.assertEqual(after["io_failure_count"], before["io_failure_count"] + 1)
-        self.assertEqual(after["last_io_failure"], "Io")
-        self.assertEqual(after["core"]["reserved_bytes"], 0)
+
+        inspection_after = json.loads(self.daemon.request("GET", "/_inspect")[1])
+        self.assertEqual(
+            inspection_after["io_failure_count"], inspection_before["io_failure_count"] + 1
+        )
+        self.assertEqual(inspection_after["last_io_failure"], "Io")
+        self.assertEqual(inspection_after["core"]["reserved_bytes"], 0)
+
         cleanup_deadline = time.monotonic() + 2
         while self.daemon.snapshot()["stored_bytes"] != 0:
             if time.monotonic() >= cleanup_deadline:
@@ -314,29 +331,32 @@ class NativeServerTests(unittest.TestCase):
         old_value = b"old complete value"
         replacement_body = b"replacement" * 16384
         self.assertEqual(self.daemon.request("PUT", self.path, old_value)[0], 201)
-        with socket.create_connection(("127.0.0.1", self.daemon.port), timeout=5) as first_upload:
-            first_upload.sendall(
+        with socket.create_connection(
+            ("127.0.0.1", self.daemon.port), timeout=5
+        ) as upload_connection:
+            upload_connection.sendall(
                 f"PUT {self.path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(replacement_body)}\r\n\r\n".encode()
             )
-            first_upload.sendall(replacement_body[:1])
+            upload_connection.sendall(replacement_body[:1])
 
-            admission_deadline_at_seconds = time.monotonic() + 2
+            admission_deadline = time.monotonic() + 2
             while self.daemon.snapshot()["reserved_bytes"] == 0:
-                if time.monotonic() >= admission_deadline_at_seconds:
+                if time.monotonic() >= admission_deadline:
                     self.fail("the first replacement was not admitted")
                 time.sleep(0.01)
 
             self.assertEqual(self.daemon.request("PUT", self.path, b"conflicting value")[0], 409)
             self.assertEqual(self.daemon.request("GET", self.path), (200, old_value))
 
-            first_upload.sendall(replacement_body[1:])
-            response = http.client.HTTPResponse(first_upload)
+            upload_connection.sendall(replacement_body[1:])
+            response = http.client.HTTPResponse(upload_connection)
             try:
                 response.begin()
                 self.assertEqual(response.status, 201)
                 response.read()
             finally:
                 response.close()
+
         self.assertEqual(self.daemon.request("GET", self.path), (200, replacement_body))
         self.assertEqual(self.daemon.request("PUT", self.path, b"settled replacement")[0], 201)
         self.assertEqual(self.daemon.request("GET", self.path), (200, b"settled replacement"))
@@ -382,21 +402,21 @@ class NativeServerTests(unittest.TestCase):
             self.assertEqual(unknown_upload_path.read_bytes(), b"unrecognized user data")
 
     def _settled_inspection(self, headers: dict[str, str] | None = None) -> bytes:
-        # Receiving the HTTP body does not settle the read's asynchronous descriptor close.
-        deadline = time.monotonic() + 2
+        # Receiving the HTTP response body does not settle the read's asynchronous descriptor close.
+        settlement_deadline = time.monotonic() + 2
         while True:
-            status, body = self.daemon.request("GET", "/_inspect", headers=headers)
+            status, response_body = self.daemon.request("GET", "/_inspect", headers=headers)
             self.assertEqual(status, 200)
-            inspection = json.loads(body)
+            inspection = json.loads(response_body)
             self.assertFalse(inspection["core"]["transfers_truncated"])
             if (
                 all(operation is None for operation in inspection["engine"]["operations"])
                 and inspection["close_debt"] == 0
                 and all(reader is None for reader in inspection["core"]["readers"])
             ):
-                return body
-            if time.monotonic() >= deadline:
-                self.fail(f"server did not settle: {body.decode()}")
+                return response_body
+            if time.monotonic() >= settlement_deadline:
+                self.fail(f"server did not settle: {response_body.decode()}")
             time.sleep(0.01)
 
     def test_bounded_buffers_and_redacted_steady_inspection(self) -> None:
@@ -441,21 +461,25 @@ class NativeServerTests(unittest.TestCase):
                 self.daemon.stop()
                 self.daemon.entries_max = entries_max
                 self.daemon.start()
-                with socket.create_connection(("127.0.0.1", self.daemon.port), timeout=5) as client:
-                    client.sendall(
+                with socket.create_connection(
+                    ("127.0.0.1", self.daemon.port), timeout=5
+                ) as upload_connection:
+                    upload_connection.sendall(
                         f"PUT {self.path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\npart".encode()
                     )
-                    deadline = time.monotonic() + 2
+                    creation_deadline = time.monotonic() + 2
                     while not list(self.root.glob(".upload-*")):
-                        if time.monotonic() >= deadline:
+                        if time.monotonic() >= creation_deadline:
                             self.fail("private upload was not created")
                         time.sleep(0.005)
+
                 # No inspection or other request may accelerate this wait.
-                started = time.monotonic()
+                cleanup_started_at = time.monotonic()
                 while list(self.root.glob(".upload-*")):
-                    if time.monotonic() - started >= 2:
+                    if time.monotonic() - cleanup_started_at >= 2:
                         self.fail("idle cleanup did not reclaim the cancelled private file")
                     time.sleep(0.005)
+
                 self.assertEqual(self.daemon.snapshot()["stored_bytes"], 0)
                 self.assertEqual(self.daemon.snapshot()["reserved_bytes"], 0)
                 self.assertEqual(self.daemon.request("PUT", self.path, b"healthy suffix")[0], 201)
@@ -465,25 +489,27 @@ class NativeServerTests(unittest.TestCase):
 
     def test_interrupted_replacement_preserves_old_and_releases_reservation(self) -> None:
         self.assertEqual(self.daemon.request("PUT", self.path, b"old")[0], 201)
-        with socket.create_connection(("127.0.0.1", self.daemon.port), timeout=5) as client:
-            client.sendall(
+        with socket.create_connection(
+            ("127.0.0.1", self.daemon.port), timeout=5
+        ) as upload_connection:
+            upload_connection.sendall(
                 f"PUT {self.path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\npartial".encode()
             )
 
-        capture: CoreSnapshot | None = None
+        snapshot: CoreSnapshot | None = None
         for _ in range(300):
-            capture = self.daemon.snapshot()
+            snapshot = self.daemon.snapshot()
             if (
-                capture["reserved_bytes"] == 0
-                and capture["stored_bytes"] == 51
+                snapshot["reserved_bytes"] == 0
+                and snapshot["stored_bytes"] == 51
                 and not list(self.root.glob(".upload-*"))
             ):
                 break
             time.sleep(0.01)
 
-        assert capture is not None
-        self.assertEqual(capture["reserved_bytes"], 0)
-        self.assertEqual(capture["stored_bytes"], 51)
+        assert snapshot is not None
+        self.assertEqual(snapshot["reserved_bytes"], 0)
+        self.assertEqual(snapshot["stored_bytes"], 51)
         self.assertEqual(self.daemon.request("GET", self.path), (200, b"old"))
         self.assertEqual(list(self.root.glob(".upload-*")), [])
 
@@ -531,9 +557,9 @@ class NativeServerTests(unittest.TestCase):
 
         # Fill the independently specified 8 KiB request-prefix buffer without ending the head.
         prefix = f"PUT {self.path} HTTP/1.1\r\nContent-Length: 100\r\nX-Pad: ".encode()
-        full_head = prefix + b"x" * (8192 - len(prefix))
+        unterminated_head = prefix + b"x" * (8192 - len(prefix))
         requests = [
-            (full_head, 431),
+            (unterminated_head, 431),
             (
                 b"PROPFIND /rust-ci/v1/ HTTP/1.1\r\nDepth: 0\r\nContent-Length: 1025\r\n\r\n",
                 413,
@@ -563,8 +589,8 @@ class NativeServerTests(unittest.TestCase):
             self.assertEqual(self.daemon.request("PUT", object_path(key), payload)[0], 201)
 
         # Independent envelope expectations: two (4 + 48)-byte charges fill 104 bytes.
-        before = json.loads(self.daemon.request("GET", "/_inspect")[1])["core"]
-        self.assertEqual((before["stored_bytes"], before["reserved_bytes"]), (104, 0))
+        core_before = json.loads(self.daemon.request("GET", "/_inspect")[1])["core"]
+        self.assertEqual((core_before["stored_bytes"], core_before["reserved_bytes"]), (104, 0))
         files_before = {path.name: path.read_bytes() for path in self.root.iterdir()}
         for path in (self.path, object_path(next(iter(retained))), self.path):
             # A 57-byte body needs 105 bytes, even for a replacement. Send only the head
@@ -578,13 +604,13 @@ class NativeServerTests(unittest.TestCase):
         oversized = f"PUT {self.path} HTTP/1.1\r\nContent-Length: 67108865\r\n\r\n".encode()
         self.assertEqual(self.daemon.request_raw(oversized)[0], 413)
 
-        after = json.loads(self.daemon.request("GET", "/_inspect")[1])["core"]
+        core_after = json.loads(self.daemon.request("GET", "/_inspect")[1])["core"]
         for field in ("stored_bytes", "reserved_bytes", "entries", "uploads", "readers"):
-            self.assertEqual(after[field], before[field], field)
+            self.assertEqual(core_after[field], core_before[field], field)
         self.assertEqual(
-            after["admission_rejection_count"], before["admission_rejection_count"] + 4
+            core_after["admission_rejection_count"], core_before["admission_rejection_count"] + 4
         )
-        self.assertEqual(after["last_admission_failure"], "Oversize")
+        self.assertEqual(core_after["last_admission_failure"], "Oversize")
         self.assertEqual(
             {path.name: path.read_bytes() for path in self.root.iterdir()}, files_before
         )
@@ -600,8 +626,8 @@ class NativeServerTests(unittest.TestCase):
         for payload, response in zip(retained.values(), responses, strict=True):
             if response[0] == 200:
                 self.assertEqual(response[1], payload)
-        capture = self.daemon.snapshot()
-        self.assertEqual((capture["stored_bytes"], capture["reserved_bytes"]), (104, 0))
+        snapshot = self.daemon.snapshot()
+        self.assertEqual((snapshot["stored_bytes"], snapshot["reserved_bytes"]), (104, 0))
         self.assertEqual(list(self.root.glob(".upload-*")), [])
 
     def test_pressure_preserves_a_recent_value_after_replacement(self) -> None:
@@ -628,6 +654,7 @@ class NativeServerTests(unittest.TestCase):
         }
         for key, value in retained.items():
             self.assertEqual(self.daemon.request("PUT", object_path(key), value)[0], 201)
+
         # Eight literal 65,584-byte charges fill the store. The new 196,656-byte charge
         # needs three victims. A successful response alone would miss an incorrect value/charge.
         self.assertEqual(self.daemon.snapshot()["stored_bytes"], 524672)
@@ -635,46 +662,47 @@ class NativeServerTests(unittest.TestCase):
         self.assertEqual(len(payload), 196608)
         self.assertEqual(self.daemon.request("PUT", self.path, payload)[0], 201)
         self.assertEqual(self.daemon.request("GET", self.path), (200, payload))
-        hits = 0
-        for key, value in retained.items():
-            response = self.daemon.request("GET", object_path(key))
-            if response[0] == 200:
-                hits += 1
-                self.assertEqual(response[1], value)
+
+        hit_count = 0
+        for key, expected_body in retained.items():
+            status, response_body = self.daemon.request("GET", object_path(key))
+            if status == 200:
+                hit_count += 1
+                self.assertEqual(response_body, expected_body)
             else:
-                self.assertEqual(response[0], 404)
-        self.assertEqual(hits, 5)
+                self.assertEqual(status, 404)
+        self.assertEqual(hit_count, 5)
         snapshot = self.daemon.snapshot()
         self.assertEqual((snapshot["stored_bytes"], snapshot["reserved_bytes"]), (524576, 0))
         self.assertEqual(list(self.root.glob(".upload-*")), [])
-        objects = [path for path in self.root.iterdir() if len(path.name) == 64]
-        self.assertEqual(len(objects), 6)
-        self.assertEqual(sum(path.stat().st_size for path in objects), 524576)
+        object_paths = [path for path in self.root.iterdir() if len(path.name) == 64]
+        self.assertEqual(len(object_paths), 6)
+        self.assertEqual(sum(path.stat().st_size for path in object_paths), 524576)
         self.assertEqual((self.root / self.key).read_bytes()[48:], payload)
 
     def test_upload_charge_exact_fit_and_empty_body_boundaries(self) -> None:
         self.daemon.stop()
         # Literal limits keep the expected 48-byte envelope independent of production facts.
-        for capacity_bytes, body_bytes in ((104, 56), (48, 0)):
-            with self.subTest(capacity_bytes=capacity_bytes, body_bytes=body_bytes):
-                root = self.root / str(capacity_bytes)
+        for disk_bytes_max, body_bytes in ((104, 56), (48, 0)):
+            with self.subTest(disk_bytes_max=disk_bytes_max, body_bytes=body_bytes):
+                root = self.root / str(disk_bytes_max)
                 root.mkdir()
-                self.daemon = Daemon(root, capacity_bytes, entries_max=4)
+                self.daemon = Daemon(root, disk_bytes_max, entries_max=4)
                 self.daemon.start()
                 payload = b"x" * body_bytes
                 self.assertEqual(self.daemon.request("PUT", self.path, payload)[0], 201)
                 self.assertEqual(self.daemon.request("GET", self.path), (200, payload))
-                self.assertEqual(self.daemon.snapshot()["stored_bytes"], capacity_bytes)
+                self.assertEqual(self.daemon.snapshot()["stored_bytes"], disk_bytes_max)
                 self.assertEqual(self.daemon.request("PUT", self.path, payload + b"x")[0], 507)
                 self.assertEqual(self.daemon.request("GET", self.path), (200, payload))
-                self.assertEqual(self.daemon.snapshot()["stored_bytes"], capacity_bytes)
+                self.assertEqual(self.daemon.snapshot()["stored_bytes"], disk_bytes_max)
                 self.assertEqual(self.daemon.snapshot()["reserved_bytes"], 0)
                 self.assertEqual(list(root.glob(".upload-*")), [])
                 self.daemon.stop()
 
     def test_entry_and_byte_limits_are_independent_and_survive_restart(self) -> None:
         self.daemon.stop()
-        for label, entries_max, capacity_bytes, operation_count, retained_count in [
+        for label, entries_max, disk_bytes_max, operation_count, retained_value_count in [
             ("entries", 2, 4096, 5, 2),
             ("bytes", 512, 104, 5, 2),
             ("raised", 512, 1048576, 300, 300),
@@ -682,7 +710,7 @@ class NativeServerTests(unittest.TestCase):
             with self.subTest(label=label):
                 root = self.root / label
                 root.mkdir()
-                self.daemon = Daemon(root, capacity_bytes, entries_max=entries_max)
+                self.daemon = Daemon(root, disk_bytes_max, entries_max=entries_max)
                 self.daemon.start()
                 expected_values: dict[str, bytes] = {}
                 for index in range(operation_count):
@@ -694,9 +722,9 @@ class NativeServerTests(unittest.TestCase):
                 retained_values = {
                     key: value for key, value in expected_values.items() if (root / key).exists()
                 }
-                self.assertEqual(len(retained_values), retained_count)
-                self.assertEqual(self.daemon.snapshot()["stored_bytes"], retained_count * 52)
-                self.assertEqual(self.daemon.snapshot()["disk_bytes_max"], capacity_bytes)
+                self.assertEqual(len(retained_values), retained_value_count)
+                self.assertEqual(self.daemon.snapshot()["stored_bytes"], retained_value_count * 52)
+                self.assertEqual(self.daemon.snapshot()["disk_bytes_max"], disk_bytes_max)
                 if label == "raised":
                     page = json.loads(self.daemon.request("GET", "/_inspect?slot=496")[1])["core"]
                     self.assertEqual(
@@ -754,8 +782,8 @@ class NativeServerTests(unittest.TestCase):
             key = hashlib.sha256(str(index).encode()).hexdigest()
             status, _ = self.daemon.request("PUT", object_path(key), b"x" * 700)
             self.assertEqual(status, 201)
-            capture = self.daemon.snapshot()
-            self.assertLessEqual(capture["reserved_bytes"] + capture["stored_bytes"], 1024)
+            snapshot = self.daemon.snapshot()
+            self.assertLessEqual(snapshot["reserved_bytes"] + snapshot["stored_bytes"], 1024)
         self.assertLessEqual(sum(path.stat().st_size for path in self.root.iterdir()), 1024)
 
         # A directory at the victim name makes unlink fail even for a privileged
@@ -767,11 +795,11 @@ class NativeServerTests(unittest.TestCase):
         victim.mkdir()
 
         self.assertEqual(self.daemon.request("PUT", self.path, b"x" * 700)[0], 507)
-        capture = json.loads(self.daemon.request("GET", "/_inspect")[1])
-        self.assertEqual(capture["core"]["stored_bytes"], 748)
-        self.assertEqual(capture["core"]["reserved_bytes"], 0)
-        self.assertEqual(capture["io_failure_count"], 1)
-        self.assertEqual(capture["last_io_failure"], "Io")
+        inspection = json.loads(self.daemon.request("GET", "/_inspect")[1])
+        self.assertEqual(inspection["core"]["stored_bytes"], 748)
+        self.assertEqual(inspection["core"]["reserved_bytes"], 0)
+        self.assertEqual(inspection["io_failure_count"], 1)
+        self.assertEqual(inspection["last_io_failure"], "Io")
 
         victim.rmdir()
         preserved.rename(victim)

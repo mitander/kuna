@@ -11,15 +11,15 @@ from kuna_tooling.evidence_json import count, number, object_record, require
 
 
 def benchmark_windows() -> list[tuple[str, int, int, int, bool, bool]]:
-    # List expected workloads here instead of deriving them from benchmark() results.
-    windows = [
+    # Deriving these from dispatch would let a missing workload validate itself.
+    transfer_windows = [
         (method, size_bytes, concurrency, operation_count, False, False)
         for size_bytes, operation_count in [(4096, 64), (1048576, 32), (8388608, 16)]
         for concurrency in (1, 8)
         for method in ("PUT", "GET")
     ]
     return [
-        *windows,
+        *transfer_windows,
         ("PUT", 65536, 8, 128, False, False),
         ("GET", 65536, 8, 128, False, False),
         ("GET", 1048576, 1, 16, False, False),
@@ -52,6 +52,7 @@ def verify_benchmark_outcomes(window: Mapping[str, object]) -> None:
         ),
         "invalid benchmark status inventory",
     )
+
     require(
         offered_count
         == window["operations"]
@@ -64,6 +65,7 @@ def verify_benchmark_outcomes(window: Mapping[str, object]) -> None:
         == offered_count - successful_count - outcome_counts["rejection"],
         "benchmark outcome accounting differs",
     )
+
     miss_count = status_counts.get("404", 0) if window["method"] == "GET" else 0
     known_rejection_count = sum(status_counts.get(status, 0) for status in ("409", "413", "503"))
     # Aggregate windows omit response bodies. A 507 can be an error or a rejection.
@@ -91,6 +93,7 @@ def verify_benchmark_outcomes(window: Mapping[str, object]) -> None:
         outcome_counts["miss"] == miss_count and outcome_counts["error"] == expected_error_count,
         "benchmark status/outcome classifications differ",
     )
+
     require(
         successful_count > 0 and (bool(window["pressure"]) or successful_count == offered_count),
         "benchmark lacks required healthy progress",
@@ -108,10 +111,8 @@ def verify_benchmark(
         and configuration["pressure_quota_bytes"] == 16777216,
         "invalid benchmark controls",
     )
-    require(
-        len(repetitions) == repetition_count,
-        "benchmark repetition count differs",
-    )
+    require(len(repetitions) == repetition_count, "benchmark repetition count differs")
+
     for windows in repetitions:
         require(len(windows) == 18, "incomplete benchmark windows")
         for window_index, (window, expected_window) in enumerate(
@@ -133,6 +134,7 @@ def verify_benchmark(
                 "benchmark workload differs",
             )
             verify_benchmark_outcomes(window)
+
             offered_count = count(window["offered"])
             workload = object_record(window["workload"])
             key_count = 16 if window_index in (12, 13) else offered_count
@@ -151,6 +153,7 @@ def verify_benchmark(
                 == (offered_count - key_count if window["method"] == "PUT" else 0),
                 "benchmark cardinality/size/reuse controls differ",
             )
+
         page_advice_file_count = object_record(windows[14]["workload"])["page_advice_files"]
         require(
             isinstance(page_advice_file_count, (int, float)) and page_advice_file_count > 0,

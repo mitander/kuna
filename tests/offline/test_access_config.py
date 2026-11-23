@@ -77,7 +77,9 @@ class GuestProxyRecipeTests(unittest.TestCase):
                 "WRITER_ACCOUNTS": root / "writers",
                 "OPERATOR_ACCOUNTS": root / "operators",
             }
+
             access.write_account_files(paths, {"reader": "r\n", "writer": "w\n", "operator": "o\n"})
+
             self.assertEqual((root / "cache").read_bytes(), b"r\nw\n")
             self.assertEqual((root / "writers").read_bytes(), b"w\n")
             self.assertEqual((root / "operators").read_bytes(), b"o\n")
@@ -124,7 +126,9 @@ class ProtectedWorkspaceTests(unittest.TestCase):
                 proxy = ProtectedNginx(Path("/fixture/nginx"), root / "http.sock", workspace=root)
             marker = root / "ca.pem"
             marker.write_bytes(b"fixture trust root")
+
             proxy.stop()
+
             self.assertEqual(marker.read_bytes(), b"fixture trust root")
 
     def test_proxy_retains_its_own_workspace_until_process_reaping_succeeds(self) -> None:
@@ -136,11 +140,13 @@ class ProtectedWorkspaceTests(unittest.TestCase):
             proxy.directory = root
             process = Mock()
             proxy.process = process
+
             process.wait.side_effect = subprocess.TimeoutExpired("nginx", 5)
             with self.assertRaises(subprocess.TimeoutExpired):
                 proxy.stop()
             self.assertTrue(root.is_dir())
             self.assertIs(proxy.process, process)
+
             process.wait.side_effect = None
             proxy.stop()
             self.assertFalse(root.exists())
@@ -171,9 +177,12 @@ class CredentialEvidenceTests(unittest.TestCase):
         body_prefix = "synthetic-inspection-body"
         with tempfile.TemporaryDirectory() as directory:
             artifacts = Path(directory)
-            run = QualificationRun(Path(__file__).resolve().parents[2], artifacts, "protected")
+            qualification = QualificationRun(
+                Path(__file__).resolve().parents[2], artifacts, "protected"
+            )
+
             with redirect_stdout(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
-                run.phase(
+                qualification.phase(
                     "protected-transport",
                     [
                         sys.executable,
@@ -184,13 +193,14 @@ class CredentialEvidenceTests(unittest.TestCase):
                     ],
                     environment={"BODY": body_prefix + secret, "SENTINEL": secret},
                 )
-            log = (artifacts / "protected-transport.log").read_text()
+
+            phase_log = (artifacts / "protected-transport.log").read_text()
             self.assertEqual(
-                log.splitlines()[-1],
+                phase_log.splitlines()[-1],
                 "AssertionError: protected inspection contained sensitive data",
             )
-            self.assertNotIn(secret, log)
-            self.assertNotIn(body_prefix, log)
+            self.assertNotIn(secret, phase_log)
+            self.assertNotIn(body_prefix, phase_log)
 
     def test_command_failure_does_not_copy_protected_output_into_phase_log(self) -> None:
         root = Path(__file__).resolve().parents[2]
@@ -198,8 +208,8 @@ class CredentialEvidenceTests(unittest.TestCase):
             artifacts = Path(directory)
             evidence = artifacts / "protected-client"
 
-            def exercise(run: QualificationRun) -> None:
-                run.phase(
+            def exercise(qualification: QualificationRun) -> None:
+                qualification.phase(
                     "protected-client",
                     [sys.executable, str(root / "tests/fixtures/protected_command_failure.py")],
                     evidence=evidence,
@@ -218,14 +228,15 @@ class CredentialEvidenceTests(unittest.TestCase):
                 redirect_stderr(console),
             ):
                 self.assertEqual(main(["qualify", "protected", "--output", directory]), 1)
+
             self.assertNotIn("synthetic-test-password", console.getvalue())
             summary = json.loads((artifacts / "summary.json").read_text())
             self.assertEqual(summary["status"], "failed")
             self.assertIn("non-zero exit status", summary["error"])
-            self.assertIn(
-                "compile exited with status 7", (artifacts / "protected-client.log").read_text()
-            )
-            self.assertIn("stats: exit 0", (artifacts / "protected-client.log").read_text())
+
+            phase_log = (artifacts / "protected-client.log").read_text()
+            self.assertIn("compile exited with status 7", phase_log)
+            self.assertIn("stats: exit 0", phase_log)
             self.assertIn("REDACTED", (evidence / "results.json").read_text())
             self.assertIn("REDACTED", (evidence / "compile.log").read_text())
             for path in artifacts.rglob("*"):

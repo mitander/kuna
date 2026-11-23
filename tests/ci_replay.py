@@ -8,24 +8,26 @@ from kuna_tooling.server import Daemon, object_path
 
 
 def publish(daemon: Daemon, path: str, source: Path) -> str:
-    body = source.read_bytes()
-    if not body:
+    body_bytes = source.read_bytes()
+    if not body_bytes:
         raise ValueError("cannot publish an empty replay")
-    digest = hashlib.sha256(body).hexdigest()
-    status, _ = daemon.request("PUT", path, body)
+    replay_sha256 = hashlib.sha256(body_bytes).hexdigest()
+
+    status, _ = daemon.request("PUT", path, body_bytes)
     if status != 201:
         raise RuntimeError(f"replay PUT returned {status}")
-    return digest
+    return replay_sha256
 
 
 def restore(daemon: Daemon, path: str, destination: Path, expected: str) -> None:
-    status, body = daemon.request("GET", path)
+    status, body_bytes = daemon.request("GET", path)
     if status != 200:
         raise RuntimeError(f"replay GET returned {status}")
-    if hashlib.sha256(body).hexdigest() != expected:
+    if hashlib.sha256(body_bytes).hexdigest() != expected:
         raise ValueError("fetched replay differs from producer SHA-256")
+
     with destination.open("xb") as output:
-        output.write(body)
+        output.write(body_bytes)
 
 
 def main() -> None:
@@ -39,14 +41,15 @@ def main() -> None:
     reader.add_argument("destination", type=Path)
     reader.add_argument("expected_sha256")
     args = parser.parse_args()
-    path = object_path(hashlib.sha256(args.run_key.encode()).hexdigest())
+
+    replay_route = object_path(hashlib.sha256(args.run_key.encode()).hexdigest())
     daemon = Daemon(args.store)
     try:
         daemon.start()
         if args.command == "publish":
-            print(publish(daemon, path, args.source))
+            print(publish(daemon, replay_route, args.source))
         else:
-            restore(daemon, path, args.destination, args.expected_sha256)
+            restore(daemon, replay_route, args.destination, args.expected_sha256)
     finally:
         daemon.stop()
 

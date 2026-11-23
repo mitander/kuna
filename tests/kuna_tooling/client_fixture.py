@@ -61,10 +61,12 @@ class ClientFixture:
     def start_cache(
         self, phase: str, *, overrides: Mapping[str, str] | None = None
     ) -> dict[str, str]:
+        """Trace startup separately from the cache traffic of the operation it serves."""
         if self.proxy:
             self.proxy.phase = phase + "-startup"
         endpoint = self.cache_endpoint
         self.session.start(phase + "-start", endpoint, overrides=overrides)
+
         if self.proxy:
             self.proxy.phase = phase
         return self.session.cache_environment(endpoint, overrides)
@@ -77,6 +79,7 @@ class ClientFixture:
 
     def close(self) -> None:
         """Attempt every owned retirement even if another resource fails to stop."""
+        # Session shutdown uses the command owner, which closes last.
         with ExitStack() as cleanup:
             cleanup.callback(self.commands.close)
             if self.proxy:

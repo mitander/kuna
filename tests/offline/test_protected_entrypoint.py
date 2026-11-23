@@ -18,8 +18,11 @@ from test_protected_access import main
 class ProtectedSetupTests(unittest.TestCase):
     def test_index_refresh_is_private_and_failures_stop_provisioning(self) -> None:
         script = Path(__file__).resolve().parents[2] / "tests/setup-protected.sh"
-        for failure, expected in (("update", ["update"]), ("download", ["update", "download"])):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
+        for failed_command, expected_calls in (
+            ("update", ["update"]),
+            ("download", ["update", "download"]),
+        ):
+            with self.subTest(failure=failed_command), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 commands = root / "commands"
                 commands.mkdir()
@@ -33,22 +36,24 @@ class ProtectedSetupTests(unittest.TestCase):
                 tools = root / "tools"
                 sources = root / "distribution.sources"
                 sources.write_text("Types: deb\n")
-                log = root / "apt-calls"
+                call_log = root / "apt-calls"
+
                 result = subprocess.run(
                     ["bash", str(script), str(tools), str(sources)],
                     env={
                         **os.environ,
                         "PATH": str(commands) + os.pathsep + os.environ["PATH"],
-                        "CONTROL_LOG": str(log),
-                        "FAIL_APT": failure,
+                        "CONTROL_LOG": str(call_log),
+                        "FAIL_APT": failed_command,
                     },
                     capture_output=True,
                     text=True,
                     timeout=10,
                     check=False,
                 )
+
                 self.assertEqual(result.returncode, 17, result.stderr)
-                self.assertEqual(log.read_text().splitlines(), expected)
+                self.assertEqual(call_log.read_text().splitlines(), expected_calls)
                 self.assertEqual(
                     (tools / "apt.conf").read_text().splitlines(),
                     [
@@ -101,9 +106,9 @@ class ProtectedEntrypointTests(unittest.TestCase):
     def test_only_the_complete_successful_inventory_qualifies(self) -> None:
         tools = dict.fromkeys(("NGINX_BINARY", "HTPASSWD_BINARY", "OPENSSL_BINARY"), sys.executable)
         cases = test_protected_access.ProtectedAccessTests
-        names = unittest.defaultTestLoader.getTestCaseNames(cases)
-        lost_reply = "test_upstream_headers_keepalive_and_lost_reply_are_not_retried"
-        for state, expected in (
+        test_names = unittest.defaultTestLoader.getTestCaseNames(cases)
+        controlled_test = "test_upstream_headers_keepalive_and_lost_reply_are_not_retried"
+        for state, expected_exit_code in (
             ("passed", 0),
             ("missing", 1),
             ("added", 1),
@@ -113,14 +118,14 @@ class ProtectedEntrypointTests(unittest.TestCase):
             ("failed", 1),
         ):
             suite = unittest.TestSuite()
-            for name in names:
-                if name == lost_reply and state == "missing":
+            for name in test_names:
+                if name == controlled_test and state == "missing":
                     continue
                 case = cases(name)
-                action = patch.object(case, name)
-                method = action.start()
-                self.addCleanup(action.stop)
-                if name == lost_reply:
+                method_patch = patch.object(case, name)
+                method = method_patch.start()
+                self.addCleanup(method_patch.stop)
+                if name == controlled_test:
                     if state == "skipped":
                         method.side_effect = unittest.SkipTest("control")
                     elif state == "failed":
@@ -130,7 +135,7 @@ class ProtectedEntrypointTests(unittest.TestCase):
                         identity.start()
                         self.addCleanup(identity.stop)
                 suite.addTest(case)
-                if name == lost_reply and state == "duplicate":
+                if name == controlled_test and state == "duplicate":
                     suite.addTest(case)
 
             if state == "added":
@@ -159,7 +164,7 @@ class ProtectedEntrypointTests(unittest.TestCase):
                     side_effect=execute,
                 ),
             ):
-                self.assertEqual(main(), expected)
+                self.assertEqual(main(), expected_exit_code)
 
     def test_wrong_openssl_is_not_a_skip(self) -> None:
         tools = dict.fromkeys(("NGINX_BINARY", "HTPASSWD_BINARY", "OPENSSL_BINARY"), sys.executable)

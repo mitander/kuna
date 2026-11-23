@@ -112,18 +112,18 @@ def workload(
         raise ValueError("workload requires positive bounded keys, operations and concurrency")
 
     preparation_started_at_seconds = time.monotonic()
-    payloads: dict[str, bytes] = {}
+    payloads_by_path: dict[str, bytes] = {}
     for index in range(key_count):
         identity = f"{size_bytes}-{index}".encode()
         path = object_path(hashlib.sha256(identity).hexdigest())
-        payloads[path] = hashlib.shake_256(identity).digest(size_bytes)
-    expected_values = {
+        payloads_by_path[path] = hashlib.shake_256(identity).digest(size_bytes)
+    expected_values_by_path = {
         path: ExpectedValue(size_bytes, hashlib.sha256(payload).digest())
-        for path, payload in payloads.items()
+        for path, payload in payloads_by_path.items()
     }
 
     if method == "GET":
-        for path, payload in payloads.items():
+        for path, payload in payloads_by_path.items():
             response = request(port, "PUT", path, payload)
             if response.status != SUCCESS_STATUS["PUT"]:
                 raise RuntimeError("benchmark preparation failed")
@@ -143,21 +143,24 @@ def workload(
     }
     inspection_latencies_ms: list[float] = []
     status_counts: dict[str, int] = {}
+
     server_usage_before = process_usage(pid)
     client_usage_before = process_usage(os.getpid())
     window_started_at_seconds = time.monotonic()
 
-    def operation(path: str) -> tuple[float, int | None, str, float | None]:
+    def execute_operation(path: str) -> tuple[float, int | None, str, float | None]:
         request_started_at_seconds = time.monotonic()
         try:
-            response = request(port, method, path, payloads[path] if method == "PUT" else None)
+            response = request(
+                port, method, path, payloads_by_path[path] if method == "PUT" else None
+            )
         except TimeoutError:
             status, outcome = None, "timeout"
         except (OSError, http.client.HTTPException):
             status, outcome = None, "error"
         else:
             status = response.status
-            outcome = response_outcome(method, response, expected_values[path])
+            outcome = response_outcome(method, response, expected_values_by_path[path])
 
         request_elapsed_ms = (time.monotonic() - request_started_at_seconds) * 1000
 
@@ -171,31 +174,32 @@ def workload(
 
         return request_elapsed_ms, status, outcome, inspection_latency_ms
 
-    paths = list(payloads)
-
-    # Keep one batch at a time so the executor queue cannot grow without a bound.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-        for offset in range(0, operation_count, concurrency):
-            batch_paths = [
-                paths[index % key_count]
-                for index in range(offset, min(offset + concurrency, operation_count))
-            ]
-            for latency_ms, status, outcome, inspection_latency_ms in pool.map(
-                operation, batch_paths
+    paths = list(payloads_by_path)
+    # Drain each batch before submitting the next so the executor queue stays bounded.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as workers:
+        for batch_start in range(0, operation_count, concurrency):
+            batch_end = min(batch_start + concurrency, operation_count)
+            batch_paths = [paths[index % key_count] for index in range(batch_start, batch_end)]
+            for request_elapsed_ms, status, outcome, inspection_latency_ms in workers.map(
+                execute_operation, batch_paths
             ):
-                outcome_latencies_ms[outcome].append(latency_ms)
+                outcome_latencies_ms[outcome].append(request_elapsed_ms)
                 status_counts[str(status)] = status_counts.get(str(status), 0) + 1
                 if inspection_latency_ms is not None:
                     inspection_latencies_ms.append(inspection_latency_ms)
 
-    elapsed_seconds = time.monotonic() - window_started_at_seconds
+    window_elapsed_seconds = time.monotonic() - window_started_at_seconds
     server_usage_after = process_usage(pid)
     client_usage_after = process_usage(os.getpid())
 
     successful_count = len(outcome_latencies_ms["success"])
     rejected_count = len(outcome_latencies_ms["rejection"])
+    successful_body_bytes = successful_count * size_bytes
     client_cpu_seconds = client_usage_after["cpu_seconds"] - client_usage_before["cpu_seconds"]
-    worker_service_seconds = sum(sum(values) for values in outcome_latencies_ms.values()) / 1000
+    worker_service_seconds = (
+        sum(sum(latencies) for latencies in outcome_latencies_ms.values()) / 1000
+    )
+
     return {
         "offered": operation_count,
         "admitted": {
@@ -210,15 +214,15 @@ def workload(
         "client": {
             **client_usage_after,
             "window_cpu_seconds": client_cpu_seconds,
-            "cpu_cores_used": client_cpu_seconds / elapsed_seconds,
-            "worker_occupancy": worker_service_seconds / (elapsed_seconds * concurrency),
+            "cpu_cores_used": client_cpu_seconds / window_elapsed_seconds,
+            "worker_occupancy": worker_service_seconds / (window_elapsed_seconds * concurrency),
             "load_model": "closed loop, bounded batches; no offered-rate capacity claim",
         },
         "workload": {
             "unique_keys": key_count,
             "size_distribution": [{"body_bytes": size_bytes, "objects": key_count}],
             "unique_body_bytes": key_count * size_bytes,
-            "retained_payload_bytes": sum(map(len, payloads.values())),
+            "retained_payload_bytes": sum(map(len, payloads_by_path.values())),
             "expected_digest_bytes": key_count * 32,
             "preparation_seconds": preparation_elapsed_seconds,
             "reused_operations": operation_count - key_count,
@@ -238,8 +242,8 @@ def workload(
         "method": method,
         "pressure": pressure,
         "inspection": include_inspection,
-        "seconds": elapsed_seconds,
-        "successful_mib_per_second": successful_count * size_bytes / 1048576 / elapsed_seconds,
+        "seconds": window_elapsed_seconds,
+        "successful_mib_per_second": successful_body_bytes / 1048576 / window_elapsed_seconds,
         "cpu_seconds": server_usage_after["cpu_seconds"] - server_usage_before["cpu_seconds"],
         "statuses": status_counts,
         "process": server_usage_after,

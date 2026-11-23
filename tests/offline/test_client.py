@@ -100,33 +100,35 @@ class ClientTests(unittest.TestCase):
         def check(defect: str | None) -> None:
             evidence = self.root / str(defect)
             evidence.mkdir()
-            completed = evidence / "client-completed.json"
-            roots: list[Path] = []
-            backend = Mock()
+            completion_path = evidence / "client-completed.json"
+            worker_roots: list[Path] = []
+            backend_daemon = Mock()
             routes = [Mock(records=startup_trace()), Mock(records=startup_trace())]
             if defect == "absent-traffic":
                 routes[1].records.clear()
 
             def retire(**_options: object) -> None:
-                self.assertFalse(completed.exists())
-                self.assertTrue(all(root.exists() for root in roots))
+                self.assertFalse(completion_path.exists())
+                self.assertTrue(all(root.exists() for root in worker_roots))
                 if defect == "retirement":
                     raise RuntimeError("backend retirement unavailable")
 
-            def exercise(suite: ClientSuite, b: ClientFixture, _evidence: Path) -> Mock:
-                for worker in (suite.fixture, b):
+            def exercise(
+                writer_suite: ClientSuite, second_worker: ClientFixture, _evidence: Path
+            ) -> Mock:
+                for worker in (writer_suite.fixture, second_worker):
                     socket_root = Path(worker.session.environment()["SCCACHE_SERVER_UDS"]).parent
-                    roots.extend((socket_root, worker.source_root))
+                    worker_roots.extend((socket_root, worker.source_root))
                     self.addCleanup(shutil.rmtree, socket_root, ignore_errors=True)
-                (suite.fixture.evidence / "invalid-source.log").write_bytes(b"E0425")
-                suite.daemon = backend
+                (writer_suite.fixture.evidence / "invalid-source.log").write_bytes(b"E0425")
+                writer_suite.daemon = backend_daemon
                 return Mock()
 
-            backend.stop.side_effect = retire
+            backend_daemon.stop.side_effect = retire
             with (
                 patch("kuna_tooling.client.unused_port", return_value=12345),
                 patch("kuna_tooling.client_fixture.TraceProxy", side_effect=routes) as trace,
-                patch("kuna_tooling.client.exercise_workers", side_effect=exercise),
+                patch("kuna_tooling.client._exercise_workers", side_effect=exercise),
                 patch("kuna_tooling.client.verify_faults"),
                 self.assertRaisesRegex(RuntimeError, "retirement unavailable")
                 if defect == "retirement"
@@ -135,9 +137,11 @@ class ClientTests(unittest.TestCase):
                 else nullcontext(),
             ):
                 run(source, evidence)
-            backend.stop.assert_called_once()
-            self.assertEqual(completed.exists(), defect is None)
-            self.assertTrue(all(root.exists() == (defect == "retirement") for root in roots))
+
+            backend_daemon.stop.assert_called_once()
+            self.assertEqual(completion_path.exists(), defect is None)
+            should_retain_roots = defect == "retirement"
+            self.assertTrue(all(root.exists() == should_retain_roots for root in worker_roots))
             self.assertEqual([call.args[0] for call in trace.call_args_list], [12345, 12345])
             for route in routes:
                 route.stop.assert_called_once()
@@ -164,22 +168,25 @@ class ClientTests(unittest.TestCase):
             with self.subTest(defect=defect):
                 evidence = self.root / str(defect)
                 evidence.mkdir()
+                completion_path = evidence / "completed.json"
                 store = evidence / "store"
                 store.mkdir()
-                body = b"writer object"
+                body_bytes = b"writer object"
                 value = store / ("a" * 64)
                 value.write_bytes(
                     b"KUNA0001"
-                    + len(body).to_bytes(8, "little")
-                    + hashlib.sha256(body).digest()
-                    + body
+                    + len(body_bytes).to_bytes(8, "little")
+                    + hashlib.sha256(body_bytes).digest()
+                    + body_bytes
                 )
                 if defect in ("empty-store", "marker-only"):
                     value.unlink()
                 if defect == "marker-only":
                     (store / ".kuna").touch()
-                writer, reader = Mock(), Mock()
-                reader.results = []
+                writer_fixture, reader_fixture = Mock(), Mock()
+                reader_fixture.results = []
+                client_fixtures = iter((writer_fixture, reader_fixture))
+
                 proxy = Mock(port=43210)
                 proxy.ca_certificate = self.root / "ca.pem"
                 proxy.executable = binary
@@ -188,14 +195,14 @@ class ClientTests(unittest.TestCase):
                 response = proxy.connection.return_value.getresponse.return_value
                 response.status = 200
                 response.read.return_value = b"{}"
-                roots: list[Path] = []
-                clients = iter((writer, reader))
+                fixture_roots: list[Path] = []
+
                 if defect == "reader-retirement":
-                    reader.close.side_effect = RuntimeError("reader retirement unresolved")
+                    reader_fixture.close.side_effect = RuntimeError("reader retirement unresolved")
                 elif defect == "store-mutation":
-                    reader.close.side_effect = partial(value.unlink, missing_ok=True)
+                    reader_fixture.close.side_effect = partial(value.unlink, missing_ok=True)
                 elif defect == "writer-retirement":
-                    writer.close.side_effect = RuntimeError("writer retirement unresolved")
+                    writer_fixture.close.side_effect = RuntimeError("writer retirement unresolved")
                 elif defect == "proxy-retirement":
                     proxy.stop.side_effect = RuntimeError("proxy retirement unresolved")
 
@@ -203,10 +210,10 @@ class ClientTests(unittest.TestCase):
                     *_args: object,
                     workspace: Path,
                     proxy: Mock = proxy,
-                    roots: list[Path] = roots,
+                    fixture_roots: list[Path] = fixture_roots,
                     **_options: object,
                 ) -> Mock:
-                    roots.append(workspace)
+                    fixture_roots.append(workspace)
                     self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
                     proxy.ca_certificate = workspace / "ca.pem"
                     proxy.ca_certificate.write_bytes(b"fixture trust root")
@@ -216,20 +223,20 @@ class ClientTests(unittest.TestCase):
                     work: Path,
                     *_args: object,
                     cache_endpoint: str,
-                    clients: Iterator[Mock] = clients,
-                    roots: list[Path] = roots,
+                    client_fixtures: Iterator[Mock] = client_fixtures,
+                    fixture_roots: list[Path] = fixture_roots,
                     **_options: object,
                 ) -> Mock:
                     self.assertEqual(cache_endpoint, "https://127.0.0.1:43210")
-                    roots.append(work)
+                    fixture_roots.append(work)
                     self.addCleanup(shutil.rmtree, work, ignore_errors=True)
-                    return next(clients)
+                    return next(client_fixtures)
 
                 def observe(
                     name: str,
                     *,
                     defect: str | None = defect,
-                    reader: Mock = reader,
+                    reader_fixture: Mock = reader_fixture,
                     **_options: object,
                 ) -> dict[str, object]:
                     record = build(
@@ -240,7 +247,7 @@ class ClientTests(unittest.TestCase):
                     if defect == "wrong-reader" and name == "reader-warm":
                         record["binary_sha256"] = "b" * 64
                     if defect != "missing-reader" or name != "reader-miss":
-                        reader.results.append(record)
+                        reader_fixture.results.append(record)
                     return record
 
                 with (
@@ -250,23 +257,23 @@ class ClientTests(unittest.TestCase):
                     patch(
                         "kuna_tooling.protected_client.ClientFixture", side_effect=construct_client
                     ),
-                    patch("kuna_tooling.protected_client.ClientSuite") as suite,
-                    patch("kuna_tooling.protected_client.RipgrepWorkload") as workload,
+                    patch("kuna_tooling.protected_client.ClientSuite") as writer_suite,
+                    patch("kuna_tooling.protected_client.RipgrepWorkload") as reader_workload,
                     patch("kuna_tooling.protected_client.measurement_identity", return_value={}),
                     patch.dict(
                         os.environ, {"NGINX_BINARY": str(binary), "SCCACHE_BINARY": str(binary)}
                     ),
                 ):
-                    suite.return_value.daemon.root = store
+                    writer_suite.return_value.daemon.root = store
                     if defect == "backend-retirement":
-                        suite.return_value.stop_backend.side_effect = RuntimeError(
+                        writer_suite.return_value.stop_backend.side_effect = RuntimeError(
                             "backend unresolved"
                         )
-                    suite.return_value.run.return_value = build("uncached-clean")
-                    workload.return_value.build.side_effect = observe
+                    writer_suite.return_value.run.return_value = build("uncached-clean")
+                    reader_workload.return_value.build.side_effect = observe
                     if defect is None:
                         protected_run(evidence)
-                        self.assertTrue((evidence / "completed.json").exists())
+                        self.assertTrue(completion_path.exists())
                     else:
                         reason = {
                             "empty-store": "requires stored writer objects",
@@ -277,19 +284,22 @@ class ClientTests(unittest.TestCase):
                         }.get(defect, "unresolved")
                         with self.assertRaisesRegex((ValueError, RuntimeError), reason):
                             protected_run(evidence)
-                        self.assertFalse((evidence / "completed.json").exists())
+                        self.assertFalse(completion_path.exists())
+
                 if defect in ("empty-store", "marker-only"):
-                    workload.assert_not_called()
+                    reader_workload.assert_not_called()
                     self.assertFalse((evidence / "reader").exists())
                 else:
-                    reader.close.assert_called()
-                writer.close.assert_called_once()
+                    reader_fixture.close.assert_called()
+                writer_fixture.close.assert_called_once()
                 proxy.stop.assert_called_once()
-                suite.return_value.stop_backend.assert_called_once()
-                retained = defect is not None and defect.endswith("-retirement")
-                self.assertTrue(all(root.exists() == retained for root in roots))
-                if retained:
-                    self.assertEqual((roots[0] / "ca.pem").read_bytes(), b"fixture trust root")
+                writer_suite.return_value.stop_backend.assert_called_once()
+                should_retain_roots = defect is not None and defect.endswith("-retirement")
+                self.assertTrue(all(root.exists() == should_retain_roots for root in fixture_roots))
+                if should_retain_roots:
+                    self.assertEqual(
+                        (fixture_roots[0] / "ca.pem").read_bytes(), b"fixture trust root"
+                    )
 
     def test_faults_follow_startup_and_observe_invisibility_and_cleanup_before_repair(self) -> None:
         suite = ClientSuite(self.fixture, backend=12345)
@@ -654,12 +664,11 @@ class CommandLifecycleTests(unittest.TestCase):
                     (None, RuntimeError("observation interrupted"), KeyboardInterrupt())
                 ):
                     pid_record = root / f"pids-{index}"
-                    pids: list[int] = []
                     with self.subTest(index=index):
 
-                        def wait(
-                            leader: int,
-                            timeout: float,
+                        def interrupt_after_launch(
+                            _leader_pid: int,
+                            _timeout_seconds: float,
                             pid_record: Path = pid_record,
                             interruption: BaseException | None = interruption,
                         ) -> None:
@@ -673,7 +682,10 @@ class CommandLifecycleTests(unittest.TestCase):
                             self.fail("no interruption requested")
 
                         with (
-                            patch("kuna_tooling.client_command._await_exit", side_effect=wait)
+                            patch(
+                                "kuna_tooling.client_command._await_exit",
+                                side_effect=interrupt_after_launch,
+                            )
                             if interruption is not None
                             else nullcontext(),
                             self.assertRaises(
@@ -694,28 +706,31 @@ class CommandLifecycleTests(unittest.TestCase):
                                 environment=dict(os.environ),
                                 timeout_seconds=1,
                             )
-                    pids.extend(map(int, pid_record.read_text().split()))
-                    self.assertEqual(len(pids), 2)
-                    for pid in pids:
-                        deadline = time.monotonic() + 5
-                        while True:
-                            observation = subprocess.run(
-                                ["ps", "-o", "stat=", "-p", str(pid)],
-                                capture_output=True,
-                                text=True,
-                                timeout=5,
-                                check=False,
-                            )
-                            state = observation.stdout.strip()
-                            if not state or state.startswith("Z"):
-                                break
-                            if time.monotonic() >= deadline:
-                                os.kill(pid, signal.SIGKILL)
-                                self.fail("command-owned process is still running")
-                            time.sleep(0.01)
-                    with self.assertRaises(ChildProcessError):
-                        os.waitpid(pids[0], os.WNOHANG)
-                    self.assertIsNone(daemon.poll())
+
+                        command_pids = list(map(int, pid_record.read_text().split()))
+                        self.assertEqual(len(command_pids), 2)
+                        for pid in command_pids:
+                            deadline = time.monotonic() + 5
+                            while True:
+                                observation = subprocess.run(
+                                    ["ps", "-o", "stat=", "-p", str(pid)],
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=5,
+                                    check=False,
+                                )
+                                state = observation.stdout.strip()
+                                if not state or state.startswith("Z"):
+                                    break
+                                if time.monotonic() >= deadline:
+                                    os.kill(pid, signal.SIGKILL)
+                                    self.fail("command-owned process is still running")
+                                time.sleep(0.01)
+
+                        leader_pid = command_pids[0]
+                        with self.assertRaises(ChildProcessError):
+                            os.waitpid(leader_pid, os.WNOHANG)
+                        self.assertIsNone(daemon.poll())
             finally:
                 daemon.kill()
                 daemon.wait(timeout=5)
@@ -746,11 +761,15 @@ class CommandLifecycleTests(unittest.TestCase):
                         environment=dict(os.environ),
                         expect_success=expected_success,
                     )
-                child = record.read_text().split()[1]
+
+                child_pid = record.read_text().split()[1]
                 self.assertTrue(record.with_suffix(".ready").exists())
                 record.with_suffix(".release").touch()
                 state = subprocess.run(
-                    ["ps", "-o", "stat=", "-p", child], capture_output=True, text=True, timeout=5
+                    ["ps", "-o", "stat=", "-p", child_pid],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
                 ).stdout.strip()
                 self.assertTrue(not state or state.startswith("Z"), state)
                 self.assertFalse(record.with_suffix(".witness").exists())

@@ -62,14 +62,14 @@ class FixtureResources:
     def close(self) -> None:
         """Attempt independent retirements/removals, retaining unresolved work for explicit retry."""
         try:
-            with ExitStack() as cleanup:
+            with ExitStack() as retirements:
                 for retire in self._retirements:
-                    cleanup.callback(retire)
+                    retirements.callback(retire)
             self._retirements.clear()
 
-            with ExitStack() as directories:
+            with ExitStack() as root_removals:
                 for root in self._roots:
-                    directories.callback(self._remove_root, root)
+                    root_removals.callback(self._remove_root, root)
         except BaseException:
             print("retained fixture roots after cleanup failure:", *self._roots, file=sys.stderr)
             raise

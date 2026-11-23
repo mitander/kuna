@@ -16,7 +16,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from kuna_tooling.evidence_files import EvidenceFiles
+from kuna_tooling.evidence_files import RETAINED_BINARY_BYTES_MAX, EvidenceFiles
 from kuna_tooling.ripgrep_profile import prepare as prepare_ripgrep
 from kuna_tooling.source import source_manifest
 
@@ -88,7 +88,7 @@ class QualificationRun:
         record["status"] = "running"
         self.save()
 
-        phase_started_at_seconds = time.monotonic()
+        started_at_seconds = time.monotonic()
         try:
             yield
             record["status"] = "passed"
@@ -97,7 +97,7 @@ class QualificationRun:
                 record["status"] = "failed"
                 self.summary["status"] = "failed"
 
-            record["elapsed_seconds"] = round(time.monotonic() - phase_started_at_seconds, 3)
+            record["elapsed_seconds"] = round(time.monotonic() - started_at_seconds, 3)
             self.save()
             print(f"{name}: {record['status']} ({record['elapsed_seconds']}s)", flush=True)
 
@@ -115,19 +115,20 @@ class QualificationRun:
         self.summary["phases"].append(phase_record)
         print(f"+ {name}: {' '.join(command)}. Log: {phase_record['log']}", flush=True)
 
+        # Close command output files before recording the phase outcome.
         with self.observe(name, phase_record), ExitStack() as opened_files:
             command_environment = {**self.environment, **(environment or {})}
             if evidence is not None:
                 evidence.mkdir(parents=True, exist_ok=True)
                 command_environment["KUNA_ARTIFACT_DIR"] = str(evidence)
 
-            phase_log = opened_files.enter_context(
-                (self.artifacts / phase_record["log"]).open("wb")
-            )
+            log_path = self.artifacts / phase_record["log"]
+            phase_log = opened_files.enter_context(log_path.open("wb"))
             stdout_capture = phase_log
             if output is not None:
                 phase_record["output"] = output
-                stdout_capture = opened_files.enter_context((self.artifacts / output).open("wb"))
+                stdout_path = self.artifacts / output
+                stdout_capture = opened_files.enter_context(stdout_path.open("wb"))
 
             subprocess.run(
                 command,
@@ -159,24 +160,20 @@ class QualificationRun:
         shutil.copyfile(built_binary_path, retained_binary_path)
         retained_binary_path.chmod(built_binary_path.stat().st_mode & 0o777)
 
-        retained = EvidenceFiles(self.artifacts)
-        binary_sha256 = retained.sha256("kuna", 128 * 1024 * 1024)
+        retained_files = EvidenceFiles(self.artifacts)
+        binary_sha256 = retained_files.sha256("kuna", RETAINED_BINARY_BYTES_MAX)
         (self.artifacts / "binary-sha256.txt").write_text(f"{binary_sha256}  kuna\n")
         self.summary["binary_sha256"] = binary_sha256
         self.save()
         self.environment["KUNA_BINARY"] = str(retained_binary_path)
 
-        self.phase(
-            "replay",
-            [str(retained_binary_path), "explore", "--seed", "7", "--events", "1000"],
-            output="replay.json",
-        )
-        self.phase(
-            "replay-again",
-            [str(retained_binary_path), "explore", "--seed", "7", "--events", "1000"],
-            output="replay-again.json",
-        )
-        if retained.read("replay.json") != retained.read("replay-again.json"):
+        for phase_name in ("replay", "replay-again"):
+            self.phase(
+                phase_name,
+                [str(retained_binary_path), "explore", "--seed", "7", "--events", "1000"],
+                output=f"{phase_name}.json",
+            )
+        if retained_files.read("replay.json") != retained_files.read("replay-again.json"):
             raise RuntimeError("exact-binary replay differs")
 
         self.phase(
@@ -193,14 +190,15 @@ class QualificationRun:
         # Import here so the evidence reader never depends on the coordinator.
         from kuna_tooling.verify_evidence import verify_assembled_data
 
-        record: ObservationRecord = {"status": "running"}
-        self.summary["verification"] = record
+        verification_record: ObservationRecord = {"status": "running"}
+        self.summary["verification"] = verification_record
 
-        with self.observe("verify", record):
+        with self.observe("verify", verification_record):
             verify_assembled_data(self.artifacts, self.root, self.summary)
 
     def execute(self) -> None:
         self.prepare()
+
         suite = self.summary["suite"]
         if suite == "bench":
             self.phase(
@@ -219,11 +217,11 @@ class QualificationRun:
                     environment=profile.environment,
                 )
             else:
-                protected = self.artifacts / "protected"
+                protected_artifacts = self.artifacts / "protected"
                 self.phase(
                     "protected-transport",
                     [sys.executable, str(self.root / "tests/test_protected_access.py"), "-v"],
-                    environment={"KUNA_ACCESS_RESULTS": str(protected / "transport")},
+                    environment={"KUNA_ACCESS_RESULTS": str(protected_artifacts / "transport")},
                 )
                 self.phase(
                     "protected-client",
@@ -232,7 +230,7 @@ class QualificationRun:
                         "-m",
                         "kuna_tooling.protected_client",
                         "--output",
-                        str(protected / "client"),
+                        str(protected_artifacts / "client"),
                     ],
                     cwd=profile.source_root,
                     environment=profile.environment,

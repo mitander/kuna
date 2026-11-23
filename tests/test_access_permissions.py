@@ -27,7 +27,18 @@ import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TypeGuard
+from typing import TypedDict, TypeGuard
+
+
+class _ProbeOutcome(TypedDict):
+    allowed: bool
+    errno: int | None
+    uid: int
+
+
+class PermissionObservation(_ProbeOutcome):
+    user: str
+    kind: str
 
 
 def require(condition: bool, message: str) -> None:
@@ -39,7 +50,7 @@ def is_record(value: object) -> TypeGuard[dict[object, object]]:
     return isinstance(value, dict)
 
 
-def probe(kind: str, path: Path) -> dict[str, object]:
+def probe(kind: str, path: Path) -> _ProbeOutcome:
     try:
         if kind == "socket":
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
@@ -56,7 +67,7 @@ def probe(kind: str, path: Path) -> dict[str, object]:
         return {"allowed": False, "errno": error.errno, "uid": os.geteuid()}
 
 
-def permissions(user: str, kind: str, path: Path) -> dict[str, object]:
+def permissions(user: str, kind: str, path: Path) -> PermissionObservation:
     account = pwd.getpwnam(user)
     result = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), "--probe", kind, str(path)],
@@ -71,10 +82,15 @@ def permissions(user: str, kind: str, path: Path) -> dict[str, object]:
     observed: object = json.loads(result.stdout)
     if not is_record(observed):
         raise RuntimeError("permission probe did not return a record")
-    allowed, error_number, uid = observed.get("allowed"), observed.get("errno"), observed.get("uid")
-    require(type(allowed) is bool, "permission probe outcome differs")
-    require(error_number is None or type(error_number) is int, "permission probe error differs")
-    require(type(uid) is int and uid == account.pw_uid, "probe identity differs")
+    allowed = observed.get("allowed")
+    error_number = observed.get("errno")
+    uid = observed.get("uid")
+    if type(allowed) is not bool:
+        raise RuntimeError("permission probe outcome differs")
+    if error_number is not None and type(error_number) is not int:
+        raise RuntimeError("permission probe error differs")
+    if type(uid) is not int or uid != account.pw_uid:
+        raise RuntimeError("probe identity differs")
     return {"user": user, "kind": kind, "allowed": allowed, "errno": error_number, "uid": uid}
 
 
@@ -209,15 +225,15 @@ def generate_account_line(
     timeout: int,
 ) -> str:
     password = secrets.token_urlsafe(24)
-    hashed = subprocess.run(
+    result = subprocess.run(
         [str(htpasswd), "-niB", "-C", "12", role],
         input=(password + "\n").encode(),
         capture_output=True,
         timeout=timeout,
         check=False,
     )
-    require(hashed.returncode == 0, "credential generation failed")
-    line = hashed.stdout.decode().strip()
+    require(result.returncode == 0, "credential generation failed")
+    line = result.stdout.decode().strip()
     require(
         line.startswith((role + ":$2y$12$", role + ":$2b$12$")),
         "bcrypt cost 12 required",
@@ -246,7 +262,7 @@ def render_proxy_profile(
     account_paths: dict[str, Path],
 ) -> str:
     config = profile.read_text()
-    values = {
+    placeholders = {
         "CERTIFICATE": str(certificate),
         "PRIVATE_KEY": str(key),
         "UPSTREAM_SOCKET": str(endpoint),
@@ -257,10 +273,24 @@ def render_proxy_profile(
         "OPERATOR_PORT": str(operator_port),
         **{name: str(path) for name, path in account_paths.items()},
     }
-    for name, value in values.items():
+    for name, value in placeholders.items():
         config = config.replace(f"@@{name}@@", value)
     require("@@" not in config, "unresolved proxy placeholder")
     return config
+
+
+def _reject_and_redact_logs(output: Path, secret_values: list[bytes]) -> None:
+    leaked = False
+    for log in output.glob("*.log"):
+        content = log.read_bytes()
+        redacted = content
+        for value in secret_values:
+            redacted = redacted.replace(value, b"[REDACTED FIXTURE SECRET]")
+        if redacted != content:
+            log.write_bytes(redacted)
+            leaked = True
+    if leaked:
+        raise RuntimeError("credential leak detected and redacted")
 
 
 def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) -> None:
@@ -282,46 +312,53 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
     require(
         marker.is_file() and marker.stat().st_uid == 0, "approved disposable guest marker required"
     )
-    service, proxy, outsider = (pwd.getpwnam(name) for name in ("kuna", "kunaproxy", "kunaoutside"))
+
+    service_account, proxy_account, outsider_account = (
+        pwd.getpwnam(name) for name in ("kuna", "kunaproxy", "kunaoutside")
+    )
     require(
-        len({0, service.pw_uid, proxy.pw_uid, outsider.pw_uid}) == 4,
+        len({0, service_account.pw_uid, proxy_account.pw_uid, outsider_account.pw_uid}) == 4,
         "three distinct unprivileged identities required",
     )
-    edge = grp.getgrnam("kuna-edge").gr_gid
+    socket_gid = grp.getgrnam("kuna-edge").gr_gid
     require(
-        edge in os.getgrouplist("kunaproxy", proxy.pw_gid),
+        socket_gid in os.getgrouplist("kunaproxy", proxy_account.pw_gid),
         "proxy must have the dedicated socket group",
     )
     require(
-        edge not in os.getgrouplist("kunaoutside", outsider.pw_gid),
+        socket_gid not in os.getgrouplist("kunaoutside", outsider_account.pw_gid),
         "outsider must not have socket access",
     )
+
     output.mkdir(parents=True, exist_ok=False)
     os.chmod(output, 0o700)
-    backend: subprocess.Popen[bytes] | None = None
-    gateway: subprocess.Popen[bytes] | None = None
+    backend_process: subprocess.Popen[bytes] | None = None
+    proxy_process: subprocess.Popen[bytes] | None = None
     secret_values: list[bytes] = []
     observations: dict[str, object] = {}
     processes: list[subprocess.Popen[bytes]] = []
+
     with permission_workspace(processes) as root:
         root.chmod(0o711)
-        store, runtime, instance = root / "store", root / "run", root / "proxy"
+        store, runtime, proxy_workspace = root / "store", root / "run", root / "proxy"
         for path, uid, gid, mode in (
-            (store, service.pw_uid, service.pw_gid, 0o700),
-            (runtime, service.pw_uid, edge, 0o2750),
-            (instance, proxy.pw_uid, proxy.pw_gid, 0o700),
+            (store, service_account.pw_uid, service_account.pw_gid, 0o700),
+            (runtime, service_account.pw_uid, socket_gid, 0o2750),
+            (proxy_workspace, proxy_account.pw_uid, proxy_account.pw_gid, 0o700),
         ):
             path.mkdir()
             os.chown(path, uid, gid)
             path.chmod(mode)
+
         filesystem = subprocess.check_output(
             ["findmnt", "--noheadings", "--output", "FSTYPE", "--target", str(store)], text=True
         ).strip()
         require(filesystem == "ext4", "permission qualification requires owned ext4 storage")
-        endpoint = runtime / "http.sock"
-        operator_endpoint = runtime / "operator.sock"
-        ca_certificate, ca_key = instance / "ca.crt", instance / "ca.key"
-        certificate, key = instance / "tls.crt", instance / "tls.key"
+        data_socket = runtime / "http.sock"
+        operator_socket = runtime / "operator.sock"
+
+        ca_certificate, ca_key = proxy_workspace / "ca.crt", proxy_workspace / "ca.key"
+        certificate, key = proxy_workspace / "tls.crt", proxy_workspace / "tls.key"
         issue_proxy_certificates(
             ca_certificate=ca_certificate,
             ca_key=ca_key,
@@ -330,89 +367,95 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
             key=key,
         )
         secret_values.extend(path.read_bytes() for path in (ca_key, key))
+
         credentials: dict[str, str] = {}
         accounts = {
             role: generate_account_line(htpasswd, role, credentials, secret_values, timeout=15)
             for role in ("reader", "writer", "operator")
         }
         account_paths = {
-            name: instance / (name + ".htpasswd")
+            name: proxy_workspace / (name + ".htpasswd")
             for name in ("CACHE_ACCOUNTS", "WRITER_ACCOUNTS", "OPERATOR_ACCOUNTS")
         }
         write_account_files(account_paths, accounts)
+
         ports: list[int] = []
         for _ in range(2):
             with socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
                 ports.append(reservation.getsockname()[1])
         require(ports[0] != ports[1], "distinct listener ports required")
+        cache_port, operator_port = ports
+
         config = render_proxy_profile(
             profile,
             certificate=certificate,
             key=key,
-            endpoint=endpoint,
-            operator_endpoint=operator_endpoint,
-            cache_port=ports[0],
-            operator_port=ports[1],
+            endpoint=data_socket,
+            operator_endpoint=operator_socket,
+            cache_port=cache_port,
+            operator_port=operator_port,
             account_paths=account_paths,
         )
-        (instance / "nginx.conf").write_text(config)
-        for path in instance.iterdir():
-            os.chown(path, proxy.pw_uid, proxy.pw_gid)
+        (proxy_workspace / "nginx.conf").write_text(config)
+        for path in proxy_workspace.iterdir():
+            os.chown(path, proxy_account.pw_uid, proxy_account.pw_gid)
             path.chmod(0o600)
+
         environment = {"PATH": os.defpath, "HOME": str(root), "XDG_DATA_HOME": str(root / "data")}
         try:
             with (
                 (output / "backend.log").open("wb") as backend_log,
                 (output / "proxy.log").open("wb") as proxy_log,
             ):
-                backend = subprocess.Popen(
+                backend_process = subprocess.Popen(
                     [
                         str(kuna),
                         str(store),
                         "--unix-socket",
-                        str(endpoint),
+                        str(data_socket),
                         "--operator-socket",
-                        str(operator_endpoint),
+                        str(operator_socket),
                     ],
-                    user=service.pw_uid,
-                    group=service.pw_gid,
-                    extra_groups=os.getgrouplist("kuna", service.pw_gid),
+                    user=service_account.pw_uid,
+                    group=service_account.pw_gid,
+                    extra_groups=os.getgrouplist("kuna", service_account.pw_gid),
                     env=environment,
                     stdout=backend_log,
                     stderr=subprocess.STDOUT,
                 )
-                processes.append(backend)
+                processes.append(backend_process)
                 deadline = time.monotonic() + 5
                 while (
-                    not (endpoint.exists() and operator_endpoint.exists())
+                    not (data_socket.exists() and operator_socket.exists())
                     and time.monotonic() < deadline
                 ):
-                    require(backend.poll() is None, "backend exited during startup")
+                    require(backend_process.poll() is None, "backend exited during startup")
                     time.sleep(0.01)
                 require(
-                    endpoint.exists() and stat.S_ISSOCK(endpoint.stat().st_mode),
+                    data_socket.exists() and stat.S_ISSOCK(data_socket.stat().st_mode),
                     "Unix endpoint missing",
                 )
-                for socket_endpoint in (endpoint, operator_endpoint):
-                    socket_metadata = socket_endpoint.stat()
+                for unix_socket in (data_socket, operator_socket):
+                    socket_metadata = unix_socket.stat()
                     require(
-                        socket_metadata.st_uid == service.pw_uid
-                        and socket_metadata.st_gid == edge
+                        socket_metadata.st_uid == service_account.pw_uid
+                        and socket_metadata.st_gid == socket_gid
                         and stat.S_IMODE(socket_metadata.st_mode) == 0o660,
                         "socket ownership or mode differs",
                     )
-                gateway = subprocess.Popen(
-                    [str(nginx), "-p", str(instance) + "/", "-c", "nginx.conf"],
-                    cwd=instance,
-                    user=proxy.pw_uid,
-                    group=proxy.pw_gid,
-                    extra_groups=os.getgrouplist("kunaproxy", proxy.pw_gid),
+
+                proxy_process = subprocess.Popen(
+                    [str(nginx), "-p", str(proxy_workspace) + "/", "-c", "nginx.conf"],
+                    cwd=proxy_workspace,
+                    user=proxy_account.pw_uid,
+                    group=proxy_account.pw_gid,
+                    extra_groups=os.getgrouplist("kunaproxy", proxy_account.pw_gid),
                     env=environment,
                     stdout=proxy_log,
                     stderr=subprocess.STDOUT,
                 )
-                processes.append(gateway)
+                processes.append(proxy_process)
                 context = ssl.create_default_context(cafile=str(ca_certificate))
 
                 def request(
@@ -424,7 +467,10 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                     body: bytes | None = None,
                 ) -> tuple[int, bytes]:
                     connection = http.client.HTTPSConnection(
-                        "127.0.0.1", ports[1 if operator else 0], timeout=5, context=context
+                        "127.0.0.1",
+                        operator_port if operator else cache_port,
+                        timeout=5,
+                        context=context,
                     )
                     headers = {"Authorization": credentials[role]} if role is not None else {}
                     if method == "PROPFIND":
@@ -438,26 +484,28 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
 
                 deadline = time.monotonic() + 5
                 while True:
-                    require(gateway.poll() is None, "gateway exited during startup")
+                    require(proxy_process.poll() is None, "gateway exited during startup")
                     try:
                         require(request("GET", "/")[0] == 401, "anonymous access must be refused")
                         break
                     except OSError:
                         require(time.monotonic() < deadline, "gateway did not listen")
                         time.sleep(0.01)
+
                 payload = b"independent separate-identity complete value"
-                target = "/rust-ci/v1/a/a/a/" + "a" * 64
+                object_route = "/rust-ci/v1/a/a/a/" + "a" * 64
                 require(
-                    request("PUT", target, role="writer", body=payload)[0] == 201,
+                    request("PUT", object_route, role="writer", body=payload)[0] == 201,
                     "writer publication failed",
                 )
                 require(
-                    request("GET", target, role="reader") == (200, payload),
+                    request("GET", object_route, role="reader") == (200, payload),
                     "reader complete bytes differ",
                 )
-                matrix = [
-                    ("GET", target, None, False, 401),
-                    ("PUT", target, "reader", False, 401),
+
+                role_cases = [
+                    ("GET", object_route, None, False, 401),
+                    ("PUT", object_route, "reader", False, 401),
                     ("MKCOL", "/rust-ci/v1/", "reader", False, 401),
                     ("MKCOL", "/rust-ci/v1/", "writer", False, 405),
                     ("PROPFIND", "/rust-ci/v1/", "reader", False, 207),
@@ -466,19 +514,19 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                     ("GET", "/_inspect", None, True, 401),
                     ("GET", "/_inspect", "reader", True, 401),
                     ("GET", "/_inspect", "writer", True, 401),
-                    ("GET", target, "operator", True, 404),
+                    ("GET", object_route, "operator", True, 404),
                 ]
                 observed_roles: list[dict[str, object]] = []
-                for method, path, role, operator, expected in matrix:
-                    status, body = request(method, path, role=role, operator=operator)
-                    require(status == expected, "role/route result differs")
-                    if operator and status == 200:
+                for method, route, role, operator_listener, expected_status in role_cases:
+                    status, body = request(method, route, role=role, operator=operator_listener)
+                    require(status == expected_status, "role/route result differs")
+                    if operator_listener and status == 200:
                         capture: object = json.loads(body)
                         if not is_record(capture):
                             raise RuntimeError("inspection did not return a record")
                         version = capture.get("schema_version")
                         require(type(version) is int and version == 4, "inspection schema differs")
-                        redacted = [
+                        private_values = [
                             *secret_values,
                             str(store).encode(),
                             str(runtime).encode(),
@@ -486,18 +534,19 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                             b"a" * 64,
                         ]
                         require(
-                            all(value not in body for value in redacted),
+                            all(value not in body for value in private_values),
                             "capture leaked a private value",
                         )
                     observed_roles.append(
                         {
                             "method": method,
-                            "path": path,
-                            "operator": operator,
+                            "path": route,
+                            "operator": operator_listener,
                             "role": role,
                             "status": status,
                         }
                     )
+
                 stored = (store / ("a" * 64)).read_bytes()
                 require(
                     stored[:8] == b"KUNA0001"
@@ -506,37 +555,43 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                     and stored[16:48] == hashlib.sha256(payload).digest(),
                     "independent physical value differs",
                 )
-                checks = [
+
+                denied_probes = [
                     {**permissions("kunaoutside", kind, path), "target": target}
                     for target, kind, path in (
-                        ("data_socket", "socket", endpoint),
-                        ("operator_socket", "socket", operator_endpoint),
+                        ("data_socket", "socket", data_socket),
+                        ("operator_socket", "socket", operator_socket),
                         ("store", "store", store),
                         ("object", "object", store / ("a" * 64)),
                     )
                 ]
-                checks += [
+                denied_probes += [
                     {**permissions("kunaproxy", kind, path), "target": kind}
                     for kind, path in (("store", store), ("object", store / ("a" * 64)))
                 ]
                 require(
                     all(
                         check["allowed"] is False and check["errno"] == errno.EACCES
-                        for check in checks
+                        for check in denied_probes
                     ),
                     "local filesystem bypass was not refused",
                 )
-                allowed = permissions("kunaproxy", "socket", endpoint)
-                require(allowed["allowed"] is True, "dedicated proxy group cannot connect")
-                operator_allowed = permissions("kunaproxy", "socket", operator_endpoint)
+                proxy_data_probe = permissions("kunaproxy", "socket", data_socket)
+                require(proxy_data_probe["allowed"] is True, "dedicated proxy group cannot connect")
+                proxy_operator_probe = permissions("kunaproxy", "socket", operator_socket)
                 require(
-                    operator_allowed["allowed"] is True, "proxy cannot connect to operator socket"
+                    proxy_operator_probe["allowed"] is True,
+                    "proxy cannot connect to operator socket",
                 )
-                backend_listeners = tcp_listeners(backend.pid)
-                proxy_listeners = tcp_listeners(gateway.pid)
-                backend_uid, proxy_uid = effective_uid(backend.pid), effective_uid(gateway.pid)
+
+                backend_listeners = tcp_listeners(backend_process.pid)
+                proxy_listeners = tcp_listeners(proxy_process.pid)
+                backend_uid, proxy_uid = (
+                    effective_uid(backend_process.pid),
+                    effective_uid(proxy_process.pid),
+                )
                 require(
-                    backend_uid == service.pw_uid and proxy_uid == proxy.pw_uid,
+                    backend_uid == service_account.pw_uid and proxy_uid == proxy_account.pw_uid,
                     "process identities differ",
                 )
                 require(not backend_listeners, "backend exposed an unauthenticated TCP listener")
@@ -544,22 +599,23 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                     proxy_listeners == sorted(f"0100007F:{port:04X}" for port in ports),
                     "proxy listeners differ from the loopback profile",
                 )
+
                 observations = {
                     "roles": observed_roles,
-                    "permission_negatives": checks,
-                    "proxy_socket_positive": allowed,
-                    "proxy_operator_socket_positive": operator_allowed,
+                    "permission_negatives": denied_probes,
+                    "proxy_socket_positive": proxy_data_probe,
+                    "proxy_operator_socket_positive": proxy_operator_probe,
                     "backend_tcp_listeners": backend_listeners,
                     "proxy_tcp_listeners": proxy_listeners,
                     "physical_body_sha256": hashlib.sha256(stored[48:]).hexdigest(),
-                    "socket_mode": oct(stat.S_IMODE(endpoint.stat().st_mode)),
-                    "socket_gid": endpoint.stat().st_gid,
-                    "operator_socket_mode": oct(stat.S_IMODE(operator_endpoint.stat().st_mode)),
-                    "operator_socket_gid": operator_endpoint.stat().st_gid,
-                    "expected_socket_gid": edge,
+                    "socket_mode": oct(stat.S_IMODE(data_socket.stat().st_mode)),
+                    "socket_gid": data_socket.stat().st_gid,
+                    "operator_socket_mode": oct(stat.S_IMODE(operator_socket.stat().st_mode)),
+                    "operator_socket_gid": operator_socket.stat().st_gid,
+                    "expected_socket_gid": socket_gid,
                     "backend_uid": backend_uid,
                     "proxy_uid": proxy_uid,
-                    "outsider_uid": outsider.pw_uid,
+                    "outsider_uid": outsider_account.pw_uid,
                     "runtime_tls": ssl.OPENSSL_VERSION,
                     "store_filesystem": filesystem,
                     "operating_system": operating_system["PRETTY_NAME"],
@@ -567,22 +623,14 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                 }
         finally:
             try:
-                retire(gateway)
+                retire(proxy_process)
             finally:
                 try:
-                    retire(backend)
+                    retire(backend_process)
                 finally:
-                    leaked = False
-                    for log in output.glob("*.log"):
-                        content = log.read_bytes()
-                        redacted = content
-                        for value in secret_values:
-                            redacted = redacted.replace(value, b"[REDACTED FIXTURE SECRET]")
-                        if redacted != content:
-                            log.write_bytes(redacted)
-                            leaked = True
-                    if leaked:
-                        raise RuntimeError("credential leak detected and redacted")
+                    # Check captured output even if either retirement attempt raises.
+                    _reject_and_redact_logs(output, secret_values)
+
     observations.update(
         {
             "completed": True,

@@ -60,12 +60,12 @@ def require_bounded_allocations(
         ("application_allocations", 4),
         ("application_allocated_bytes", 256),
     )
-    for field, limit in limits:
-        delta = final_capture[field] - initial_capture[field]
-        if not 0 <= delta <= limit:
+    for field, delta_max in limits:
+        counter_delta = final_capture[field] - initial_capture[field]
+        if not 0 <= counter_delta <= delta_max:
             raise RuntimeError(
                 f"allocator delta outside bounded runtime budget: {field}: "
-                f"{initial_capture[field]} -> {final_capture[field]} (limit {limit})"
+                f"{initial_capture[field]} -> {final_capture[field]} (limit {delta_max})"
             )
 
 
@@ -74,7 +74,7 @@ def benchmark(evidence: Path) -> list[WorkloadResult | InspectionPairResult]:
     for pressure in (False, True):
         with FixtureResources() as resources:
             root = resources.directory(prefix=f"kuna-bench-transfer-{pressure}-")
-            scenarios = (
+            window_plan = (
                 [(65536, 8, 384, "PUT")]
                 if pressure
                 else [
@@ -84,9 +84,9 @@ def benchmark(evidence: Path) -> list[WorkloadResult | InspectionPairResult]:
                     for method in ("PUT", "GET")
                 ]
             )
-            disk_capacity_bytes = PRESSURE_QUOTA_BYTES if pressure else TRANSFER_QUOTA_BYTES
+            disk_bytes_max = PRESSURE_QUOTA_BYTES if pressure else TRANSFER_QUOTA_BYTES
 
-            daemon = Daemon(root, disk_bytes_max=disk_capacity_bytes)
+            daemon = Daemon(root, disk_bytes_max=disk_bytes_max)
             resources.callback(daemon.stop)
             daemon.start()
             if daemon.process is None:
@@ -95,7 +95,7 @@ def benchmark(evidence: Path) -> list[WorkloadResult | InspectionPairResult]:
             initial_capture = capture(daemon.port)
             write_json(evidence / f"bench-initial-capture-{pressure}.json", initial_capture)
 
-            for size_bytes, concurrency, operation_count, method in scenarios:
+            for size_bytes, concurrency, operation_count, method in window_plan:
                 result = workload(
                     daemon.port,
                     daemon.process.pid,
@@ -105,9 +105,8 @@ def benchmark(evidence: Path) -> list[WorkloadResult | InspectionPairResult]:
                     method,
                     pressure=pressure,
                 )
-                if result["successful"] == 0 or (
-                    not pressure and result["successful"] != operation_count
-                ):
+                successful_count = result["successful"]
+                if successful_count == 0 or (not pressure and successful_count != operation_count):
                     raise RuntimeError("benchmark did not make expected healthy progress")
                 results.append(result)
 
@@ -192,19 +191,20 @@ def main() -> None:
         configuration["standalone"] = standalone
     write_json(evidence / "benchmark-identity.json", measurement_identity(evidence, configuration))
 
-    repetitions: list[list[WorkloadResult | InspectionPairResult]] = []
+    retired_repetitions: list[list[WorkloadResult | InspectionPairResult]] = []
     for repetition in range(repetition_count):
         repetition_evidence = evidence / f"bench-repeat-{repetition}"
         repetition_evidence.mkdir(exist_ok=True)
-        repetitions.append(benchmark(repetition_evidence))
+        retired_repetitions.append(benchmark(repetition_evidence))
 
     # Acceptance uses the actual observations, after all daemons and stores retire.
     # Saved windows remain measurement output, not another acceptance input.
-    verify_benchmark(repetitions, configuration)
+    verify_benchmark(retired_repetitions, configuration)
     if standalone == "capacity":
         from kuna_tooling.benchmark_capacity import capacity
 
         capacity(evidence)
+
     write_json(
         evidence / "benchmark-completed.json", {"completed": True, "repetitions": repetition_count}
     )

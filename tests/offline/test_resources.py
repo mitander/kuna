@@ -21,24 +21,24 @@ class FixtureResourceTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
-    def process(self) -> subprocess.Popen[bytes]:
+    def _start_child(self) -> subprocess.Popen[bytes]:
         process = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(30)"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
 
-        def cleanup() -> None:
+        def reap_child() -> None:
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=5)
 
-        self.addCleanup(cleanup)
+        self.addCleanup(reap_child)
         return process
 
     def test_unresolved_retirement_keeps_roots_and_attempts_other_cleanup(self) -> None:
-        process = self.process()
-        scope = FixtureResources()
+        process = self._start_child()
+        resources = FixtureResources()
         events: list[str] = []
 
         def unresolved() -> None:
@@ -47,43 +47,45 @@ class FixtureResourceTests(unittest.TestCase):
 
         root: Path | None = None
         with self.assertRaisesRegex(RuntimeError, "retirement unresolved"):
-            with scope:
-                root = scope.directory(prefix="client-", parent=self.root)
+            with resources:
+                root = resources.directory(prefix="client-", parent=self.root)
                 (root / "shutdown-path").write_bytes(b"owned endpoint")
-                scope.callback(lambda: events.append("independent"))
-                scope.callback(unresolved)
+                resources.callback(lambda: events.append("independent"))
+                resources.callback(unresolved)
+
         if root is None:
             self.fail("client workspace was not created")
         self.assertEqual(events, ["unresolved", "independent"])
         self.assertIsNone(process.poll())
         self.assertEqual((root / "shutdown-path").read_bytes(), b"owned endpoint")
-        with self.assertRaisesRegex(RuntimeError, "cannot be reused"), scope:
+        with self.assertRaisesRegex(RuntimeError, "cannot be reused"), resources:
             self.fail("an unresolved resource scope was reused")
         self.assertTrue(root.is_dir())
 
     def test_scenario_failure_removes_roots_only_after_proven_retirement(self) -> None:
-        process = self.process()
+        process = self._start_child()
         root: Path | None = None
         with self.assertRaisesRegex(ValueError, "scenario failed"):
-            with FixtureResources() as scope:
-                root = scope.directory(prefix="client-", parent=self.root)
+            with FixtureResources() as resources:
+                root = resources.directory(prefix="client-", parent=self.root)
 
                 def retire(root: Path = root) -> None:
                     self.assertTrue(root.is_dir())
                     process.terminate()
                     process.wait(timeout=5)
 
-                scope.callback(retire)
+                resources.callback(retire)
                 raise ValueError("scenario failed")
+
         if root is None:
             self.fail("client workspace was not created")
         self.assertIsNotNone(process.poll())
         self.assertFalse(root.exists())
 
     def test_success_retires_every_resource_before_removing_any_root(self) -> None:
-        with FixtureResources() as scope:
+        with FixtureResources() as resources:
             roots = [
-                scope.directory(prefix=name, parent=self.root) for name in ("work-", "socket-")
+                resources.directory(prefix=name, parent=self.root) for name in ("work-", "socket-")
             ]
             events: list[str] = []
 
@@ -91,20 +93,21 @@ class FixtureResourceTests(unittest.TestCase):
                 self.assertTrue(all(root.is_dir() for root in roots))
                 events.append(name)
 
-            scope.callback(lambda: retire("first"))
-            scope.callback(lambda: retire("second"))
+            resources.callback(lambda: retire("first"))
+            resources.callback(lambda: retire("second"))
+
         self.assertEqual(events, ["second", "first"])
         self.assertTrue(all(not root.exists() for root in roots))
 
     def test_retry_repeats_final_redaction_after_previously_unresolved_work(self) -> None:
         resources = FixtureResources()
         root = resources.directory(prefix="retry-", parent=self.root)
-        pending = True
+        should_fail_retirement = True
         events: list[str] = []
 
         def retire() -> None:
             events.append("retire")
-            if pending:
+            if should_fail_retirement:
                 raise RuntimeError("still running")
 
         resources.callback(lambda: events.append("redact"))
@@ -112,7 +115,8 @@ class FixtureResourceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "still running"):
             resources.close()
         self.assertTrue(root.is_dir())
-        pending = False
+
+        should_fail_retirement = False
         resources.close()
         self.assertEqual(events, ["retire", "redact", "retire", "redact"])
         self.assertFalse(root.exists())
@@ -121,23 +125,24 @@ class FixtureResourceTests(unittest.TestCase):
         resources = FixtureResources()
         removable = resources.directory(prefix="removable-", parent=self.root)
         retained = resources.directory(prefix="retained-", parent=self.root)
-        remove = shutil.rmtree
-        attempted: list[Path] = []
+        remove_tree = shutil.rmtree
+        attempted_removals: list[Path] = []
 
-        def fail_one(root: Path) -> None:
-            attempted.append(root)
+        def remove_unless_retained(root: Path) -> None:
+            attempted_removals.append(root)
             if root == retained:
                 raise PermissionError("root removal failed")
-            remove(root)
+            remove_tree(root)
 
         with (
-            patch("kuna_tooling.resources.shutil.rmtree", side_effect=fail_one),
+            patch("kuna_tooling.resources.shutil.rmtree", side_effect=remove_unless_retained),
             self.assertRaisesRegex(PermissionError, "root removal failed"),
         ):
             resources.close()
-        self.assertEqual(attempted, [retained, removable])
+        self.assertEqual(attempted_removals, [retained, removable])
         self.assertTrue(retained.is_dir())
         self.assertFalse(removable.exists())
+
         resources.close()
         self.assertFalse(retained.exists())
 
@@ -209,7 +214,7 @@ class FixtureResourceTests(unittest.TestCase):
                 shutil.rmtree(daemon.root)
 
     def test_standalone_permission_workspace_requires_observed_child_retirement(self) -> None:
-        process = self.process()
+        process = self._start_child()
         root: Path | None = None
         try:
             with self.assertRaisesRegex(RuntimeError, "processes did not retire"):

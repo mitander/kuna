@@ -17,7 +17,7 @@ OFFER_INTERVAL_SECONDS = 0.5
 
 
 class Consumer(Protocol):
-    def operation(self, item: Work, *, due: float | None = None) -> Operation: ...
+    def operation(self, item: Work, *, scheduled_at_seconds: float | None = None) -> Operation: ...
 
 
 class SteadyObserver(Protocol):
@@ -25,33 +25,42 @@ class SteadyObserver(Protocol):
 
     def resources(self) -> dict[str, object]: ...
 
-    def sample(self, pressure: Pressure, due: float, initial_cpu: float) -> dict[str, object]: ...
+    def sample(
+        self, pressure: Pressure, scheduled_at_seconds: float, initial_cpu_seconds: float
+    ) -> dict[str, object]: ...
 
-    def observe_replacement_offer(self, key: str, deadline: float) -> None: ...
+    def observe_replacement_offer(self, key: str, deadline_at_seconds: float) -> None: ...
 
-    def quiet(self, deadline: float) -> None: ...
+    def quiet(self, deadline_at_seconds: float) -> None: ...
 
 
-def protected_inspection_seconds(route: ProtectedRoute, backend_pid: int, due: float) -> float:
-    started = time.monotonic()
+def protected_inspection_seconds(
+    route: ProtectedRoute, backend_pid: int, scheduled_at_seconds: float
+) -> float:
+    started_at_seconds = time.monotonic()
     with bounded_connection(route.connection(operator=True), 2) as conn:
         conn.request("GET", "/_inspect", headers={"Authorization": route.authorization("operator")})
         with conn.getresponse() as response:
             require(response.status == 200, "protected inspection failed")
-            payload = response.read(65537)
+            response_body_bytes_max = 65536
+            body = response.read(response_body_bytes_max + 1)
             require(
-                len(payload) <= 65536 and response.length in (None, 0),
+                len(body) <= response_body_bytes_max and response.length in (None, 0),
                 "incomplete operator response",
             )
-            report = object_record(json.loads(payload))
-    elapsed = time.monotonic() - started
+            report = object_record(json.loads(body))
+
+    elapsed_seconds = time.monotonic() - started_at_seconds
     require(
         report["process_id"] == backend_pid
         and object_record(report["core"])["disk_bytes_max"] == 1024**3,
         "wrong protected inspection",
     )
-    require(elapsed <= 2 and time.monotonic() < due + 3, "late round/operator observation")
-    return elapsed
+    require(
+        elapsed_seconds <= 2 and time.monotonic() < scheduled_at_seconds + 3,
+        "late round/operator observation",
+    )
+    return elapsed_seconds
 
 
 def check_operations(plan: list[Work], results: list[Operation]) -> None:
@@ -79,12 +88,12 @@ def check_operations(plan: list[Work], results: list[Operation]) -> None:
 def check_service(plan: list[Work], results: list[Operation]) -> None:
     require(len(results) == len(plan) == 1200, "missing required work")
     check_operations(plan, results)
-    for method, n, budget in (("GET", 800, 4000), ("PUT", 400, 2000)):
-        times = [r["elapsed_ms"] for r in results if r["method"] == method]
+    for method, expected_count, p99_ms_max in (("GET", 800, 4000), ("PUT", 400, 2000)):
+        latencies_ms = [result["elapsed_ms"] for result in results if result["method"] == method]
         require(
-            len(times) == n
-            and all(0 <= elapsed <= 5000 for elapsed in times)
-            and sorted(times)[99 * n // 100] <= budget,
+            len(latencies_ms) == expected_count
+            and all(0 <= elapsed_ms <= 5000 for elapsed_ms in latencies_ms)
+            and sorted(latencies_ms)[99 * expected_count // 100] <= p99_ms_max,
             f"{method} inventory or latency breach",
         )
 
@@ -96,102 +105,143 @@ def steady(
     plan: list[Work],
     record: dict[str, object],
 ) -> list[Operation]:
-    require(len(plan) == 1200, "missing required work")
+    scheduled_operation_count = 1200
+    data_workers_max = 4
+    require(len(plan) == scheduled_operation_count, "missing required work")
     initial = observer.resources()
-    initial_cpu = check_resources(initial)
-    origin = time.monotonic()
+    initial_cpu_seconds = check_resources(initial)
+    window_started_at_seconds = time.monotonic()
+
     offers: list[dict[str, object]] = []
     samples: list[dict[str, object]] = []
-    pending: dict[Future[Operation], int] = {}
-    probe: Future[dict[str, object]] | None = None
-    ordered: dict[int, Operation] = {}
+    uncollected_operations: dict[Future[Operation], int] = {}
+    round_sample: Future[dict[str, object]] | None = None
+    completed_operations: dict[int, Operation] = {}
     record.update(initial=initial, offered=offers, samples=samples)
 
-    # One observation worker is separate from the four data slots. Never enqueue a fifth request.
-    def sample_round(sequence: int, due: float) -> dict[str, object]:
-        row = observer.sample(pressure, due, initial_cpu)
-        received = time.monotonic()
-        require(due <= received < due + 3, "late round observation")
-        check_round(row, pressure, initial_cpu)
-        return {**row, "round": sequence // 6, "received_seconds": received - origin}
+    def sample_round(sequence: int, scheduled_at_seconds: float) -> dict[str, object]:
+        row = observer.sample(pressure, scheduled_at_seconds, initial_cpu_seconds)
+        received_at_seconds = time.monotonic()
+        require(
+            scheduled_at_seconds <= received_at_seconds < scheduled_at_seconds + 3,
+            "late round observation",
+        )
+        check_round(row, pressure, initial_cpu_seconds)
+        return {
+            **row,
+            "round": sequence // 6,
+            "received_seconds": received_at_seconds - window_started_at_seconds,
+        }
 
-    def collect(future: Future[Operation], seq: int) -> Operation | None:
-        # Called only after completion or executor retirement. Never copy exception text.
+    def collect_completed(future: Future[Operation], sequence: int) -> Operation | None:
+        # Only collect after completion or executor retirement. Never copy exception text.
         if future.cancelled() or future.exception() is not None:
-            offers[seq]["worker_failure"] = "cancelled" if future.cancelled() else "exception"
+            offers[sequence]["worker_failure"] = "cancelled" if future.cancelled() else "exception"
             return None
-        ordered[seq] = result = future.result()
-        offers[seq]["result"] = result
+        result = future.result()
+        completed_operations[sequence] = result
+        offers[sequence]["result"] = result
         return result
 
-    with ThreadPoolExecutor(1) as observations:
+    # A separate observation worker must not occupy a data slot.
+    with ThreadPoolExecutor(1) as observation_worker:
         try:
-            with ThreadPoolExecutor(4) as data:
-                for i in range(1201):
-                    due = origin + i * OFFER_INTERVAL_SECONDS
-                    time.sleep(max(0, due - time.monotonic()))
-                    for future in list(pending):
+            with ThreadPoolExecutor(data_workers_max) as data_workers:
+                # The last tick samples the final round without offering another operation.
+                for sequence in range(scheduled_operation_count + 1):
+                    scheduled_offset_seconds = sequence * OFFER_INTERVAL_SECONDS
+                    scheduled_at_seconds = window_started_at_seconds + scheduled_offset_seconds
+                    time.sleep(max(0, scheduled_at_seconds - time.monotonic()))
+
+                    for future in list(uncollected_operations):
                         if future.done():
-                            seq = pending.pop(future)
-                            result = collect(future, seq)
+                            completed_sequence = uncollected_operations.pop(future)
+                            result = collect_completed(future, completed_sequence)
                             require(
                                 result is not None
                                 and result["outcome"] == "success"
                                 and result["elapsed_ms"] <= 5000,
-                                f"required operation {seq} failed",
+                                f"required operation {completed_sequence} failed",
                             )
-                    if probe is not None and probe.done():
-                        samples.append(probe.result())
-                        probe = None
-                    if i and i % 6 == 0:
-                        require(probe is None, "previous round observation unfinished")
-                        probe = observations.submit(sample_round, i, due)
-                    if i == 1200:
+
+                    if round_sample is not None and round_sample.done():
+                        samples.append(round_sample.result())
+                        round_sample = None
+                    if sequence and sequence % 6 == 0:
+                        require(round_sample is None, "previous round observation unfinished")
+                        round_sample = observation_worker.submit(
+                            sample_round, sequence, scheduled_at_seconds
+                        )
+                    if sequence == scheduled_operation_count:
                         break
-                    method, value = plan[i]
-                    offered = time.monotonic()
-                    offers.append(
-                        {
-                            "sequence": i,
-                            "scheduled": i * OFFER_INTERVAL_SECONDS,
-                            "offered": offered - origin,
-                            "submitted": None,
-                            "method": method,
-                            "key": value.key,
-                            "version": value.version,
-                            "bytes": value.size_bytes,
-                        }
+
+                    method, value = plan[sequence]
+                    offered_at_seconds = time.monotonic()
+                    offer: dict[str, object] = {
+                        "sequence": sequence,
+                        "scheduled": scheduled_offset_seconds,
+                        "offered": offered_at_seconds - window_started_at_seconds,
+                        "submitted": None,
+                        "method": method,
+                        "key": value.key,
+                        "version": value.version,
+                        "bytes": value.size_bytes,
+                    }
+                    offers.append(offer)
+
+                    offer_deadline_at_seconds = scheduled_at_seconds + OFFER_INTERVAL_SECONDS
+                    # A missed slot is a failure, not work to queue for a later slot.
+                    require(
+                        offered_at_seconds < offer_deadline_at_seconds
+                        and len(uncollected_operations) < data_workers_max,
+                        f"missed offer {sequence}",
                     )
-                    offer_deadline = due + OFFER_INTERVAL_SECONDS
-                    require(offered < offer_deadline and len(pending) < 4, f"missed offer {i}")
                     if method == "PUT" and value.version:
-                        observer.observe_replacement_offer(value.key, offer_deadline)
-                        require(time.monotonic() < offer_deadline, f"missed offer {i}")
-                    submitted = time.monotonic()
-                    require(submitted < offer_deadline, f"missed offer {i}")
-                    future = data.submit(consumer.operation, plan[i], due=due)
-                    offers[-1]["submitted"] = submitted - origin
-                    pending[future] = i
+                        observer.observe_replacement_offer(value.key, offer_deadline_at_seconds)
+                        require(
+                            time.monotonic() < offer_deadline_at_seconds, f"missed offer {sequence}"
+                        )
+
+                    submitted_at_seconds = time.monotonic()
+                    require(
+                        submitted_at_seconds < offer_deadline_at_seconds, f"missed offer {sequence}"
+                    )
+                    future = data_workers.submit(
+                        consumer.operation,
+                        plan[sequence],
+                        scheduled_at_seconds=scheduled_at_seconds,
+                    )
+                    offer["submitted"] = submitted_at_seconds - window_started_at_seconds
+                    uncollected_operations[future] = sequence
         finally:
-            for future, seq in pending.items():
-                collect(future, seq)
-        require(len(ordered) == len(plan), "required operation failed during retirement")
-        require(time.monotonic() - origin <= 605, "window did not complete by 605 s")
-        if probe is not None:
-            samples.append(probe.result())
+            # The data executor has retired even if the schedule failed mid-window.
+            for future, sequence in uncollected_operations.items():
+                collect_completed(future, sequence)
+
+        require(
+            len(completed_operations) == len(plan), "required operation failed during retirement"
+        )
+        require(
+            time.monotonic() - window_started_at_seconds <= 605, "window did not complete by 605 s"
+        )
+        if round_sample is not None:
+            samples.append(round_sample.result())
+
     final = observer.resources()
     record["final"] = final
     require(
         [row.get("round") for row in samples] == list(range(1, 201))
-        and 0 <= check_resources(final) - initial_cpu <= 900,
+        and 0 <= check_resources(final) - initial_cpu_seconds <= 900,
         "missing round observations or CPU breach",
     )
-    results = [ordered[i] for i in sorted(ordered)]
+    results = [completed_operations[sequence] for sequence in sorted(completed_operations)]
     check_service(plan, results)
-    last_completion = origin + max(
-        i * OFFER_INTERVAL_SECONDS + r["elapsed_ms"] / 1000 for i, r in ordered.items()
+
+    last_completed_at_seconds = window_started_at_seconds + max(
+        sequence * OFFER_INTERVAL_SECONDS + result["elapsed_ms"] / 1000
+        for sequence, result in completed_operations.items()
     )
-    observer.quiet(last_completion + 5)
+    observer.quiet(last_completed_at_seconds + 5)
     return results
 
 
