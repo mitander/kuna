@@ -24,6 +24,11 @@ from kuna_tooling.trace_proxy import TraceProxy
 from transport_backend_fixture import Mode, Upstream
 
 
+def check_inspection_redaction(body: bytes, sensitive_values: list[str]) -> None:
+    if any(value.encode() in body for value in sensitive_values):
+        raise AssertionError("protected inspection contained sensitive data")
+
+
 @unittest.skipUnless(os.environ.get("NGINX_BINARY"), "explicit NGINX_BINARY required")
 class ProtectedAccessTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -421,10 +426,11 @@ class ProtectedAccessTests(unittest.TestCase):
         )
         elapsed = time.monotonic() - started
         self.assertEqual(status, 200)
+        check_inspection_redaction(
+            body, [str(daemon.root), "c" * 64, payload.decode(), *proxy.sensitive_values()]
+        )
         capture = json.loads(body)
         self.assertEqual(capture["schema_version"], 4)
-        for sensitive in [str(daemon.root), "c" * 64, payload.decode(), *proxy.sensitive_values()]:
-            self.assertNotIn(sensitive.encode(), body)
         for target in ("/_inspect?slot=0", "/_inspect?slot=0&alias=1", "/%5finspect", "/_ready"):
             self.assertEqual(self.request(proxy, "GET", target)[0], 404)
         for target in ("/_inspect/0", "/_inspect?slot=-1", "/_inspect?slot=0&alias=1"):

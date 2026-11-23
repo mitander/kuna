@@ -166,6 +166,32 @@ class CredentialEvidenceTests(unittest.TestCase):
                 reject_retained_credentials(evidence, ["synthetic-password"])
             self.assertEqual(log.read_bytes(), b"before [REDACTED FIXTURE SECRET] after")
 
+    def test_inspection_leak_fails_without_copying_operands_to_transport_log(self) -> None:
+        secret = "synthetic-inspection-secret"
+        body_prefix = "synthetic-inspection-body"
+        with tempfile.TemporaryDirectory() as directory:
+            artifacts = Path(directory)
+            run = QualificationRun(Path(__file__).resolve().parents[2], artifacts, "protected")
+            with redirect_stdout(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
+                run.phase(
+                    "protected-transport",
+                    [
+                        sys.executable,
+                        "-c",
+                        "import os; from test_protected_access import check_inspection_redaction; "
+                        "check_inspection_redaction(os.environ['BODY'].encode(), "
+                        "[os.environ['SENTINEL']])",
+                    ],
+                    environment={"BODY": body_prefix + secret, "SENTINEL": secret},
+                )
+            log = (artifacts / "protected-transport.log").read_text()
+            self.assertEqual(
+                log.splitlines()[-1],
+                "AssertionError: protected inspection contained sensitive data",
+            )
+            self.assertNotIn(secret, log)
+            self.assertNotIn(body_prefix, log)
+
     def test_command_failure_does_not_copy_protected_output_into_phase_log(self) -> None:
         root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as directory:
