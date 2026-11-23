@@ -6,7 +6,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Literal, Protocol
 
-from kuna_tooling.benchmark_capacity_evidence import check_resources, check_round
+from kuna_tooling.benchmark_capacity_evidence import check_resources, check_round, check_steady_cpu
 from kuna_tooling.benchmark_capacity_fixture import Operation, ProtectedRoute, Value
 from kuna_tooling.evidence_json import object_record, require
 from kuna_tooling.http_wire import bounded_connection
@@ -230,10 +230,10 @@ def steady(
     final = observer.resources()
     record["final"] = final
     require(
-        [row.get("round") for row in samples] == list(range(1, 201))
-        and 0 <= check_resources(final) - initial_cpu_seconds <= 900,
-        "missing round observations or CPU breach",
+        [row.get("round") for row in samples] == list(range(1, 201)), "missing round observations"
     )
+    check_steady_cpu(check_resources(final), baseline_seconds=initial_cpu_seconds)
+
     results = [completed_operations[sequence] for sequence in sorted(completed_operations)]
     check_service(plan, results)
 

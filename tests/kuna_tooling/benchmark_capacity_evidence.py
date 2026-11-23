@@ -45,6 +45,11 @@ def check_resources(row: dict[str, object], *, population: bool = False) -> floa
     return total_cpu_seconds
 
 
+def check_steady_cpu(cpu_seconds: float, *, baseline_seconds: float) -> None:
+    # The ten-minute steady window permits 1.5 cores across the two service processes.
+    require(0 <= cpu_seconds - baseline_seconds <= 900, "steady CPU breach")
+
+
 def check_occupancy(pressure: Pressure, live_entry_count: int, live_charge_bytes: int) -> None:
     require(
         live_charge_bytes * 10 >= 9 * 2**30 if pressure == "byte" else live_entry_count >= 244,
@@ -53,7 +58,7 @@ def check_occupancy(pressure: Pressure, live_entry_count: int, live_charge_bytes
 
 
 def check_round(row: dict[str, object], pressure: Pressure, initial_cpu_seconds: float) -> None:
-    require(0 <= check_resources(row) - initial_cpu_seconds <= 900, "steady CPU breach")
+    check_steady_cpu(check_resources(row), baseline_seconds=initial_cpu_seconds)
     check_occupancy(pressure, count(row.get("live_entries")), count(row.get("live_bytes")))
     require(0 <= number(row.get("operator_seconds")) <= 2, "late protected inspection")
 

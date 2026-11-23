@@ -9,13 +9,14 @@ from concurrent.futures import Future
 from dataclasses import replace
 from pathlib import Path
 from typing import TypeVar
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from kuna_tooling.benchmark_capacity import capacity, save_workload_plan, workload
+from kuna_tooling.benchmark_capacity import capacity, sample, save_workload_plan, workload
 from kuna_tooling.benchmark_capacity_evidence import (
     Workload,
     check_plan,
     check_round,
+    check_steady_cpu,
     check_windows,
 )
 from kuna_tooling.benchmark_capacity_fixture import Operation, Value
@@ -268,6 +269,47 @@ class CapacityPlanTests(unittest.TestCase):
                 steady(consumer, observer, "entry", plan, {})
             self.assertLess(len(consumer.started_operations), 12)
             self.assertIsNone(observer.quiet_deadline_at_seconds)
+
+    def test_steady_cpu_budget_counts_only_time_since_the_window_started(self) -> None:
+        check_steady_cpu(937, baseline_seconds=37)
+        for total in (937.01, 36.99):
+            with self.subTest(total=total), self.assertRaisesRegex(ValueError, "steady CPU breach"):
+                check_steady_cpu(total, baseline_seconds=37)
+
+    def test_cpu_breach_stops_sampling_before_inventory(self) -> None:
+        with (
+            patch("kuna_tooling.benchmark_capacity.resources", return_value={"cpu": 938}),
+            patch("kuna_tooling.benchmark_capacity.inventory") as inventory,
+            self.assertRaisesRegex(ValueError, "steady CPU breach"),
+        ):
+            sample(Mock(), Mock(), "entry", scheduled_at_seconds=13, initial_cpu_seconds=37)
+        inventory.assert_not_called()
+
+    def test_final_cpu_sample_can_fail_after_all_rounds_pass(self) -> None:
+        clock = ManualClock()
+        consumer, observer = ConsumerFixture(clock), ObserverFixture(clock)
+        initial = observer.resources()
+        good_round = observer.sample("entry", 13, 42)
+        final = {
+            **initial,
+            "cpu": 943,
+            "processes": {
+                "kuna": {"cpu_seconds": 600, "VmHWM_bytes": 65536},
+                "nginx": {"cpu_seconds": 343, "VmHWM_bytes": 65536},
+            },
+        }
+        _, plan, _ = workload("entry")
+        record: dict[str, object] = {}
+        with (
+            patch("kuna_tooling.benchmark_steady.time", clock),
+            patch("kuna_tooling.benchmark_steady.ThreadPoolExecutor", ImmediateWorkers),
+            patch.object(observer, "sample", return_value=good_round),
+            patch.object(observer, "resources", side_effect=[initial, final]),
+            self.assertRaisesRegex(ValueError, "steady CPU breach"),
+        ):
+            steady(consumer, observer, "entry", plan, record)
+        self.assertEqual(len(array(record["samples"])), 200)
+        self.assertIsNone(observer.quiet_deadline_at_seconds)
 
     def test_entry_round_floor_of_256(self) -> None:
         row = ObserverFixture(ManualClock()).sample("entry", 13, 42)

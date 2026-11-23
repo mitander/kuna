@@ -18,6 +18,7 @@ from kuna_tooling.benchmark_capacity_evidence import (
     check_occupancy,
     check_plan,
     check_resources,
+    check_steady_cpu,
     check_windows,
 )
 from kuna_tooling.benchmark_capacity_fixture import (
@@ -209,9 +210,7 @@ def sample(
     initial_cpu_seconds: float,
 ) -> dict[str, object]:
     row = resources(daemon, proxy)
-    require(
-        number(row["cpu"]) - initial_cpu_seconds <= 900, "steady service CPU exceeded 1.5 cores"
-    )
+    check_steady_cpu(number(row["cpu"]), baseline_seconds=initial_cpu_seconds)
 
     # The next round starts with two reads. Finish the boundary sample before its first write.
     _, live_entry_count, live_charge_bytes, _ = inventory(daemon, scheduled_at_seconds + 1)
