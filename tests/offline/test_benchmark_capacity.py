@@ -380,6 +380,57 @@ class CapacityPlanTests(unittest.TestCase):
         run(False)
         run(True)
 
+    def test_worker_exception_preserves_later_results_and_initiating_failure(self) -> None:
+        _, plan, _ = workload("entry")
+
+        def check(fail_while_polling: bool) -> None:
+            data = HeldWorkers()
+            clock = ManualClock()
+            consumer, observer = ConsumerFixture(clock), ObserverFixture(clock)
+            record: dict[str, object] = {}
+            sleep = clock.sleep
+
+            def advance(seconds: float) -> None:
+                sleep(seconds)
+                if fail_while_polling and len(data.pending) == 4:
+                    future, _ = data.pending.pop(0)
+                    future.set_exception(RuntimeError("synthetic-worker-text"))
+
+            complete_first = data.complete_first
+
+            def retire_first() -> None:
+                if len(data.pending) == 3:
+                    future, _ = data.pending.pop(0)
+                    future.set_exception(RuntimeError("synthetic-worker-text"))
+                else:
+                    complete_first()
+
+            message = "required operation 0 failed" if fail_while_polling else "missed offer 4"
+            with (
+                self.subTest(polling=fail_while_polling),
+                patch.object(clock, "sleep", advance),
+                patch.object(data, "complete_first", retire_first),
+                patch("kuna_tooling.benchmark_steady.time", clock),
+                patch(
+                    "kuna_tooling.benchmark_steady.ThreadPoolExecutor",
+                    side_effect=[ImmediateWorkers(1), data],
+                ),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                steady(consumer, observer, "entry", plan, record)
+            offers = [object_record(row) for row in array(record["offered"])]
+            self.assertEqual(len(consumer.attempts), 4)
+            for i in range(4):
+                if i == 1 or (i == 0 and fail_while_polling):
+                    self.assertEqual(offers[i]["worker_failure"], "exception")
+                else:
+                    self.assertEqual(offers[i]["result"], timing_observation(plan[i]))
+            self.assertFalse(data.pending)
+            self.assertNotIn("synthetic-worker-text", json.dumps(record))
+
+        check(False)
+        check(True)
+
     def test_late_replacement_observation_cannot_move_the_offer(self) -> None:
         _, plan, _ = workload("byte")
         clock = ManualClock()

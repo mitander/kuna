@@ -115,6 +115,15 @@ def steady(
         check_round(row, pressure, initial_cpu)
         return {**row, "round": sequence // 6, "received_seconds": received - origin}
 
+    def collect(future: Future[Operation], seq: int) -> Operation | None:
+        # Called only after completion or executor retirement. Never copy exception text.
+        if future.cancelled() or future.exception() is not None:
+            offers[seq]["worker_failure"] = "cancelled" if future.cancelled() else "exception"
+            return None
+        ordered[seq] = result = future.result()
+        offers[seq]["result"] = result
+        return result
+
     with ThreadPoolExecutor(1) as observations:
         try:
             with ThreadPoolExecutor(4) as data:
@@ -124,11 +133,12 @@ def steady(
                     for future in list(pending):
                         if future.done():
                             seq = pending.pop(future)
-                            ordered[seq] = result = future.result()
-                            offers[seq]["result"] = result
+                            result = collect(future, seq)
                             require(
-                                result["outcome"] == "success" and result["elapsed_ms"] <= 5000,
-                                f"required operation {seq} failed: {result}",
+                                result is not None
+                                and result["outcome"] == "success"
+                                and result["elapsed_ms"] <= 5000,
+                                f"required operation {seq} failed",
                             )
                     if probe is not None and probe.done():
                         samples.append(probe.result())
@@ -164,8 +174,8 @@ def steady(
                     pending[future] = i
         finally:
             for future, seq in pending.items():
-                ordered[seq] = future.result()
-                offers[seq]["result"] = ordered[seq]
+                collect(future, seq)
+        require(len(ordered) == len(plan), "required operation failed during retirement")
         require(time.monotonic() - origin <= 605, "window did not complete by 605 s")
         if probe is not None:
             samples.append(probe.result())
