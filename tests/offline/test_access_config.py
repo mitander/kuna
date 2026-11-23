@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -172,35 +172,59 @@ class CredentialEvidenceTests(unittest.TestCase):
                 reject_retained_credentials(evidence, ["synthetic-password"])
             self.assertEqual(log.read_bytes(), b"before [REDACTED FIXTURE SECRET] after")
 
-    def test_inspection_leak_fails_without_copying_operands_to_transport_log(self) -> None:
-        secret = "synthetic-inspection-secret"
-        body_prefix = "synthetic-inspection-body"
-        with tempfile.TemporaryDirectory() as directory:
-            artifacts = Path(directory)
-            qualification = QualificationRun(
-                Path(__file__).resolve().parents[2], artifacts, "protected"
-            )
+    def test_saturation_never_copies_raw_inspection_into_results_or_phase_log(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        fixture = root / "tests/fixtures/saturated_inspection.py"
+        sentinel = "synthetic-inspection-secret"
+        for control, failure in (
+            ("unchanged", None),
+            ("escaped-value", "protected inspection contained sensitive data"),
+            ("escaped-key", "protected inspection contained sensitive data"),
+            ("changed-core", "operator changed core"),
+        ):
+            with self.subTest(control=control), tempfile.TemporaryDirectory() as directory:
+                artifacts = Path(directory)
+                output = artifacts / "transport"
+                qualification = QualificationRun(root, artifacts, "protected")
 
-            with redirect_stdout(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
-                qualification.phase(
-                    "protected-transport",
-                    [
-                        sys.executable,
-                        "-c",
-                        "import os; from test_protected_access import check_inspection_redaction; "
-                        "check_inspection_redaction(os.environ['BODY'].encode(), "
-                        "[os.environ['SENTINEL']])",
-                    ],
-                    environment={"BODY": body_prefix + secret, "SENTINEL": secret},
-                )
+                with (
+                    redirect_stdout(io.StringIO()),
+                    self.assertRaises(subprocess.CalledProcessError) if failure else nullcontext(),
+                ):
+                    qualification.phase(
+                        "protected-transport",
+                        [sys.executable, str(fixture)],
+                        environment={
+                            "INSPECTION_CONTROL": control,
+                            "SENTINEL": sentinel,
+                            "KUNA_ACCESS_RESULTS": str(output),
+                            # Only hashed by the observation writer. Neither is executed.
+                            "KUNA_BINARY": str(fixture),
+                            "NGINX_BINARY": str(fixture),
+                        },
+                    )
 
-            phase_log = (artifacts / "protected-transport.log").read_text()
-            self.assertEqual(
-                phase_log.splitlines()[-1],
-                "AssertionError: protected inspection contained sensitive data",
-            )
-            self.assertNotIn(secret, phase_log)
-            self.assertNotIn(body_prefix, phase_log)
+                (result_path,) = output.glob("*.json")
+                result = result_path.read_text()
+                phase_log = (artifacts / "protected-transport.log").read_text()
+                self.assertNotIn(sentinel, result)
+                self.assertNotIn(sentinel, phase_log)
+                observations = json.loads(result)["observations"]
+                if failure:
+                    self.assertEqual(observations, [])
+                    self.assertIn(failure, phase_log.splitlines()[-1])
+                else:
+                    (row,) = observations
+                    self.assertNotIn("capture", row)
+                    self.assertEqual(
+                        (
+                            row["data_slots"],
+                            row["credits_available"],
+                            row["reserved_bytes"],
+                            row["operator_connections_max"],
+                        ),
+                        (16, 8, 800, 2),
+                    )
 
     def test_command_failure_does_not_copy_protected_output_into_phase_log(self) -> None:
         root = Path(__file__).resolve().parents[2]

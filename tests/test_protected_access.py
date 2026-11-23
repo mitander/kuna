@@ -16,6 +16,7 @@ import time
 import unittest
 from pathlib import Path
 
+from kuna_tooling.evidence_json import array, count, object_record
 from kuna_tooling.http_wire import request_with_deadline
 from kuna_tooling.protected_access import BCRYPT_COST, CONFIG, ProtectedNginx
 from kuna_tooling.resources import FixtureResources, retire_thread
@@ -24,9 +25,17 @@ from kuna_tooling.trace_proxy import TraceProxy
 from transport_backend_fixture import Mode, Upstream
 
 
-def check_inspection_redaction(body: bytes, sensitive_values: list[str]) -> None:
+def _inspection_record(body: bytes, sensitive_values: list[str]) -> dict[str, object]:
     if any(value.encode() in body for value in sensitive_values):
         raise AssertionError("protected inspection contained sensitive data")
+
+    # Retain every member name and value for this check, even if a duplicate key would later
+    # be overwritten. Use one JSON spelling on both sides so equivalent escapes compare equal.
+    members: object = json.loads(body, object_pairs_hook=list)
+    normalized = json.dumps(members)
+    if any(json.dumps(value)[1:-1] in normalized for value in sensitive_values):
+        raise AssertionError("protected inspection contained sensitive data")
+    return object_record(json.loads(body))
 
 
 @unittest.skipUnless(os.environ.get("NGINX_BINARY"), "explicit NGINX_BINARY required")
@@ -450,11 +459,10 @@ class ProtectedAccessTests(unittest.TestCase):
         )
         elapsed_seconds = time.monotonic() - started
         self.assertEqual(status, 200)
-        check_inspection_redaction(
+        capture = _inspection_record(
             body, [str(daemon.root), "c" * 64, payload.decode(), *proxy.sensitive_values()]
         )
-        capture = json.loads(body)
-        self.assertEqual(capture["schema_version"], 4)
+        self.assertEqual(count(capture["schema_version"]), 4)
         for target in ("/_inspect?slot=0", "/_inspect?slot=0&alias=1", "/%5finspect", "/_ready"):
             self.assertEqual(self.request(proxy, "GET", target)[0], 404)
         for target in ("/_inspect/0", "/_inspect?slot=-1", "/_inspect?slot=0&alias=1"):
@@ -483,6 +491,64 @@ class ProtectedAccessTests(unittest.TestCase):
         self.assertFalse(upstream.has_authorization)
         self.assertFalse(upstream.has_accept_encoding)
 
+    def observe_saturated_operator(
+        self, proxy: ProtectedNginx, store: Path, baseline_seconds: float
+    ) -> None:
+        sensitive_values = proxy.sensitive_values()
+        deadline = time.monotonic() + 2
+        while True:
+            started = time.monotonic()
+            status, body = self.request(proxy, "GET", "/_inspect", role="operator", operator=True)
+            saturated_seconds = time.monotonic() - started
+            self.assertEqual(status, 200)
+            capture = _inspection_record(body, sensitive_values)
+            credits = count(object_record(capture["engine"])["available"])
+            if credits == 8:
+                break
+            self.assertLess(time.monotonic(), deadline)
+
+        self.assertLess(saturated_seconds, 2, "protected observation exceeded qualification bound")
+        self.assertTrue(capture["readiness"] == "saturated", "expected saturated operator view")
+        core = object_record(capture["core"])
+        reserved_bytes = count(core["reserved_bytes"])
+        data_slots = sum(item is not None for item in array(capture["connections"]))
+        operator_slots = count(object_record(capture["operator"])["connections_max"])
+        self.assertEqual((reserved_bytes, data_slots, operator_slots), (800, 16, 2))
+
+        physical_before = {path.name: path.read_bytes() for path in store.glob(".upload-*")}
+        self.assertEqual(len(physical_before), 16)
+        for role in (None, "reader", "writer"):
+            self.assertEqual(
+                self.request(proxy, "GET", "/_inspect", role=role, operator=True)[0], 401
+            )
+        self.assertEqual(self.request(proxy, "GET", "/_inspect")[0], 404)
+        status, body = self.request(proxy, "GET", "/_inspect", role="operator", operator=True)
+        self.assertEqual(status, 200)
+
+        # Compare the full state in memory. Neither a unittest diff nor the retained result
+        # should serialize arbitrary inspection fields or private file contents.
+        self.assertTrue(
+            _inspection_record(body, sensitive_values)["core"] == core, "operator changed core"
+        )
+        self.assertTrue(
+            {path.name: path.read_bytes() for path in store.glob(".upload-*")} == physical_before,
+            "operator changed private uploads",
+        )
+        self.observations.append(
+            {
+                "case": "saturated_operator",
+                "data_slots": data_slots,
+                "credits_available": credits,
+                "reserved_bytes": reserved_bytes,
+                "operator_connections_max": operator_slots,
+                "baseline_seconds": baseline_seconds,
+                "saturated_seconds": saturated_seconds,
+                "response_bound_seconds": 2,
+                "pressure_source": "owned direct Unix data peers",
+                "authoritative_state_unchanged": True,
+            }
+        )
+
     def test_saturated_operator_authentication_and_healthy_reuse(self) -> None:
         daemon = self.daemon()
         proxy = self.proxy(daemon.unix_socket, daemon.operator_socket)
@@ -491,7 +557,8 @@ class ProtectedAccessTests(unittest.TestCase):
         status, body = self.request(proxy, "GET", "/_inspect", role="operator", operator=True)
         baseline_seconds = time.monotonic() - started
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["readiness"], "ready")
+        baseline = _inspection_record(body, proxy.sensitive_values())
+        self.assertTrue(baseline["readiness"] == "ready", "expected ready operator view")
 
         data_peers: list[socket.socket] = []
         try:
@@ -517,55 +584,7 @@ class ProtectedAccessTests(unittest.TestCase):
                     self.assertLess(time.monotonic(), deadline, "uploads did not reach owned files")
                     time.sleep(0.002)
 
-            deadline = time.monotonic() + 2
-            while True:
-                started = time.monotonic()
-                status, body = self.request(
-                    proxy, "GET", "/_inspect", role="operator", operator=True
-                )
-                saturated_seconds = time.monotonic() - started
-                self.assertEqual(status, 200)
-                capture = json.loads(body)
-                if capture["engine"]["available"] == 8:
-                    break
-                self.assertLess(time.monotonic(), deadline)
-            self.assertLess(
-                saturated_seconds, 2, "protected observation exceeded qualification bound"
-            )
-            self.assertEqual(capture["readiness"], "saturated")
-            self.assertEqual(capture["core"]["reserved_bytes"], 800)
-            self.assertEqual(sum(item is not None for item in capture["connections"]), 16)
-            self.assertEqual(capture["operator"]["connections_max"], 2)
-            physical_before = {
-                path.name: path.read_bytes() for path in daemon.root.glob(".upload-*")
-            }
-            self.assertEqual(len(physical_before), 16)
-
-            for role in (None, "reader", "writer"):
-                self.assertEqual(
-                    self.request(proxy, "GET", "/_inspect", role=role, operator=True)[0], 401
-                )
-            self.assertEqual(self.request(proxy, "GET", "/_inspect")[0], 404)
-            status, body = self.request(proxy, "GET", "/_inspect", role="operator", operator=True)
-            self.assertEqual(status, 200)
-            self.assertEqual(json.loads(body)["core"], capture["core"])
-            self.assertEqual(
-                {path.name: path.read_bytes() for path in daemon.root.glob(".upload-*")},
-                physical_before,
-            )
-            self.observations.append(
-                {
-                    "case": "saturated_operator",
-                    "data_slots": 16,
-                    "credits_available": 8,
-                    "baseline_seconds": baseline_seconds,
-                    "saturated_seconds": saturated_seconds,
-                    "response_bound_seconds": 2,
-                    "capture": capture,
-                    "pressure_source": "owned direct Unix data peers",
-                    "authoritative_state_unchanged": True,
-                }
-            )
+            self.observe_saturated_operator(proxy, daemon.root, baseline_seconds)
         finally:
             for peer in data_peers:
                 peer.close()
