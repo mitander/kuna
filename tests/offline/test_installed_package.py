@@ -1,5 +1,6 @@
 """Negative controls for the artifact-only installed observer, without privileged operations."""
 
+import base64
 import hashlib
 import io
 import json
@@ -22,6 +23,32 @@ from test_installed_package import (
 
 
 class InstalledPackageTests(unittest.TestCase):
+    def test_operator_account_replacement_keeps_both_credentials_for_redaction(self) -> None:
+        trial = InstalledTrial(Path("/unused/archive"), "0" * 64, Path("/unused/results"))
+        for password, hashed in (("first", "$2y$12$first"), ("second", "$2b$12$second")):
+            line = f"operator:{hashed}\n"
+            result = subprocess.CompletedProcess(["htpasswd"], 0, stdout=line.encode())
+            with (
+                patch("test_access_permissions.secrets.token_urlsafe", return_value=password),
+                patch("test_access_permissions.subprocess.run", return_value=result) as generate,
+            ):
+                self.assertEqual(trial.new_password("operator"), line)
+            generate.assert_called_once_with(
+                ["htpasswd", "-niB", "-C", "12", "operator"],
+                input=(password + "\n").encode(),
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            credential = b"Basic " + base64.b64encode(f"operator:{password}".encode())
+            self.assertEqual(trial.credentials["operator"], credential.decode())
+        for password, hashed in ((b"first", b"$2y$12$first"), (b"second", b"$2b$12$second")):
+            self.assertIn(password, trial.secret_values)
+            self.assertIn(hashed, trial.secret_values)
+            self.assertIn(
+                b"Basic " + base64.b64encode(b"operator:" + password), trial.secret_values
+            )
+
     def test_archive_identity_and_members_are_checked_before_installation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             archive = Path(directory) / "package.tar.gz"

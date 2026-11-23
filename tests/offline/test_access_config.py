@@ -10,6 +10,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import test_access_permissions as access
 from kuna_tooling.cli import main
 from kuna_tooling.protected_access import ProtectedNginx, render_config
 from kuna_tooling.protected_client import reject_retained_credentials
@@ -65,6 +66,54 @@ class ProfileRenderingTests(unittest.TestCase):
         ):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "unsafe"):
                 render_config({**self.values, "CERTIFICATE": value})
+
+
+class GuestProxyRecipeTests(unittest.TestCase):
+    def test_account_files_separate_reader_writer_and_operator(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = {
+                "CACHE_ACCOUNTS": root / "cache",
+                "WRITER_ACCOUNTS": root / "writers",
+                "OPERATOR_ACCOUNTS": root / "operators",
+            }
+            access.write_account_files(paths, {"reader": "r\n", "writer": "w\n", "operator": "o\n"})
+            self.assertEqual((root / "cache").read_bytes(), b"r\nw\n")
+            self.assertEqual((root / "writers").read_bytes(), b"w\n")
+            self.assertEqual((root / "operators").read_bytes(), b"o\n")
+
+    def test_supplied_profile_keeps_literal_variables_and_uses_each_guest_path(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / "transferred.conf"
+            profile.write_text(
+                "$host @@CACHE_BIND@@:@@CACHE_PORT@@ @@OPERATOR_BIND@@:@@OPERATOR_PORT@@\n"
+                "@@CERTIFICATE@@ @@PRIVATE_KEY@@ @@UPSTREAM_SOCKET@@ @@OPERATOR_SOCKET@@\n"
+                "@@CACHE_ACCOUNTS@@ @@WRITER_ACCOUNTS@@ @@OPERATOR_ACCOUNTS@@\n"
+            )
+
+            def render() -> str:
+                return access.render_proxy_profile(
+                    profile,
+                    certificate=Path("/cert"),
+                    key=Path("/key"),
+                    endpoint=Path("/data"),
+                    operator_endpoint=Path("/inspect"),
+                    cache_port=18765,
+                    operator_port=19876,
+                    account_paths={
+                        "CACHE_ACCOUNTS": Path("/c"),
+                        "WRITER_ACCOUNTS": Path("/w"),
+                        "OPERATOR_ACCOUNTS": Path("/o"),
+                    },
+                )
+
+            self.assertEqual(
+                render(),
+                "$host 127.0.0.1:18765 127.0.0.1:19876\n/cert /key /data /inspect\n/c /w /o\n",
+            )
+            profile.write_text("@@UNKNOWN@@")
+            with self.assertRaisesRegex(RuntimeError, "unresolved proxy placeholder"):
+                render()
 
 
 class ProtectedWorkspaceTests(unittest.TestCase):

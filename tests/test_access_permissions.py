@@ -174,6 +174,95 @@ def issue_certificate(
     key.chmod(0o600)
 
 
+def issue_proxy_certificates(
+    *, ca_certificate: Path, ca_key: Path, ca_subject: str, certificate: Path, key: Path
+) -> None:
+    issue_certificate(
+        certificate=ca_certificate,
+        key=ca_key,
+        subject=ca_subject,
+        extensions=(
+            "basicConstraints=critical,CA:TRUE",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ),
+    )
+    issue_certificate(
+        certificate=certificate,
+        key=key,
+        subject="/CN=127.0.0.1",
+        extensions=(
+            "basicConstraints=critical,CA:FALSE",
+            "keyUsage=critical,digitalSignature,keyEncipherment",
+            "extendedKeyUsage=serverAuth",
+            "subjectAltName=IP:127.0.0.1",
+        ),
+        issuer=(ca_certificate, ca_key),
+    )
+
+
+def generate_account_line(
+    htpasswd: Path,
+    role: str,
+    credentials: dict[str, str],
+    secret_values: list[bytes],
+    *,
+    timeout: int,
+) -> str:
+    password = secrets.token_urlsafe(24)
+    hashed = subprocess.run(
+        [str(htpasswd), "-niB", "-C", "12", role],
+        input=(password + "\n").encode(),
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+    require(hashed.returncode == 0, "credential generation failed")
+    line = hashed.stdout.decode().strip()
+    require(
+        line.startswith((role + ":$2y$12$", role + ":$2b$12$")),
+        "bcrypt cost 12 required",
+    )
+    credential = "Basic " + base64.b64encode(f"{role}:{password}".encode()).decode()
+    credentials[role] = credential
+    secret_values.extend((password.encode(), credential.encode(), line.split(":", 1)[1].encode()))
+    return line + "\n"
+
+
+def write_account_files(account_paths: dict[str, Path], accounts: dict[str, str]) -> None:
+    account_paths["CACHE_ACCOUNTS"].write_text(accounts["reader"] + accounts["writer"])
+    account_paths["WRITER_ACCOUNTS"].write_text(accounts["writer"])
+    account_paths["OPERATOR_ACCOUNTS"].write_text(accounts["operator"])
+
+
+def render_proxy_profile(
+    profile: Path,
+    *,
+    certificate: Path,
+    key: Path,
+    endpoint: Path,
+    operator_endpoint: Path,
+    cache_port: int,
+    operator_port: int,
+    account_paths: dict[str, Path],
+) -> str:
+    config = profile.read_text()
+    values = {
+        "CERTIFICATE": str(certificate),
+        "PRIVATE_KEY": str(key),
+        "UPSTREAM_SOCKET": str(endpoint),
+        "OPERATOR_SOCKET": str(operator_endpoint),
+        "CACHE_BIND": "127.0.0.1",
+        "CACHE_PORT": str(cache_port),
+        "OPERATOR_BIND": "127.0.0.1",
+        "OPERATOR_PORT": str(operator_port),
+        **{name: str(path) for name, path in account_paths.items()},
+    }
+    for name, value in values.items():
+        config = config.replace(f"@@{name}@@", value)
+    require("@@" not in config, "unresolved proxy placeholder")
+    return config
+
+
 def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) -> None:
     require(os.geteuid() == 0, "this check requires root inside an authorized guest")
     require(
@@ -233,81 +322,40 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
         operator_endpoint = runtime / "operator.sock"
         ca_certificate, ca_key = instance / "ca.crt", instance / "ca.key"
         certificate, key = instance / "tls.crt", instance / "tls.key"
-        issue_certificate(
-            certificate=ca_certificate,
-            key=ca_key,
-            subject="/CN=Kuna permission fixture CA",
-            extensions=(
-                "basicConstraints=critical,CA:TRUE",
-                "keyUsage=critical,keyCertSign,cRLSign",
-            ),
-        )
-        issue_certificate(
+        issue_proxy_certificates(
+            ca_certificate=ca_certificate,
+            ca_key=ca_key,
+            ca_subject="/CN=Kuna permission fixture CA",
             certificate=certificate,
             key=key,
-            subject="/CN=127.0.0.1",
-            extensions=(
-                "basicConstraints=critical,CA:FALSE",
-                "keyUsage=critical,digitalSignature,keyEncipherment",
-                "extendedKeyUsage=serverAuth",
-                "subjectAltName=IP:127.0.0.1",
-            ),
-            issuer=(ca_certificate, ca_key),
         )
         secret_values.extend(path.read_bytes() for path in (ca_key, key))
         credentials: dict[str, str] = {}
-        accounts: dict[str, str] = {}
-        for role in ("reader", "writer", "operator"):
-            password = secrets.token_urlsafe(24)
-            hashed = subprocess.run(
-                [str(htpasswd), "-niB", "-C", "12", role],
-                input=(password + "\n").encode(),
-                capture_output=True,
-                timeout=15,
-                check=False,
-            )
-            require(hashed.returncode == 0, "credential generation failed")
-            line = hashed.stdout.decode().strip()
-            require(
-                line.startswith((role + ":$2y$12$", role + ":$2b$12$")),
-                "bcrypt cost 12 required",
-            )
-            accounts[role] = line + "\n"
-            credential = "Basic " + base64.b64encode(f"{role}:{password}".encode()).decode()
-            credentials[role] = credential
-            secret_values.extend(
-                (password.encode(), credential.encode(), line.split(":", 1)[1].encode())
-            )
-        account_paths: dict[str, str] = {}
-        for name, content in {
-            "CACHE_ACCOUNTS": accounts["reader"] + accounts["writer"],
-            "WRITER_ACCOUNTS": accounts["writer"],
-            "OPERATOR_ACCOUNTS": accounts["operator"],
-        }.items():
-            path = instance / (name + ".htpasswd")
-            path.write_text(content)
-            account_paths[name] = str(path)
+        accounts = {
+            role: generate_account_line(htpasswd, role, credentials, secret_values, timeout=15)
+            for role in ("reader", "writer", "operator")
+        }
+        account_paths = {
+            name: instance / (name + ".htpasswd")
+            for name in ("CACHE_ACCOUNTS", "WRITER_ACCOUNTS", "OPERATOR_ACCOUNTS")
+        }
+        write_account_files(account_paths, accounts)
         ports: list[int] = []
         for _ in range(2):
             with socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
                 ports.append(reservation.getsockname()[1])
         require(ports[0] != ports[1], "distinct listener ports required")
-        config = profile.read_text()
-        values = {
-            "CERTIFICATE": str(certificate),
-            "PRIVATE_KEY": str(key),
-            "UPSTREAM_SOCKET": str(endpoint),
-            "OPERATOR_SOCKET": str(operator_endpoint),
-            "CACHE_BIND": "127.0.0.1",
-            "CACHE_PORT": str(ports[0]),
-            "OPERATOR_BIND": "127.0.0.1",
-            "OPERATOR_PORT": str(ports[1]),
-            **account_paths,
-        }
-        for name, value in values.items():
-            config = config.replace(f"@@{name}@@", value)
-        require("@@" not in config, "unresolved profile value")
+        config = render_proxy_profile(
+            profile,
+            certificate=certificate,
+            key=key,
+            endpoint=endpoint,
+            operator_endpoint=operator_endpoint,
+            cache_port=ports[0],
+            operator_port=ports[1],
+            account_paths=account_paths,
+        )
         (instance / "nginx.conf").write_text(config)
         for path in instance.iterdir():
             os.chown(path, proxy.pw_uid, proxy.pw_gid)

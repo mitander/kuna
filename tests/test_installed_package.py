@@ -7,7 +7,6 @@ and retains the installation for diagnosis. Never deletes the store or its owner
 """
 
 import argparse
-import base64
 import errno
 import grp
 import hashlib
@@ -16,7 +15,6 @@ import json
 import os
 import platform
 import pwd
-import secrets
 import shutil
 import socket
 import ssl
@@ -52,8 +50,8 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def command(arguments: list[str], *, data: bytes | None = None, check: bool = True) -> bytes:
-    result = subprocess.run(arguments, input=data, capture_output=True, timeout=30)
+def command(arguments: list[str], *, check: bool = True) -> bytes:
+    result = subprocess.run(arguments, capture_output=True, timeout=30)
     # Do not echo subprocess output: authentication tools and diagnostics can contain secrets.
     access.require(not check or result.returncode == 0, f"command failed: {arguments!r}")
     return result.stdout + result.stderr
@@ -403,52 +401,31 @@ class InstalledTrial:
         ca, ca_key, certificate, key = (
             INSTANCE / name for name in ("ca.pem", "ca.key", "tls.pem", "tls.key")
         )
-        access.issue_certificate(
-            certificate=ca,
-            key=ca_key,
-            subject="/CN=Kuna trial CA",
-            extensions=(
-                "basicConstraints=critical,CA:TRUE",
-                "keyUsage=critical,keyCertSign,cRLSign",
-            ),
-        )
-        access.issue_certificate(
+        access.issue_proxy_certificates(
+            ca_certificate=ca,
+            ca_key=ca_key,
+            ca_subject="/CN=Kuna trial CA",
             certificate=certificate,
             key=key,
-            subject="/CN=127.0.0.1",
-            extensions=(
-                "basicConstraints=critical,CA:FALSE",
-                "keyUsage=critical,digitalSignature,keyEncipherment",
-                "extendedKeyUsage=serverAuth",
-                "subjectAltName=IP:127.0.0.1",
-            ),
-            issuer=(ca, ca_key),
         )
         self.secret_values.extend(path.read_bytes() for path in (ca_key, key))
         accounts = {role: self.new_password(role) for role in ("reader", "writer", "operator")}
-        for name, content in {
-            "cache.htpasswd": accounts["reader"] + accounts["writer"],
-            "writers.htpasswd": accounts["writer"],
-            "operators.htpasswd": accounts["operator"],
-        }.items():
-            (INSTANCE / name).write_text(content)
-        values = {
-            "CERTIFICATE": str(certificate),
-            "PRIVATE_KEY": str(key),
-            "CACHE_BIND": "127.0.0.1",
-            "CACHE_PORT": str(DATA_PORT),
-            "OPERATOR_BIND": "127.0.0.1",
-            "OPERATOR_PORT": str(OPERATOR_PORT),
-            "UPSTREAM_SOCKET": str(RUNTIME / "data.sock"),
-            "OPERATOR_SOCKET": str(RUNTIME / "operator.sock"),
-            "CACHE_ACCOUNTS": str(INSTANCE / "cache.htpasswd"),
-            "WRITER_ACCOUNTS": str(INSTANCE / "writers.htpasswd"),
-            "OPERATOR_ACCOUNTS": str(INSTANCE / "operators.htpasswd"),
+        account_paths = {
+            "CACHE_ACCOUNTS": INSTANCE / "cache.htpasswd",
+            "WRITER_ACCOUNTS": INSTANCE / "writers.htpasswd",
+            "OPERATOR_ACCOUNTS": INSTANCE / "operators.htpasswd",
         }
-        profile = (self.release / "source/config/protected.nginx.conf").read_text()
-        for name, value in values.items():
-            profile = profile.replace("@@" + name + "@@", value)
-        access.require("@@" not in profile, "unresolved proxy placeholder")
+        access.write_account_files(account_paths, accounts)
+        profile = access.render_proxy_profile(
+            self.release / "source/config/protected.nginx.conf",
+            certificate=certificate,
+            key=key,
+            endpoint=RUNTIME / "data.sock",
+            operator_endpoint=RUNTIME / "operator.sock",
+            cache_port=DATA_PORT,
+            operator_port=OPERATOR_PORT,
+            account_paths=account_paths,
+        )
         (INSTANCE / "nginx.conf").write_text(profile)
         proxy = pwd.getpwnam("kunaproxy")
         for path in INSTANCE.iterdir():
@@ -457,21 +434,9 @@ class InstalledTrial:
         self.context = ssl.create_default_context(cafile=str(ca))
 
     def new_password(self, role: str) -> str:
-        password = secrets.token_urlsafe(24)
-        hashed = (
-            command(["htpasswd", "-niB", "-C", "12", role], data=(password + "\n").encode())
-            .decode()
-            .strip()
+        return access.generate_account_line(
+            Path("htpasswd"), role, self.credentials, self.secret_values, timeout=30
         )
-        access.require(
-            hashed.startswith((role + ":$2y$12$", role + ":$2b$12$")), "bcrypt cost differs"
-        )
-        credential = "Basic " + base64.b64encode(f"{role}:{password}".encode()).decode()
-        self.credentials[role] = credential
-        self.secret_values.extend(
-            (password.encode(), credential.encode(), hashed.split(":", 1)[1].encode())
-        )
-        return hashed + "\n"
 
     def check_empty_restart(self) -> None:
         self.start()
