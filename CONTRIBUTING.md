@@ -43,11 +43,10 @@ Read the finished diff. Changes to recovery, publication, access control or host
 need independent read-only review. Qualify an exact artifact by running it, not by cross-compiling a
 replacement. A missing required check or review leaves the change incomplete.
 
-[Hosted CI](docs/TESTING.md#hosted-ci) selects full unprivileged Linux runs for changes to client,
-benchmark and protected-access tooling. Check the selection: a production change can affect a client
-without touching its fixtures. The `qualify:` subject and manual dispatch cover cases that paths
-miss. A local commit can precede the long checks, but they must pass on the source to merge.
-Privileged guest and installed-service checks require separate authorization.
+[Hosted CI](docs/TESTING.md#hosted-ci) runs the full unprivileged Linux client, benchmark and
+protected jobs after ordinary checks pass. A local commit can precede the long checks, but they must
+pass on the source to merge. Privileged guest and installed-service checks require separate
+authorization.
 
 Tests use disposable stores and loopback listeners. Don't use valuable data or a live service. Keep
 one editing process per checkout and leave unrelated work intact. For coding agents, see

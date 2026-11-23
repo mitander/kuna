@@ -26,9 +26,9 @@ Run checkout commands from the repository root after [setup](DEVELOPMENT.md#setu
 Use [focused commands](DEVELOPMENT.md#edit-and-check) while editing. Check that a filter actually
 ran the test. A focused transport case can diagnose a failure, but only the full protected suite
 qualifies the transport. Changes to `tests/kuna_tooling/http_wire.py` require the benchmark and
-protected runs because both use its request path. Benchmark workload policy alone does not require a
-protected run. Finish with the required checks and review against the source or binary you intend to
-merge.
+protected runs because both use its request path. For focused local checks, a benchmark workload
+change alone does not require a protected run. Finish with the required checks and review against
+the source or binary you intend to merge.
 
 ## Test boundaries
 
@@ -114,10 +114,10 @@ selected work ran. See [reading a completed run](testing/evidence.md#read-comple
 
 ## Hosted CI
 
-On pushes and pull requests, the [Checks workflow](../.github/workflows/check.yml) runs `ci`,
-release-executable replay and `native` on Ubuntu and macOS. The replay producer publishes its JSON
-through the just-built Kuna on loopback. A later step opens the same job-local store with a fresh
-Kuna process, fetches the replay and checks its bytes against the producer's SHA-256. Download
+On pushes, pull requests and manual dispatch, the [Checks workflow](../.github/workflows/check.yml)
+runs `ci`, release-executable replay and `native` on Ubuntu and macOS. The replay producer publishes
+its JSON through the just-built Kuna on loopback. A later step opens the same job-local store with a
+fresh Kuna process, fetches the replay and checks its bytes against the producer's SHA-256. Download
 `verified-replay-OS-ATTEMPT` for the fetched copy (seven days). No service spans jobs.
 
 On failure, look for `check-failure-OS-ATTEMPT` (seven days). It keeps the last 1 MiB of available
@@ -125,64 +125,31 @@ combined check logs, replay stderr and replay JSON. The reproduction record is f
 execution, so it can survive a panic. Early failures may leave only workflow logs. Save a full log
 if its tail isn't enough.
 
-### Request Linux qualification
+### Linux qualification
 
-The [selector](../tests/kuna_tooling/qualification_selection.py) maps changed files to complete
-unprivileged Linux jobs:
+After both ordinary jobs pass, the client, benchmark and protected jobs run in parallel without
+elevated privileges on fresh Linux runners. Changed paths and commit subjects do not affect the
+jobs. Each uses the event checkout (the merge commit for a pull request), records the event SHA,
+builds its own executable, checks its live observations and includes workflow inputs in its source
+manifest.
 
-| Changed files                                                                              | Jobs                                             |
-| ------------------------------------------------------------------------------------------ | ------------------------------------------------ |
-| Client recipe, journey, output observer or pinned setup                                    | Client and protected (shares the client journey) |
-| Benchmark workload or observer                                                             | Benchmark                                        |
-| Protected profile, rendering, transport cases or tools                                     | Protected transport and writer/reader journey    |
-| Shared execution, measurement/identity, evidence, cleanup, workflow or xtask orchestration | Client, benchmark and protected                  |
-
-Controls follow the suite they check. Deletions and both sides of renames count. Unrelated Markdown,
-private guards, model-only changes and optional coverage use ordinary checks. Paths can't detect a
-wire change that affects sccache. Review the required runs even if the selector requests none.
-
-To request the **client and benchmark** jobs explicitly, start the tip commit subject with the
-case-sensitive prefix `qualify:`, for example `qualify: change engine write ordering`. Changed
-protected files still select the protected job. The prefix is a CI request, not a release
-declaration. Commit bodies and earlier subjects don't count. The changed-file comparison covers the
-entire range.
-
-Manual **Run workflow**, new branch refs and tags request all three unprivileged jobs. None
-authorizes a separate-identity guest, installed-service check or release. The hosted protected job
-tests TLS/Unix transport and writer/reader builds under one OS user, not local bypass protection
-between separate users.
-
-### Selection and checked source
-
-Pull requests select on the PR head subject and compare the base with GitHub's normal merge
-checkout. The selector verifies the merge parents so the checked source is the proposed combination.
-Pushes compare the event's before commit with its checked tip, including multi-commit and force-push
-ranges. Selection fetches the full history of branches and tags instead of relying on a truncated
-API file list. If the old tip of a force-push isn't in that checkout, all three jobs run rather than
-skipping qualification without a diff. Other missing commits, mismatched identities or unsupported
-events fail selection. See GitHub's
-[event contracts](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows)
-and the [pinned checkout action](https://github.com/actions/checkout/tree/v4.2.2).
-
-After both ordinary jobs pass, selected jobs run in parallel from fresh checkouts. Each builds its
-own executable, checks its live observations and includes workflow inputs in its source manifest.
-The protected job provisions checksum-pinned nginx and distribution-verified htpasswd in an owned
-directory without sudo, service installation or changes to system trust. Missing tools, empty suites
-and skipped transport tests fail the job. No job borrows another job's pass or recertifies a saved
-report.
+The protected job tests TLS/Unix transport and writer/reader builds under one OS user, not local
+bypass protection between separate users. It provisions checksum-pinned nginx and
+distribution-verified htpasswd in an owned directory without sudo, service installation or changes
+to system trust. Missing tools, empty suites and skipped transport tests fail the job. No job
+borrows another job's pass or recertifies a saved report.
 
 ### Required checks and artifacts
 
-`Required checks` evaluates ordinary checks, selection and all three Linux jobs. Selected jobs must
-pass. Unselected jobs must be skipped. Missing outputs, missing jobs, failures, cancellations and
-unexpected skips don't pass. Branch rules must separately require this aggregate. A workflow file
-alone doesn't establish its hosted behavior: check selected and unselected runs and a controlled
-required-job failure before claiming enforcement.
+`Required checks` requires success from ordinary checks and each of the three Linux jobs. Missing
+jobs, failures, cancellations and skips don't pass. Branch rules must separately require this
+aggregate. Before claiming hosted enforcement, verify a successful run and a controlled required-job
+failure that also fails the aggregate. The workflow does not run the sustained capacity trial,
+privileged guests or installed-service checks.
 
 Required qualification must finish on the source to merge. A local commit can come first. If the
 source changes, run it again. Linux jobs retain results and failure logs for seven days as
 `linux-qualification-SUITE-ATTEMPT`. A newer run on the same ref cancels the superseded one.
-Explicit requests run the same full workloads as automatic selection.
 
 ## Maintained qualification scope
 

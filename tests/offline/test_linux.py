@@ -234,9 +234,11 @@ class QualificationRunTests(unittest.TestCase):
             ["qualify client", "experiment bench", "qualify protected"],
         )
         for lane in ("client", "bench", "protected"):
-            self.assertIn(f"if: needs.selection.outputs.{lane} == 'true'", workflow)
-        self.assertIn("needs: [check, selection, client, bench, protected]", workflow)
-        self.assertIn("fetch-depth: 0", workflow)
+            job = workflow.split(f"\n  {lane}:\n", 1)[1]
+            setup = job.split("    steps:", 1)[0]
+            self.assertIn("    needs: check\n", setup)
+            self.assertNotIn("    if:", setup)
+        self.assertIn("needs: [check, client, bench, protected]", workflow)
         self.assertNotIn("ref: ${{ github.event.pull_request.head.sha", workflow)
         self.assertNotIn("cargo xtask verify", workflow)
 

@@ -13,23 +13,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  selection:
-    name: Select qualification
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      client: ${{ steps.select.outputs.client }}
-      bench: ${{ steps.select.outputs.bench }}
-      protected: ${{ steps.select.outputs.protected }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Select changed qualification owners
-        id: select
-        run: PYTHONPATH=tests python3 -m kuna_tooling.qualification_selection select
-
   check:
     timeout-minutes: 30
     strategy:
@@ -100,8 +83,7 @@ jobs:
 
   client:
     name: Linux qualification (client)
-    if: needs.selection.outputs.client == 'true'
-    needs: [check, selection]
+    needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -128,8 +110,7 @@ jobs:
 
   bench:
     name: Linux qualification (bench)
-    if: needs.selection.outputs.bench == 'true'
-    needs: [check, selection]
+    needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -156,8 +137,7 @@ jobs:
 
   protected:
     name: Linux qualification (protected)
-    if: needs.selection.outputs.protected == 'true'
-    needs: [check, selection]
+    needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -192,13 +172,11 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [check, selection, client, bench, protected]
+    needs: [check, client, bench, protected]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - name: Require every selected lane and ordinary check to pass
+      - name: Require ordinary checks and all three Linux jobs to pass
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-        run: PYTHONPATH=tests python3 -m kuna_tooling.qualification_selection require
+        run: |
+          jq -e '[.check, .client, .bench, .protected] | all(.result == "success")' <<< "$NEEDS_JSON"

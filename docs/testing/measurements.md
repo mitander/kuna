@@ -17,7 +17,7 @@ cargo xtask experiment bench --output .build/bench-results
 Use `bench` for comparisons, for example to measure what inspection after each PUT costs. Specify
 the change and comparison before looking at timings. The ordinary benchmark has no speed threshold.
 It doesn't qualify a release. See [Linux prerequisites](../TESTING.md#run-linux-qualification) and
-[hosted suite selection](../TESTING.md#hosted-ci).
+[hosted checks](../TESTING.md#hosted-ci).
 
 ## Run the sustained capacity trial
 

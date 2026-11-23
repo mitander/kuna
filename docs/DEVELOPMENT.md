@@ -103,9 +103,9 @@ formatter is needed. See [Style](../STYLE.md#formatting-and-lints) for lint poli
 ## Contributor tooling
 
 Start with [Linux qualification](TESTING.md#run-linux-qualification) to run the released client or
-[measurements](testing/measurements.md) to run a benchmark. [Hosted CI](TESTING.md#hosted-ci)
-explains automatic and explicit suite selection. There's no separate SDK or installed suite for a
-second artifact client. Each application needs its own
+[measurements](testing/measurements.md) to run a benchmark. [Hosted CI](TESTING.md#hosted-ci) runs
+both suites and the protected checks. There's no separate SDK or installed suite for a second
+artifact client. Each application needs its own
 [reference workload](testing/artifact-qualification.md#qualify-a-selected-artifact-client).
 
 When replacing a harness, preserve what it observes and what it cleans up. For instance, compiler
