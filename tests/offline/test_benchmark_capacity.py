@@ -12,8 +12,13 @@ from typing import TypeVar
 from unittest.mock import patch
 
 from kuna_tooling.benchmark_capacity import capacity, save_workload_plan, workload
-from kuna_tooling.benchmark_capacity_evidence import check_plan, check_windows
-from kuna_tooling.benchmark_capacity_fixture import Operation
+from kuna_tooling.benchmark_capacity_evidence import (
+    Workload,
+    check_plan,
+    check_round,
+    check_windows,
+)
+from kuna_tooling.benchmark_capacity_fixture import Operation, Value
 from kuna_tooling.benchmark_steady import (
     Pressure,
     Work,
@@ -157,67 +162,43 @@ class CapacityPlanTests(unittest.TestCase):
     def test_offers_and_retention_name_the_declared_publications(self) -> None:
         pressures: tuple[Pressure, ...] = ("byte", "entry")
         for pressure in pressures:
-            generated = workload(pressure)
-            check_plan(pressure, generated)
-            seed, plan, retained = generated
-            seed_sizes = (
-                [8388608] * 124 + [1048576, 65536, 4096] if pressure == "byte" else [65536] * 256
-            )
-            self.assertEqual(
-                [(v.index, v.version, v.size_bytes) for v in seed],
-                [(index, 0, size) for index, size in enumerate(seed_sizes)],
-            )
-            arrival_sizes = (
-                (8388608, 8388608, 8388608, 1048576)
-                if pressure == "byte"
-                else (4096, 65536, 1048576)
-            )
-            # Each slot names a publication by age in rounds, independent of the generated plan.
-            slots = (
-                ("GET", 4, 0),
-                ("GET", 5, 0),
-                ("PUT", 0, 0),
-                ("PUT", 8, 1),
-                ("GET", 4, 0),
-                ("GET", 5, 0),
-            )
-            self.assertEqual(len(plan), 1200)
-            for turn in range(200):
-                expected: list[tuple[str, int, int, int]] = []
-                for method, age, version in slots:
-                    arrival = turn - age
-                    if arrival < 0:
-                        index, size = len(seed_sizes) + arrival, seed_sizes[arrival]
-                    else:
-                        index, size = 1000 + arrival, arrival_sizes[arrival % len(arrival_sizes)]
-                    expected.append((method, index, version, size))
-                with self.subTest(pressure=pressure, turn=turn):
-                    offers = plan[turn * 6 : (turn + 1) * 6]
-                    self.assertEqual(
-                        [(m, v.index, v.version, v.size_bytes) for m, v in offers], expected
-                    )
-
-            self.assertEqual(
-                [(v.index, v.version) for v in retained],
-                [(i, 1 if i < 1192 else 0) for i in range(1184, 1200)],
-            )
+            with self.subTest(pressure=pressure):
+                check_plan(pressure, workload(pressure))
 
     def test_invalid_entry_plan_stops_before_any_consumer_call(self) -> None:
         seed, plan, retained = workload("entry")
-        one_key = [(method, seed[0]) for method, _ in plan]
         method, first = plan[0]
-        wrong_version = [(method, replace(first, version=1)), *plan[1:]]
-        wrong_size = [(method, replace(first, size_bytes=1)), *plan[1:]]
-        for offers in (one_key, wrong_version, wrong_size):
+        mutations: dict[str, tuple[Workload, str]] = {
+            "single key": ((seed, [(m, seed[0]) for m, _ in plan], retained), "entry steady offer"),
+            "population size": (
+                ([replace(seed[0], size_bytes=1), *seed[1:]], plan, retained),
+                "entry population",
+            ),
+            "read age": ((seed, [plan[1], *plan[1:]], retained), "entry steady offer"),
+            "wrong version": (
+                (seed, [(method, replace(first, version=1)), *plan[1:]], retained),
+                "entry steady offer",
+            ),
+            "wrong size": (
+                (seed, [(method, replace(first, size_bytes=1)), *plan[1:]], retained),
+                "entry steady offer",
+            ),
+            "missing population": ((seed[:-1], plan, retained), "wrong workload lengths"),
+            "missing offer": ((seed, plan[:-1], retained), "wrong workload lengths"),
+            "missing retention": ((seed, plan, retained[:-1]), "wrong workload lengths"),
+            "retained object": ((seed, plan, [retained[1], *retained[1:]]), "entry retention"),
+        }
+        for mutation, (invalid, message) in mutations.items():
             with (
+                self.subTest(mutation=mutation),
                 tempfile.TemporaryDirectory() as root,
                 patch(
                     "kuna_tooling.benchmark_capacity.workload",
-                    side_effect=[workload("byte"), (seed, offers, retained)],
+                    side_effect=[workload("byte"), invalid],
                 ),
                 patch("kuna_tooling.benchmark_capacity.Window.operation") as operation,
             ):
-                with self.assertRaisesRegex(ValueError, "entry steady offer"):
+                with self.assertRaisesRegex(ValueError, message):
                     capacity(Path(root))
                 operation.assert_not_called()
 
@@ -281,21 +262,64 @@ class CapacityPlanTests(unittest.TestCase):
             self.assertLess(len(consumer.attempts), 12)
             self.assertIsNone(observer.quiet_deadline)
 
-    def test_missing_retired_window_fails_campaign(self) -> None:
-        with self.assertRaisesRegex(ValueError, "missing or duplicate"):
-            check_windows([(0, "byte"), (0, "entry"), (1, "byte"), (1, "entry"), (2, "byte")])
+    def test_entry_round_floor_of_256(self) -> None:
+        row = ObserverFixture(ManualClock()).sample("entry", 13, 42)
+        with self.assertRaisesRegex(ValueError, "insufficient steady occupancy"):
+            check_round({**row, "live_entries": 243}, "entry", 42)
+        check_round({**row, "live_entries": 244}, "entry", 42)
+
+    def test_round_requires_process_occupancy_headroom_and_inspection(self) -> None:
+        row = ObserverFixture(ManualClock()).sample("entry", 13, 42)
+        for field in (
+            "processes",
+            "live_entries",
+            "live_bytes",
+            "free_bytes",
+            "free_inodes",
+            "operator_seconds",
+        ):
+            incomplete = row.copy()
+            del incomplete[field]
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check_round(incomplete, "entry", 42)
+        with self.assertRaisesRegex(ValueError, "missing service process"):
+            check_round(
+                {**row, "processes": {"kuna": {"cpu_seconds": 42, "VmHWM_bytes": 65536}}},
+                "entry",
+                42,
+            )
+        with self.assertRaisesRegex(ValueError, "late protected inspection"):
+            check_round({**row, "operator_seconds": 2.1}, "entry", 42)
+
+    def test_all_six_retired_windows_are_required(self) -> None:
+        windows: list[tuple[int, Pressure]] = [
+            (0, "byte"),
+            (0, "entry"),
+            (1, "byte"),
+            (1, "entry"),
+            (2, "byte"),
+            (2, "entry"),
+        ]
+        check_windows(windows)
+        for window in windows:
+            with (
+                self.subTest(missing=window),
+                self.assertRaisesRegex(ValueError, "missing or duplicate"),
+            ):
+                check_windows([w for w in windows if w != window])
 
     def test_bad_status_and_digest_cannot_pass_as_success(self) -> None:
-        _, plan, _ = workload("entry")
-        consumer = ConsumerFixture()
-        results = [consumer.operation(item) for item in plan]
-        results[0]["status"] = 500
+        plan = [("GET", Value(7, 4))]
+        result = ConsumerFixture().operation(plan[0])
+        check_operations(plan, [result])
+        check_body_digests(plan, [result])
+        result["status"] = 500
         with self.assertRaisesRegex(ValueError, "wrong HTTP response"):
-            check_service(plan, results)
-        results[0]["status"] = 200
-        results[0]["response_sha256"] = hashlib.sha256(bytes(plan[0][1].size_bytes)).hexdigest()
+            check_operations(plan, [result])
+        result["status"] = 200
+        result["response_sha256"] = hashlib.sha256(b"oops").hexdigest()
         with self.assertRaisesRegex(ValueError, "wrong response digest"):
-            check_body_digests(plan, results)
+            check_body_digests(plan, [result])
 
     def test_old_bytes_do_not_qualify_as_replacement_puts(self) -> None:
         _, plan, _ = workload("entry")

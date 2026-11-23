@@ -38,13 +38,16 @@ def check_resources(row: dict[str, object], *, population: bool = False) -> floa
     return cpu
 
 
-def check_round(row: dict[str, object], pressure: Pressure, initial_cpu: float) -> None:
-    require(0 <= check_resources(row) - initial_cpu <= 900, "steady CPU breach")
-    entries, charged = count(row.get("live_entries")), count(row.get("live_bytes"))
+def check_occupancy(pressure: Pressure, entries: int, charged: int) -> None:
     require(
         charged * 10 >= 9 * 2**30 if pressure == "byte" else entries >= 244,
         "insufficient steady occupancy",
     )
+
+
+def check_round(row: dict[str, object], pressure: Pressure, initial_cpu: float) -> None:
+    require(0 <= check_resources(row) - initial_cpu <= 900, "steady CPU breach")
+    check_occupancy(pressure, count(row.get("live_entries")), count(row.get("live_bytes")))
     require(0 <= number(row.get("operator_seconds")) <= 2, "late protected inspection")
 
 

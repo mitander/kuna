@@ -15,6 +15,7 @@ from types import FrameType
 
 from kuna_tooling.benchmark_capacity_evidence import (
     Workload,
+    check_occupancy,
     check_plan,
     check_resources,
     check_windows,
@@ -195,10 +196,7 @@ def sample(
     require(number(row["cpu"]) - initial_cpu <= 900, "steady service CPU exceeded 1.5 cores")
     # The next round starts with two reads. Finish the boundary sample before its first write.
     _, entries, charged, _ = inventory(daemon, due + 1)
-    require(
-        charged * 10 >= 9 * GIB if pressure == "byte" else entries >= 244,
-        "insufficient steady occupancy",
-    )
+    check_occupancy(pressure, entries, charged)
     if daemon.process is None:
         raise RuntimeError("lost owned daemon before protected inspection")
     elapsed = protected_inspection_seconds(proxy, daemon.process.pid, due)
