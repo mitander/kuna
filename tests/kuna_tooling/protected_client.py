@@ -86,6 +86,8 @@ def run(evidence: Path) -> None:
         if writer.daemon is None or writer.daemon.process is None:
             raise RuntimeError("protected reader journey requires the populated backend")
         before = store_snapshot(writer.daemon.root)
+        if not before["objects"]:
+            raise RuntimeError("protected reader requires stored writer objects")
         reader_evidence = evidence / "reader"
         reader_evidence.mkdir()
         reader = ClientFixture(

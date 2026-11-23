@@ -152,6 +152,8 @@ class ClientTests(unittest.TestCase):
         for defect in (
             None,
             "wrong-reader",
+            "empty-store",
+            "marker-only",
             "store-mutation",
             "missing-reader",
             "reader-retirement",
@@ -172,6 +174,10 @@ class ClientTests(unittest.TestCase):
                     + hashlib.sha256(body).digest()
                     + body
                 )
+                if defect in ("empty-store", "marker-only"):
+                    value.unlink()
+                if defect == "marker-only":
+                    (store / ".kuna").touch()
                 writer, reader = Mock(), Mock()
                 reader.results = []
                 proxy = Mock(port=43210)
@@ -263,6 +269,8 @@ class ClientTests(unittest.TestCase):
                         self.assertTrue((evidence / "completed.json").exists())
                     else:
                         reason = {
+                            "empty-store": "requires stored writer objects",
+                            "marker-only": "requires stored writer objects",
                             "wrong-reader": "uncached control",
                             "missing-reader": "reader build inventory",
                             "store-mutation": "changed independently observed",
@@ -270,7 +278,11 @@ class ClientTests(unittest.TestCase):
                         with self.assertRaisesRegex((ValueError, RuntimeError), reason):
                             protected_run(evidence)
                         self.assertFalse((evidence / "completed.json").exists())
-                reader.close.assert_called()
+                if defect in ("empty-store", "marker-only"):
+                    workload.assert_not_called()
+                    self.assertFalse((evidence / "reader").exists())
+                else:
+                    reader.close.assert_called()
                 writer.close.assert_called_once()
                 proxy.stop.assert_called_once()
                 suite.return_value.stop_backend.assert_called_once()
