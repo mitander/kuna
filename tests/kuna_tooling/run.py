@@ -16,9 +16,11 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from kuna_tooling.ripgrep_profile import PreparedRipgrep
+from kuna_tooling.evidence_files import EvidenceFiles
 from kuna_tooling.ripgrep_profile import prepare as prepare_ripgrep
 from kuna_tooling.source import source_manifest
+
+Suite = Literal["client", "protected", "bench"]
 
 
 class ObservationStatus(TypedDict):
@@ -40,7 +42,7 @@ class PhaseRecord(PhaseIdentity, total=False):
 
 class RunIdentity(TypedDict):
     schema_version: int
-    suites: list[str]
+    suite: Suite | None
     status: Literal["running", "passed", "failed"]
     run_id: str | None
     source_id: str | None
@@ -56,12 +58,12 @@ class RunSummary(RunIdentity, total=False):
 
 
 class QualificationRun:
-    def __init__(self, root: Path, artifacts: Path, suites: list[str]) -> None:
+    def __init__(self, root: Path, artifacts: Path, suite: Suite | None) -> None:
         self.root = root
         self.artifacts = artifacts
         self.summary: RunSummary = {
-            "schema_version": 3,
-            "suites": suites,
+            "schema_version": 4,
+            "suite": suite,
             "status": "running",
             "run_id": os.environ.get("KUNA_RUN_ID"),
             "source_id": os.environ.get("KUNA_SOURCE_ID"),
@@ -157,7 +159,8 @@ class QualificationRun:
         shutil.copyfile(built_binary_path, retained_binary_path)
         retained_binary_path.chmod(built_binary_path.stat().st_mode & 0o777)
 
-        binary_sha256 = hashlib.sha256(retained_binary_path.read_bytes()).hexdigest()
+        retained = EvidenceFiles(self.artifacts)
+        binary_sha256 = retained.sha256("kuna", 128 * 1024 * 1024)
         (self.artifacts / "binary-sha256.txt").write_text(f"{binary_sha256}  kuna\n")
         self.summary["binary_sha256"] = binary_sha256
         self.save()
@@ -173,9 +176,7 @@ class QualificationRun:
             [str(retained_binary_path), "explore", "--seed", "7", "--events", "1000"],
             output="replay-again.json",
         )
-        if (self.artifacts / "replay.json").read_bytes() != (
-            self.artifacts / "replay-again.json"
-        ).read_bytes():
+        if retained.read("replay.json") != retained.read("replay-again.json"):
             raise RuntimeError("exact-binary replay differs")
 
         self.phase(
@@ -187,45 +188,6 @@ class QualificationRun:
             ],
         )
         shutil.copyfile(self.artifacts / "versions.log", self.artifacts / "versions.txt")
-
-    def suite(self, name: str, profile: PreparedRipgrep | None) -> None:
-        if name != "bench" and profile is None:
-            raise RuntimeError(f"{name} requires a prepared workload profile")
-        source_root = profile.source_root if profile else None
-        environment = profile.environment if profile else None
-        suite_evidence_root = self.artifacts / name
-        if name == "client":
-            self.phase(
-                "client-journey",
-                [sys.executable, "-m", "kuna_tooling.client"],
-                cwd=source_root,
-                evidence=suite_evidence_root,
-                environment=environment,
-            )
-        elif name == "protected":
-            self.phase(
-                "protected-transport",
-                [sys.executable, str(self.root / "tests/test_protected_access.py"), "-v"],
-                environment={"KUNA_ACCESS_RESULTS": str(suite_evidence_root / "transport")},
-            )
-            self.phase(
-                "protected-client",
-                [
-                    sys.executable,
-                    "-m",
-                    "kuna_tooling.protected_client",
-                    "--output",
-                    str(suite_evidence_root / "client"),
-                ],
-                cwd=source_root,
-                environment=environment,
-            )
-        elif name == "bench":
-            self.phase(
-                "benchmark",
-                [sys.executable, "-m", "kuna_tooling.benchmark"],
-                evidence=suite_evidence_root,
-            )
 
     def verify(self) -> None:
         # Import here so the evidence reader never depends on the coordinator.
@@ -239,13 +201,42 @@ class QualificationRun:
 
     def execute(self) -> None:
         self.prepare()
-        profile = (
-            prepare_ripgrep(self.root, self.artifacts, self.phase)
-            if any(suite != "bench" for suite in self.summary["suites"])
-            else None
-        )
-        for suite_name in self.summary["suites"]:
-            self.suite(suite_name, profile)
+        suite = self.summary["suite"]
+        if suite == "bench":
+            self.phase(
+                "benchmark",
+                [sys.executable, "-m", "kuna_tooling.benchmark"],
+                evidence=self.artifacts / "bench",
+            )
+        elif suite is not None:
+            profile = prepare_ripgrep(self.root, self.artifacts, self.phase)
+            if suite == "client":
+                self.phase(
+                    "client-journey",
+                    [sys.executable, "-m", "kuna_tooling.client"],
+                    cwd=profile.source_root,
+                    evidence=self.artifacts / "client",
+                    environment=profile.environment,
+                )
+            else:
+                protected = self.artifacts / "protected"
+                self.phase(
+                    "protected-transport",
+                    [sys.executable, str(self.root / "tests/test_protected_access.py"), "-v"],
+                    environment={"KUNA_ACCESS_RESULTS": str(protected / "transport")},
+                )
+                self.phase(
+                    "protected-client",
+                    [
+                        sys.executable,
+                        "-m",
+                        "kuna_tooling.protected_client",
+                        "--output",
+                        str(protected / "client"),
+                    ],
+                    cwd=profile.source_root,
+                    environment=profile.environment,
+                )
 
         self.verify()
         self.summary["status"] = "passed"

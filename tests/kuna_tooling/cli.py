@@ -8,13 +8,11 @@ import sys
 import time
 from pathlib import Path
 
-from kuna_tooling.run import QualificationRun
+from kuna_tooling.run import QualificationRun, Suite
 from kuna_tooling.source import ROOT
 
 
-def run_selected(parser: argparse.ArgumentParser, suites: list[str], output: Path) -> int:
-    if len(suites) != len(set(suites)):
-        parser.error("select each suite once")
+def run_selected(parser: argparse.ArgumentParser, suite: Suite | None, output: Path) -> int:
     if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
         parser.error("Linux x86-64 required")
 
@@ -23,8 +21,7 @@ def run_selected(parser: argparse.ArgumentParser, suites: list[str], output: Pat
     if any(artifacts.iterdir()):
         parser.error("artifact directory must be empty")
 
-    (ROOT / ".build").mkdir(exist_ok=True)
-    run = QualificationRun(ROOT, artifacts, suites)
+    run = QualificationRun(ROOT, artifacts, suite)
     run.environment["PATH"] = str(Path.home() / ".cargo/bin") + os.pathsep + os.environ["PATH"]
     run.save()
 
@@ -50,7 +47,7 @@ def run_selected(parser: argparse.ArgumentParser, suites: list[str], output: Pat
         run.summary["elapsed_seconds"] = round(time.monotonic() - run_started_at_seconds, 3)
         run.save()
 
-    print(f"PASSED: {', '.join(suites) or 'common checks'}. See {artifacts / 'summary.json'}")
+    print(f"PASSED: {suite or 'common checks'}. See {artifacts / 'summary.json'}")
     return 0
 
 
@@ -62,11 +59,12 @@ def main(arguments: list[str] | None = None) -> int:
         return coverage_main(arguments[1:])
 
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="operation", required=True)
-    qualify = commands.add_parser("qualify", help="common checks and selected conformance suites")
+    commands = parser.add_subparsers(required=True)
+    qualify = commands.add_parser("qualify", help="common checks and an optional conformance suite")
     qualify.add_argument(
-        "suites",
-        nargs="*",
+        "suite",
+        nargs="?",
+        choices=("client", "protected"),
         metavar="SUITE",
         help="client or protected (omit for common checks only)",
     )
@@ -77,11 +75,4 @@ def main(arguments: list[str] | None = None) -> int:
     commands.add_parser("coverage", help="measure tests with isolated builds and retained reports")
 
     args = parser.parse_args(arguments)
-    selected_suites: list[str] = args.suites if args.operation == "qualify" else [args.suite]
-    if args.operation == "qualify" and (
-        len(selected_suites) > 1
-        or any(suite not in ("client", "protected") for suite in selected_suites)
-    ):
-        parser.error("select client or protected. Use experiment for measurements")
-
-    return run_selected(parser, selected_suites, args.output)
+    return run_selected(parser, args.suite, args.output)

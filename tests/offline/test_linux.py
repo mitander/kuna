@@ -13,8 +13,7 @@ from typing import BinaryIO
 from unittest.mock import patch
 
 from kuna_tooling.cli import main
-from kuna_tooling.ripgrep_profile import PreparedRipgrep
-from kuna_tooling.run import QualificationRun, RunSummary
+from kuna_tooling.run import QualificationRun, RunSummary, Suite
 
 
 class QualificationRunTests(unittest.TestCase):
@@ -38,10 +37,12 @@ class QualificationRunTests(unittest.TestCase):
         return subprocess.CompletedProcess(arguments, 0)
 
     def test_prepare_once_and_check_before_passing_the_selected_work(self) -> None:
-        for index, suites in enumerate(([], ["client"], ["bench"], ["protected"])):
+        selections: tuple[Suite | None, ...] = (None, "client", "bench", "protected")
+        for index, suite in enumerate(selections):
             artifacts = self.artifacts / str(index)
             artifacts.mkdir()
-            run = QualificationRun(self.root, artifacts, suites)
+            run = QualificationRun(self.root, artifacts, suite)
+            run.environment.pop("SCCACHE_BINARY", None)
             checked: list[str] = []
 
             def verify(
@@ -62,11 +63,11 @@ class QualificationRunTests(unittest.TestCase):
                 run.execute()
             summary = json.loads((artifacts / "summary.json").read_text())
             expected = ["bootstrap", "setup", "ci", "native", "replay", "replay-again", "versions"]
-            if suites == ["client"]:
+            if suite == "client":
                 expected += ["client-clone", "client-identity", "client-prepare", "client-journey"]
-            elif suites == ["bench"]:
+            elif suite == "bench":
                 expected += ["benchmark"]
-            elif suites == ["protected"]:
+            elif suite == "protected":
                 expected += [
                     "client-clone",
                     "client-identity",
@@ -75,6 +76,7 @@ class QualificationRunTests(unittest.TestCase):
                     "protected-client",
                 ]
             self.assertEqual([phase["name"] for phase in summary["phases"]], expected)
+            self.assertEqual(summary["suite"], suite)
             self.assertEqual(checked, ["running"])
             self.assertEqual(summary["status"], "passed")
             self.assertEqual(summary["verification"]["status"], "passed")
@@ -82,7 +84,7 @@ class QualificationRunTests(unittest.TestCase):
                 summary["binary_sha256"], hashlib.sha256(b"tested executable").hexdigest()
             )
             self.assertEqual((artifacts / "kuna").read_bytes(), b"tested executable")
-            if suites == ["client"]:
+            if suite == "client":
                 call = commands.call_args_list[-1]
                 self.assertEqual(call.args[0][1:], ["-m", "kuna_tooling.client"])
                 self.assertEqual(call.kwargs["cwd"], self.root / ".build/client-fixture")
@@ -92,56 +94,35 @@ class QualificationRunTests(unittest.TestCase):
                 self.assertEqual(
                     call.kwargs["env"]["KUNA_SOURCE_MANIFEST"], str(artifacts / "source-sha256.txt")
                 )
-
-    def test_protected_commands_keep_exact_binary_source_and_prepared_client(self) -> None:
-        run = QualificationRun(self.root, self.artifacts, ["protected"])
-        run.environment.update(
-            KUNA_BINARY="/retained/kuna", KUNA_SOURCE_MANIFEST="/retained/source-sha256.txt"
-        )
-        profile = PreparedRipgrep(
-            self.root / "selected-source", {"SCCACHE_BINARY": "/selected/sccache"}
-        )
-        with patch("kuna_tooling.run.subprocess.run", side_effect=self.command) as commands:
-            run.suite("protected", profile)
-        transport, client = commands.call_args_list
-        self.assertEqual(
-            transport.args[0][1:], [str(self.root / "tests/test_protected_access.py"), "-v"]
-        )
-        self.assertEqual(
-            transport.kwargs["env"]["KUNA_ACCESS_RESULTS"],
-            str(self.artifacts / "protected/transport"),
-        )
-        self.assertEqual(
-            client.args[0][1:],
-            [
-                "-m",
-                "kuna_tooling.protected_client",
-                "--output",
-                str(self.artifacts / "protected/client"),
-            ],
-        )
-        self.assertEqual(client.kwargs["cwd"], profile.source_root)
-        self.assertEqual(client.kwargs["env"]["SCCACHE_BINARY"], "/selected/sccache")
-        for call in (transport, client):
-            self.assertEqual(call.kwargs["env"]["KUNA_BINARY"], "/retained/kuna")
-            self.assertEqual(
-                call.kwargs["env"]["KUNA_SOURCE_MANIFEST"], "/retained/source-sha256.txt"
-            )
-
-    def test_profile_environment_is_scoped_to_client_not_benchmark(self) -> None:
-        run = QualificationRun(self.root, self.artifacts, ["client"])
-        profile = PreparedRipgrep(
-            self.root / "selected-source",
-            {"SCCACHE_BINARY": "/selected/sccache", "PROFILE_MARKER": "prepared"},
-        )
-        with patch("kuna_tooling.run.subprocess.run", side_effect=self.command) as commands:
-            run.suite("client", profile)
-            run.suite("bench", None)
-        client, benchmark = commands.call_args_list
-        self.assertEqual(client.kwargs["cwd"], profile.source_root)
-        self.assertEqual(client.kwargs["env"]["SCCACHE_BINARY"], "/selected/sccache")
-        self.assertNotIn("PROFILE_MARKER", benchmark.kwargs["env"])
-        self.assertNotIn("PROFILE_MARKER", run.environment)
+            elif suite == "protected":
+                transport, client = commands.call_args_list[-2:]
+                self.assertEqual(
+                    transport.args[0][1:], [str(self.root / "tests/test_protected_access.py"), "-v"]
+                )
+                self.assertEqual(
+                    transport.kwargs["env"]["KUNA_ACCESS_RESULTS"],
+                    str(artifacts / "protected/transport"),
+                )
+                self.assertEqual(
+                    client.args[0][1:],
+                    [
+                        "-m",
+                        "kuna_tooling.protected_client",
+                        "--output",
+                        str(artifacts / "protected/client"),
+                    ],
+                )
+                self.assertEqual(client.kwargs["cwd"], self.root / ".build/client-fixture")
+                self.assertIn("SCCACHE_BINARY", client.kwargs["env"])
+                self.assertNotIn("SCCACHE_BINARY", transport.kwargs["env"])
+                for call in (transport, client):
+                    self.assertEqual(call.kwargs["env"]["KUNA_BINARY"], str(artifacts / "kuna"))
+                    self.assertEqual(
+                        call.kwargs["env"]["KUNA_SOURCE_MANIFEST"],
+                        str(artifacts / "source-sha256.txt"),
+                    )
+            elif suite == "bench":
+                self.assertNotIn("SCCACHE_BINARY", commands.call_args.kwargs["env"])
 
     def test_failure_cannot_complete_and_retains_command_observations(self) -> None:
         for failing in (
@@ -154,7 +135,7 @@ class QualificationRunTests(unittest.TestCase):
         ):
             artifacts = self.artifacts / failing
             artifacts.mkdir()
-            run = QualificationRun(self.root, artifacts, ["client"])
+            run = QualificationRun(self.root, artifacts, "client")
 
             def command(
                 arguments: list[str],
@@ -199,7 +180,7 @@ class QualificationRunTests(unittest.TestCase):
                 )
 
     def test_replay_mismatch_stops_before_suites(self) -> None:
-        run = QualificationRun(self.root, self.artifacts, [])
+        run = QualificationRun(self.root, self.artifacts, None)
         captures = iter([b"one", b"two"])
 
         def command(
@@ -219,15 +200,17 @@ class QualificationRunTests(unittest.TestCase):
 
     def test_cli_rejects_retired_selections_before_running_work(self) -> None:
         for arguments, expected in (
-            (["qualify", "--output", "out"], []),
-            (["qualify", "client", "--output", "out"], ["client"]),
-            (["qualify", "protected", "--output", "out"], ["protected"]),
-            (["experiment", "bench", "--output", "out"], ["bench"]),
+            (["qualify", "--output", "out"], None),
+            (["qualify", "client", "--output", "out"], "client"),
+            (["qualify", "protected", "--output", "out"], "protected"),
+            (["experiment", "bench", "--output", "out"], "bench"),
         ):
             with patch("kuna_tooling.cli.run_selected", return_value=0) as selected:
                 self.assertEqual(main(arguments), 0)
                 self.assertEqual(selected.call_args.args[1:], (expected, Path("out")))
         for arguments in (
+            ["qualify", "bench"],
+            ["qualify", "client", "client"],
             ["qualify", "reuse"],
             ["qualify", "client", "reuse"],
             ["qualify", "client", "protected"],
@@ -259,7 +242,7 @@ class QualificationRunTests(unittest.TestCase):
 
     def test_source_manifest_contains_retained_owners_and_excludes_retired_files(self) -> None:
         root = Path(__file__).resolve().parents[2]
-        run = QualificationRun(root, self.artifacts, [])
+        run = QualificationRun(root, self.artifacts, None)
         run.identify_source()
         manifest = (self.artifacts / "source-sha256.txt").read_text()
         paths = {line.split("  ", 1)[1] for line in manifest.splitlines()}
@@ -304,7 +287,7 @@ class QualificationRunTests(unittest.TestCase):
         fixture = self.root / ".build/client-fixture"
         fixture.mkdir()
         (fixture / "marker").write_text("owned elsewhere")
-        run = QualificationRun(self.root, self.artifacts, ["client"])
+        run = QualificationRun(self.root, self.artifacts, "client")
         with (
             patch.object(run, "identify_source"),
             patch("kuna_tooling.run.subprocess.run", side_effect=self.command),

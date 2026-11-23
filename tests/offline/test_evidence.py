@@ -15,13 +15,13 @@ from .evidence_fixture import EvidenceFixture, sha256
 
 
 class AssembledEvidenceTests(EvidenceFixture):
-    def assembled(self, suites: list[str]) -> None:
+    def assembled(self, suite: str | None) -> None:
         self.artifacts = self.run_root
-        for suite in ("client", "bench", "protected"):
-            if (self.run_root / suite).exists():
-                shutil.rmtree(self.run_root / suite)
+        for directory in ("client", "bench", "protected"):
+            if (self.run_root / directory).exists():
+                shutil.rmtree(self.run_root / directory)
         phases = ["bootstrap", "setup", "ci", "native", "replay", "replay-again", "versions"]
-        for suite in suites:
+        if suite is not None:
             self.artifacts = self.run_root / suite
             self.artifacts.mkdir()
             if suite == "client":
@@ -54,7 +54,7 @@ class AssembledEvidenceTests(EvidenceFixture):
             records.append(record)
             self.write(name + ".log", b"phase output\n")
         self.summary: dict[str, object] = {
-            "suites": suites,
+            "suite": suite,
             "source_manifest_sha256": self.source_sha256,
             "binary_sha256": self.binary_sha256,
             "phases": records,
@@ -79,15 +79,15 @@ class AssembledEvidenceTests(EvidenceFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_selected_work_accepts_complete_identity_and_post_retirement_completion(self) -> None:
-        for suites in ([], ["client"], ["bench"], ["protected"]):
-            self.assembled(suites)
+        for suite in (None, "client", "bench", "protected"):
+            self.assembled(suite)
             self.verify()
         for suite, diagnostic, completion in (
             ("client", "results.json", "client-completed.json"),
             ("bench", "bench-repeat-0/benchmark.json", "benchmark-completed.json"),
             ("protected", "client/results.json", "client/completed.json"),
         ):
-            self.assembled([suite])
+            self.assembled(suite)
             self.write(
                 f"{suite}/{diagnostic}", b"diagnostic file is not a second acceptance format"
             )
@@ -97,7 +97,7 @@ class AssembledEvidenceTests(EvidenceFixture):
                 self.verify()
 
     def test_protected_entrypoint_binds_its_own_identity_without_client_cli_files(self) -> None:
-        self.assembled(["protected"])
+        self.assembled("protected")
         client = self.run_root / "protected/client"
         self.assertFalse((client / "client-identity.json").exists())
         self.assertFalse((client / "client-completed.json").exists())
@@ -116,11 +116,11 @@ class AssembledEvidenceTests(EvidenceFixture):
             self.verify()
 
     def test_missing_failed_or_wrong_phase_selection_cannot_complete(self) -> None:
-        self.assembled(["client"])
+        self.assembled("client")
         original = deepcopy(self.summary)
         phases = array(original["phases"])
         corruptions: list[dict[str, object]] = [
-            {"suites": []},
+            {"suite": None},
             {"phases": []},
             {"phases": phases[:-1]},
             {"phases": [*phases, phases[0]]},
@@ -139,27 +139,27 @@ class AssembledEvidenceTests(EvidenceFixture):
             self.verify()
 
     def test_paths_and_retired_or_combined_selections_are_rejected(self) -> None:
-        self.assembled(["client"])
+        self.assembled("client")
         client = self.artifacts / "client"
         client.rename(self.artifacts / "elsewhere")
         client.symlink_to(self.artifacts / "elsewhere", target_is_directory=True)
         with self.assertRaises(OSError):
             self.verify()
-        for suites in (
-            ["../elsewhere"],
-            ["client", "client"],
-            ["reuse"],
-            ["client", "reuse"],
-            ["client", "bench"],
-            ["unknown"],
-            ["history"],
-        ):
-            self.summary["suites"] = suites
-            with self.subTest(suites=suites), self.assertRaises(ValueError):
+        for suite in ("../elsewhere", "reuse", "history", ["client"], ["client", "bench"]):
+            self.summary["suite"] = suite
+            with self.subTest(suite=suite), self.assertRaisesRegex(ValueError, "unknown suite"):
                 self.verify()
 
+    def test_protected_identity_rejects_a_link_above_the_client_directory(self) -> None:
+        self.assembled("protected")
+        protected = self.run_root / "protected"
+        protected.rename(self.run_root / "outside")
+        protected.symlink_to(self.run_root / "outside", target_is_directory=True)
+        with self.assertRaises(OSError):
+            self.verify()
+
     def test_source_bytes_inventory_and_binary_are_independent_of_labels(self) -> None:
-        self.assembled([])
+        self.assembled(None)
         path = self.source / "tests/fixture.py"
         original = path.read_bytes()
         path.write_bytes(b"changed source")
@@ -180,7 +180,7 @@ class AssembledEvidenceTests(EvidenceFixture):
             self.verify()
 
     def test_rehashing_an_incomplete_manifest_does_not_hide_omitted_source(self) -> None:
-        self.assembled([])
+        self.assembled(None)
         manifest = b"".join(
             (self.artifacts / "source-sha256.txt").read_bytes().splitlines(keepends=True)[1:]
         )
@@ -190,7 +190,7 @@ class AssembledEvidenceTests(EvidenceFixture):
             self.verify()
 
     def test_clippy_policy_changes_invalidate_source_and_replay_identity(self) -> None:
-        self.assembled([])
+        self.assembled(None)
         self.verify()
 
         changed_policy = b"allow-unwrap-in-tests = false\n"
@@ -208,7 +208,7 @@ class AssembledEvidenceTests(EvidenceFixture):
             self.verify()
 
     def test_rehashing_manifest_cannot_hide_omitted_clippy_policy(self) -> None:
-        self.assembled([])
+        self.assembled(None)
         manifest = b"".join(
             line
             for line in (self.artifacts / "source-sha256.txt")
@@ -222,7 +222,7 @@ class AssembledEvidenceTests(EvidenceFixture):
             self.verify()
 
     def test_replay_semantics_remain_rust_owned_but_all_diagnostic_bytes_must_match(self) -> None:
-        self.assembled([])
+        self.assembled(None)
         capture = deepcopy(self.replay)
         capture.update(simulation={"producer_owned": [1, 2]}, debug={"producer_owned": True})
         object_record(capture["bookmark"]).update(
@@ -236,7 +236,7 @@ class AssembledEvidenceTests(EvidenceFixture):
             self.verify()
 
     def test_replay_requires_requested_parameters_and_build_identity(self) -> None:
-        self.assembled([])
+        self.assembled(None)
         corruptions: list[tuple[tuple[str, ...], object]] = [
             (("status",), "failed"),
             (("status",), None),
@@ -276,7 +276,7 @@ class AssembledEvidenceTests(EvidenceFixture):
             ("bench", "benchmark-completed.json", {"repetitions": 2}),
             ("bench", "benchmark-identity.json", {"binary_sha256": "f" * 64}),
         ):
-            self.assembled([suite])
+            self.assembled(suite)
             self.artifacts = self.run_root / suite
             self.json(name, {**self.read_record(name), **fields})
             self.artifacts = self.run_root
