@@ -38,8 +38,8 @@ from kuna_tooling.benchmark_steady import (
     protected_inspection_seconds,
     steady,
 )
-from kuna_tooling.benchmark_workload import bounded_connection
 from kuna_tooling.evidence_json import array, count, number, object_record, require
+from kuna_tooling.http_wire import bounded_connection
 from kuna_tooling.measurement import ProcessUsage, measurement_identity, process_usage, write_json
 from kuna_tooling.protected_access import CONFIG, ProtectedNginx
 from kuna_tooling.server import Daemon, object_path

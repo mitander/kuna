@@ -27,14 +27,13 @@ from kuna_tooling.benchmark import (
 from kuna_tooling.benchmark_evidence import verify_benchmark
 from kuna_tooling.benchmark_workload import (
     ExpectedValue,
-    ResponseObservation,
     WorkloadResult,
     request,
-    request_connection,
     response_outcome,
     workload,
 )
 from kuna_tooling.evidence_json import object_record
+from kuna_tooling.http_wire import ResponseObservation, request_connection
 
 
 class BenchmarkScheduleTests(unittest.TestCase):

@@ -14,10 +14,10 @@ from typing import Protocol, TypedDict
 
 from kuna_tooling.benchmark_workload import (
     ExpectedValue,
-    request_with_deadline,
     response_outcome,
 )
 from kuna_tooling.evidence_json import object_record
+from kuna_tooling.http_wire import request_with_deadline
 from kuna_tooling.measurement import store_snapshot
 from kuna_tooling.protected_access import ProtectedNginx
 from kuna_tooling.resources import FixtureResources

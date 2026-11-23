@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from kuna_tooling.benchmark_capacity_fixture import Operation, Value, Window, require_store
-from kuna_tooling.benchmark_workload import ResponseObservation
+from kuna_tooling.http_wire import ResponseObservation
 from kuna_tooling.protected_access import ProtectedNginx
 
 

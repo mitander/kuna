@@ -98,7 +98,7 @@ class ProtectedEntrypointTests(unittest.TestCase):
                 main()
             tests.assert_not_called()
 
-    def test_empty_skipped_or_failed_tests_cannot_qualify(self) -> None:
+    def test_only_the_complete_successful_inventory_qualifies(self) -> None:
         tools = dict.fromkeys(("NGINX_BINARY", "HTPASSWD_BINARY", "OPENSSL_BINARY"), sys.executable)
         cases = test_protected_access.ProtectedAccessTests
         names = unittest.defaultTestLoader.getTestCaseNames(cases)
@@ -106,6 +106,8 @@ class ProtectedEntrypointTests(unittest.TestCase):
         for state, expected in (
             ("passed", 0),
             ("missing", 1),
+            ("added", 1),
+            ("duplicate", 1),
             ("substituted", 1),
             ("skipped", 1),
             ("failed", 1),
@@ -128,6 +130,11 @@ class ProtectedEntrypointTests(unittest.TestCase):
                         identity.start()
                         self.addCleanup(identity.stop)
                 suite.addTest(case)
+                if name == lost_reply and state == "duplicate":
+                    suite.addTest(case)
+
+            if state == "added":
+                suite.addTest(unittest.FunctionTestCase(lambda: None, description="extra case"))
 
             def execute(
                 *,

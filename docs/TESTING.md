@@ -25,9 +25,10 @@ Run checkout commands from the repository root after [setup](DEVELOPMENT.md#setu
 
 Use [focused commands](DEVELOPMENT.md#edit-and-check) while editing. Check that a filter actually
 ran the test. A focused transport case can diagnose a failure, but only the full protected suite
-qualifies the transport. Changes to `tests/kuna_tooling/benchmark_workload.py` require both the
-benchmark and protected runs because both use its request path. Finish with the required checks and
-review against the source or binary you intend to merge.
+qualifies the transport. Changes to `tests/kuna_tooling/http_wire.py` require the benchmark and
+protected runs because both use its request path. Benchmark workload policy alone does not require a
+protected run. Finish with the required checks and review against the source or binary you intend to
+merge.
 
 ## Test boundaries
 

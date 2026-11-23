@@ -63,15 +63,18 @@ CLIENT = (
     "tests/offline/test_client*.py",
     "tests/offline/test_sccache.py",
 )
-BENCHMARK = ("tests/kuna_tooling/benchmark*.py", "tests/offline/test_benchmark*.py")
+BENCHMARK = (
+    "tests/kuna_tooling/http_wire.py",
+    "tests/kuna_tooling/benchmark*.py",
+    "tests/offline/test_benchmark*.py",
+)
 PROTECTED = (
-    "tests/kuna_tooling/benchmark_workload.py",
+    "tests/kuna_tooling/http_wire.py",
     "tests/fixtures/protected_command_failure.py",
     "config/protected.nginx.conf",
     "tests/kuna_tooling/protected*.py",
     "tests/setup-protected.sh",
     "tests/test_protected_access.py",
-    "tests/transport_cases.py",
     "tests/transport_backend_fixture.py",
     "tests/test_access_permissions.py",
     "tests/offline/test_access_config.py",

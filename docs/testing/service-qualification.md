@@ -138,6 +138,14 @@ export OPENSSL_BINARY=/absolute/path/to/verified/openssl
 KUNA_ACCESS_RESULTS=.build/protected-access python3 tests/test_protected_access.py -v
 ```
 
+To diagnose one case with the same provisioned tools, run, for example:
+
+```sh
+PYTHONPATH=tests python3 -m unittest test_protected_access.ProtectedAccessTests.test_downstream_disconnect_closes_upstream
+```
+
+Only a successful run of the full inventory qualifies the transport.
+
 Independent upstream and file observers check TLS trust, roles/routes, credential stripping,
 framing, incomplete transfers, inactivity, disconnects, no retries, explicit downstream closure and
 rotation. Backend saturation uses direct Unix partial uploads so proxy timeouts cannot remove the

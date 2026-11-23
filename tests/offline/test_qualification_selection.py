@@ -34,10 +34,11 @@ class OwnerSelectionTests(unittest.TestCase):
                     "tests/offline/test_sccache.py",
                 ),
             ),
-            ({"bench", "protected"}, ("tests/kuna_tooling/benchmark_workload.py",)),
+            ({"bench", "protected"}, ("tests/kuna_tooling/http_wire.py",)),
             (
                 {"bench"},
                 (
+                    "tests/kuna_tooling/benchmark_workload.py",
                     "tests/kuna_tooling/benchmark.py",
                     "tests/kuna_tooling/benchmark_evidence.py",
                     "tests/offline/test_benchmark.py",
@@ -51,7 +52,6 @@ class OwnerSelectionTests(unittest.TestCase):
                     "tests/kuna_tooling/protected_access.py",
                     "tests/kuna_tooling/protected_client.py",
                     "tests/test_protected_access.py",
-                    "tests/transport_cases.py",
                     "tests/transport_backend_fixture.py",
                     "tests/test_access_permissions.py",
                     "tests/offline/test_access_config.py",

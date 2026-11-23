@@ -19,7 +19,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ci_replay import publish, restore
-from kuna_tooling.benchmark_workload import request_with_deadline
+from kuna_tooling.http_wire import request_with_deadline
 from kuna_tooling.resources import FixtureResources, retire_thread
 from kuna_tooling.server import CoreSnapshot, Daemon, binary_path, object_path, unused_port
 
