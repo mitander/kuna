@@ -27,6 +27,7 @@ from kuna_tooling.benchmark_steady import (
     check_service,
     steady,
 )
+from kuna_tooling.evidence_json import array, object_record
 
 
 class ManualClock:
@@ -63,63 +64,52 @@ class ImmediateWorkers:
         return result
 
 
-class HeldFuture(Future[T]):
-    """Publish a finished worker's result at the scripted release or when joined."""
-
-    def __init__(self, value: T) -> None:
-        super().__init__()
-        self.value = value
-
-    def release(self) -> None:
-        if not self.done():
-            self.set_result(self.value)
-
-    def result(self, timeout: float | None = None) -> T:
-        self.release()
-        return super().result(timeout)
-
-
-class HeldWorkers(ImmediateWorkers):
+class HeldWorkers:
     def __init__(self) -> None:
-        super().__init__(4)
-        self.releases: list[Callable[[], None]] = []
-        self.finished: list[Callable[[], bool]] = []
+        self.pending: list[tuple[Future[Operation], Operation]] = []
 
-    def submit(self, job: Callable[..., T], *args: object, **kwargs: object) -> Future[T]:
-        future = HeldFuture(job(*args, **kwargs))
-        self.releases.append(future.release)
-        self.finished.append(future.done)
+    def __enter__(self) -> "HeldWorkers":
+        return self
+
+    def submit(self, job: Callable[..., Operation], item: Work, *, due: float) -> Future[Operation]:
+        future: Future[Operation] = Future()
+        self.pending.append((future, job(item, due=due)))
         return future
 
+    def complete_first(self) -> None:
+        future, observation = self.pending.pop(0)
+        future.set_result(observation)
+
     def __exit__(self, *_exception: object) -> None:
-        for release in self.releases:
-            release()
+        while self.pending:
+            self.complete_first()
+
+
+def timing_observation(item: Work) -> Operation:
+    method, value = item
+    return {
+        "phase": "steady",
+        "method": method,
+        "key": value.key,
+        "version": value.version,
+        "body_bytes": value.size_bytes,
+        "status": 200 if method == "GET" else 201,
+        "response_bytes": value.size_bytes if method == "GET" else 0,
+        "request_sha256": None,
+        "response_sha256": "timing observation",
+        "outcome": "success",
+        "elapsed_ms": 100,
+    }
 
 
 class ConsumerFixture:
-    def __init__(self) -> None:
-        self.attempts: list[tuple[Work, float | None]] = []
+    def __init__(self, clock: ManualClock) -> None:
+        self.clock = clock
+        self.attempts: list[tuple[Work, float | None, float]] = []
 
     def operation(self, item: Work, *, due: float | None = None) -> Operation:
-        self.attempts.append((item, due))
-        method, value = item
-        return {
-            "phase": "steady",
-            "method": method,
-            "key": value.key,
-            "version": value.version,
-            "body_bytes": value.size_bytes,
-            "status": 200 if method == "GET" else 201,
-            "response_bytes": value.size_bytes if method == "GET" else 0,
-            "request_sha256": hashlib.sha256(value.payload()).hexdigest()
-            if method == "PUT"
-            else None,
-            "response_sha256": hashlib.sha256(
-                value.payload() if method == "GET" else b""
-            ).hexdigest(),
-            "outcome": "success",
-            "elapsed_ms": 100,
-        }
+        self.attempts.append((item, due, self.clock.now))
+        return timing_observation(item)
 
 
 class ObserverFixture:
@@ -229,14 +219,26 @@ class CapacityPlanTests(unittest.TestCase):
     def test_observer_uses_the_same_round_boundaries_as_the_consumer(self) -> None:
         _, plan, _ = workload("entry")
         clock = ManualClock()
-        consumer, observer = ConsumerFixture(), ObserverFixture(clock)
+        consumer, observer = ConsumerFixture(clock), ObserverFixture(clock)
         record: dict[str, object] = {}
         with (
             patch("kuna_tooling.benchmark_steady.time", clock),
             patch("kuna_tooling.benchmark_steady.ThreadPoolExecutor", ImmediateWorkers),
         ):
             steady(consumer, observer, "entry", plan, record)
-        self.assertEqual(consumer.attempts, [(item, 10 + i / 2) for i, item in enumerate(plan)])
+        self.assertEqual(
+            consumer.attempts, [(item, 10 + i / 2, 10 + i / 2) for i, item in enumerate(plan)]
+        )
+        offers = [object_record(row) for row in array(record["offered"])]
+        self.assertEqual(
+            [(row["scheduled"], row["offered"], row["submitted"]) for row in offers],
+            [(i / 2, i / 2, i / 2) for i in range(1200)],
+        )
+        samples = [object_record(row) for row in array(record["samples"])]
+        self.assertEqual(
+            [(row["round"], row["time"], row["received_seconds"]) for row in samples],
+            [(i, 10 + i * 3, i * 3) for i in range(1, 201)],
+        )
         self.assertEqual(observer.rounds, [("entry", 10 + 3 * i, 42) for i in range(1, 201)])
         self.assertEqual(
             observer.replacements,
@@ -251,7 +253,7 @@ class CapacityPlanTests(unittest.TestCase):
         clock = ManualClock()
         observer = ObserverFixture(clock)
         for row in ({"time": 13}, {**observer.sample("entry", 13, 42), "live_entries": 243}):
-            consumer = ConsumerFixture()
+            consumer = ConsumerFixture(clock)
             with (
                 patch("kuna_tooling.benchmark_steady.time", clock),
                 patch("kuna_tooling.benchmark_steady.ThreadPoolExecutor", ImmediateWorkers),
@@ -310,7 +312,8 @@ class CapacityPlanTests(unittest.TestCase):
 
     def test_bad_status_and_digest_cannot_pass_as_success(self) -> None:
         plan = [("GET", Value(7, 4))]
-        result = ConsumerFixture().operation(plan[0])
+        result = timing_observation(plan[0])
+        result["response_sha256"] = hashlib.sha256(plan[0][1].payload()).hexdigest()
         check_operations(plan, [result])
         check_body_digests(plan, [result])
         result["status"] = 500
@@ -322,18 +325,17 @@ class CapacityPlanTests(unittest.TestCase):
             check_body_digests(plan, [result])
 
     def test_old_bytes_do_not_qualify_as_replacement_puts(self) -> None:
-        _, plan, _ = workload("entry")
-        replacement = plan[3]
-        old = replace(replacement[1], version=0).payload()
-        with patch.object(type(replacement[1]), "payload", return_value=old):
-            observation = ConsumerFixture().operation(replacement)
+        replacement = ("PUT", Value(7, 4, version=1))
+        observation = timing_observation(replacement)
+        observation["request_sha256"] = hashlib.sha256(Value(7, 4).payload()).hexdigest()
+        observation["response_sha256"] = hashlib.sha256(b"").hexdigest()
         with self.assertRaisesRegex(ValueError, "wrong request digest"):
             check_body_digests([replacement], [observation])
 
     def test_sixteen_reads_of_one_retained_object_do_not_qualify(self) -> None:
         _, _, retained = workload("entry")
         plan = [("GET", value) for value in retained]
-        result = ConsumerFixture().operation(plan[0])
+        result = timing_observation(plan[0])
         with self.assertRaisesRegex(ValueError, "wrong or unsuccessful"):
             check_operations(plan, [result] * 16)
 
@@ -343,14 +345,14 @@ class CapacityPlanTests(unittest.TestCase):
         def run(free_one: bool) -> None:
             data = HeldWorkers()
             clock = ManualClock()
-            consumer, observer = ConsumerFixture(), ObserverFixture(clock)
+            consumer, observer = ConsumerFixture(clock), ObserverFixture(clock)
             record: dict[str, object] = {}
             sleep = clock.sleep
 
             def advance(seconds: float) -> None:
                 sleep(seconds)
-                if free_one and clock.now == 12 and len(data.releases) == 4:
-                    data.releases[0]()
+                if free_one and clock.now == 12 and len(data.pending) == 4:
+                    data.complete_first()
 
             accepted = 5 if free_one else 4
             with (
@@ -358,13 +360,20 @@ class CapacityPlanTests(unittest.TestCase):
                 patch("kuna_tooling.benchmark_steady.time", clock),
                 patch(
                     "kuna_tooling.benchmark_steady.ThreadPoolExecutor",
-                    side_effect=[data, ImmediateWorkers(1)],
+                    side_effect=[ImmediateWorkers(1), data],
                 ),
                 self.assertRaisesRegex(ValueError, f"missed offer {accepted}"),
             ):
                 steady(consumer, observer, "entry", plan, record)
-            self.assertEqual(consumer.attempts, [(plan[i], 10 + i / 2) for i in range(accepted)])
-            self.assertTrue(all(done() for done in data.finished))
+            self.assertEqual(
+                consumer.attempts, [(plan[i], 10 + i / 2, 10 + i / 2) for i in range(accepted)]
+            )
+            offers = [object_record(row) for row in array(record["offered"])]
+            self.assertEqual(
+                [row["submitted"] for row in offers], [i / 2 for i in range(accepted)] + [None]
+            )
+            self.assertEqual(["result" in row for row in offers], [True] * accepted + [False])
+            self.assertFalse(data.pending)
             self.assertNotIn("final", record)
             self.assertIsNone(observer.quiet_deadline)
 
@@ -374,7 +383,7 @@ class CapacityPlanTests(unittest.TestCase):
     def test_late_replacement_observation_cannot_move_the_offer(self) -> None:
         _, plan, _ = workload("byte")
         clock = ManualClock()
-        consumer, observer = ConsumerFixture(), ObserverFixture(clock, replacement_delay=0.5)
+        consumer, observer = ConsumerFixture(clock), ObserverFixture(clock, replacement_delay=0.5)
         record: dict[str, object] = {}
         with (
             patch("kuna_tooling.benchmark_steady.time", clock),
@@ -383,5 +392,7 @@ class CapacityPlanTests(unittest.TestCase):
         ):
             steady(consumer, observer, "byte", plan, record)
         self.assertEqual(len(consumer.attempts), 3)
+        offers = [object_record(row) for row in array(record["offered"])]
+        self.assertEqual([row["submitted"] for row in offers], [0, 0.5, 1, None])
         self.assertNotIn("final", record)
         self.assertIsNone(observer.quiet_deadline)

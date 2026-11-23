@@ -472,13 +472,14 @@ def trial(
         require_store(daemon.root, expected)["metadata_records"] == len(seed),
         "incomplete population",
     )
-    steady(
+    results = steady(
         Window(proxy, "steady", deadline, ops),
         LoopbackObserver(daemon, proxy),
         pressure,
         plan,
         record,
     )
+    check_body_digests(plan, results)
     expected.update((v.key, v) for method, v in plan if method == "PUT")
     retention = [("GET", value) for value in retained]
     Window(proxy, "retention", deadline, ops).batch(retention, 4)

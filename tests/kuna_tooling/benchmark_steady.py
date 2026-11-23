@@ -95,7 +95,7 @@ def steady(
     pressure: Pressure,
     plan: list[Work],
     record: dict[str, object],
-) -> None:
+) -> list[Operation]:
     require(len(plan) == 1200, "missing required work")
     initial = observer.resources()
     initial_cpu = check_resources(initial)
@@ -115,52 +115,53 @@ def steady(
         check_round(row, pressure, initial_cpu)
         return {**row, "round": sequence // 6, "received_seconds": received - origin}
 
-    with ThreadPoolExecutor(4) as data, ThreadPoolExecutor(1) as observations:
+    with ThreadPoolExecutor(1) as observations:
         try:
-            for i in range(1201):
-                due = origin + i * OFFER_INTERVAL_SECONDS
-                time.sleep(max(0, due - time.monotonic()))
-                for future in list(pending):
-                    if future.done():
-                        seq = pending.pop(future)
-                        ordered[seq] = result = future.result()
-                        offers[seq]["result"] = result
-                        require(
-                            result["outcome"] == "success" and result["elapsed_ms"] <= 5000,
-                            f"required operation {seq} failed: {result}",
-                        )
-                if probe is not None and probe.done():
-                    samples.append(probe.result())
-                    probe = None
-                if i and i % 6 == 0:
-                    require(probe is None, "previous round observation unfinished")
-                    probe = observations.submit(sample_round, i, due)
-                if i == 1200:
-                    break
-                method, value = plan[i]
-                offered = time.monotonic()
-                offers.append(
-                    {
-                        "sequence": i,
-                        "scheduled": i * OFFER_INTERVAL_SECONDS,
-                        "offered": offered - origin,
-                        "submitted": None,
-                        "method": method,
-                        "key": value.key,
-                        "version": value.version,
-                        "bytes": value.size_bytes,
-                    }
-                )
-                offer_deadline = due + OFFER_INTERVAL_SECONDS
-                require(offered < offer_deadline and len(pending) < 4, f"missed offer {i}")
-                if method == "PUT" and value.version:
-                    observer.observe_replacement_offer(value.key, offer_deadline)
-                    require(time.monotonic() < offer_deadline, f"missed offer {i}")
-                submitted = time.monotonic()
-                require(submitted < offer_deadline, f"missed offer {i}")
-                future = data.submit(consumer.operation, plan[i], due=due)
-                offers[-1]["submitted"] = submitted - origin
-                pending[future] = i
+            with ThreadPoolExecutor(4) as data:
+                for i in range(1201):
+                    due = origin + i * OFFER_INTERVAL_SECONDS
+                    time.sleep(max(0, due - time.monotonic()))
+                    for future in list(pending):
+                        if future.done():
+                            seq = pending.pop(future)
+                            ordered[seq] = result = future.result()
+                            offers[seq]["result"] = result
+                            require(
+                                result["outcome"] == "success" and result["elapsed_ms"] <= 5000,
+                                f"required operation {seq} failed: {result}",
+                            )
+                    if probe is not None and probe.done():
+                        samples.append(probe.result())
+                        probe = None
+                    if i and i % 6 == 0:
+                        require(probe is None, "previous round observation unfinished")
+                        probe = observations.submit(sample_round, i, due)
+                    if i == 1200:
+                        break
+                    method, value = plan[i]
+                    offered = time.monotonic()
+                    offers.append(
+                        {
+                            "sequence": i,
+                            "scheduled": i * OFFER_INTERVAL_SECONDS,
+                            "offered": offered - origin,
+                            "submitted": None,
+                            "method": method,
+                            "key": value.key,
+                            "version": value.version,
+                            "bytes": value.size_bytes,
+                        }
+                    )
+                    offer_deadline = due + OFFER_INTERVAL_SECONDS
+                    require(offered < offer_deadline and len(pending) < 4, f"missed offer {i}")
+                    if method == "PUT" and value.version:
+                        observer.observe_replacement_offer(value.key, offer_deadline)
+                        require(time.monotonic() < offer_deadline, f"missed offer {i}")
+                    submitted = time.monotonic()
+                    require(submitted < offer_deadline, f"missed offer {i}")
+                    future = data.submit(consumer.operation, plan[i], due=due)
+                    offers[-1]["submitted"] = submitted - origin
+                    pending[future] = i
         finally:
             for future, seq in pending.items():
                 ordered[seq] = future.result()
@@ -175,12 +176,13 @@ def steady(
         and 0 <= check_resources(final) - initial_cpu <= 900,
         "missing round observations or CPU breach",
     )
-    check_service(plan, [ordered[i] for i in sorted(ordered)])
+    results = [ordered[i] for i in sorted(ordered)]
+    check_service(plan, results)
     last_completion = origin + max(
         i * OFFER_INTERVAL_SECONDS + r["elapsed_ms"] / 1000 for i, r in ordered.items()
     )
     observer.quiet(last_completion + 5)
-    check_body_digests(plan, [ordered[i] for i in sorted(ordered)])
+    return results
 
 
 def check_body_digests(plan: list[Work], results: list[Operation]) -> None:
