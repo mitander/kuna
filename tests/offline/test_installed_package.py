@@ -175,6 +175,34 @@ class InstalledPackageTests(unittest.TestCase):
                     stop_service.assert_called_once()
                     clear.assert_called_once()
 
+    def test_final_stop_cannot_reset_the_removal_inventory(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = InstalledTrial(root / "archive", "0" * 64, root / "results")
+            trial.release = root / "release"
+            (trial.release / "bin").mkdir(parents=True)
+            (trial.release / "bin/kuna").touch()
+            store = root / "store"
+            store.mkdir()
+            value = store / ("a" * 64)
+            value.write_bytes(b"saved")
+            with (
+                patch("test_installed_package.CURRENT", root / "current"),
+                patch("test_installed_package.STORE", store),
+                patch("test_installed_package.INSTANCE", root / "instance"),
+                patch("test_installed_package.UNITS", ()),
+                patch("test_installed_package.command") as command,
+                patch.object(trial, "verify_release"),
+                patch.object(trial, "failed_start"),
+                patch.object(trial, "start"),
+                patch.object(trial, "check_value"),
+                patch("test_installed_package.stop_and_clear", side_effect=value.unlink),
+                self.assertRaisesRegex(RuntimeError, "final stop changed storage"),
+            ):
+                trial.replace_and_remove()
+            command.assert_not_called()
+            self.assertFalse((root / "unrelated.keep").exists())
+
     def test_uncertain_retirement_prevents_configuration_restoration(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -756,7 +756,7 @@ class InstalledTrial:
         self.start()
         self.check_value()
         stop_and_clear()
-        before = inventory()
+        access.require(inventory() == before, "replacement or final stop changed storage")
         foreign = INSTANCE.parent / "unrelated.keep"
         foreign.write_bytes(b"not owned by removal")
         for name in UNITS:
