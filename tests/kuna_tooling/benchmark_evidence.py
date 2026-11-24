@@ -24,7 +24,6 @@ def benchmark_windows() -> list[tuple[str, int, int, int, bool, bool]]:
         ("GET", 65536, 8, 128, False, False),
         ("GET", 1048576, 1, 16, False, False),
         ("PUT", 65536, 8, 384, True, False),
-        ("PUT", 65536, 8, 384, True, False),
         ("PUT", 65536, 8, 384, True, True),
     ]
 
@@ -113,10 +112,11 @@ def verify_benchmark(
     )
     require(len(repetitions) == repetition_count, "benchmark repetition count differs")
 
+    expected_windows = benchmark_windows()
     for windows in repetitions:
-        require(len(windows) == 18, "incomplete benchmark windows")
+        require(len(windows) == len(expected_windows), "incomplete benchmark windows")
         for window_index, (window, expected_window) in enumerate(
-            zip(windows, benchmark_windows(), strict=True)
+            zip(windows, expected_windows, strict=True)
         ):
             require(
                 tuple(

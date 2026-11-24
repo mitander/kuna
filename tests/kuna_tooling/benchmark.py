@@ -71,67 +71,52 @@ def require_bounded_allocations(
 
 def benchmark(evidence: Path) -> list[WorkloadResult | InspectionPairResult]:
     results: list[WorkloadResult | InspectionPairResult] = []
-    for pressure in (False, True):
-        with FixtureResources() as resources:
-            root = resources.directory(prefix=f"kuna-bench-transfer-{pressure}-")
-            window_plan = (
-                [(65536, 8, 384, "PUT")]
-                if pressure
-                else [
-                    (size_bytes, concurrency, operation_count, method)
-                    for size_bytes, operation_count in ((4096, 64), (1048576, 32), (8388608, 16))
-                    for concurrency in (1, 8)
-                    for method in ("PUT", "GET")
-                ]
+    with FixtureResources() as resources:
+        root = resources.directory(prefix="kuna-bench-transfer-")
+        window_plan = [
+            (size_bytes, concurrency, operation_count, method)
+            for size_bytes, operation_count in ((4096, 64), (1048576, 32), (8388608, 16))
+            for concurrency in (1, 8)
+            for method in ("PUT", "GET")
+        ]
+
+        daemon = Daemon(root, disk_bytes_max=TRANSFER_QUOTA_BYTES)
+        resources.callback(daemon.stop)
+        daemon.start()
+        if daemon.process is None:
+            raise RuntimeError("benchmark daemon did not start")
+
+        initial_capture = capture(daemon.port)
+        write_json(evidence / "bench-initial-capture-False.json", initial_capture)
+
+        for size_bytes, concurrency, operation_count, method in window_plan:
+            result = workload(
+                daemon.port, daemon.process.pid, size_bytes, concurrency, operation_count, method
             )
-            disk_bytes_max = PRESSURE_QUOTA_BYTES if pressure else TRANSFER_QUOTA_BYTES
+            if result["successful"] != operation_count:
+                raise RuntimeError("benchmark did not make expected healthy progress")
+            results.append(result)
 
-            daemon = Daemon(root, disk_bytes_max=disk_bytes_max)
-            resources.callback(daemon.stop)
-            daemon.start()
-            if daemon.process is None:
-                raise RuntimeError("benchmark daemon did not start")
+        for method in ("PUT", "GET"):
+            result = workload(daemon.port, daemon.process.pid, 65536, 8, 128, method, key_count=16)
+            if result["successful"] != 128:
+                raise RuntimeError("reuse benchmark did not make healthy progress")
+            results.append(result)
 
-            initial_capture = capture(daemon.port)
-            write_json(evidence / f"bench-initial-capture-{pressure}.json", initial_capture)
+        result = workload(
+            daemon.port, daemon.process.pid, 1048576, 1, 16, "GET", cold_pages_root=root
+        )
+        if result["successful"] != 16:
+            raise RuntimeError("cold-advised benchmark did not make healthy progress")
+        results.append(result)
 
-            for size_bytes, concurrency, operation_count, method in window_plan:
-                result = workload(
-                    daemon.port,
-                    daemon.process.pid,
-                    size_bytes,
-                    concurrency,
-                    operation_count,
-                    method,
-                    pressure=pressure,
-                )
-                successful_count = result["successful"]
-                if successful_count == 0 or (not pressure and successful_count != operation_count):
-                    raise RuntimeError("benchmark did not make expected healthy progress")
-                results.append(result)
+        final_capture = capture(daemon.port)
+        write_json(evidence / "bench-capture-False.json", final_capture)
+        require_bounded_allocations(initial_capture, final_capture)
+        write_json(evidence / "benchmark.json", results)
 
-            if not pressure:
-                for method in ("PUT", "GET"):
-                    result = workload(
-                        daemon.port, daemon.process.pid, 65536, 8, 128, method, key_count=16
-                    )
-                    if result["successful"] != 128:
-                        raise RuntimeError("reuse benchmark did not make healthy progress")
-                    results.append(result)
-
-                result = workload(
-                    daemon.port, daemon.process.pid, 1048576, 1, 16, "GET", cold_pages_root=root
-                )
-                if result["successful"] != 16:
-                    raise RuntimeError("cold-advised benchmark did not make healthy progress")
-                results.append(result)
-
-            final_capture = capture(daemon.port)
-            write_json(evidence / f"bench-capture-{pressure}.json", final_capture)
-            require_bounded_allocations(initial_capture, final_capture)
-            write_json(evidence / "benchmark.json", results)
-
-    # Start with matching empty stores and uploads. Timing includes the extra HTTP round trips.
+    # The no-inspection arm is also the ordinary pressure window.
+    # Matching empty stores isolate the cost of the extra HTTP round trips.
     for is_inspection_enabled in (False, True):
         with FixtureResources() as resources:
             root = resources.directory(prefix=f"kuna-bench-inspection-{is_inspection_enabled}-")

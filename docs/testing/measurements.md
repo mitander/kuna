@@ -178,13 +178,13 @@ The workloads exercise different costs:
 - **Transfer:** PUT/GET of 4 KiB, 1 MiB and 8 MiB values at concurrency 1 and 8.
 - **Hot set:** 128 operations over 16 keys, including repeated PUT and GET.
 - **Cold-page advice:** GET after syncing owned files and requesting `POSIX_FADV_DONTNEED`.
-- **Pressure:** 64 KiB objects beyond the 16 MiB quota and metadata capacity.
-- **Inspection pair:** matched empty-store pressure on fresh servers, with and without inspection
-  after every PUT.
+- **Pressure and inspection pair:** 64 KiB objects beyond the 16 MiB quota and metadata capacity.
+  Run on two fresh servers, with and without inspection after every PUT. The no-inspection arm also
+  supplies the ordinary pressure result.
 
 Transfer windows share a store within a repetition. A first offered value isn't necessarily newly
-stored. Records keep cardinality, size distribution, unique payload bytes and offered reuse/
-replacement counts so that distinction remains visible.
+stored. Cardinality and reuse count the paths passed to timed data requests, even on failed
+attempts. They exclude GET preparation and inspection.
 
 ### Outcome classification
 

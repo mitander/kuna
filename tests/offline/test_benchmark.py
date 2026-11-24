@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -205,8 +205,8 @@ class BenchmarkCommandTests(unittest.TestCase):
             repetitions: Sequence[Sequence[Mapping[str, object]]],
             configuration: Mapping[str, object],
         ) -> None:
-            self.assertEqual(self.daemon.return_value.start.call_count, 4)
-            self.assertEqual(self.daemon.return_value.stop.call_count, 4)
+            self.assertEqual(self.daemon.return_value.start.call_count, 3)
+            self.assertEqual(self.daemon.return_value.stop.call_count, 3)
             self.assertFalse((self.root / "run/benchmark-completed.json").exists())
             verify_benchmark(repetitions, configuration)
             accepted.append(len(repetitions))
@@ -226,9 +226,13 @@ class BenchmarkCommandTests(unittest.TestCase):
         )
         repetition = evidence / "bench-repeat-0"
         windows = json.loads((repetition / "benchmark.json").read_text())
-        self.assertEqual(len(windows), 18)
-        self.assertEqual(windows[-1]["comparison"], "inspection_pair")
-        self.assertTrue((repetition / "inspection-True-capture.json").exists())
+        self.assertEqual(len(windows), 17)
+        self.assertEqual(
+            [window["inspection"] for window in windows if window["pressure"]], [False, True]
+        )
+        for arm in (False, True):
+            self.assertTrue((repetition / f"inspection-initial-{arm}-capture.json").exists())
+            self.assertTrue((repetition / f"inspection-{arm}-capture.json").exists())
 
     def test_retired_baseline_fails_before_work(self) -> None:
         with (
@@ -241,7 +245,7 @@ class BenchmarkCommandTests(unittest.TestCase):
 
     def test_capacity_extension_finishes_before_completion(self) -> None:
         def extension(evidence: Path) -> None:
-            self.assertEqual(self.daemon.return_value.stop.call_count, 4)
+            self.assertEqual(self.daemon.return_value.stop.call_count, 3)
             self.assertFalse((evidence / "benchmark-completed.json").exists())
 
         with (
@@ -305,7 +309,7 @@ class BenchmarkCommandTests(unittest.TestCase):
             ),
             (0, "cardinality/size/reuse", {"workload": {"expected_digest_bytes": 0}}),
             (14, "cold-page advice", {"workload": {"page_advice_files": 0}}),
-            (17, "matched inspection pair", {"initial_store": "retained"}),
+            (16, "matched inspection pair", {"initial_store": "retained"}),
             (0, "workload differs", {"operations": 0}),
         )
         for case, (index, error, fields) in enumerate(cases):
@@ -339,8 +343,65 @@ class BenchmarkCommandTests(unittest.TestCase):
             self.daemon.return_value.start.call_count, self.daemon.return_value.stop.call_count
         )
 
+    def _collapsed_hot_set(self, method: str) -> WorkloadResult:
+        timed_path: str | None = None
+        requests: list[tuple[str, str]] = []
+        payload_digests: dict[str, bytes] = {}
+
+        def map_to_first_path(
+            execute: Callable[[str], object], batch_paths: Iterable[str]
+        ) -> Iterator[object]:
+            nonlocal timed_path
+            for path in batch_paths:
+                if timed_path is None:
+                    timed_path = path
+                yield execute(timed_path)
+
+        def receive(_port: int, method: str, path: str, body: bytes | None) -> ResponseObservation:
+            requests.append((method, path))
+            if method == "GET":
+                return ResponseObservation(200, 65536, payload_digests[path])
+            assert body is not None
+            payload_digests[path] = hashlib.sha256(body).digest()
+            return ResponseObservation(201, 0, hashlib.sha256(b"").digest())
+
+        with (
+            patch(
+                "kuna_tooling.benchmark_workload.concurrent.futures.ThreadPoolExecutor"
+            ) as executor,
+            patch("kuna_tooling.benchmark_workload.request", side_effect=receive),
+            patch("kuna_tooling.benchmark_workload.process_usage", return_value={"cpu_seconds": 0}),
+        ):
+            executor.return_value.__enter__.return_value.map.side_effect = map_to_first_path
+            result = workload(0, 0, 65536, 8, 128, method, key_count=16)
+
+        self.assertEqual(result["successful"], 128)
+        timed_requests = [path for verb, path in requests if verb == method]
+        self.assertEqual(len(timed_requests), 128)
+        self.assertEqual(len(set(timed_requests)), 1)
+        self.assertEqual(len(payload_digests), 16 if method == "GET" else 1)
+        return result
+
+    def test_successful_one_path_hot_set_prevents_completion(self) -> None:
+        for window_index, method in ((12, "PUT"), (13, "GET")):
+
+            def run_with_collapsed_hot_set(
+                evidence: Path, *, window_index: int = window_index, method: str = method
+            ) -> list[Mapping[str, object]]:
+                windows: list[Mapping[str, object]] = list(benchmark(evidence))
+                windows[window_index] = self._collapsed_hot_set(method)
+                return windows
+
+            with (
+                self.subTest(method=method),
+                patch("kuna_tooling.benchmark.benchmark", side_effect=run_with_collapsed_hot_set),
+            ):
+                with self.assertRaisesRegex(ValueError, "cardinality/size/reuse"):
+                    self.run_command(method)
+                self.assertFalse((self.root / method / "benchmark-completed.json").exists())
+
     def test_empty_missing_windows_and_missing_repetitions_prevent_completion(self) -> None:
-        for count in (0, 17):
+        for count in (0, 16):
 
             def incomplete(evidence: Path, *, count: int = count) -> Sequence[Mapping[str, object]]:
                 return benchmark(evidence)[:count]
@@ -691,6 +752,9 @@ class BenchmarkObserverTests(unittest.TestCase):
                 self.requests.clear()
                 with_inspection = self.run_workload("PUT", pressure=True, include_inspection=True)
                 self.assertIsNotNone(with_inspection["inspection_p99_ms"])
+                self.assertEqual(
+                    with_inspection["workload"]["unique_keys"], len({path for _, path in puts})
+                )
                 self.assertEqual(with_inspection["statuses"], {str(status): 2})
                 self.assertEqual(
                     self.requests, [puts[0], ("GET", "/_inspect"), puts[1], ("GET", "/_inspect")]

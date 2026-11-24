@@ -143,12 +143,13 @@ def workload(
     }
     inspection_latencies_ms: list[float] = []
     status_counts: dict[str, int] = {}
+    attempted_paths: set[str] = set()
 
     server_usage_before = process_usage(pid)
     client_usage_before = process_usage(os.getpid())
     window_started_at_seconds = time.monotonic()
 
-    def execute_operation(path: str) -> tuple[float, int | None, str, float | None]:
+    def execute_operation(path: str) -> tuple[str, float, int | None, str, float | None]:
         request_started_at_seconds = time.monotonic()
         try:
             response = request(
@@ -172,7 +173,7 @@ def workload(
                 raise RuntimeError("inspection failed under pressure")
             inspection_latency_ms = (time.monotonic() - inspection_started_at_seconds) * 1000
 
-        return request_elapsed_ms, status, outcome, inspection_latency_ms
+        return path, request_elapsed_ms, status, outcome, inspection_latency_ms
 
     paths = list(payloads_by_path)
     # Drain each batch before submitting the next so the executor queue stays bounded.
@@ -180,9 +181,10 @@ def workload(
         for batch_start in range(0, operation_count, concurrency):
             batch_end = min(batch_start + concurrency, operation_count)
             batch_paths = [paths[index % key_count] for index in range(batch_start, batch_end)]
-            for request_elapsed_ms, status, outcome, inspection_latency_ms in workers.map(
+            for path, request_elapsed_ms, status, outcome, inspection_latency_ms in workers.map(
                 execute_operation, batch_paths
             ):
+                attempted_paths.add(path)
                 outcome_latencies_ms[outcome].append(request_elapsed_ms)
                 status_counts[str(status)] = status_counts.get(str(status), 0) + 1
                 if inspection_latency_ms is not None:
@@ -192,6 +194,8 @@ def workload(
     server_usage_after = process_usage(pid)
     client_usage_after = process_usage(os.getpid())
 
+    attempted_key_count = len(attempted_paths)
+    reused_operation_count = sum(status_counts.values()) - attempted_key_count
     successful_count = len(outcome_latencies_ms["success"])
     rejected_count = len(outcome_latencies_ms["rejection"])
     successful_body_bytes = successful_count * size_bytes
@@ -219,15 +223,15 @@ def workload(
             "load_model": "closed loop, bounded batches; no offered-rate capacity claim",
         },
         "workload": {
-            "unique_keys": key_count,
-            "size_distribution": [{"body_bytes": size_bytes, "objects": key_count}],
-            "unique_body_bytes": key_count * size_bytes,
+            "unique_keys": attempted_key_count,
+            "size_distribution": [{"body_bytes": size_bytes, "objects": attempted_key_count}],
+            "unique_body_bytes": attempted_key_count * size_bytes,
             "retained_payload_bytes": sum(map(len, payloads_by_path.values())),
-            "expected_digest_bytes": key_count * 32,
+            "expected_digest_bytes": len(expected_values_by_path) * 32,
             "preparation_seconds": preparation_elapsed_seconds,
-            "reused_operations": operation_count - key_count,
-            "first_offered_put_keys": key_count if method == "PUT" else 0,
-            "repeated_put_attempts": operation_count - key_count if method == "PUT" else 0,
+            "reused_operations": reused_operation_count,
+            "first_offered_put_keys": attempted_key_count if method == "PUT" else 0,
+            "repeated_put_attempts": reused_operation_count if method == "PUT" else 0,
             "store_history": "transfer windows share a store; first offered does not mean newly stored",
             "page_cache": (
                 "owned files synced then DONTNEED advised; eviction not verified"
