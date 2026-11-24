@@ -7,18 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from kuna_tooling.measurement import (
-    BinaryOutput,
-    measurement_identity,
-    process_usage,
-    require_output,
-    store_snapshot,
-)
+from kuna_tooling.measurement import measurement_identity, process_usage, store_snapshot
 from kuna_tooling.ripgrep import artifact_manifest
-
-
-class OutputWithHitCount(BinaryOutput):
-    cache_hits: int
 
 
 class ResourceObservationTests(unittest.TestCase):
@@ -145,11 +135,6 @@ class StoreObserverTests(unittest.TestCase):
             (root / ".upload-0-1").touch()
             with self.assertRaisesRegex(RuntimeError, "unsettled or unexpected files"):
                 store_snapshot(root)
-
-    def test_output_control_cannot_be_overridden_by_hit_counters(self) -> None:
-        result: OutputWithHitCount = {"binary_sha256": "wrong", "cache_hits": 999999}
-        with self.assertRaisesRegex(RuntimeError, "uncached control"):
-            require_output(result, "independent-expected")
 
 
 if __name__ == "__main__":

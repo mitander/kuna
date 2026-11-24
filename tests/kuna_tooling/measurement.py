@@ -55,11 +55,6 @@ def write_json(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
-def require_output(result: BinaryOutput, expected_sha256: str) -> None:
-    if result["binary_sha256"] != expected_sha256:
-        raise RuntimeError("compiler output differs from its uncached control")
-
-
 def store_snapshot(root: Path) -> StoreSnapshot:
     objects: dict[str, StoredObject] = {}
     probe: StoredObject | None = None
