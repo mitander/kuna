@@ -12,6 +12,7 @@ from kuna_tooling.client_evidence import (
     verify_workers,
     verify_writer,
 )
+from kuna_tooling.client_records import ProbeResult
 from kuna_tooling.evidence_json import object_record
 
 
@@ -55,21 +56,60 @@ def startup_trace(status: int = 201) -> list[dict[str, object]]:
     ]
 
 
-class ClientObservationTests(unittest.TestCase):
-    def writer(self) -> list[dict[str, object]]:
-        return [
-            build(name, hits=33 if name in ("warm", "crash-restart") else 0)
-            for name in (
-                "uncached-clean",
-                "populate",
-                "warm",
-                "crash-restart",
-                "empty-restart",
-            )
-        ]
+def writer_builds() -> list[dict[str, object]]:
+    return [
+        build(name, hits=33 if name in ("warm", "crash-restart") else 0)
+        for name in ("uncached-clean", "populate", "warm", "crash-restart", "empty-restart")
+    ]
 
+
+def writer_fault_history() -> tuple[list[dict[str, object]], ProbeResult, dict[str, object]]:
+    uncached_reference: ProbeResult = {
+        "argv": ["rustc", "cache_probe.rs"],
+        "exit_code": 0,
+        "seconds": 0.0,
+        "artifact_sha256": "c" * 64,
+        "artifact_manifest": {"libcache_probe.rlib": "c" * 64, "cache_probe.d": "d" * 64},
+    }
+    probes: dict[str, dict[str, object]] = {}
+    for name, hits, misses, writes, write_errors in (
+        ("interrupted", 0, 1, 0, 1),
+        ("repaired", 0, 1, 1, 0),
+        ("probe-warm", 1, 0, 0, 0),
+        ("invalid-source", 0, 1, 0, 0),
+        ("unavailable-runtime", 0, 1, 0, 0),
+        ("unavailable-startup", 0, 1, 0, 0),
+    ):
+        probes[name] = {
+            "name": name,
+            **deepcopy(uncached_reference),
+            "stats": {
+                "stats": {
+                    "cache_hits": {"counts": {"Rust": hits}},
+                    "cache_write_errors": write_errors,
+                    "cache_misses": {"counts": {"Rust": misses}},
+                    "cache_writes": writes,
+                }
+            },
+        }
+    probes["invalid-source"].update(
+        exit_code=1, artifact_sha256=None, artifact_manifest={"cache_probe.d": "d" * 64}
+    )
+    probes["unavailable-startup"]["exit_code"] = 1
+    records = [*writer_builds(), *probes.values()]
+    fault: dict[str, object] = {
+        "fault": "interrupted_upstream_put",
+        "method": "PUT",
+        "phase": "interrupted",
+        "forwarded_bytes": 1,
+        "request_bytes": 2,
+    }
+    return records, uncached_reference, fault
+
+
+class ClientObservationTests(unittest.TestCase):
     def test_writer_requires_all_builds_and_worker_local_nonempty_artifacts(self) -> None:
-        healthy = self.writer()
+        healthy = writer_builds()
         verify_writer(healthy)
         for index in range(5):
             with self.subTest(missing=index), self.assertRaisesRegex(ValueError, "inventory"):
@@ -101,7 +141,7 @@ class ClientObservationTests(unittest.TestCase):
     def test_writer_checks_population_restart_and_strict_writes(self) -> None:
         for index in range(1, 5):
             for change in ("hit", "write-error", "unsettled-write"):
-                records = self.writer()
+                records = writer_builds()
                 counters = object_record(object_record(records[index]["stats"])["stats"])
                 if change == "hit":
                     counters["cache_hits"] = {"counts": {"Rust": 1}}
@@ -208,45 +248,7 @@ class ClientObservationTests(unittest.TestCase):
             verify_startup(traces)
 
     def test_faults_use_uncached_probe_not_mutual_agreement_and_reject_invalid_output(self) -> None:
-        uncached_reference = {
-            "exit_code": 0,
-            "artifact_sha256": "c" * 64,
-            "artifact_manifest": {"libcache_probe.rlib": "c" * 64, "cache_probe.d": "d" * 64},
-        }
-        writer_builds = self.writer()
-        probes: dict[str, dict[str, object]] = {}
-        for name, hits, misses, writes, write_errors in (
-            ("interrupted", 0, 1, 0, 1),
-            ("repaired", 0, 1, 1, 0),
-            ("probe-warm", 1, 0, 0, 0),
-            ("invalid-source", 0, 1, 0, 0),
-            ("unavailable-runtime", 0, 1, 0, 0),
-            ("unavailable-startup", 0, 1, 0, 0),
-        ):
-            probes[name] = {
-                "name": name,
-                **deepcopy(uncached_reference),
-                "stats": {
-                    "stats": {
-                        "cache_hits": {"counts": {"Rust": hits}},
-                        "cache_write_errors": write_errors,
-                        "cache_misses": {"counts": {"Rust": misses}},
-                        "cache_writes": writes,
-                    }
-                },
-            }
-        probes["invalid-source"].update(
-            exit_code=1, artifact_sha256=None, artifact_manifest={"cache_probe.d": "d" * 64}
-        )
-        probes["unavailable-startup"]["exit_code"] = 1
-        records = [*writer_builds, *probes.values()]
-        fault = {
-            "fault": "interrupted_upstream_put",
-            "method": "PUT",
-            "phase": "interrupted",
-            "forwarded_bytes": 1,
-            "request_bytes": 2,
-        }
+        records, uncached_reference, fault = writer_fault_history()
         verify_faults(records, uncached_reference, [fault], b"error[E0425]")
 
         for change in (
@@ -264,7 +266,7 @@ class ClientObservationTests(unittest.TestCase):
                 verify_faults(changed, uncached_reference, [fault], b"error[E0425]")
 
         changed = deepcopy(records)
-        for record in changed[len(writer_builds) :]:
+        for record in changed:
             if record["name"] in ("interrupted", "repaired", "probe-warm", "unavailable-runtime"):
                 record["artifact_sha256"] = "e" * 64
         with self.assertRaisesRegex(ValueError, "uncached control"):
@@ -299,7 +301,7 @@ class ClientObservationTests(unittest.TestCase):
         records[2] = build("reader-miss", worker="b", errors=32)
         with self.assertRaises(ValueError):
             verify_reader(records, build("writer-reference"))
-        writer = self.writer()
+        writer = writer_builds()
         writer[1] = build("populate", errors=33)
         with self.assertRaises(ValueError):
             verify_writer(writer)

@@ -20,13 +20,14 @@ from unittest.mock import Mock, patch
 from kuna_tooling.client import ClientSuite, run
 from kuna_tooling.client_command import ClientCommands
 from kuna_tooling.client_fixture import ClientFixture
+from kuna_tooling.client_records import ProbeResult
 from kuna_tooling.compiler_probe import CompilerProbe
 from kuna_tooling.protected_client import run as protected_run
 from kuna_tooling.resources import FixtureResources
 from kuna_tooling.ripgrep import RipgrepWorkload
 from kuna_tooling.sccache import SccacheSession, client_processes
 
-from .test_client_evidence import build, startup_trace
+from .test_client_evidence import build, startup_trace, writer_fault_history
 
 
 class ClientTests(unittest.TestCase):
@@ -104,7 +105,8 @@ class ClientTests(unittest.TestCase):
             completion_path = evidence / "client-completed.json"
             worker_roots: list[Path] = []
             backend_daemon = Mock()
-            routes = [Mock(records=startup_trace()), Mock(records=startup_trace())]
+            writer_records, probe_reference, fault = writer_fault_history()
+            routes = [Mock(records=[*startup_trace(), fault]), Mock(records=startup_trace(409))]
             if defect == "absent-traffic":
                 routes[1].records.clear()
 
@@ -116,7 +118,7 @@ class ClientTests(unittest.TestCase):
 
             def exercise(
                 writer_suite: ClientSuite, second_worker: ClientFixture, _evidence: Path
-            ) -> Mock:
+            ) -> ProbeResult:
                 if defect is None:
                     observed_roots: set[Path] = set()
                     for worker in (writer_suite.fixture, second_worker):
@@ -134,20 +136,27 @@ class ClientTests(unittest.TestCase):
                     socket_root = Path(worker.session.environment()["SCCACHE_SERVER_UDS"]).parent
                     worker_roots.extend((socket_root, worker.source_root))
                     self.addCleanup(shutil.rmtree, socket_root, ignore_errors=True)
+                writer_suite.fixture.results.extend(writer_records)
                 (writer_suite.fixture.evidence / "invalid-source.log").write_bytes(b"E0425")
+                if defect != "absent-builds":
+                    second_worker.results.extend(
+                        build(name, worker="b", hits=33 if name == "warm" else 0)
+                        for name in ("uncached-clean", "populate", "warm")
+                    )
                 writer_suite.daemon = backend_daemon
-                return Mock()
+                return probe_reference
 
             backend_daemon.stop.side_effect = retire
             with (
                 patch("kuna_tooling.client.unused_port", return_value=12345),
                 patch("kuna_tooling.client_fixture.TraceProxy", side_effect=routes) as trace,
                 patch("kuna_tooling.client._exercise_workers", side_effect=exercise),
-                patch("kuna_tooling.client.verify_faults"),
                 self.assertRaisesRegex(RuntimeError, "retirement unavailable")
                 if defect == "retirement"
                 else self.assertRaisesRegex(ValueError, "simultaneous")
                 if defect == "absent-traffic"
+                else self.assertRaisesRegex(ValueError, "second worker build inventory")
+                if defect == "absent-builds"
                 else nullcontext(),
             ):
                 run(source, evidence)
@@ -160,7 +169,7 @@ class ClientTests(unittest.TestCase):
             for route in routes:
                 route.stop.assert_called_once()
 
-        for defect in (None, "absent-traffic", "retirement"):
+        for defect in (None, "absent-traffic", "absent-builds", "retirement"):
             with self.subTest(defect=defect):
                 check(defect)
 

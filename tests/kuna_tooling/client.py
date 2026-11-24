@@ -270,7 +270,6 @@ def _exercise_workers(
     writer_suite.run()
 
     _build_reference_populate_and_warm(RipgrepWorkload(second_worker))
-    verify_worker(second_worker.results)
 
     _start_simultaneous_probes(writer_worker, second_worker)
     return writer_suite.faults()
@@ -297,6 +296,7 @@ def run(source_root: Path, evidence: Path) -> None:
         EvidenceFiles(writer_worker.evidence).read("invalid-source.log"),
     )
     verify_startup([writer_worker.proxy.records, second_worker.proxy.records])
+    verify_worker(second_worker.results)
     write_json(evidence / "client-completed.json", {"completed": True})
 
 
