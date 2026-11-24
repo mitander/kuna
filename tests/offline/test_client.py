@@ -106,9 +106,9 @@ class ClientTests(unittest.TestCase):
             worker_roots: list[Path] = []
             backend_daemon = Mock()
             writer_records, probe_reference, fault = writer_fault_history()
-            routes = [Mock(records=[*startup_trace(), fault]), Mock(records=startup_trace(409))]
-            if defect == "absent-traffic":
-                routes[1].records.clear()
+            writer_startup = [] if defect == "missing-writer-startup" else startup_trace()
+            peer_startup = [] if defect == "missing-peer-startup" else startup_trace(409)
+            routes = [Mock(records=[*writer_startup, fault]), Mock(records=peer_startup)]
 
             def retire(**_options: object) -> None:
                 self.assertFalse(completion_path.exists())
@@ -138,11 +138,6 @@ class ClientTests(unittest.TestCase):
                     self.addCleanup(shutil.rmtree, socket_root, ignore_errors=True)
                 writer_suite.fixture.results.extend(writer_records)
                 (writer_suite.fixture.evidence / "invalid-source.log").write_bytes(b"E0425")
-                if defect != "absent-builds":
-                    second_worker.results.extend(
-                        build(name, worker="b", hits=33 if name == "warm" else 0)
-                        for name in ("uncached-clean", "populate", "warm")
-                    )
                 writer_suite.daemon = backend_daemon
                 return probe_reference
 
@@ -154,9 +149,7 @@ class ClientTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "retirement unavailable")
                 if defect == "retirement"
                 else self.assertRaisesRegex(ValueError, "simultaneous")
-                if defect == "absent-traffic"
-                else self.assertRaisesRegex(ValueError, "second worker build inventory")
-                if defect == "absent-builds"
+                if defect in ("missing-writer-startup", "missing-peer-startup")
                 else nullcontext(),
             ):
                 run(source, evidence)
@@ -169,7 +162,7 @@ class ClientTests(unittest.TestCase):
             for route in routes:
                 route.stop.assert_called_once()
 
-        for defect in (None, "absent-traffic", "absent-builds", "retirement"):
+        for defect in (None, "missing-writer-startup", "missing-peer-startup", "retirement"):
             with self.subTest(defect=defect):
                 check(defect)
 

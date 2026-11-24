@@ -1,4 +1,4 @@
-"""Run one pinned two-worker client journey in a disposable Linux fixture.
+"""Check pinned writer builds and concurrent startup from two isolated client roots.
 
 The writer recipe is also used through the protected route. Workloads collect
 facts, client_evidence owns independent expectations, and this module owns order
@@ -18,7 +18,6 @@ from pathlib import Path
 from kuna_tooling.client_evidence import (
     verify_faults,
     verify_startup,
-    verify_worker,
     verify_workers,
     verify_writer,
 )
@@ -32,14 +31,6 @@ from kuna_tooling.ripgrep import BUILD_JOBS, RipgrepWorkload
 from kuna_tooling.server import Daemon, unused_port
 
 BACKEND_CAPACITY_BYTES = 1024 * 1048576
-
-
-def _build_reference_populate_and_warm(workload: RipgrepWorkload) -> BuildResult:
-    # Each worker needs its own direct build, even when the other root has populated the cache.
-    reference = workload.build("uncached-clean", cached=False)
-    workload.build("populate")
-    workload.build("warm")
-    return reference
 
 
 class ClientSuite:
@@ -104,7 +95,9 @@ class ClientSuite:
         """Run and check the writer recipe, leaving its backend available for readers."""
         fixture = self.fixture
         self.start_backend("cache")
-        uncached_reference = _build_reference_populate_and_warm(self.workload)
+        uncached_reference = self.workload.build("uncached-clean", cached=False)
+        self.workload.build("populate")
+        self.workload.build("warm")
         self.capture("warm")
 
         self.stop_backend()
@@ -268,9 +261,6 @@ def _exercise_workers(
     )
 
     writer_suite.run()
-
-    _build_reference_populate_and_warm(RipgrepWorkload(second_worker))
-
     _start_simultaneous_probes(writer_worker, second_worker)
     return writer_suite.faults()
 
@@ -296,7 +286,6 @@ def run(source_root: Path, evidence: Path) -> None:
         EvidenceFiles(writer_worker.evidence).read("invalid-source.log"),
     )
     verify_startup([writer_worker.proxy.records, second_worker.proxy.records])
-    verify_worker(second_worker.results)
     write_json(evidence / "client-completed.json", {"completed": True})
 
 

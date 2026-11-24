@@ -28,14 +28,15 @@ new or empty output directory:
 cargo xtask qualify client --output .build/client-results
 ```
 
-Two independent worker roots share one cache. The suite builds on cold and warm stores, restarts
-with retained data, loses the cache, starts clients concurrently and interrupts an upload.
+The writer builds ripgrep on cold and warm stores, then restarts with retained data and with an
+empty cache. A second client joins from its own checkout for the simultaneous startup check. Only
+the writer runs the interrupted upload and outage trials.
 
 ### Compare outputs and observe startup
 
-Each worker needs its own uncached reference. Compare complete compiler-output inventories and
-executable behavior, not agreement between two cached builds. Empty or incomplete inventories must
-fail even if they match. Warm and retained-cache restart builds must reuse all eligible
+Compare the writer’s complete compiler-output inventory and executable behavior against its own
+uncached build. Agreement between two cached builds is not enough. Empty or incomplete inventories
+must fail even if they match. Warm and retained-cache restart builds must reuse all eligible
 compilations. Writer builds require no cache-write errors and settled client writes. Those counters
 do not prove physical server settlement.
 
@@ -73,11 +74,10 @@ timings as uninstrumented build performance.
 
 ## Worker-root reuse
 
-The first worker populates the cache before the second builds. Each root must demonstrate its own
-warm reuse and correct outputs. The no-remapping profile imposes no cross-root hit-rate threshold:
-sccache 0.18.0 hashes the compilation working directory and relevant Cargo path inputs. Identical
-source at different roots therefore proves neither reusable keys nor equal executable bytes. General
-path-normalization settings are not evidence of portable Rust keys.
+Warm hits qualify reuse in the writer's checkout. The second client starts sccache but doesn't
+compile ripgrep, so this trial establishes neither correct build outputs in a second root nor
+cross-root reuse. sccache 0.18.0 hashes the compilation working directory and relevant Cargo path
+inputs. Identical source in two directories needn't produce reusable keys.
 
 Keep command success, the run summary, worker logs, HTTP traces and uncached references together.
 `client/client-completed.json` follows live acceptance and owned-process retirement. Saved client

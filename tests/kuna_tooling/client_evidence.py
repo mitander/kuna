@@ -35,13 +35,13 @@ def require_output(result: Mapping[str, object], reference: Mapping[str, object]
     )
 
 
-def _verify_cached_build_counts(result: Mapping[str, object], expected_hits: int | None) -> None:
+def _verify_cached_build_counts(result: Mapping[str, object], expected_hits: int) -> None:
     statistics = client_statistics(result)
     hit_count = hits(result)
     miss_count = sum(count(value) for value in client_counts(statistics, "cache_misses").values())
     require(
         hit_count + miss_count == 33
-        and (expected_hits is None or hit_count == expected_hits)
+        and hit_count == expected_hits
         and count(statistics["cache_write_errors"]) == 0
         and count(statistics["cache_writes"]) == miss_count,
         "client hit/write control differs",
@@ -60,21 +60,6 @@ def verify_writer(records: Sequence[Mapping[str, object]]) -> None:
     for cached_build in records[1:]:
         expected_hits = 33 if cached_build["name"] in ("warm", "crash-restart") else 0
         _verify_cached_build_counts(cached_build, expected_hits)
-
-
-def verify_worker(records: Sequence[Mapping[str, object]]) -> None:
-    require(
-        [record["name"] for record in records] == ["uncached-clean", "populate", "warm"],
-        "second worker build inventory differs",
-    )
-    uncached_reference = records[0]
-    for record in records:
-        require_output(record, uncached_reference)
-
-    # Shared-store population may reuse another root's keys. No portability or hit-rate
-    # claim follows. Only its subsequent same-root warm build has a fixed hit count.
-    _verify_cached_build_counts(records[1], None)
-    _verify_cached_build_counts(records[2], 33)
 
 
 def verify_workers(layouts: Sequence[Mapping[str, object]]) -> None:

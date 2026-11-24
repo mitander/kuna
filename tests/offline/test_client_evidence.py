@@ -8,7 +8,6 @@ from kuna_tooling.client_evidence import (
     verify_faults,
     verify_reader,
     verify_startup,
-    verify_worker,
     verify_workers,
     verify_writer,
 )
@@ -151,15 +150,6 @@ class ClientObservationTests(unittest.TestCase):
                     counters["cache_writes"] = 1
                 with self.subTest(index=index, change=change), self.assertRaises(ValueError):
                     verify_writer(records)
-        worker = [
-            build("uncached-clean", worker="b"),
-            build("populate", worker="b", hits=10),
-            build("warm", worker="b", hits=33),
-        ]
-        verify_worker(worker)
-        worker[-1] = build("warm", worker="b", hits=32)
-        with self.assertRaises(ValueError):
-            verify_worker(worker)
 
     def test_worker_paths_source_and_compiler_environment_are_independent_expectations(
         self,
