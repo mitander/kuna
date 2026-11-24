@@ -127,9 +127,10 @@ if its tail isn't enough.
 
 ### Linux qualification
 
-After both ordinary jobs pass, the client, benchmark and protected jobs run in parallel without
-elevated privileges on fresh Linux runners. Changed paths and commit subjects do not affect the
-jobs. Each uses the event checkout (the merge commit for a pull request), records the event SHA,
+After both ordinary jobs pass, the client and protected jobs run on fresh, unprivileged Linux
+runners. Manually dispatching Checks also runs the full
+[HTTP benchmark](testing/measurements.md#run-an-experiment). Pushes and pull requests do not run it.
+Each job uses the event checkout (the merge commit for a pull request), records the event SHA,
 builds its own executable, checks its live observations and includes workflow inputs in its source
 manifest.
 
@@ -141,8 +142,9 @@ borrows another job's pass or recertifies a saved report.
 
 ### Required checks and artifacts
 
-`Required checks` requires success from ordinary checks and each of the three Linux jobs. Missing
-jobs, failures, cancellations and skips don't pass. Branch rules must separately require this
+`Required checks` requires success from the ordinary checks and the Linux client and protected jobs.
+A missing, skipped, canceled or failed required result does not pass. Read the benchmark job’s own
+result when measuring: it is not part of the aggregate. Branch rules must separately require the
 aggregate. Before claiming hosted enforcement, verify a successful run and a controlled required-job
 failure that also fails the aggregate. The workflow does not run the sustained capacity trial,
 privileged guests or installed-service checks.

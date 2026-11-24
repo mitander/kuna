@@ -14,10 +14,11 @@ repository root. The HTTP experiment runs the common checks once, then its full 
 cargo xtask experiment bench --output .build/bench-results
 ```
 
-Use `bench` for comparisons, for example to measure what inspection after each PUT costs. Specify
-the change and comparison before looking at timings. The ordinary benchmark has no speed threshold.
-It doesn't qualify a release. See [Linux prerequisites](../TESTING.md#run-linux-qualification) and
-[hosted checks](../TESTING.md#hosted-ci).
+Run the full experiment when changing its workload, measurements or acceptance checks. For a
+comparison, such as measuring what inspection after each PUT costs, specify the change and baseline
+before looking at timings. The ordinary benchmark has no speed threshold. It doesn't qualify a
+release. Run it on [prepared Linux](../TESTING.md#run-linux-qualification) or manually dispatch
+[Checks](../TESTING.md#hosted-ci) and read the benchmark job’s result.
 
 ## Run the sustained capacity trial
 

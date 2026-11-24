@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -15,6 +16,8 @@ from unittest.mock import patch
 from kuna_tooling.cli import main
 from kuna_tooling.evidence_json import object_record, records
 from kuna_tooling.run import QualificationRun, RunSummary, Suite
+
+CHECKS_WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/check.yml"
 
 
 class QualificationRunTests(unittest.TestCase):
@@ -272,8 +275,8 @@ class QualificationRunTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
                 run_selected.assert_not_called()
 
-    def test_hosted_request_keeps_one_client_journey_and_full_benchmark(self) -> None:
-        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/check.yml").read_text()
+    def test_hosted_checks_require_client_and_protected_but_only_dispatch_bench(self) -> None:
+        workflow = CHECKS_WORKFLOW.read_text()
         self.assertEqual(
             re.findall(r"run: cargo xtask (.+) --output", workflow),
             ["qualify client", "experiment bench", "qualify protected"],
@@ -282,10 +285,38 @@ class QualificationRunTests(unittest.TestCase):
             job = workflow.split(f"\n  {lane}:\n", 1)[1]
             setup = job.split("    steps:", 1)[0]
             self.assertIn("    needs: check\n", setup)
-            self.assertNotIn("    if:", setup)
-        self.assertIn("needs: [check, client, bench, protected]", workflow)
+            if lane == "bench":
+                self.assertIn("    if: github.event_name == 'workflow_dispatch'\n", setup)
+            else:
+                self.assertNotIn("    if:", setup)
+        required = workflow.split("\n  required:\n", 1)[1]
+        self.assertIn("    if: always()\n", required)
+        self.assertIn("    needs: [check, client, protected]\n", required)
         self.assertNotIn("ref: ${{ github.event.pull_request.head.sha", workflow)
         self.assertNotIn("cargo xtask verify", workflow)
+
+    @unittest.skipUnless(shutil.which("jq"), "the hosted verdict runs with jq")
+    def test_required_verdict_rejects_any_missing_or_unsuccessful_job(self) -> None:
+        required = CHECKS_WORKFLOW.read_text().split("\n  required:\n", 1)[1]
+        (predicate,) = re.findall(r"""^ +jq -e '([^'\n]+)' <<< "\$NEEDS_JSON"$""", required, re.M)
+        healthy = {job: {"result": "success"} for job in ("check", "client", "protected")}
+
+        def check(results: dict[str, dict[str, str]], expected_exit: int) -> None:
+            result = subprocess.run(
+                ["jq", "-e", predicate], input=json.dumps(results), text=True, capture_output=True
+            )
+            self.assertEqual(result.returncode, expected_exit, result.stderr)
+
+        check(healthy, 0)
+        for job in healthy:
+            for status in ("failure", "cancelled", "skipped", None):
+                with self.subTest(job=job, status=status):
+                    results = healthy.copy()
+                    if status is None:
+                        del results[job]
+                    else:
+                        results[job] = {"result": status}
+                    check(results, 1)
 
     def test_source_manifest_contains_retained_owners_and_excludes_retired_files(self) -> None:
         source_root = Path(__file__).resolve().parents[2]

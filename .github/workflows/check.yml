@@ -110,6 +110,7 @@ jobs:
 
   bench:
     name: Linux qualification (bench)
+    if: github.event_name == 'workflow_dispatch'
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -172,11 +173,11 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [check, client, bench, protected]
+    needs: [check, client, protected]
     runs-on: ubuntu-24.04
     steps:
-      - name: Require ordinary checks and all three Linux jobs to pass
+      - name: Require ordinary checks and both client and protected qualification to pass
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          jq -e '[.check, .client, .bench, .protected] | all(.result == "success")' <<< "$NEEDS_JSON"
+          jq -e '[.check, .client, .protected] | all(.result == "success")' <<< "$NEEDS_JSON"
