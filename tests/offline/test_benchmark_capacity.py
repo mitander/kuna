@@ -2,10 +2,12 @@
 
 import hashlib
 import json
+import signal
 import tempfile
+import threading
 import unittest
 from collections.abc import Callable
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import TypeVar
@@ -432,6 +434,126 @@ class CapacityPlanTests(unittest.TestCase):
         for free_one in (False, True):
             with self.subTest(slot_freed=free_one):
                 run(free_one)
+
+    def test_interrupt_after_thread_start_still_retires_both_kinds_of_executor(self) -> None:
+        _, plan, _ = workload("entry")
+        start_thread = threading.Thread.start
+        join_thread = threading.Thread.join
+        for interrupt_observer in (False, True):
+            with self.subTest(interrupt_observer=interrupt_observer):
+                clock = ManualClock()
+                consumer, observer = ConsumerFixture(clock), ObserverFixture(clock)
+                record: dict[str, object] = {}
+                started: list[threading.Thread] = []
+                joined: list[threading.Thread] = []
+
+                def start(
+                    thread: threading.Thread, observed: list[threading.Thread] = started
+                ) -> None:
+                    start_thread(thread)
+                    observed.append(thread)
+                    self.addCleanup(join_thread, thread, 2)
+                    signal.raise_signal(signal.SIGINT)
+
+                def join(
+                    thread: threading.Thread,
+                    timeout: float | None = None,
+                    observed: list[threading.Thread] = joined,
+                ) -> None:
+                    join_thread(thread, timeout)
+                    observed.append(thread)
+
+                data = ImmediateWorkers(4) if interrupt_observer else ThreadPoolExecutor(4)
+                observation = ThreadPoolExecutor(1) if interrupt_observer else ImmediateWorkers(1)
+                with (
+                    patch("kuna_tooling.benchmark_steady.time", clock),
+                    patch(
+                        "kuna_tooling.benchmark_steady.ThreadPoolExecutor",
+                        side_effect=[observation, data],
+                    ),
+                    patch.object(threading.Thread, "start", start),
+                    patch.object(threading.Thread, "join", join),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    steady(consumer, observer, "entry", plan, record)
+
+                self.assertEqual(len(started), 1)
+                self.assertEqual(joined, started)
+                self.assertFalse(started[0].is_alive())
+                if interrupt_observer:
+                    self.assertEqual(len(observer.rounds), 1)
+                else:
+                    offer = object_record(array(record["offered"])[0])
+                    self.assertEqual(offer["result"], timing_observation(plan[0]))
+
+    def test_alarm_at_shutdown_entry_cannot_skip_a_held_observation(self) -> None:
+        _, plan, _ = workload("entry")
+        clock = ManualClock()
+        consumer, observer = ConsumerFixture(clock), ObserverFixture(clock)
+        sampling, release, finished = threading.Event(), threading.Event(), threading.Event()
+        observation_pool = ThreadPoolExecutor(1)
+        sample_round = observer.sample
+        sleep = clock.sleep
+        shutdown = observation_pool.shutdown
+        get_handler = signal.getsignal
+        retirement_observed = threading.Event()
+
+        def hold_sample(
+            pressure: Pressure, scheduled_at_seconds: float, baseline_seconds: float
+        ) -> dict[str, object]:
+            sampling.set()
+            if not release.wait(3):
+                raise RuntimeError("test did not release held observation")
+            result = sample_round(pressure, scheduled_at_seconds, baseline_seconds)
+            finished.set()
+            return result
+
+        def fail_after_sample_starts(seconds: float) -> None:
+            if clock.now == 13:
+                self.assertTrue(sampling.wait(2))
+                raise RuntimeError("abort while observation is held")
+            sleep(seconds)
+
+        def interrupt_shutdown(*, wait: bool) -> None:
+            self.assertTrue(wait)
+            self.assertTrue(sampling.is_set())
+            self.assertFalse(finished.is_set())
+            try:
+                signal.raise_signal(signal.SIGALRM)
+            finally:
+                release.set()
+            shutdown(wait=wait)
+            self.assertTrue(finished.is_set())
+            retirement_observed.set()
+
+        def get_handler_before_workers(signum: int) -> object:
+            self.assertFalse(sampling.is_set(), "interrupt guard installed after worker start")
+            return get_handler(signum)
+
+        def alarm(_signum: int, _frame: object) -> None:
+            raise KeyboardInterrupt("campaign alarm")
+
+        previous = signal.signal(signal.SIGALRM, alarm)
+        try:
+            with (
+                patch.object(clock, "sleep", fail_after_sample_starts),
+                patch.object(observer, "sample", hold_sample),
+                patch.object(observation_pool, "shutdown", interrupt_shutdown),
+                patch.object(signal, "getsignal", get_handler_before_workers),
+                patch("kuna_tooling.benchmark_steady.time", clock),
+                patch(
+                    "kuna_tooling.benchmark_steady.ThreadPoolExecutor",
+                    side_effect=[observation_pool, ImmediateWorkers(4)],
+                ),
+                self.assertRaisesRegex(KeyboardInterrupt, "campaign alarm"),
+            ):
+                steady(consumer, observer, "entry", plan, {})
+            self.assertTrue(retirement_observed.is_set())
+            self.assertIs(signal.getsignal(signal.SIGALRM), alarm)
+        finally:
+            release.set()
+            shutdown(wait=True)
+            signal.signal(signal.SIGALRM, previous)
 
     def test_worker_exception_preserves_later_results_and_initiating_failure(self) -> None:
         _, plan, _ = workload("entry")

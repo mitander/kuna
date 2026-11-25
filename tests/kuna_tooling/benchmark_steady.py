@@ -7,7 +7,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Literal, Protocol
 
 from kuna_tooling.benchmark_capacity_evidence import check_resources, check_round, check_steady_cpu
-from kuna_tooling.benchmark_capacity_fixture import Operation, ProtectedRoute, Value
+from kuna_tooling.benchmark_capacity_fixture import (
+    Operation,
+    ProtectedRoute,
+    Value,
+    capacity_interrupt_checkpoints,
+)
 from kuna_tooling.evidence_json import object_record, require
 from kuna_tooling.http_wire import bounded_connection
 
@@ -143,8 +148,12 @@ def steady(
         offers[sequence]["result"] = result
         return result
 
-    # A separate observation worker must not occupy a data slot.
-    with ThreadPoolExecutor(1) as observation_worker:
+    # Keep handlers installed until both executors have joined. The observation
+    # worker is separate so it cannot occupy a data slot.
+    with (
+        capacity_interrupt_checkpoints() as check_interrupt,
+        ThreadPoolExecutor(1) as observation_worker,
+    ):
         try:
             with ThreadPoolExecutor(data_workers_max) as data_workers:
                 # The last tick samples the final round without offering another operation.
@@ -152,6 +161,7 @@ def steady(
                     scheduled_offset_seconds = sequence * OFFER_INTERVAL_SECONDS
                     scheduled_at_seconds = window_started_at_seconds + scheduled_offset_seconds
                     time.sleep(max(0, scheduled_at_seconds - time.monotonic()))
+                    check_interrupt()
 
                     for future in list(uncollected_operations):
                         if future.done():
@@ -172,6 +182,7 @@ def steady(
                         round_sample = observation_worker.submit(
                             sample_round, sequence, scheduled_at_seconds
                         )
+                        check_interrupt()
                     if sequence == scheduled_operation_count:
                         break
 
@@ -213,11 +224,13 @@ def steady(
                     )
                     offer["submitted"] = submitted_at_seconds - window_started_at_seconds
                     uncollected_operations[future] = sequence
+                    check_interrupt()
         finally:
             # The data executor has retired even if the schedule failed mid-window.
             for future, sequence in uncollected_operations.items():
                 collect_completed(future, sequence)
 
+        check_interrupt()
         require(
             len(completed_operations) == len(plan), "required operation failed during retirement"
         )

@@ -285,6 +285,8 @@ def run(source_root: Path, evidence: Path) -> None:
         writer_worker.proxy.records,
         EvidenceFiles(writer_worker.evidence).read("invalid-source.log"),
     )
+    if second_worker.results:
+        raise RuntimeError("startup-only worker recorded compiler work")
     verify_startup([writer_worker.proxy.records, second_worker.proxy.records])
     write_json(evidence / "client-completed.json", {"completed": True})
 

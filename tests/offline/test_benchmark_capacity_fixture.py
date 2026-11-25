@@ -13,13 +13,62 @@ from pathlib import Path
 from unittest.mock import ANY, Mock, patch
 
 from kuna_tooling.benchmark_capacity import exercise_recovered_store, save_workload_plan
-from kuna_tooling.benchmark_capacity_fixture import Operation, Value, Window, require_store
+from kuna_tooling.benchmark_capacity_fixture import (
+    Operation,
+    Value,
+    Window,
+    capacity_interrupt_checkpoints,
+    require_store,
+)
 from kuna_tooling.http_wire import ResponseObservation
 from kuna_tooling.protected_access import ProtectedNginx
 
 
 def wire_response(status: int, body: bytes = b"") -> ResponseObservation:
     return ResponseObservation(status, len(body), hashlib.sha256(body).digest())
+
+
+class InterruptTests(unittest.TestCase):
+    def test_both_handlers_are_restored_before_ctrl_c_is_delivered(self) -> None:
+        self.check_interrupted_restore(signal.SIGINT)
+
+    def test_one_shot_alarm_between_restores_cannot_leak_the_ctrl_c_handler(self) -> None:
+        self.check_interrupted_restore(signal.SIGALRM)
+
+    def check_interrupted_restore(self, signum: signal.Signals) -> None:
+        alarm = Mock(side_effect=KeyboardInterrupt("alarm"))
+        interrupt = Mock(side_effect=KeyboardInterrupt("interrupt"))
+        set_handler = signal.signal
+        previous_alarm = set_handler(signal.SIGALRM, alarm)
+        previous_interrupt = set_handler(signal.SIGINT, interrupt)
+        restored: list[int] = []
+
+        def signal_during_restore(number: int, handler: Callable[..., object]) -> object:
+            previous = set_handler(number, handler)
+            if handler in (alarm, interrupt):
+                restored.append(number)
+                if len(restored) == 1:
+                    self.assertIs(signal.getsignal(signal.SIGALRM), alarm)
+                    self.assertIsNot(signal.getsignal(signal.SIGINT), interrupt)
+                    signal.raise_signal(signum)
+            return previous
+
+        try:
+            with (
+                patch.object(signal, "signal", signal_during_restore),
+                self.assertRaisesRegex(
+                    KeyboardInterrupt, "alarm" if signum == signal.SIGALRM else "interrupt"
+                ),
+                capacity_interrupt_checkpoints(),
+            ):
+                pass
+            self.assertIs(signal.getsignal(signal.SIGALRM), alarm)
+            self.assertIs(signal.getsignal(signal.SIGINT), interrupt)
+            self.assertEqual(restored[0], signal.SIGALRM)
+            self.assertEqual(restored[-1], signal.SIGINT)
+        finally:
+            set_handler(signal.SIGALRM, previous_alarm)
+            set_handler(signal.SIGINT, previous_interrupt)
 
 
 class WindowTests(unittest.TestCase):

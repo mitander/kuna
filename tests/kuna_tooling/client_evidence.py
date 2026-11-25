@@ -177,6 +177,21 @@ def verify_startup(traces: Sequence[Sequence[Mapping[str, object]]]) -> None:
             if record["phase"] == "simultaneous-probe-startup"
             and record["path"] == "/rust-ci/v1/.sccache_check"
         ]
+        if worker_index == 1:
+            require(
+                all(
+                    record["phase"] == "simultaneous-probe-startup"
+                    and (
+                        (
+                            record["path"] == "/rust-ci/v1/.sccache_check"
+                            and record["method"] in ("GET", "PUT")
+                        )
+                        or (record["path"] == "/rust-ci/v1/" and record["method"] == "PROPFIND")
+                    )
+                    for record in trace
+                ),
+                "startup-only worker sent non-probe traffic",
+            )
         for method, statuses in (("GET", {200, 404}), ("PUT", {200, 201, 204, 409})):
             attempts = [record for record in probes if record["method"] == method]
             require(

@@ -108,6 +108,20 @@ class ClientTests(unittest.TestCase):
             writer_records, probe_reference, fault = writer_fault_history()
             writer_startup = [] if defect == "missing-writer-startup" else startup_trace()
             peer_startup = [] if defect == "missing-peer-startup" else startup_trace(409)
+            if peer_startup:
+                peer_startup.append(
+                    {**peer_startup[0], "method": "PROPFIND", "path": "/rust-ci/v1/"}
+                )
+            if defect == "peer-compiler-traffic":
+                peer_startup.append(fault)
+            if defect == "peer-compiler-traffic-in-startup":
+                peer_startup.append(
+                    {
+                        **peer_startup[0],
+                        "path": "/rust-ci/v1/a/a/a/" + "a" * 64,
+                        "method": "GET",
+                    }
+                )
             routes = [Mock(records=[*writer_startup, fault]), Mock(records=peer_startup)]
 
             def retire(**_options: object) -> None:
@@ -137,6 +151,8 @@ class ClientTests(unittest.TestCase):
                     worker_roots.extend((socket_root, worker.source_root))
                     self.addCleanup(shutil.rmtree, socket_root, ignore_errors=True)
                 writer_suite.fixture.results.extend(writer_records)
+                if defect == "peer-compiler-command":
+                    second_worker.results.append({"name": "peer-build"})
                 (writer_suite.fixture.evidence / "invalid-source.log").write_bytes(b"E0425")
                 writer_suite.daemon = backend_daemon
                 return probe_reference
@@ -150,6 +166,10 @@ class ClientTests(unittest.TestCase):
                 if defect == "retirement"
                 else self.assertRaisesRegex(ValueError, "simultaneous")
                 if defect in ("missing-writer-startup", "missing-peer-startup")
+                else self.assertRaisesRegex(RuntimeError, "startup-only worker recorded")
+                if defect == "peer-compiler-command"
+                else self.assertRaisesRegex(ValueError, "startup-only worker sent")
+                if defect in ("peer-compiler-traffic", "peer-compiler-traffic-in-startup")
                 else nullcontext(),
             ):
                 run(source, evidence)
@@ -162,7 +182,15 @@ class ClientTests(unittest.TestCase):
             for route in routes:
                 route.stop.assert_called_once()
 
-        for defect in (None, "missing-writer-startup", "missing-peer-startup", "retirement"):
+        for defect in (
+            None,
+            "missing-writer-startup",
+            "missing-peer-startup",
+            "peer-compiler-command",
+            "peer-compiler-traffic",
+            "peer-compiler-traffic-in-startup",
+            "retirement",
+        ):
             with self.subTest(defect=defect):
                 check(defect)
 

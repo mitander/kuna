@@ -7,8 +7,8 @@ import json
 import signal
 import threading
 import time
-from collections.abc import Generator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -93,29 +93,46 @@ class ProtectedRoute(Protocol):
 
 
 @contextmanager
-def _register_before_interrupt() -> Generator[None, None, None]:
-    # ThreadPoolExecutor starts a thread before registering it for shutdown. Don't
-    # let the campaign alarm or Ctrl-C unwind that interval on the Python main thread.
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
+def capacity_interrupt_checkpoints() -> Generator[Callable[[], None], None, None]:
+    """Deliver interruptions only at explicit checkpoints or after owned workers retire."""
+    pending: list[tuple[int, FrameType | None]] = []
+    handlers: dict[int, Callable[[int, FrameType | None], object]] = {}
 
-    pending: list[int] = []
+    def defer(signum: int, frame: FrameType | None) -> None:
+        pending.append((signum, frame))
 
-    def defer(signum: int, _frame: FrameType | None) -> None:
-        pending.append(signum)
+    def check_interrupt() -> None:
+        while pending:
+            signum, frame = pending.pop(0)
+            handlers[signum](signum, frame)
 
+    def restore(signum: int) -> None:
+        if signum in handlers:
+            signal.signal(signum, handlers[signum])
+
+    # Install before launching any workers. Installing a handler at shutdown would
+    # itself leave a window where the original handler could skip the join.
     try:
-        with ExitStack() as restore:
+        if threading.current_thread() is threading.main_thread():
             for signum in (signal.SIGALRM, signal.SIGINT):
                 previous = signal.getsignal(signum)
                 if callable(previous):
-                    restore.callback(signal.signal, signum, previous)
+                    handlers[signum] = previous
                     signal.signal(signum, defer)
-            yield
+        yield check_interrupt
     finally:
-        for signum in pending:
-            signal.raise_signal(signum)
+        try:
+            # Keep Ctrl-C deferred until the alarm handler is back. The campaign
+            # alarm is one-shot, but may interrupt the remaining restore itself.
+            try:
+                restore(signal.SIGALRM)
+                restore(signal.SIGINT)
+            except KeyboardInterrupt:
+                restore(signal.SIGALRM)
+                restore(signal.SIGINT)
+                raise
+        finally:
+            check_interrupt()
 
 
 class Window:
@@ -201,20 +218,17 @@ class Window:
             rows[index] = self.operation(item)
 
         issued: list[concurrent.futures.Future[None]] = []
-        workers = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
         try:
-            with workers:
+            with (
+                capacity_interrupt_checkpoints() as check_interrupt,
+                concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as workers,
+            ):
                 for index, item in enumerate(items):
-                    with _register_before_interrupt():
-                        issued.append(workers.submit(observe, index, item))
+                    check_interrupt()
+                    issued.append(workers.submit(observe, index, item))
                 for future in issued:
+                    check_interrupt()
                     future.result()
-        except BaseException:
-            # The campaign alarm can interrupt shutdown itself. Wait for the requests,
-            # not just the thread joins, before the caller can retire their route.
-            concurrent.futures.wait(issued)
-            workers.shutdown(wait=True)
-            raise
         finally:
             self.observations.extend(row for row in rows if row is not None)
 
