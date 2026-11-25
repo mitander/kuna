@@ -5,83 +5,110 @@ import hashlib
 import http.client
 import json
 import os
+import sched
 import shutil
 import socket
 import stat
 import subprocess
 import tempfile
-import threading
 import time
 import unittest
 import xml.etree.ElementTree as xml
+from collections.abc import Callable
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, Mock, patch
 
 from ci_replay import publish, restore
-from kuna_tooling.http_wire import request_with_deadline
-from kuna_tooling.resources import FixtureResources, retire_thread
+from kuna_tooling.http_wire import bounded_connection, request_with_deadline
+from kuna_tooling.resources import FixtureResources
 from kuna_tooling.server import CoreSnapshot, Daemon, binary_path, object_path, unused_port
 
 
 class RequestDeadlineTests(unittest.TestCase):
-    def test_slow_progress_does_not_renew_the_whole_request_budget(self) -> None:
-        for phase in ("headers", "body"):
-            with self.subTest(phase=phase), FixtureResources() as resources:
-                listener = socket.socket()
-                resources.callback(listener.close)
-                listener.bind(("127.0.0.1", 0))
-                listener.listen()
-                listener.settimeout(2)
-                stop_sending = threading.Event()
-                sent_bytes: list[int] = []
+    def test_connect_time_is_charged_to_the_request_deadline(self) -> None:
+        with (
+            socket.create_server(("127.0.0.1", 0)) as listener,
+            patch("kuna_tooling.http_wire.time") as clock,
+            patch("kuna_tooling.http_wire.threading.Timer") as alarm,
+        ):
+            clock.monotonic.side_effect = (100, 103)
+            client = http.client.HTTPConnection("127.0.0.1", listener.getsockname()[1])
+            with bounded_connection(client, timeout_seconds=10):
+                alarm.assert_called_once_with(7, ANY)
+                alarm.return_value.start.assert_called_once_with()
 
-                def respond(
-                    listener: socket.socket,
-                    stop_sending: threading.Event,
-                    sent_bytes: list[int],
-                    phase: str,
-                ) -> None:
-                    with listener.accept()[0] as connection:
-                        connection.settimeout(2)
-                        connection.recv(8192)
-                        response_head = (
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n"
-                        )
-                        if phase == "body":
-                            connection.sendall(response_head)
-                        trickled_bytes = response_head if phase == "headers" else b"x" * 200
-                        try:
-                            for byte in trickled_bytes:
-                                if stop_sending.wait(0.02):
-                                    break
-                                connection.sendall(bytes([byte]))
-                                sent_bytes.append(byte)
-                        except OSError:
-                            # Deadline shutdown can close the peer during the next tiny write.
-                            pass
+    def test_progress_does_not_renew_the_deadline_during_headers_or_body(self) -> None:
+        headers = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n"
+        for phase, prefix in (("headers", headers + b"X-Partial: "), ("body", headers + b"\r\n")):
+            with self.subTest(phase=phase):
+                self._expire_after_progress(prefix, response_owns_socket=phase == "body")
 
-                responder = threading.Thread(
-                    target=respond, args=(listener, stop_sending, sent_bytes, phase)
-                )
-                resources.callback(partial(retire_thread, responder))
-                resources.callback(stop_sending.set)
-                responder.start()
+    def _expire_after_progress(self, prefix: bytes, *, response_owns_socket: bool) -> None:
+        with (
+            socket.create_server(("127.0.0.1", 0)) as listener,
+            ExitStack() as resources,
+            # Let one body byte complete a read while the second byte is still outstanding.
+            patch("kuna_tooling.http_wire.READ_CHUNK_BYTES", 1),
+            patch("kuna_tooling.http_wire.time") as clock,
+        ):
+            clock.monotonic.return_value = 100
+            alarms = sched.scheduler(clock.monotonic, lambda _: None)
 
-                started_at = time.monotonic()
-                with self.assertRaises(TimeoutError):
-                    request_with_deadline(
-                        http.client.HTTPConnection("127.0.0.1", listener.getsockname()[1]),
-                        "GET",
-                        "/",
-                        None,
-                        timeout_seconds=0.25,
-                    )
+            def timer(delay: float, expire: Callable[[], None]) -> Mock:
+                handle = Mock(spec_set=["start", "cancel", "join"])
 
-                elapsed_seconds = time.monotonic() - started_at
-                self.assertGreaterEqual(elapsed_seconds, 0.20)
-                self.assertLess(elapsed_seconds, 1)
-                self.assertGreater(len(sent_bytes), 2)
+                def fire_if_active() -> None:
+                    if not handle.cancel.called:
+                        expire()
+
+                handle.start.side_effect = lambda: alarms.enter(delay, 0, fire_if_active)
+                return handle
+
+            def advance_to(seconds: int) -> None:
+                clock.monotonic.return_value = seconds
+                alarms.run(blocking=False)
+
+            client = http.client.HTTPConnection("127.0.0.1", listener.getsockname()[1])
+            peer: socket.socket | None = None
+            received = bytearray()
+            saw_eof = False
+            recv_into = socket.socket.recv_into
+
+            # Supply each fragment when the HTTP reader needs it. Use the real recv even after
+            # expiry: a timeout exception alone doesn't prove the callback shut down the socket.
+            def receive(sock: socket.socket, buffer: memoryview) -> int:
+                nonlocal peer, saw_eof
+                if peer is None:
+                    peer = resources.enter_context(listener.accept()[0])
+                    peer.sendall(prefix)
+                elif len(received) == len(prefix):
+                    advance_to(109)
+                    peer.sendall(b"x")
+                elif len(received) == len(prefix) + 1 and not saw_eof:
+                    self.assertEqual(client.sock is None, response_owns_socket)
+                    sock.setblocking(False)
+                    with self.assertRaises(BlockingIOError):
+                        sock.recv(1, socket.MSG_PEEK)
+
+                    advance_to(110)
+
+                count = recv_into(sock, buffer)
+                received.extend(buffer[:count])
+                if count == 0:
+                    saw_eof = True
+                return count
+
+            with (
+                patch("kuna_tooling.http_wire.threading.Timer", timer),
+                patch.object(socket.socket, "recv_into", receive),
+                self.assertRaisesRegex(TimeoutError, "^absolute request deadline expired$"),
+            ):
+                request_with_deadline(client, "GET", "/", None, timeout_seconds=10)
+
+            self.assertEqual(received, prefix + b"x")
+            self.assertTrue(saw_eof, "client did not receive EOF while the peer remained open")
 
 
 class ReplayEvidenceTests(unittest.TestCase):

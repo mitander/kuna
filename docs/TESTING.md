@@ -62,6 +62,11 @@ real job or completion while testing early release. After a recoverable fault st
 temporary owners retire **and** that fresh useful work succeeds. See the
 [simulation contract](testing/simulation.md#simulation-contract) for the progress assumptions.
 
+Control event order in native regression tests too. For a deadline, advance a test clock and deliver
+expiry after the reader consumes a known fragment. Check the socket outcome, not how many times a
+thread woke before a cutoff. Keep timeouts as guards against hung tests. Measure actual elapsed-time
+requirements separately on the target host.
+
 ## Independent expectations
 
 Don't ask the code that picked a victim which value the test should expect to survive. Derive the
