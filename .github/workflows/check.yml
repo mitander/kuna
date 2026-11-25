@@ -99,6 +99,8 @@ jobs:
       - run: cargo fetch --locked
       - name: Run the complete client journey
         run: cargo xtask qualify client --output "$RUNNER_TEMP/qualification"
+      - name: Fail the required client job for the aggregate control
+        run: exit 1
       - name: Retain results and failure logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
