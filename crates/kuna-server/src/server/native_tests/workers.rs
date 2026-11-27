@@ -2,6 +2,7 @@
 
 mod admission;
 mod operator;
+mod replacement;
 
 use std::{
     sync::{
@@ -827,6 +828,28 @@ fn native_worker_drain_waits_for_owned_io_then_settles_closes_and_joins() {
     assert_eq!(fs::read_dir(path).unwrap().count(), 2);
 }
 
+fn wait_for_child(
+    mut child: std::process::Child,
+    kill_when: impl Fn() -> bool,
+) -> std::process::ExitStatus {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if kill_when() {
+            child.kill().unwrap();
+            return child.wait().unwrap();
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("native child did not reach its expected stop");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 #[ignore = "release fatal-process policy: cargo xtask native"]
 fn native_worker_fatal_policy_ends_process_before_owner_unwind() {
@@ -844,25 +867,14 @@ fn native_worker_fatal_policy_ends_process_before_owner_unwind() {
     for mode in ["owner", "worker", "teardown"] {
         let marker = directory.0.join(mode);
         let store = directory.0.join(format!("{mode}-store"));
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "server::native_tests::workers::native_worker_fatal_policy_ends_process_before_owner_unwind", "--ignored", "--nocapture"])
             .env("KUNA_NATIVE_FATAL_MODE", mode)
             .env("KUNA_NATIVE_FATAL_MARKER", &marker)
             .env("KUNA_NATIVE_FATAL_STORE", &store)
             .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
 
-        let deadline = Instant::now() + WAIT;
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("fatal child did not end its process");
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        let status = wait_for_child(child, || false);
 
         assert_eq!(
             status.signal(),
