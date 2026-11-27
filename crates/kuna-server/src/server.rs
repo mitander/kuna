@@ -273,14 +273,13 @@ impl Server {
             };
             let expired = self.now_ms() >= request.deadline_ms;
 
-            // Pending uploads and unprepared reads must notice EOF without spinning on buffered
-            // input. A finite poll timeout supplies this check even when disk work emits no wake.
-            let disconnected = (self.pending_incomplete_upload(request)
-                || matches!(request.phase, Phase::OpeningRead(_)))
+            // EOF prevents an incomplete upload from finishing. A complete GET can still send
+            // its response after the peer closes its write half, even if the key is fenced.
+            let upload_eof = self.pending_incomplete_upload(request)
                 && matches!(request.socket.peek(&mut [0; 1]), Ok(0));
             let flags = events[index];
             let action =
-                if expired || disconnected || flags.intersects(PollFlags::ERR | PollFlags::NVAL) {
+                if expired || upload_eof || flags.intersects(PollFlags::ERR | PollFlags::NVAL) {
                     ConnectionAction::Close
                 } else {
                     match self.serve_connection(connections, index, flags) {

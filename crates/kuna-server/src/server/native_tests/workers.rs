@@ -213,8 +213,14 @@ impl Drop for PollFixture {
 
 #[test]
 #[ignore = "real workers and HTTP: cargo xtask native"]
-fn native_worker_same_key_get_waits_for_open_settlement_and_retires_unprepared_waiters() {
-    for expires in [false, true] {
+fn native_worker_fenced_get_serves_open_and_half_closed_clients_and_retires_waiters() {
+    enum Waiter {
+        Open,
+        WriteClosed,
+        Dropped,
+        Expired,
+    }
+    for state in [Waiter::Open, Waiter::WriteClosed, Waiter::Dropped, Waiter::Expired] {
         let mut fixture = Fixture::new(4096);
         fixture.put(b"old");
         let gate = Arc::new(Gate::default());
@@ -235,63 +241,64 @@ fn native_worker_same_key_get_waits_for_open_settlement_and_retires_unprepared_w
         let first = poller.request("GET", b'a', 0, b"");
         poller.until(|_| gate.entered());
         let waiting = poller.request("GET", b'a', 0, b"");
-        poller.until(|poller| {
-            poller.connections.iter().any(|connection| {
-                matches!(
-                    connection.request.as_ref().map(|request| &request.phase),
-                    Some(Phase::OpeningRead(_))
-                )
-            })
-        });
-        let slot = poller
-            .connections
-            .iter()
-            .position(|connection| {
-                matches!(
-                    connection.request.as_ref().map(|request| &request.phase),
-                    Some(Phase::OpeningRead(_))
-                )
-            })
-            .unwrap();
+        let opening_read = |connection: &Connection| {
+            matches!(
+                connection.request.as_ref().map(|request| &request.phase),
+                Some(Phase::OpeningRead(_))
+            )
+        };
+        poller.until(|poller| poller.connections.iter().any(opening_read));
+        let slot = poller.connections.iter().position(opening_read).unwrap();
         assert_eq!(poller.fixture.server.engine.operations().available, 7);
         assert_eq!(poller.fixture.server.engine.readers().count(), 1);
         assert_eq!(poller.fixture.server.engine.inspect(0).stored_bytes, 51);
-        if expires {
-            poller.connections[slot]
-                .request
-                .as_mut()
-                .unwrap()
-                .deadline_ms = 0;
-            poller.until(|poller| poller.connections[slot].request.is_none());
-            drop(waiting);
-        } else {
-            drop(waiting);
-            poller.until(|poller| poller.connections[slot].request.is_none());
-        }
+        let request = poller.connections[slot].request.as_mut().unwrap();
+        let deadline = request.deadline_ms;
+        let surviving = match state {
+            Waiter::Open => Some(waiting),
+            Waiter::WriteClosed => {
+                waiting.shutdown(Shutdown::Write).unwrap();
+                let mut fds = [PollFd::new(&request.socket, PollFlags::IN)];
+                assert_eq!(poll(&mut fds, Some(&WAIT.try_into().unwrap())).unwrap(), 1);
+                assert_eq!(request.socket.peek(&mut [0; 1]).unwrap(), 0);
+                Some(waiting)
+            }
+            Waiter::Dropped => {
+                drop(waiting);
+                None
+            }
+            Waiter::Expired => {
+                request.deadline_ms = 0;
+                assert!(poller.response(waiting).is_empty());
+                assert!(poller.connections[slot].request.is_none());
+                None
+            }
+        };
 
-        // Closing a not-yet-prepared read cannot release the other request's issued work.
-        assert_eq!(poller.fixture.server.engine.operations().available, 7);
-        assert_eq!(poller.fixture.server.engine.readers().count(), 1);
-        assert!(!*gate.released.lock().unwrap());
-
-        let surviving = poller.request("GET", b'a', 0, b"");
-        poller.until(|poller| {
-            poller.connections.iter().any(|connection| {
-                matches!(
-                    connection.request.as_ref().map(|request| &request.phase),
-                    Some(Phase::OpeningRead(_))
-                )
-            })
-        });
         let unrelated = poller.request("GET", b'b', 0, b"");
         assert!(poller.response(unrelated).starts_with(b"HTTP/1.1 404 "));
-        gate.release();
-        for peer in [first, surviving] {
-            let response = poller.response(peer);
-            assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
-            assert!(response.ends_with(b"\r\n\r\nold"));
+        assert_eq!(poller.fixture.server.engine.operations().available, 7);
+        assert_eq!(poller.fixture.server.engine.readers().count(), 1);
+        if surviving.is_some() {
+            assert_eq!(
+                poller.connections[slot]
+                    .request
+                    .as_ref()
+                    .unwrap()
+                    .deadline_ms,
+                deadline
+            );
         }
-        poller.until(|poller| poller.settled(51).is_ok());
+        gate.release();
+
+        let expected = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nold";
+        assert_eq!(poller.response(first), expected);
+        if let Some(peer) = surviving {
+            assert_eq!(poller.response(peer), expected);
+        }
+        poller.until(|poller| {
+            poller.connections.iter().all(|c| c.request.is_none()) && poller.settled(51).is_ok()
+        });
         assert_eq!(
             &fs::read(poller.fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
             b"old"

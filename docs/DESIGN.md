@@ -257,11 +257,15 @@ hasn't been applied still holds the fence and charge. A failed eviction retains 
 An unknown result can't be retried as a known failure.
 
 A GET that encounters a fence waits in its connection slot, without taking a pin or credit. The
-driver retries on a later turn within the original deadline. Disconnect retires just the waiter.
-This matters for simultaneous sccache startup probes at the same key. Cancelling an _issued_
-read-open is different: the fence and pin remain until the open result is applied. If it returned a
-descriptor, only close application can release the pin. Existing readers and private body writes
-don't change the namespace. Other keys can progress with spare workers, credits and storage.
+driver retries on a later turn within the original deadline. A client that has sent its GET can
+close its write half and still read the reply. Read EOF alone therefore doesn't retire the waiter.
+If a client leaves without a distinguishable socket error, its slot can remain occupied until the
+fence clears or the deadline expires.
+
+Cancelling an _issued_ read-open is different: the fence and pin remain until the open result is
+applied. If it returned a descriptor, only close application can release the pin. Existing readers
+and private body writes don't change the namespace. Other keys can progress with spare workers,
+credits and storage.
 
 ### Operation credits and buffers
 
