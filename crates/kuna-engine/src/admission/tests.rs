@@ -262,6 +262,46 @@ fn unit_pressure_admission_reclaims_multiple_values_without_losing_capacity_to_c
 }
 
 #[test]
+fn unit_competitor_waits_for_second_unlink_application_after_cancellation() {
+    let mut engine = full();
+    let owner = start_pressure(&mut engine, key(6), 50);
+    let first = victim(&mut engine, owner, 1);
+    let completion = issue(&mut engine, first).evict(|value| {
+        assert_eq!(value.key(), key(0));
+        true
+    });
+    engine.finished(completion.receipt()).unwrap();
+    assert!(engine.apply_eviction(completion).unwrap());
+
+    // The first unlink freed all 49 bytes the competitor needs. The owner needs 98.
+    assert_eq!(engine.inspect(0).stored_bytes, 245);
+    let second = victim(&mut engine, owner, 1);
+    let completion = issue(&mut engine, second).evict(|value| {
+        assert_eq!(value.key(), key(1));
+        true
+    });
+    engine.cancel_admission(owner).unwrap();
+    let compete = |engine: &mut Engine| engine.begin_admission(key(7), 1).unwrap();
+    assert_eq!(compete(&mut engine), AdmissionStart::WaitForPressure);
+
+    assert!(engine.finished(completion.receipt()).unwrap());
+    assert_eq!(compete(&mut engine), AdmissionStart::WaitForPressure);
+    assert_eq!(engine.inspect(0).stored_bytes, 245);
+    assert!(engine.apply_eviction(completion).unwrap());
+    assert!(matches!(compete(&mut engine), AdmissionStart::Reserved(_)));
+    assert_eq!(engine.inspect(0).reserved_bytes, 49);
+    assert_eq!(engine.inspect(0).stored_bytes, 196);
+
+    for index in 0..6 {
+        let live = engine.lookup(key(index)).and_then(|id| engine.entry(id));
+        assert_eq!(
+            live.map(|e| e.value().digest()),
+            (index >= 2).then_some([index; 32])
+        );
+    }
+}
+
+#[test]
 fn unit_pressure_scan_budget_and_credit_exhaustion_do_not_turn_into_unbounded_retry() {
     let mut engine = full();
     let mut pins = Vec::new();
