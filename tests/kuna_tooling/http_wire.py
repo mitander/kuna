@@ -84,10 +84,10 @@ def bounded_connection(
         connection.sock.settimeout(remaining_seconds)
 
         with socket.socket(fileno=os.dup(connection.sock.fileno())) as shutdown_socket:
-            deadline_expired = threading.Event()
+            watchdog_fired = threading.Event()
 
             def expire() -> None:
-                deadline_expired.set()
+                watchdog_fired.set()
                 try:
                     shutdown_socket.shutdown(socket.SHUT_RDWR)
                 except OSError:
@@ -97,10 +97,13 @@ def bounded_connection(
             watchdog = threading.Timer(remaining_seconds, expire)
             watchdog.start()
             try:
+                completed_late = False
                 try:
                     yield connection
+                    # A complete response can arrive before the timer thread gets to run.
+                    completed_late = time.monotonic() >= deadline_at_seconds
                 finally:
-                    if deadline_expired.is_set():
+                    if completed_late or watchdog_fired.is_set():
                         raise TimeoutError("absolute request deadline expired")
             finally:
                 watchdog.cancel()

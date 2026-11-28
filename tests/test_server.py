@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest.mock import ANY, Mock, patch
 
 from ci_replay import publish, restore
-from kuna_tooling.http_wire import bounded_connection, request_with_deadline
+from kuna_tooling.http_wire import ResponseObservation, bounded_connection, request_with_deadline
 from kuna_tooling.resources import FixtureResources
 from kuna_tooling.server import CoreSnapshot, Daemon, binary_path, object_path, unused_port
 
@@ -33,11 +33,42 @@ class RequestDeadlineTests(unittest.TestCase):
             patch("kuna_tooling.http_wire.time") as clock,
             patch("kuna_tooling.http_wire.threading.Timer") as alarm,
         ):
-            clock.monotonic.side_effect = (100, 103)
+            clock.monotonic.side_effect = (100, 103, 103)
             client = http.client.HTTPConnection("127.0.0.1", listener.getsockname()[1])
             with bounded_connection(client, timeout_seconds=10):
                 alarm.assert_called_once_with(7, ANY)
                 alarm.return_value.start.assert_called_once_with()
+
+    def test_response_completion_when_watchdog_delivery_is_delayed(self) -> None:
+        result = self._request_with_pending_watchdog(body_at=104, body=b"x")
+        self.assertEqual(result, (200, 1, hashlib.sha256(b"x").digest()))
+        with self.assertRaisesRegex(TimeoutError, "^absolute request deadline expired$"):
+            self._request_with_pending_watchdog(body_at=106, body=b"x")
+        with self.assertRaises(http.client.IncompleteRead):
+            self._request_with_pending_watchdog(body_at=106, body=b"")
+
+    def _request_with_pending_watchdog(self, *, body_at: int, body: bytes) -> ResponseObservation:
+        with (
+            socket.create_server(("127.0.0.1", 0)) as listener,
+            ExitStack() as resources,
+            patch("kuna_tooling.http_wire.time") as clock,
+            patch("kuna_tooling.http_wire.threading.Timer"),
+        ):
+            clock.monotonic.return_value = 100
+            client = http.client.HTTPConnection("127.0.0.1", listener.getsockname()[1])
+            getresponse = client.getresponse
+
+            def supply_response() -> http.client.HTTPResponse:
+                peer = resources.enter_context(listener.accept()[0])
+                peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
+                response = getresponse()
+                clock.monotonic.return_value = body_at
+                peer.sendall(body)
+                peer.shutdown(socket.SHUT_WR)
+                return response
+
+            with patch.object(client, "getresponse", supply_response):
+                return request_with_deadline(client, "GET", "/", None, timeout_seconds=5)
 
     def test_progress_does_not_renew_the_deadline_during_headers_or_body(self) -> None:
         headers = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n"
