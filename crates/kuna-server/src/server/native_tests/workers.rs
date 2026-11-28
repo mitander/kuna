@@ -3,6 +3,7 @@
 mod admission;
 mod operator;
 mod replacement;
+mod upload;
 
 use std::{
     sync::{

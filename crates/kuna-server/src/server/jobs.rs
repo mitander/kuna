@@ -246,7 +246,12 @@ impl Server {
                     buffered_bytes: start.buffered_bytes,
                 });
 
-                self.write_upload_chunk(request, buffer, start.buffered_bytes)
+                if start.body_bytes == 0 {
+                    self.publish_upload(request)?;
+                } else if start.buffered_bytes > 0 && !self.has_close_debt() {
+                    self.write_upload_chunk(request, buffer, start.buffered_bytes)?;
+                }
+                Ok(())
             }
             (Continuation::Write(start), DiskCompletion::Write(completion)) => {
                 let applied = checked(self.engine.apply_write(completion));
