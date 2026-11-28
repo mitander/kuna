@@ -40,23 +40,36 @@ class RequestDeadlineTests(unittest.TestCase):
                 alarm.return_value.start.assert_called_once_with()
 
     def test_response_completion_when_watchdog_delivery_is_delayed(self) -> None:
-        result = self._request_with_pending_watchdog(body_at=104, body=b"x")
-        self.assertEqual(result, (200, 1, hashlib.sha256(b"x").digest()))
+        for fire_after_sample in (False, True):
+            with self.subTest(fire_after_sample=fire_after_sample):
+                result = self._request_with_delayed_watchdog(
+                    body_at=104, body=b"x", fire_after_sample=fire_after_sample
+                )
+                self.assertEqual(result, (200, 1, hashlib.sha256(b"x").digest()))
         with self.assertRaisesRegex(TimeoutError, "^absolute request deadline expired$"):
-            self._request_with_pending_watchdog(body_at=106, body=b"x")
+            self._request_with_delayed_watchdog(body_at=106, body=b"x")
         with self.assertRaises(http.client.IncompleteRead):
-            self._request_with_pending_watchdog(body_at=106, body=b"")
+            self._request_with_delayed_watchdog(body_at=106, body=b"")
 
-    def _request_with_pending_watchdog(self, *, body_at: int, body: bytes) -> ResponseObservation:
+    def _request_with_delayed_watchdog(
+        self, *, body_at: int, body: bytes, fire_after_sample: bool = False
+    ) -> ResponseObservation:
         with (
             socket.create_server(("127.0.0.1", 0)) as listener,
             ExitStack() as resources,
             patch("kuna_tooling.http_wire.time") as clock,
-            patch("kuna_tooling.http_wire.threading.Timer"),
+            patch("kuna_tooling.http_wire.threading.Timer") as alarm,
         ):
             clock.monotonic.return_value = 100
             client = http.client.HTTPConnection("127.0.0.1", listener.getsockname()[1])
             getresponse = client.getresponse
+
+            def sample_then_fire() -> int:
+                sampled_at = body_at
+                clock.monotonic.return_value = 105
+                clock.monotonic.side_effect = None
+                alarm.call_args.args[1]()
+                return sampled_at
 
             def supply_response() -> http.client.HTTPResponse:
                 peer = resources.enter_context(listener.accept()[0])
@@ -65,10 +78,15 @@ class RequestDeadlineTests(unittest.TestCase):
                 clock.monotonic.return_value = body_at
                 peer.sendall(body)
                 peer.shutdown(socket.SHUT_WR)
+                if fire_after_sample:
+                    clock.monotonic.side_effect = sample_then_fire
                 return response
 
             with patch.object(client, "getresponse", supply_response):
-                return request_with_deadline(client, "GET", "/", None, timeout_seconds=5)
+                result = request_with_deadline(client, "GET", "/", None, timeout_seconds=5)
+            if fire_after_sample:
+                self.assertEqual(clock.monotonic.return_value, 105)
+            return result
 
     def test_progress_does_not_renew_the_deadline_during_headers_or_body(self) -> None:
         headers = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n"

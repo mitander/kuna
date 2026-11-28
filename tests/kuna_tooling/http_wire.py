@@ -97,14 +97,15 @@ def bounded_connection(
             watchdog = threading.Timer(remaining_seconds, expire)
             watchdog.start()
             try:
-                completed_late = False
-                try:
-                    yield connection
-                    # A complete response can arrive before the timer thread gets to run.
-                    completed_late = time.monotonic() >= deadline_at_seconds
-                finally:
-                    if completed_late or watchdog_fired.is_set():
-                        raise TimeoutError("absolute request deadline expired")
+                yield connection
+            except (OSError, http.client.HTTPException) as error:
+                if watchdog_fired.is_set():
+                    raise TimeoutError("absolute request deadline expired") from error
+                raise
+            else:
+                # Watchdog delivery can race this sample. It doesn't date a successful response.
+                if time.monotonic() >= deadline_at_seconds:
+                    raise TimeoutError("absolute request deadline expired")
             finally:
                 watchdog.cancel()
                 watchdog.join()
