@@ -16,8 +16,8 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Literal, TypedDict
 
+from kuna_tooling.client.ripgrep_profile import prepare as prepare_ripgrep
 from kuna_tooling.evidence_files import RETAINED_BINARY_BYTES_MAX, EvidenceFiles
-from kuna_tooling.ripgrep_profile import prepare as prepare_ripgrep
 from kuna_tooling.source import source_manifest
 
 Suite = Literal["client", "protected", "bench"]

@@ -11,7 +11,7 @@ from pathlib import Path
 from subprocess import Popen
 from types import FrameType
 
-from kuna_tooling.client_records import CommandResult
+from kuna_tooling.client.records import CommandResult
 
 
 @contextmanager

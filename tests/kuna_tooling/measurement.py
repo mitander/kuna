@@ -22,10 +22,6 @@ class ProcessUsage(ProcessCpuUsage, total=False):
     RssFile_bytes: int
 
 
-class BinaryOutput(TypedDict):
-    binary_sha256: str
-
-
 class StoredObject(TypedDict):
     body_bytes: int
     sha256: str

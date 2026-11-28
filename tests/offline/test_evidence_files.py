@@ -36,10 +36,10 @@ class EvidenceFileTests(unittest.TestCase):
                 sys.executable,
                 "-c",
                 "import sys; from kuna_tooling.evidence_files import EvidenceFiles; "
-                "unexpected = {'kuna_tooling.client_evidence', "
-                "'kuna_tooling.benchmark_evidence', "
+                "unexpected = {'kuna_tooling.client.evidence', "
+                "'kuna_tooling.benchmark.evidence', 'kuna_tooling.benchmark.capacity.evidence', "
                 "'kuna_tooling.verify_evidence'} & sys.modules.keys(); "
-                "assert not unexpected, unexpected",
+                "raise SystemExit(str(unexpected) if unexpected else 0)",
             ],
             env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
             capture_output=True,

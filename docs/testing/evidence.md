@@ -12,8 +12,9 @@ results.
 
 | Check                                                                 | Who checks it                                                                                                                 |
 | --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| Required builds, worker-local outputs, cache hits and startup traffic | [Client observer](../../tests/kuna_tooling/client_evidence.py)                                                                |
-| Required repetitions and requests, outcome counts and useful progress | [Benchmark observer](../../tests/kuna_tooling/benchmark_evidence.py)                                                          |
+| Required builds, worker-local outputs, cache hits and startup traffic | [Client observer](../../tests/kuna_tooling/client/evidence.py)                                                                |
+| Required repetitions and requests, outcome counts and useful progress | [Benchmark observer](../../tests/kuna_tooling/benchmark/evidence.py)                                                          |
+| Sustained offers, response digests and resource limits                | [Capacity observer](../../tests/kuna_tooling/benchmark/capacity/evidence.py)                                                  |
 | File contents, descriptor lifetime and fault ordering                 | Live scenarios and native observers. Saved counters can't reconstruct an unobserved interval.                                 |
 | Source, executable, selected phases and completion after retirement   | [Outer checker](../../tests/kuna_tooling/verify_evidence.py). It doesn't reinterpret the individual suites' diagnostic files. |
 

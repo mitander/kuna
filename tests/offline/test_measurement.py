@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from kuna_tooling.client.ripgrep import artifact_manifest
 from kuna_tooling.measurement import measurement_identity, process_usage, store_snapshot
-from kuna_tooling.ripgrep import artifact_manifest
 
 
 class ResourceObservationTests(unittest.TestCase):

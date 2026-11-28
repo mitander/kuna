@@ -4,8 +4,8 @@ import os
 import sys
 from pathlib import Path
 
-from kuna_tooling.client_fixture import ClientFixture
-from kuna_tooling.client_records import CommandResult
+from kuna_tooling.client.fixture import ClientFixture
+from kuna_tooling.client.records import CommandResult
 from kuna_tooling.protected_client import reject_retained_credentials
 from kuna_tooling.resources import FixtureResources
 

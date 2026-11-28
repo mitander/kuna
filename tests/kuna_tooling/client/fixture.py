@@ -8,10 +8,10 @@ from collections.abc import Mapping
 from contextlib import ExitStack
 from pathlib import Path
 
-from kuna_tooling.client_command import ClientCommands
-from kuna_tooling.client_records import CommandResult
+from kuna_tooling.client.command import ClientCommands
+from kuna_tooling.client.records import CommandResult
+from kuna_tooling.client.sccache import SccacheSession
 from kuna_tooling.measurement import write_json
-from kuna_tooling.sccache import SccacheSession
 from kuna_tooling.trace_proxy import TraceProxy
 
 

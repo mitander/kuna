@@ -1,9 +1,13 @@
 """Challenge live client expectations with small facts, not serialized campaign replicas."""
 
+import os
+import subprocess
+import sys
 import unittest
 from copy import deepcopy
+from pathlib import Path
 
-from kuna_tooling.client_evidence import (
+from kuna_tooling.client.evidence import (
     require_output,
     verify_faults,
     verify_reader,
@@ -11,7 +15,7 @@ from kuna_tooling.client_evidence import (
     verify_workers,
     verify_writer,
 )
-from kuna_tooling.client_records import ProbeResult
+from kuna_tooling.client.records import ProbeResult
 from kuna_tooling.evidence_json import object_record
 
 
@@ -107,6 +111,25 @@ def writer_fault_history() -> tuple[list[dict[str, object]], ProbeResult, dict[s
 
 
 class ClientObservationTests(unittest.TestCase):
+    def test_client_evidence_import_does_not_load_producers(self) -> None:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; import kuna_tooling.client.evidence; "
+                "unexpected = {'kuna_tooling.client.journey', 'kuna_tooling.client.ripgrep', "
+                "'kuna_tooling.client.compiler_probe', 'kuna_tooling.client.fixture', "
+                "'kuna_tooling.client.sccache', 'kuna_tooling.client.records'} & sys.modules.keys(); "
+                "raise SystemExit(str(unexpected) if unexpected else 0)",
+            ],
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_writer_requires_all_builds_and_worker_local_nonempty_artifacts(self) -> None:
         healthy = writer_builds()
         verify_writer(healthy)

@@ -16,17 +16,17 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from kuna_tooling.benchmark import (
+from kuna_tooling.benchmark.campaign import (
     AllocationCapture,
     benchmark,
     capture,
     require_bounded_allocations,
 )
-from kuna_tooling.benchmark import (
+from kuna_tooling.benchmark.campaign import (
     main as benchmark_main,
 )
-from kuna_tooling.benchmark_evidence import verify_benchmark
-from kuna_tooling.benchmark_workload import (
+from kuna_tooling.benchmark.evidence import verify_benchmark
+from kuna_tooling.benchmark.workload import (
     ExpectedValue,
     WorkloadResult,
     response_outcome,
@@ -37,20 +37,23 @@ from kuna_tooling.http_wire import ResponseObservation, request_connection
 
 
 class BenchmarkScheduleTests(unittest.TestCase):
-    def test_http_measurements_do_not_load_client_scenarios(self) -> None:
-        subprocess.run(
+    def test_campaign_import_does_not_load_client_or_capacity_scenarios(self) -> None:
+        result = subprocess.run(
             [
                 sys.executable,
                 "-c",
-                "import sys; import kuna_tooling.benchmark; "
-                "unexpected = {'kuna_tooling.client', "
-                "'kuna_tooling.trace_proxy'} & sys.modules.keys(); "
+                "import sys; import kuna_tooling.benchmark.campaign; "
+                "unexpected = {'kuna_tooling.client', 'kuna_tooling.trace_proxy', "
+                "'kuna_tooling.benchmark.capacity.trial'} & sys.modules.keys(); "
                 "raise SystemExit(str(unexpected) if unexpected else 0)",
             ],
             env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
             capture_output=True,
-            check=True,
+            text=True,
+            timeout=20,
+            check=False,
         )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_allocation_failure_retains_captures_and_retires_the_daemon(self) -> None:
         initial: AllocationCapture = {
@@ -76,9 +79,11 @@ class BenchmarkScheduleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory)
             with (
-                patch("kuna_tooling.benchmark.Daemon") as daemon,
-                patch("kuna_tooling.benchmark.capture", side_effect=[initial, final]),
-                patch("kuna_tooling.benchmark.workload", side_effect=successful) as workloads,
+                patch("kuna_tooling.benchmark.campaign.Daemon") as daemon,
+                patch("kuna_tooling.benchmark.campaign.capture", side_effect=[initial, final]),
+                patch(
+                    "kuna_tooling.benchmark.campaign.workload", side_effect=successful
+                ) as workloads,
                 self.assertRaisesRegex(
                     RuntimeError, "allocator delta outside bounded runtime budget"
                 ),
@@ -134,15 +139,19 @@ class BenchmarkCommandTests(unittest.TestCase):
         cleanup.enter_context(
             patch.dict(os.environ, {"KUNA_BENCH_REPETITIONS": "1", "KUNA_BENCH_STANDALONE": "0"})
         )
-        self.daemon = cleanup.enter_context(patch("kuna_tooling.benchmark.Daemon"))
+        self.daemon = cleanup.enter_context(patch("kuna_tooling.benchmark.campaign.Daemon"))
         cleanup.enter_context(
             patch(
-                "kuna_tooling.benchmark.capture",
+                "kuna_tooling.benchmark.campaign.capture",
                 return_value={"application_allocations": 0, "application_allocated_bytes": 0},
             )
         )
-        cleanup.enter_context(patch("kuna_tooling.benchmark.workload", side_effect=self.observed))
-        cleanup.enter_context(patch("kuna_tooling.benchmark.measurement_identity", return_value={}))
+        cleanup.enter_context(
+            patch("kuna_tooling.benchmark.campaign.workload", side_effect=self.observed)
+        )
+        cleanup.enter_context(
+            patch("kuna_tooling.benchmark.campaign.measurement_identity", return_value={})
+        )
 
     def observed(
         self,
@@ -212,8 +221,8 @@ class BenchmarkCommandTests(unittest.TestCase):
             accepted.append(len(repetitions))
 
         with (
-            patch("kuna_tooling.benchmark.verify_benchmark", side_effect=accept),
-            patch("kuna_tooling.benchmark_capacity.capacity") as capacity,
+            patch("kuna_tooling.benchmark.campaign.verify_benchmark", side_effect=accept),
+            patch("kuna_tooling.benchmark.capacity.trial.capacity") as capacity,
         ):
             del os.environ["KUNA_BENCH_STANDALONE"]
             evidence = self.run_command()
@@ -250,7 +259,9 @@ class BenchmarkCommandTests(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {"KUNA_BENCH_STANDALONE": "capacity"}),
-            patch("kuna_tooling.benchmark_capacity.capacity", side_effect=extension) as capacity,
+            patch(
+                "kuna_tooling.benchmark.capacity.trial.capacity", side_effect=extension
+            ) as capacity,
         ):
             evidence = self.run_command("capacity")
         capacity.assert_called_once_with(evidence.resolve())
@@ -260,7 +271,8 @@ class BenchmarkCommandTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"KUNA_BENCH_STANDALONE": "capacity"}),
             patch(
-                "kuna_tooling.benchmark_capacity.capacity", side_effect=ValueError("missed offer")
+                "kuna_tooling.benchmark.capacity.trial.capacity",
+                side_effect=ValueError("missed offer"),
             ),
             self.assertRaisesRegex(ValueError, "missed offer"),
         ):
@@ -331,7 +343,7 @@ class BenchmarkCommandTests(unittest.TestCase):
 
             with (
                 self.subTest(index=index, fields=fields),
-                patch("kuna_tooling.benchmark.benchmark", side_effect=changed),
+                patch("kuna_tooling.benchmark.campaign.benchmark", side_effect=changed),
                 self.assertRaisesRegex(ValueError, error),
             ):
                 self.run_command(str(case))
@@ -367,10 +379,10 @@ class BenchmarkCommandTests(unittest.TestCase):
 
         with (
             patch(
-                "kuna_tooling.benchmark_workload.concurrent.futures.ThreadPoolExecutor"
+                "kuna_tooling.benchmark.workload.concurrent.futures.ThreadPoolExecutor"
             ) as executor,
-            patch("kuna_tooling.benchmark_workload.request", side_effect=receive),
-            patch("kuna_tooling.benchmark_workload.process_usage", return_value={"cpu_seconds": 0}),
+            patch("kuna_tooling.benchmark.workload.request", side_effect=receive),
+            patch("kuna_tooling.benchmark.workload.process_usage", return_value={"cpu_seconds": 0}),
         ):
             executor.return_value.__enter__.return_value.map.side_effect = map_to_first_path
             result = workload(0, 0, 65536, 8, 128, method, key_count=16)
@@ -394,7 +406,10 @@ class BenchmarkCommandTests(unittest.TestCase):
 
             with (
                 self.subTest(method=method),
-                patch("kuna_tooling.benchmark.benchmark", side_effect=run_with_collapsed_hot_set),
+                patch(
+                    "kuna_tooling.benchmark.campaign.benchmark",
+                    side_effect=run_with_collapsed_hot_set,
+                ),
             ):
                 with self.assertRaisesRegex(ValueError, "cardinality/size/reuse"):
                     self.run_command(method)
@@ -408,7 +423,7 @@ class BenchmarkCommandTests(unittest.TestCase):
 
             with (
                 self.subTest(count=count),
-                patch("kuna_tooling.benchmark.benchmark", side_effect=incomplete),
+                patch("kuna_tooling.benchmark.campaign.benchmark", side_effect=incomplete),
                 self.assertRaisesRegex(ValueError, "incomplete benchmark windows"),
             ):
                 self.run_command(str(count))
@@ -416,7 +431,7 @@ class BenchmarkCommandTests(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {"KUNA_BENCH_REPETITIONS": "3"}),
-            patch("kuna_tooling.benchmark.range", return_value=range(1), create=True),
+            patch("kuna_tooling.benchmark.campaign.range", return_value=range(1), create=True),
             self.assertRaisesRegex(ValueError, "repetition count differs"),
         ):
             self.run_command("missing-repeat")
@@ -449,7 +464,9 @@ class InspectionValidationTests(unittest.TestCase):
         response = connection.getresponse.return_value
         response.status = 200
         response.read.return_value = json.dumps(observation).encode()
-        with patch("kuna_tooling.benchmark.http.client.HTTPConnection", return_value=connection):
+        with patch(
+            "kuna_tooling.benchmark.campaign.http.client.HTTPConnection", return_value=connection
+        ):
             self.assertEqual(capture(0), observation)
         connection.close.assert_called_once()
 
@@ -467,7 +484,8 @@ class InspectionValidationTests(unittest.TestCase):
                 response.status = 200
                 response.read.return_value = json.dumps(observation).encode()
                 with patch(
-                    "kuna_tooling.benchmark.http.client.HTTPConnection", return_value=connection
+                    "kuna_tooling.benchmark.campaign.http.client.HTTPConnection",
+                    return_value=connection,
                 ):
                     with self.assertRaisesRegex(RuntimeError, "invalid allocation counters"):
                         capture(0)
@@ -574,19 +592,19 @@ class BenchmarkObserverTests(unittest.TestCase):
         self.addCleanup(cleanup.close)
         cleanup.enter_context(
             patch(
-                "kuna_tooling.benchmark_workload.http.client.HTTPConnection",
+                "kuna_tooling.benchmark.workload.http.client.HTTPConnection",
                 side_effect=self.make_connection,
             )
         )
         cleanup.enter_context(
             patch(
-                "kuna_tooling.benchmark_workload.process_usage",
+                "kuna_tooling.benchmark.workload.process_usage",
                 return_value={"cpu_seconds": 0.0, "reaped_children_cpu_seconds": 0.0},
             )
         )
         clock = itertools.count()
         cleanup.enter_context(
-            patch("kuna_tooling.benchmark_workload.time.monotonic", side_effect=lambda: next(clock))
+            patch("kuna_tooling.benchmark.workload.time.monotonic", side_effect=lambda: next(clock))
         )
 
     def make_connection(self, *_args: object, **_options: object) -> Mock:
@@ -701,7 +719,7 @@ class BenchmarkObserverTests(unittest.TestCase):
         result = self.run_workload("GET")
         self.assertEqual(result["latency_ms"]["miss"]["count"], 2)
 
-        with patch("kuna_tooling.benchmark_workload.request", side_effect=TimeoutError):
+        with patch("kuna_tooling.benchmark.workload.request", side_effect=TimeoutError):
             result = self.run_workload("PUT")
         self.assertEqual(result["latency_ms"]["timeout"]["count"], 2)
         self.assertEqual(result["successful_mib_per_second"], 0)

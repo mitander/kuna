@@ -44,7 +44,7 @@ Trace both workers' actual startup GETs and PUTs rather than trusting daemon exi
 conflict is not publication: require the other worker's successful write of matching bytes in that
 startup pair.
 
-The [client observer](../../tests/kuna_tooling/client_evidence.py) specifies which builds, artifacts
+The [client observer](../../tests/kuna_tooling/client/evidence.py) specifies which builds, artifacts
 and HTTP outcomes it expects. It doesn't ask the driver how many builds the driver ran. Change the
 scenario and the expectations together when changing the workload. Check the order of faults and
 physical effects while they happen.

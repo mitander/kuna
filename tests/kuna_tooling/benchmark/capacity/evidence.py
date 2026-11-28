@@ -1,13 +1,9 @@
 """Independent acceptance rules for sustained capacity qualification."""
 
 import hashlib
-from typing import Literal
 
-from kuna_tooling.benchmark_capacity_fixture import Value
+from kuna_tooling.benchmark.capacity.records import Operation, Pressure, Value, Work, Workload
 from kuna_tooling.evidence_json import count, number, object_record, require
-
-Pressure = Literal["byte", "entry"]
-Workload = tuple[list[Value], list[tuple[str, Value]], list[Value]]
 
 
 def check_windows(retired_windows: list[tuple[int, Pressure]]) -> None:
@@ -113,3 +109,58 @@ def check_plan(pressure: Pressure, workload: Workload) -> None:
 
     for turn, value in enumerate(retained, 184):
         require(matches(value, turn, int(turn < 192)), f"{pressure} retention {turn}")
+
+
+def check_operations(plan: list[Work], results: list[Operation]) -> None:
+    require(len(results) == len(plan), "missing required work")
+    for (method, value), result in zip(plan, results, strict=True):
+        require(
+            (
+                result["method"],
+                result["key"],
+                result["version"],
+                result["body_bytes"],
+                result["outcome"],
+            )
+            == (method, value.key, value.version, value.size_bytes, "success"),
+            "wrong or unsuccessful scheduled work",
+        )
+        require(
+            result["status"] == (200 if method == "GET" else 201)
+            and result["response_bytes"] == (value.size_bytes if method == "GET" else 0)
+            and isinstance(result["response_sha256"], str),
+            "wrong HTTP response for scheduled work",
+        )
+
+
+def check_service(plan: list[Work], results: list[Operation]) -> None:
+    require(len(results) == len(plan) == 1200, "missing required work")
+    check_operations(plan, results)
+    for method, expected_count, p99_ms_max in (("GET", 800, 4000), ("PUT", 400, 2000)):
+        latencies_ms = [result["elapsed_ms"] for result in results if result["method"] == method]
+        require(
+            len(latencies_ms) == expected_count
+            and all(0 <= elapsed_ms <= 5000 for elapsed_ms in latencies_ms)
+            and sorted(latencies_ms)[99 * expected_count // 100] <= p99_ms_max,
+            f"{method} inventory or latency breach",
+        )
+
+
+def check_body_digests(plan: list[Work], results: list[Operation]) -> None:
+    """Check saved HTTP digests against the predeclared recipe, not the outcome label."""
+    digests: dict[Value, str] = {}
+    empty = hashlib.sha256(b"").hexdigest()
+    for (method, value), result in zip(plan, results, strict=True):
+        if value not in digests:
+            source = f"standalone-v1/{value.index}/{value.version}".encode("ascii")
+            digests[value] = hashlib.sha256(
+                hashlib.shake_256(source).digest(value.size_bytes)
+            ).hexdigest()
+        require(
+            result["request_sha256"] == (digests[value] if method == "PUT" else None),
+            "wrong request digest for scheduled work",
+        )
+        require(
+            result["response_sha256"] == (digests[value] if method == "GET" else empty),
+            "wrong response digest for scheduled work",
+        )

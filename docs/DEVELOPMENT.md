@@ -46,8 +46,9 @@ type.
 
 `cargo test --workspace` runs units, simulation and tooling. Run only the offline Python suite with
 `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/offline -t tests`, or one module
-with `PYTHONPATH=tests python3 -m unittest offline.test_client`. New offline tests use standard
-`unittest` discovery. Executable and socket tests have separate entry points under `tests/`.
+with `PYTHONPATH=tests python3 -m unittest offline.test_client_command`. New offline tests use
+standard `unittest` discovery. Executable and socket tests have separate entry points under
+`tests/`.
 
 ## Native checks
 
@@ -107,6 +108,12 @@ Start with [Linux qualification](TESTING.md#run-linux-qualification) to run the 
 the client and protected checks on each change and the HTTP benchmark on manual dispatch. There's no
 separate SDK or installed suite for a second artifact client. Each application needs its own
 [reference workload](testing/artifact-qualification.md#qualify-a-selected-artifact-client).
+
+The checkout tooling lives under `tests/kuna_tooling/`. Start with the
+[client journey](../tests/kuna_tooling/client/journey.py) or
+[HTTP campaign](../tests/kuna_tooling/benchmark/campaign.py) for execution order, and with
+[the evidence checkers](testing/evidence.md#keep-acceptance-independent-of-the-workload) for what
+counts as a pass. The sustained capacity trial is an opt-in part of the benchmark.
 
 When replacing a harness, preserve what it observes and what it cleans up. For instance, compiler
 exit doesn't mean the sccache daemon is dead or its files are safe to remove. Keep shared process

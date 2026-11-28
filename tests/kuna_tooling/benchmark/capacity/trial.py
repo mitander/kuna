@@ -13,32 +13,25 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from types import FrameType
 
-from kuna_tooling.benchmark_capacity_evidence import (
-    Workload,
+from kuna_tooling.benchmark.capacity.evidence import (
+    check_body_digests,
     check_occupancy,
+    check_operations,
     check_plan,
     check_resources,
     check_steady_cpu,
     check_windows,
 )
-from kuna_tooling.benchmark_capacity_fixture import (
-    Operation,
+from kuna_tooling.benchmark.capacity.fixture import (
     ProtectedRoute,
-    Value,
     Window,
     inspection,
     profile,
+    protected_inspection_seconds,
     require_store,
 )
-from kuna_tooling.benchmark_steady import (
-    OFFER_INTERVAL_SECONDS,
-    Pressure,
-    Work,
-    check_body_digests,
-    check_operations,
-    protected_inspection_seconds,
-    steady,
-)
+from kuna_tooling.benchmark.capacity.records import Operation, Pressure, Value, Work, Workload
+from kuna_tooling.benchmark.capacity.steady import OFFER_INTERVAL_SECONDS, steady
 from kuna_tooling.evidence_json import array, count, number, object_record, require
 from kuna_tooling.http_wire import bounded_connection
 from kuna_tooling.measurement import ProcessUsage, measurement_identity, process_usage, write_json

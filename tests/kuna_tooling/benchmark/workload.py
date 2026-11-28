@@ -1,6 +1,6 @@
 """Measure one bounded HTTP window with independent expected response values.
 
-Campaign selection, daemon ownership and completion evidence stay with benchmark.py.
+Campaign selection, daemon ownership and completion evidence stay with the campaign.
 """
 
 import concurrent.futures

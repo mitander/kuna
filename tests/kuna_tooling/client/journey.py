@@ -1,7 +1,7 @@
 """Check pinned writer builds and concurrent startup from two isolated client roots.
 
 The writer recipe is also used through the protected route. Workloads collect
-facts, client_evidence owns independent expectations, and this module owns order
+facts, the evidence checker owns independent expectations, and this module owns order
 and live fault observations. Completion follows retirement of all owned resources.
 """
 
@@ -15,19 +15,19 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from kuna_tooling.client_evidence import (
+from kuna_tooling.client.compiler_probe import CompilerProbe
+from kuna_tooling.client.evidence import (
     verify_faults,
     verify_startup,
     verify_workers,
     verify_writer,
 )
-from kuna_tooling.client_fixture import ClientFixture
-from kuna_tooling.client_records import BuildResult, ProbeResult
-from kuna_tooling.compiler_probe import CompilerProbe
+from kuna_tooling.client.fixture import ClientFixture
+from kuna_tooling.client.records import BuildResult, ProbeResult
+from kuna_tooling.client.ripgrep import BUILD_JOBS, RipgrepWorkload
 from kuna_tooling.evidence_files import EvidenceFiles
 from kuna_tooling.measurement import measurement_identity, write_json
 from kuna_tooling.resources import FixtureResources
-from kuna_tooling.ripgrep import BUILD_JOBS, RipgrepWorkload
 from kuna_tooling.server import Daemon, unused_port
 
 BACKEND_CAPACITY_BYTES = 1024 * 1048576
@@ -296,7 +296,3 @@ def main() -> None:
     evidence = Path(os.environ["KUNA_ARTIFACT_DIR"]).resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     run(Path.cwd().resolve(), evidence)
-
-
-if __name__ == "__main__":
-    main()

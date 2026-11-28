@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 
 def main() -> None:
-    from kuna_tooling.client_fixture import ClientFixture
-    from kuna_tooling.compiler_probe import CompilerProbe
+    from kuna_tooling.client.compiler_probe import CompilerProbe
+    from kuna_tooling.client.fixture import ClientFixture
 
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -35,8 +35,13 @@ def main() -> None:
         finally:
             fixture.close()
 
-    if {"kuna_tooling.client", "kuna_tooling.ripgrep"} & sys.modules.keys():
-        raise RuntimeError("probe loaded a workload scenario")
+    unexpected = {
+        "kuna_tooling.client.journey",
+        "kuna_tooling.client.ripgrep",
+        "kuna_tooling.client.ripgrep_profile",
+    } & sys.modules.keys()
+    if unexpected:
+        raise RuntimeError(f"probe loaded a workload: {unexpected}")
 
 
 if __name__ == "__main__":

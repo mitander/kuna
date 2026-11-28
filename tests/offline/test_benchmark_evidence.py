@@ -1,8 +1,12 @@
 """Challenge live benchmark accounting without constructing a serialized campaign."""
 
+import os
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 
-from kuna_tooling.benchmark_evidence import verify_benchmark, verify_benchmark_outcomes
+from kuna_tooling.benchmark.evidence import verify_benchmark, verify_benchmark_outcomes
 
 
 def healthy_window() -> dict[str, object]:
@@ -23,6 +27,24 @@ def healthy_window() -> dict[str, object]:
 
 
 class BenchmarkOutcomeTests(unittest.TestCase):
+    def test_benchmark_evidence_import_does_not_load_producers(self) -> None:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; import kuna_tooling.benchmark.evidence; "
+                "unexpected = {'kuna_tooling.benchmark.campaign', 'kuna_tooling.benchmark.workload', "
+                "'kuna_tooling.server'} & sys.modules.keys(); "
+                "raise SystemExit(str(unexpected) if unexpected else 0)",
+            ],
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_healthy_accounting_and_contradictions(self) -> None:
         verify_benchmark_outcomes(healthy_window())
         for fields in (

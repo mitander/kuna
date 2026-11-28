@@ -9,52 +9,19 @@ import threading
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import FrameType
-from typing import Protocol, TypedDict
+from typing import Protocol
 
-from kuna_tooling.benchmark_workload import (
-    ExpectedValue,
-    response_outcome,
-)
-from kuna_tooling.evidence_json import object_record
-from kuna_tooling.http_wire import request_with_deadline
+from kuna_tooling.benchmark.capacity.records import Operation, Value, Work
+from kuna_tooling.benchmark.workload import ExpectedValue, response_outcome
+from kuna_tooling.evidence_json import object_record, require
+from kuna_tooling.http_wire import bounded_connection, request_with_deadline
 from kuna_tooling.measurement import store_snapshot
 from kuna_tooling.protected_access import ProtectedNginx
 from kuna_tooling.resources import FixtureResources
 from kuna_tooling.server import Daemon, UnixHTTPConnection, object_path
-
-
-@dataclass(frozen=True)
-class Value:
-    index: int
-    size_bytes: int
-    version: int = 0
-
-    @property
-    def key(self) -> str:
-        return hashlib.sha256(f"standalone-v1/{self.index}".encode()).hexdigest()
-
-    def payload(self) -> bytes:
-        return hashlib.shake_256(f"standalone-v1/{self.index}/{self.version}".encode()).digest(
-            self.size_bytes
-        )
-
-
-class Operation(TypedDict):
-    phase: str
-    method: str
-    key: str
-    version: int
-    body_bytes: int
-    status: int | None
-    request_sha256: str | None
-    response_bytes: int | None
-    response_sha256: str | None
-    outcome: str
-    elapsed_ms: float
 
 
 def inspection(daemon: Daemon, slot: int = 0) -> dict[str, object]:
@@ -90,6 +57,35 @@ class ProtectedRoute(Protocol):
     def authorization(self, role: str) -> str: ...
 
     def connection(self, *, operator: bool = False) -> http.client.HTTPConnection: ...
+
+
+def protected_inspection_seconds(
+    route: ProtectedRoute, backend_pid: int, scheduled_at_seconds: float
+) -> float:
+    started_at_seconds = time.monotonic()
+    with bounded_connection(route.connection(operator=True), 2) as conn:
+        conn.request("GET", "/_inspect", headers={"Authorization": route.authorization("operator")})
+        with conn.getresponse() as response:
+            require(response.status == 200, "protected inspection failed")
+            response_body_bytes_max = 65536
+            body = response.read(response_body_bytes_max + 1)
+            require(
+                len(body) <= response_body_bytes_max and response.length in (None, 0),
+                "incomplete operator response",
+            )
+            report = object_record(json.loads(body))
+
+    elapsed_seconds = time.monotonic() - started_at_seconds
+    require(
+        report["process_id"] == backend_pid
+        and object_record(report["core"])["disk_bytes_max"] == 1024**3,
+        "wrong protected inspection",
+    )
+    require(
+        elapsed_seconds <= 2 and time.monotonic() < scheduled_at_seconds + 3,
+        "late round/operator observation",
+    )
+    return elapsed_seconds
 
 
 @contextmanager
@@ -148,9 +144,7 @@ class Window:
         self.campaign_deadline_at_seconds = campaign_deadline_at_seconds
         self.observations = observations
 
-    def operation(
-        self, item: tuple[str, Value], *, scheduled_at_seconds: float | None = None
-    ) -> Operation:
+    def operation(self, item: Work, *, scheduled_at_seconds: float | None = None) -> Operation:
         worker_started_at_seconds = time.monotonic()
         if worker_started_at_seconds >= self.campaign_deadline_at_seconds:
             raise RuntimeError("capacity trial exhausted its execution budget")
@@ -209,12 +203,12 @@ class Window:
             "elapsed_ms": (time.monotonic() - latency_origin_at_seconds) * 1000,
         }
 
-    def batch(self, items: list[tuple[str, Value]], concurrency: int) -> None:
+    def batch(self, items: list[Work], concurrency: int) -> None:
         # A submit can fail before it hands back a future. Let each issued request
         # deposit its own observation, leaving requests that never returned unknown.
         rows: list[Operation | None] = [None] * len(items)
 
-        def observe(index: int, item: tuple[str, Value]) -> None:
+        def observe(index: int, item: Work) -> None:
             rows[index] = self.operation(item)
 
         issued: list[concurrent.futures.Future[None]] = []

@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from kuna_tooling.client_fixture import ClientFixture
+from kuna_tooling.client.fixture import ClientFixture
 from kuna_tooling.resources import FixtureResources, retire_thread
 from kuna_tooling.trace_proxy import TraceEvent, TraceHandler, TraceProxy
 from trace_backend_fixture import RecordingServer
@@ -47,7 +47,7 @@ class ProxyFaultScheduleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with (
                 patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}),
-                patch("kuna_tooling.client_fixture.TraceProxy", side_effect=construct),
+                patch("kuna_tooling.client.fixture.TraceProxy", side_effect=construct),
                 patch(
                     "kuna_tooling.trace_proxy.threading.Thread.start",
                     side_effect=RuntimeError("thread start failed"),

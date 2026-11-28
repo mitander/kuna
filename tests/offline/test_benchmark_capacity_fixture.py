@@ -12,14 +12,13 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import ANY, Mock, patch
 
-from kuna_tooling.benchmark_capacity import exercise_recovered_store, save_workload_plan
-from kuna_tooling.benchmark_capacity_fixture import (
-    Operation,
-    Value,
+from kuna_tooling.benchmark.capacity.fixture import (
     Window,
     capacity_interrupt_checkpoints,
     require_store,
 )
+from kuna_tooling.benchmark.capacity.records import Operation, Value
+from kuna_tooling.benchmark.capacity.trial import exercise_recovered_store, save_workload_plan
 from kuna_tooling.http_wire import ResponseObservation
 from kuna_tooling.protected_access import ProtectedNginx
 
@@ -76,7 +75,7 @@ class WindowTests(unittest.TestCase):
         self.rows: list[Operation] = []
         self.proxy = Mock(spec=ProtectedNginx)
         self.window = Window(self.proxy, "trial", time.monotonic() + 5, self.rows)
-        transport = patch("kuna_tooling.benchmark_capacity_fixture.request_with_deadline")
+        transport = patch("kuna_tooling.benchmark.capacity.fixture.request_with_deadline")
         self.request = transport.start()
         self.addCleanup(transport.stop)
 

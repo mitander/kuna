@@ -12,13 +12,13 @@ import os
 import time
 from pathlib import Path
 
-from kuna_tooling.client import ClientSuite
-from kuna_tooling.client_evidence import verify_reader
-from kuna_tooling.client_fixture import ClientFixture
+from kuna_tooling.client.evidence import verify_reader
+from kuna_tooling.client.fixture import ClientFixture
+from kuna_tooling.client.journey import ClientSuite
+from kuna_tooling.client.ripgrep import RipgrepWorkload
 from kuna_tooling.measurement import measurement_identity, store_snapshot, write_json
 from kuna_tooling.protected_access import BCRYPT_COST, CONFIG, ProtectedNginx
 from kuna_tooling.resources import FixtureResources
-from kuna_tooling.ripgrep import RipgrepWorkload
 
 
 def reject_retained_credentials(evidence: Path, values: list[str]) -> None:

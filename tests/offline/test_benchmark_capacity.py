@@ -2,7 +2,10 @@
 
 import hashlib
 import json
+import os
 import signal
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -13,23 +16,18 @@ from pathlib import Path
 from typing import TypeVar
 from unittest.mock import Mock, patch
 
-from kuna_tooling.benchmark_capacity import capacity, sample, save_workload_plan, workload
-from kuna_tooling.benchmark_capacity_evidence import (
-    Workload,
+from kuna_tooling.benchmark.capacity.evidence import (
+    check_body_digests,
+    check_operations,
     check_plan,
     check_round,
+    check_service,
     check_steady_cpu,
     check_windows,
 )
-from kuna_tooling.benchmark_capacity_fixture import Operation, Value
-from kuna_tooling.benchmark_steady import (
-    Pressure,
-    Work,
-    check_body_digests,
-    check_operations,
-    check_service,
-    steady,
-)
+from kuna_tooling.benchmark.capacity.records import Operation, Pressure, Value, Work, Workload
+from kuna_tooling.benchmark.capacity.steady import steady
+from kuna_tooling.benchmark.capacity.trial import capacity, sample, save_workload_plan, workload
 from kuna_tooling.evidence_json import array, object_record
 
 
@@ -156,6 +154,26 @@ class ObserverFixture:
 
 
 class CapacityPlanTests(unittest.TestCase):
+    def test_capacity_evidence_import_does_not_load_live_work(self) -> None:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; import kuna_tooling.benchmark.capacity.evidence; "
+                "unexpected = {'kuna_tooling.benchmark.capacity.trial', "
+                "'kuna_tooling.benchmark.capacity.steady', 'kuna_tooling.benchmark.capacity.fixture', "
+                "'kuna_tooling.benchmark.campaign', 'kuna_tooling.benchmark.workload', "
+                "'kuna_tooling.server', 'kuna_tooling.protected_access'} & sys.modules.keys(); "
+                "raise SystemExit(str(unexpected) if unexpected else 0)",
+            ],
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_offers_and_retention_name_the_declared_publications(self) -> None:
         pressures: tuple[Pressure, ...] = ("byte", "entry")
         for pressure in pressures:
@@ -190,10 +208,10 @@ class CapacityPlanTests(unittest.TestCase):
                 self.subTest(mutation=mutation),
                 tempfile.TemporaryDirectory() as root,
                 patch(
-                    "kuna_tooling.benchmark_capacity.workload",
+                    "kuna_tooling.benchmark.capacity.trial.workload",
                     side_effect=[workload("byte"), invalid],
                 ),
-                patch("kuna_tooling.benchmark_capacity.Window.operation") as operation,
+                patch("kuna_tooling.benchmark.capacity.trial.Window.operation") as operation,
             ):
                 with self.assertRaisesRegex(ValueError, message):
                     capacity(Path(root))
@@ -229,8 +247,8 @@ class CapacityPlanTests(unittest.TestCase):
         consumer, observer = ConsumerFixture(clock), ObserverFixture(clock)
         record: dict[str, object] = {}
         with (
-            patch("kuna_tooling.benchmark_steady.time", clock),
-            patch("kuna_tooling.benchmark_steady.ThreadPoolExecutor", ImmediateWorkers),
+            patch("kuna_tooling.benchmark.capacity.steady.time", clock),
+            patch("kuna_tooling.benchmark.capacity.steady.ThreadPoolExecutor", ImmediateWorkers),
         ):
             steady(consumer, observer, "entry", plan, record)
         self.assertEqual(
@@ -263,8 +281,10 @@ class CapacityPlanTests(unittest.TestCase):
         for row in ({"time": 13}, {**observer.sample("entry", 13, 42), "live_entries": 243}):
             consumer = ConsumerFixture(clock)
             with (
-                patch("kuna_tooling.benchmark_steady.time", clock),
-                patch("kuna_tooling.benchmark_steady.ThreadPoolExecutor", ImmediateWorkers),
+                patch("kuna_tooling.benchmark.capacity.steady.time", clock),
+                patch(
+                    "kuna_tooling.benchmark.capacity.steady.ThreadPoolExecutor", ImmediateWorkers
+                ),
                 patch.object(observer, "sample", return_value=row),
                 self.assertRaises(ValueError),
             ):
@@ -280,8 +300,8 @@ class CapacityPlanTests(unittest.TestCase):
 
     def test_cpu_breach_stops_sampling_before_inventory(self) -> None:
         with (
-            patch("kuna_tooling.benchmark_capacity.resources", return_value={"cpu": 938}),
-            patch("kuna_tooling.benchmark_capacity.inventory") as inventory,
+            patch("kuna_tooling.benchmark.capacity.trial.resources", return_value={"cpu": 938}),
+            patch("kuna_tooling.benchmark.capacity.trial.inventory") as inventory,
             self.assertRaisesRegex(ValueError, "steady CPU breach"),
         ):
             sample(Mock(), Mock(), "entry", scheduled_at_seconds=13, initial_cpu_seconds=37)
@@ -303,8 +323,8 @@ class CapacityPlanTests(unittest.TestCase):
         _, plan, _ = workload("entry")
         record: dict[str, object] = {}
         with (
-            patch("kuna_tooling.benchmark_steady.time", clock),
-            patch("kuna_tooling.benchmark_steady.ThreadPoolExecutor", ImmediateWorkers),
+            patch("kuna_tooling.benchmark.capacity.steady.time", clock),
+            patch("kuna_tooling.benchmark.capacity.steady.ThreadPoolExecutor", ImmediateWorkers),
             patch.object(observer, "sample", return_value=good_round),
             patch.object(observer, "resources", side_effect=[initial, final]),
             self.assertRaisesRegex(ValueError, "steady CPU breach"),
@@ -362,9 +382,11 @@ class CapacityPlanTests(unittest.TestCase):
     def test_bad_status_and_digest_cannot_pass_as_success(self) -> None:
         plan = [("GET", Value(7, 4))]
         result = timing_observation(plan[0])
-        result["response_sha256"] = hashlib.sha256(plan[0][1].payload()).hexdigest()
+        body = hashlib.shake_256(b"standalone-v1/7/0").digest(4)
+        result["response_sha256"] = hashlib.sha256(body).hexdigest()
         check_operations(plan, [result])
-        check_body_digests(plan, [result])
+        with patch.object(Value, "payload", side_effect=AssertionError("producer recipe called")):
+            check_body_digests(plan, [result])
         result["status"] = 500
         with self.assertRaisesRegex(ValueError, "wrong HTTP response"):
             check_operations(plan, [result])
@@ -406,9 +428,9 @@ class CapacityPlanTests(unittest.TestCase):
             submitted_count = 5 if free_one else 4
             with (
                 patch.object(clock, "sleep", advance),
-                patch("kuna_tooling.benchmark_steady.time", clock),
+                patch("kuna_tooling.benchmark.capacity.steady.time", clock),
                 patch(
-                    "kuna_tooling.benchmark_steady.ThreadPoolExecutor",
+                    "kuna_tooling.benchmark.capacity.steady.ThreadPoolExecutor",
                     side_effect=[ImmediateWorkers(1), data],
                 ),
                 self.assertRaisesRegex(ValueError, f"missed offer {submitted_count}"),
@@ -466,9 +488,9 @@ class CapacityPlanTests(unittest.TestCase):
                 data = ImmediateWorkers(4) if interrupt_observer else ThreadPoolExecutor(4)
                 observation = ThreadPoolExecutor(1) if interrupt_observer else ImmediateWorkers(1)
                 with (
-                    patch("kuna_tooling.benchmark_steady.time", clock),
+                    patch("kuna_tooling.benchmark.capacity.steady.time", clock),
                     patch(
-                        "kuna_tooling.benchmark_steady.ThreadPoolExecutor",
+                        "kuna_tooling.benchmark.capacity.steady.ThreadPoolExecutor",
                         side_effect=[observation, data],
                     ),
                     patch.object(threading.Thread, "start", start),
@@ -540,9 +562,9 @@ class CapacityPlanTests(unittest.TestCase):
                 patch.object(observer, "sample", hold_sample),
                 patch.object(observation_pool, "shutdown", interrupt_shutdown),
                 patch.object(signal, "getsignal", get_handler_before_workers),
-                patch("kuna_tooling.benchmark_steady.time", clock),
+                patch("kuna_tooling.benchmark.capacity.steady.time", clock),
                 patch(
-                    "kuna_tooling.benchmark_steady.ThreadPoolExecutor",
+                    "kuna_tooling.benchmark.capacity.steady.ThreadPoolExecutor",
                     side_effect=[observation_pool, ImmediateWorkers(4)],
                 ),
                 self.assertRaisesRegex(KeyboardInterrupt, "campaign alarm"),
@@ -585,9 +607,9 @@ class CapacityPlanTests(unittest.TestCase):
                 self.subTest(polling=fail_while_polling),
                 patch.object(clock, "sleep", advance),
                 patch.object(data, "complete_first", retire_first),
-                patch("kuna_tooling.benchmark_steady.time", clock),
+                patch("kuna_tooling.benchmark.capacity.steady.time", clock),
                 patch(
-                    "kuna_tooling.benchmark_steady.ThreadPoolExecutor",
+                    "kuna_tooling.benchmark.capacity.steady.ThreadPoolExecutor",
                     side_effect=[ImmediateWorkers(1), data],
                 ),
                 self.assertRaisesRegex(ValueError, message),
@@ -615,8 +637,8 @@ class CapacityPlanTests(unittest.TestCase):
         )
         record: dict[str, object] = {}
         with (
-            patch("kuna_tooling.benchmark_steady.time", clock),
-            patch("kuna_tooling.benchmark_steady.ThreadPoolExecutor", ImmediateWorkers),
+            patch("kuna_tooling.benchmark.capacity.steady.time", clock),
+            patch("kuna_tooling.benchmark.capacity.steady.ThreadPoolExecutor", ImmediateWorkers),
             self.assertRaisesRegex(ValueError, "missed offer 3"),
         ):
             steady(consumer, observer, "byte", plan, record)

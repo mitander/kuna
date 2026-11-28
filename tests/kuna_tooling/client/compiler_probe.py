@@ -9,8 +9,8 @@ import hashlib
 import shutil
 from typing import Literal, overload
 
-from kuna_tooling.client_fixture import ClientFixture
-from kuna_tooling.client_records import CachedProbeResult, ProbeResult
+from kuna_tooling.client.fixture import ClientFixture
+from kuna_tooling.client.records import CachedProbeResult, ProbeResult
 from kuna_tooling.measurement import write_json
 
 PROBE_SOURCE = "pub fn cached_value() -> u32 { 42 }\n"

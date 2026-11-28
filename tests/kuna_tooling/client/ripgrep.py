@@ -11,8 +11,8 @@ import subprocess
 from pathlib import Path
 from typing import Literal, overload
 
-from kuna_tooling.client_fixture import ClientFixture
-from kuna_tooling.client_records import BuildResult, CachedBuildResult
+from kuna_tooling.client.fixture import ClientFixture
+from kuna_tooling.client.records import BuildResult, CachedBuildResult
 
 BUILD_JOBS = 4
 

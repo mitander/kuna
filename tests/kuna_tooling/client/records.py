@@ -2,8 +2,6 @@
 
 from typing import Literal, TypedDict, TypeGuard
 
-from kuna_tooling.measurement import BinaryOutput
-
 
 class CommandResult(TypedDict):
     argv: list[str]
@@ -30,7 +28,8 @@ class StatisticsSnapshot(TypedDict):
     stats: CacheStatistics
 
 
-class BuildArtifacts(BinaryOutput):
+class BuildArtifacts(TypedDict):
+    binary_sha256: str
     artifact_manifest: dict[str, str]
 
 

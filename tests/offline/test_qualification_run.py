@@ -332,12 +332,15 @@ class QualificationRunTests(unittest.TestCase):
                 ".cargo/config.toml",
                 "crates/kuna-engine/src/lib.rs",
                 "crates/kuna-server/src/main.rs",
-                "tests/kuna_tooling/client.py",
-                "tests/kuna_tooling/client_evidence.py",
-                "tests/kuna_tooling/client_command.py",
+                "tests/kuna_tooling/client/__main__.py",
+                "tests/kuna_tooling/client/journey.py",
+                "tests/kuna_tooling/client/evidence.py",
+                "tests/kuna_tooling/client/command.py",
+                "tests/kuna_tooling/benchmark/__main__.py",
+                "tests/kuna_tooling/benchmark/capacity/evidence.py",
                 "tests/kuna_tooling/protected_client.py",
                 "tests/kuna_tooling/verify_evidence.py",
-                "tests/offline/test_linux.py",
+                "tests/offline/test_qualification_run.py",
             }.issubset(paths)
         )
         for retired in (

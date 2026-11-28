@@ -79,10 +79,12 @@ class AssembledEvidenceTests(EvidenceFixture):
                 sys.executable,
                 "-c",
                 "import sys; from kuna_tooling import verify_evidence; "
-                "unexpected = {'kuna_tooling.client', 'kuna_tooling.client_evidence', "
-                "'kuna_tooling.ripgrep', 'kuna_tooling.compiler_probe', 'kuna_tooling.client_fixture', "
-                "'kuna_tooling.benchmark', 'kuna_tooling.benchmark_evidence', 'kuna_tooling.run'} "
-                "& sys.modules.keys(); assert not unexpected, unexpected",
+                "unexpected = {'kuna_tooling.client.journey', 'kuna_tooling.client.evidence', "
+                "'kuna_tooling.client.ripgrep', 'kuna_tooling.client.compiler_probe', "
+                "'kuna_tooling.client.fixture', 'kuna_tooling.benchmark.campaign', "
+                "'kuna_tooling.benchmark.evidence', 'kuna_tooling.benchmark.capacity.evidence', "
+                "'kuna_tooling.run'} & sys.modules.keys(); "
+                "raise SystemExit(str(unexpected) if unexpected else 0)",
             ],
             env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
             capture_output=True,

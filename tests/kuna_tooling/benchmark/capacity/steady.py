@@ -1,23 +1,19 @@
 """Drive a sustained window on the consumer host without reading server-local state."""
 
-import hashlib
-import json
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Literal, Protocol
+from typing import Protocol
 
-from kuna_tooling.benchmark_capacity_evidence import check_resources, check_round, check_steady_cpu
-from kuna_tooling.benchmark_capacity_fixture import (
-    Operation,
-    ProtectedRoute,
-    Value,
-    capacity_interrupt_checkpoints,
+from kuna_tooling.benchmark.capacity.evidence import (
+    check_resources,
+    check_round,
+    check_service,
+    check_steady_cpu,
 )
-from kuna_tooling.evidence_json import object_record, require
-from kuna_tooling.http_wire import bounded_connection
+from kuna_tooling.benchmark.capacity.fixture import capacity_interrupt_checkpoints
+from kuna_tooling.benchmark.capacity.records import Operation, Pressure, Work
+from kuna_tooling.evidence_json import require
 
-Pressure = Literal["byte", "entry"]
-Work = tuple[str, Value]
 OFFER_INTERVAL_SECONDS = 0.5
 
 
@@ -37,70 +33,6 @@ class SteadyObserver(Protocol):
     def observe_replacement_offer(self, key: str, deadline_at_seconds: float) -> None: ...
 
     def quiet(self, deadline_at_seconds: float) -> None: ...
-
-
-def protected_inspection_seconds(
-    route: ProtectedRoute, backend_pid: int, scheduled_at_seconds: float
-) -> float:
-    started_at_seconds = time.monotonic()
-    with bounded_connection(route.connection(operator=True), 2) as conn:
-        conn.request("GET", "/_inspect", headers={"Authorization": route.authorization("operator")})
-        with conn.getresponse() as response:
-            require(response.status == 200, "protected inspection failed")
-            response_body_bytes_max = 65536
-            body = response.read(response_body_bytes_max + 1)
-            require(
-                len(body) <= response_body_bytes_max and response.length in (None, 0),
-                "incomplete operator response",
-            )
-            report = object_record(json.loads(body))
-
-    elapsed_seconds = time.monotonic() - started_at_seconds
-    require(
-        report["process_id"] == backend_pid
-        and object_record(report["core"])["disk_bytes_max"] == 1024**3,
-        "wrong protected inspection",
-    )
-    require(
-        elapsed_seconds <= 2 and time.monotonic() < scheduled_at_seconds + 3,
-        "late round/operator observation",
-    )
-    return elapsed_seconds
-
-
-def check_operations(plan: list[Work], results: list[Operation]) -> None:
-    require(len(results) == len(plan), "missing required work")
-    for (method, value), result in zip(plan, results, strict=True):
-        require(
-            (
-                result["method"],
-                result["key"],
-                result["version"],
-                result["body_bytes"],
-                result["outcome"],
-            )
-            == (method, value.key, value.version, value.size_bytes, "success"),
-            "wrong or unsuccessful scheduled work",
-        )
-        require(
-            result["status"] == (200 if method == "GET" else 201)
-            and result["response_bytes"] == (value.size_bytes if method == "GET" else 0)
-            and isinstance(result["response_sha256"], str),
-            "wrong HTTP response for scheduled work",
-        )
-
-
-def check_service(plan: list[Work], results: list[Operation]) -> None:
-    require(len(results) == len(plan) == 1200, "missing required work")
-    check_operations(plan, results)
-    for method, expected_count, p99_ms_max in (("GET", 800, 4000), ("PUT", 400, 2000)):
-        latencies_ms = [result["elapsed_ms"] for result in results if result["method"] == method]
-        require(
-            len(latencies_ms) == expected_count
-            and all(0 <= elapsed_ms <= 5000 for elapsed_ms in latencies_ms)
-            and sorted(latencies_ms)[99 * expected_count // 100] <= p99_ms_max,
-            f"{method} inventory or latency breach",
-        )
 
 
 def steady(
@@ -256,23 +188,3 @@ def steady(
     )
     observer.quiet(last_completed_at_seconds + 5)
     return results
-
-
-def check_body_digests(plan: list[Work], results: list[Operation]) -> None:
-    """Check saved HTTP digests against the predeclared recipe, not the outcome label."""
-    digests: dict[Value, str] = {}
-    empty = hashlib.sha256(b"").hexdigest()
-    for (method, value), result in zip(plan, results, strict=True):
-        if value not in digests:
-            source = f"standalone-v1/{value.index}/{value.version}".encode("ascii")
-            digests[value] = hashlib.sha256(
-                hashlib.shake_256(source).digest(value.size_bytes)
-            ).hexdigest()
-        require(
-            result["request_sha256"] == (digests[value] if method == "PUT" else None),
-            "wrong request digest for scheduled work",
-        )
-        require(
-            result["response_sha256"] == (digests[value] if method == "GET" else empty),
-            "wrong response digest for scheduled work",
-        )

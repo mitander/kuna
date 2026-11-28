@@ -14,8 +14,8 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 
-from kuna_tooling.client_command import ClientCommands
-from kuna_tooling.client_records import (
+from kuna_tooling.client.command import ClientCommands
+from kuna_tooling.client.records import (
     CommandResult,
     StatisticsSnapshot,
     is_statistics_snapshot,

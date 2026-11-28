@@ -50,12 +50,12 @@ deny unlink in its own store. Provision 2.25 GiB free and 2,000 inodes before po
 samples reserve a 256-MiB margin above the 1-GiB floor for writes between samples. This assumes no
 unrelated writers.
 
-The [runner](../../tests/kuna_tooling/benchmark_capacity.py) fills one store with 124 × 8 MiB plus
-one value each of 1 MiB, 64 KiB and 4 KiB. That puts pressure on bytes. For entry pressure it fills
-all 256 slots with 64-KiB values. Across six windows, each scheduled GET or PUT has a half-second
-slot. A late offer, wrong body or missing round sample fails the trial. Slowing the offered rate
-would change the question. `capacity-*.json` records partial attempts too: require a successful exit
-and benchmark completion after the fixtures retire.
+The [runner](../../tests/kuna_tooling/benchmark/capacity/trial.py) fills one store with 124 × 8 MiB
+plus one value each of 1 MiB, 64 KiB and 4 KiB. That puts pressure on bytes. For entry pressure it
+fills all 256 slots with 64-KiB values. Across six windows, each scheduled GET or PUT has a
+half-second slot. A late offer, wrong body or missing round sample fails the trial. Slowing the
+offered rate would change the question. `capacity-*.json` records partial attempts too: require a
+successful exit and benchmark completion after the fixtures retire.
 
 Run the [protected transport suite](service-qualification.md#transport-and-roles) with the same Kuna
 binary, nginx binary and template for absent upstream, incomplete delivery and lost replies. Match

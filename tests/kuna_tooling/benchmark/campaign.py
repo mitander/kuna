@@ -6,8 +6,8 @@ import os
 from pathlib import Path
 from typing import Literal, TypedDict, TypeGuard
 
-from kuna_tooling.benchmark_evidence import verify_benchmark
-from kuna_tooling.benchmark_workload import WorkloadResult, workload
+from kuna_tooling.benchmark.evidence import verify_benchmark
+from kuna_tooling.benchmark.workload import WorkloadResult, workload
 from kuna_tooling.measurement import measurement_identity, write_json
 from kuna_tooling.resources import FixtureResources
 from kuna_tooling.server import Daemon
@@ -186,14 +186,10 @@ def main() -> None:
     # Saved windows remain measurement output, not another acceptance input.
     verify_benchmark(retired_repetitions, configuration)
     if standalone == "capacity":
-        from kuna_tooling.benchmark_capacity import capacity
+        from kuna_tooling.benchmark.capacity.trial import capacity
 
         capacity(evidence)
 
     write_json(
         evidence / "benchmark-completed.json", {"completed": True, "repetitions": repetition_count}
     )
-
-
-if __name__ == "__main__":
-    main()

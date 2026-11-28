@@ -121,6 +121,11 @@ multiline template. Tiny compiler probes and short declarations can stay inline.
 
 ## Python tooling
 
+Name the package for the capability, the module for its responsibility and the test for the owner or
+behavior it checks. Split at an independent rule, resource lifetime or execution boundary. For
+example, the client journey orders the builds, but the client evidence checker decides which
+observations count without importing the journey or its record validators.
+
 Annotate cross-module interfaces and meaningful records. Use `TypedDict` for serialized records,
 small dataclasses for owned values and narrow protocols for genuinely shared dependencies. Use an
 underscore for helpers that aren't part of the module's interface. Keep command entry points safe to

@@ -8,7 +8,6 @@ as a second serialized acceptance interface. This module imports no producer rec
 from collections.abc import Mapping, Sequence
 
 from kuna_tooling.evidence_json import count, digest, object_record, require
-from kuna_tooling.sccache_evidence import client_counts, client_statistics, hits
 
 _WRITER_BUILDS = ("uncached-clean", "populate", "warm", "crash-restart", "empty-restart")
 
@@ -35,10 +34,25 @@ def require_output(result: Mapping[str, object], reference: Mapping[str, object]
     )
 
 
+def _statistics(result: Mapping[str, object]) -> dict[str, object]:
+    envelope = object_record(result["stats"])
+    return object_record(envelope["stats"])
+
+
+def _counts(statistics: Mapping[str, object], counter: str) -> dict[str, object]:
+    group = object_record(statistics[counter])
+    return object_record(group["counts"])
+
+
+def _hits(result: Mapping[str, object]) -> int:
+    values = _counts(_statistics(result), "cache_hits")
+    return sum(count(value) for value in values.values())
+
+
 def _verify_cached_build_counts(result: Mapping[str, object], expected_hits: int) -> None:
-    statistics = client_statistics(result)
-    hit_count = hits(result)
-    miss_count = sum(count(value) for value in client_counts(statistics, "cache_misses").values())
+    statistics = _statistics(result)
+    hit_count = _hits(result)
+    miss_count = sum(count(value) for value in _counts(statistics, "cache_misses").values())
     require(
         hit_count + miss_count == 33
         and hit_count == expected_hits
@@ -132,10 +146,10 @@ def verify_faults(
         ("repaired", 0, 1, 0),
         ("probe-warm", 1, 0, 0),
     ):
-        statistics = client_statistics(probes[name])
+        statistics = _statistics(probes[name])
         require(
-            hits(probes[name]) == expected_hits
-            and sum(count(value) for value in client_counts(statistics, "cache_misses").values())
+            _hits(probes[name]) == expected_hits
+            and sum(count(value) for value in _counts(statistics, "cache_misses").values())
             == 1 - expected_hits
             and count(statistics["cache_writes"]) == expected_writes
             and count(statistics["cache_write_errors"]) == expected_errors,
@@ -150,7 +164,7 @@ def verify_faults(
             name.endswith((".rlib", ".rmeta"))
             for name in object_record(invalid["artifact_manifest"])
         )
-        and hits(invalid) == 0
+        and _hits(invalid) == 0
         and b"E0425" in invalid_log,
         "invalid source control differs",
     )
@@ -233,15 +247,14 @@ def verify_reader(
     require_output(uncached_miss_reference, uncached_miss_reference)
     require_output(miss, uncached_miss_reference)
 
-    warm_statistics = client_statistics(warm)
-    miss_statistics = client_statistics(miss)
+    warm_statistics = _statistics(warm)
+    miss_statistics = _statistics(miss)
     require(
-        hits(warm) == 33
+        _hits(warm) == 33
         and count(warm_statistics["cache_writes"]) == 0
         and count(warm_statistics["cache_write_errors"]) == 0
-        and hits(miss) == 0
-        and sum(count(value) for value in client_counts(miss_statistics, "cache_misses").values())
-        == 33
+        and _hits(miss) == 0
+        and sum(count(value) for value in _counts(miss_statistics, "cache_misses").values()) == 33
         and count(miss_statistics["cache_writes"]) == 0
         and count(miss_statistics["cache_write_errors"]) == 33,
         "reader output or read-only counters differ",

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import test_access_permissions
 import test_server
-from kuna_tooling import benchmark as http_benchmark
+from kuna_tooling.benchmark import campaign as http_benchmark
 from kuna_tooling.resources import FixtureResources
 from kuna_tooling.server import Daemon
 
@@ -195,7 +195,10 @@ class FixtureResourceTests(unittest.TestCase):
                 patch("kuna_tooling.server.unused_port", return_value=12345),
                 patch.object(Daemon, "start", start),
                 patch.object(Daemon, "stop", side_effect=RuntimeError("reap failed")),
-                patch("kuna_tooling.benchmark.capture", side_effect=ValueError("scenario failed")),
+                patch(
+                    "kuna_tooling.benchmark.campaign.capture",
+                    side_effect=ValueError("scenario failed"),
+                ),
                 self.assertRaisesRegex(RuntimeError, "reap failed"),
             ):
                 http_benchmark.benchmark(self.root)
