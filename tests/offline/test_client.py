@@ -21,6 +21,7 @@ from kuna_tooling.client.records import ProbeResult
 from kuna_tooling.client.ripgrep import RipgrepWorkload
 from kuna_tooling.protected_client import run as protected_run
 from kuna_tooling.resources import FixtureResources
+from kuna_tooling.trace_proxy import InterruptPut
 
 from .test_client_evidence import build, startup_trace, writer_fault_history
 
@@ -347,23 +348,30 @@ class ClientTests(unittest.TestCase):
 
     def test_faults_follow_startup_and_observe_invisibility_and_cleanup_before_repair(self) -> None:
         suite = ClientSuite(self.fixture, backend=12345)
-        proxy = Mock(records=[{"fault": "interrupted_upstream_put", "path": "/incomplete"}])
-        proxy.should_interrupt_next_put = False
+        proxy = Mock(records=[], interrupt_next_put=None)
         self.fixture.proxy = proxy
-        suite.daemon = Mock()
+        suite.daemon = Mock(root=self.root)
         suite.daemon.request.return_value = (404, b"")
         events: list[str] = []
         suite.probe = Mock()
         suite.probe.compiler_settings.return_value = {}
 
         def start(phase: str, **_options: object) -> dict[str, str]:
-            self.assertFalse(proxy.should_interrupt_next_put)
+            self.assertIsNone(proxy.interrupt_next_put)
             events.append("start-" + phase)
             return {"started": phase}
 
         def compile_probe(name: str, **options: object) -> None:
             events.append(name)
-            self.assertEqual(proxy.should_interrupt_next_put, name == "interrupted")
+            if name == "interrupted":
+                interruption = proxy.interrupt_next_put
+                self.assertEqual(interruption.private_store, self.root)
+                proxy.interrupt_next_put = None
+                proxy.records.append(writer_fault_history()[2])
+                events.append("physically-retired")
+                interruption.recorded.set()
+            else:
+                self.assertIsNone(proxy.interrupt_next_put)
             if name in ("interrupted", "unavailable-runtime"):
                 self.assertEqual(options, {"environment": {"started": name}})
 
@@ -380,11 +388,6 @@ class ClientTests(unittest.TestCase):
             patch.object(self.session, "start", return_value={"exit_code": 1}),
             patch.object(self.fixture, "save_result"),
             patch.object(suite, "capture", side_effect=capture),
-            patch.object(
-                suite,
-                "wait_for_interrupted_upload",
-                side_effect=lambda: events.append("physically-retired"),
-            ),
         ):
             suite.faults()
         self.assertEqual(
@@ -392,8 +395,8 @@ class ClientTests(unittest.TestCase):
             [
                 "start-interrupted",
                 "interrupted",
-                "invisibility-captured",
                 "physically-retired",
+                "invisibility-captured",
                 "repaired",
                 "probe-warm",
                 "invalid-source",
@@ -404,25 +407,51 @@ class ClientTests(unittest.TestCase):
         )
         suite.daemon.request.assert_called_once_with("GET", "/incomplete")
 
+    def test_interruption_requires_new_private_bytes_after_the_envelope(self) -> None:
+        private = self.root / ".upload-0-1"
+        interruption = InterruptPut(private_store=self.root)
+        connection = Mock()
+        # A matching prefix in either an old private file or the envelope is not a receipt.
+        envelope = b"abcd" * 12
+        private.write_bytes(envelope + b"abcd")
+        with self.assertRaisesRegex(OSError, "idle private store"):
+            interruption.send_prefix(connection, b"abcd")
+        connection.endheaders.assert_not_called()
+        private.unlink()
+
+        def write_body(body: bytes, _argument: object) -> None:
+            private.write_bytes(envelope + body)
+
+        connection.send.side_effect = partial(write_body, b"dcba")
+        with self.assertRaisesRegex(OSError, "wrong interrupted PUT prefix"):
+            interruption.send_prefix(connection, b"abcd")
+        private.unlink()
+
+        connection.send.side_effect = partial(write_body, b"ab")
+        with patch("kuna_tooling.trace_proxy.time.sleep") as pause:
+            pause.side_effect = partial(write_body, b"abcd")
+            self.assertEqual(interruption.send_prefix(connection, b"abcd"), 4)
+        pause.assert_called_once()
+
     def test_repair_observes_physical_retirement_before_proceeding(self) -> None:
         private = self.root / ".upload-interrupted"
-        private.write_bytes(b"private bytes")
-        suite = ClientSuite(self.fixture, backend=12345)
-        suite.daemon = Mock(root=self.root)
+        interruption = InterruptPut(private_store=self.root)
 
         def retire(_delay: float) -> None:
             private.unlink()
 
-        with patch("kuna_tooling.client.journey.time.sleep", side_effect=retire):
-            suite.wait_for_interrupted_upload()
-        self.assertFalse(private.exists())
-        private.write_bytes(b"still owned")
-        with (
-            patch("kuna_tooling.client.journey.time.monotonic", side_effect=[10, 12]),
-            self.assertRaisesRegex(RuntimeError, "before repair"),
-        ):
-            suite.wait_for_interrupted_upload()
-        self.assertEqual(private.read_bytes(), b"still owned")
+        for elapsed_ns in (2_000_000_000, 2_000_000_001):
+            private.write_bytes(b"private bytes")
+            with patch("kuna_tooling.trace_proxy.time") as clock:
+                clock.sleep.side_effect = retire
+                clock.monotonic_ns.side_effect = [100, 100 + elapsed_ns]
+                if elapsed_ns == 2_000_000_000:
+                    self.assertEqual(interruption.observe_retirement(100), elapsed_ns)
+                else:
+                    # Even an empty directory first seen after the deadline cannot pass.
+                    with self.assertRaisesRegex(TimeoutError, "of disconnect"):
+                        interruption.observe_retirement(100)
+            self.assertFalse(private.exists())
 
     def test_fixture_attempts_every_cleanup_after_an_independent_failure(self) -> None:
         events: list[str] = []

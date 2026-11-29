@@ -105,6 +105,9 @@ def writer_fault_history() -> tuple[list[dict[str, object]], ProbeResult, dict[s
         "method": "PUT",
         "phase": "interrupted",
         "forwarded_bytes": 1,
+        "private_prefix_bytes": 1,
+        "private_retirement_ns": 250_000,
+        "path": "/incomplete",
         "request_bytes": 2,
     }
     return records, uncached_reference, fault
@@ -294,6 +297,24 @@ class ClientObservationTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "uncached control"):
             verify_faults(records, changed_reference, [fault], b"error[E0425]")
+
+        for observed_bytes in (None, 0, 2, True):
+            sender_only = fault.copy()
+            if observed_bytes is None:
+                del sender_only["private_prefix_bytes"]
+            else:
+                sender_only["private_prefix_bytes"] = observed_bytes
+            with self.subTest(private_prefix_bytes=observed_bytes), self.assertRaises(ValueError):
+                verify_faults(records, uncached_reference, [sender_only], b"E0425")
+
+        for elapsed_ns in (None, -1, 2_000_000_001):
+            with self.subTest(elapsed_ns=elapsed_ns), self.assertRaises(ValueError):
+                verify_faults(
+                    records,
+                    uncached_reference,
+                    [{**fault, "private_retirement_ns": elapsed_ns}],
+                    b"E0425",
+                )
 
         for observed, log in (([], b"E0425"), ([fault], b"backend error")):
             with self.assertRaises(ValueError):

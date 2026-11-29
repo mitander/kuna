@@ -21,7 +21,7 @@ from kuna_tooling.http_wire import request_with_deadline
 from kuna_tooling.protected_access import BCRYPT_COST, CONFIG, ProtectedNginx
 from kuna_tooling.resources import FixtureResources, retire_thread
 from kuna_tooling.server import Daemon, binary_path, object_path
-from kuna_tooling.trace_proxy import TraceProxy
+from kuna_tooling.trace_proxy import InterruptPut, TraceProxy
 from transport_backend_fixture import Mode, Upstream
 
 
@@ -400,7 +400,7 @@ class ProtectedAccessTests(unittest.TestCase):
         proxy = self.proxy(trace.unix_socket)
         path = object_path("e" * 64)
 
-        trace.should_interrupt_next_put = True
+        trace.interrupt_next_put = InterruptPut()
         self.assertEqual(self.request(proxy, "PUT", path, b"incomplete" * 100)[0], 502)
         deadline = time.monotonic() + 3
         while list(daemon.root.glob(".upload-*")) and time.monotonic() < deadline:

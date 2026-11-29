@@ -11,12 +11,12 @@ import json
 import os
 import subprocess
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from kuna_tooling.client.compiler_probe import CompilerProbe
 from kuna_tooling.client.evidence import (
+    interrupted_upload_path,
     verify_faults,
     verify_startup,
     verify_workers,
@@ -29,6 +29,7 @@ from kuna_tooling.evidence_files import EvidenceFiles
 from kuna_tooling.measurement import measurement_identity, write_json
 from kuna_tooling.resources import FixtureResources
 from kuna_tooling.server import Daemon, unused_port
+from kuna_tooling.trace_proxy import InterruptPut
 
 BACKEND_CAPACITY_BYTES = 1024 * 1048576
 
@@ -79,18 +80,6 @@ class ClientSuite:
             raise RuntimeError("diagnostic capture failed")
         write_json(self.fixture.evidence / f"{name}-capture.json", json.loads(body_bytes))
 
-    def wait_for_interrupted_upload(self) -> None:
-        if self.daemon is None:
-            raise RuntimeError("interrupted upload cleanup requires a running backend")
-
-        # Client failure does not settle backend work. Observe physical cleanup before
-        # the single repair, never retrying a compiler against its previous outputs.
-        deadline = time.monotonic() + 2
-        while any(self.daemon.root.glob(".upload-*")):
-            if time.monotonic() >= deadline:
-                raise RuntimeError("interrupted upload did not retire before repair")
-            time.sleep(0.01)
-
     def run(self) -> BuildResult:
         """Run and check the writer recipe, leaving its backend available for readers."""
         fixture = self.fixture
@@ -120,19 +109,19 @@ class ClientSuite:
         )
         if fixture.proxy is None or self.daemon is None:
             raise RuntimeError("client faults require a proxy and Kuna backend")
-        fixture.proxy.should_interrupt_next_put = True
+        interruption = InterruptPut(private_store=self.daemon.root)
+        fixture.proxy.interrupt_next_put = interruption
         self.probe.run("interrupted", environment=interrupted_environment)
 
-        upload_faults = [record for record in fixture.proxy.records if record.get("fault")]
-        if len(upload_faults) != 1:
-            raise RuntimeError("expected one interrupted upload")
-        status, body_bytes = self.daemon.request("GET", upload_faults[0]["path"])
+        # Wait for the handler's record, not for a new cleanup allowance after the compiler exits.
+        if not interruption.recorded.wait(timeout=5):
+            raise RuntimeError("interrupted PUT handler did not record its outcome")
+        path = interrupted_upload_path(fixture.proxy.records)
+        status, body_bytes = self.daemon.request("GET", path)
         if status != 404:
             raise RuntimeError(f"incomplete object was visible: {status}, {len(body_bytes)} bytes")
         self.capture("interrupted")
-        self.wait_for_interrupted_upload()
 
-        fixture.proxy.should_interrupt_next_put = False
         self.probe.run("repaired")
         self.probe.run("probe-warm")
         self.probe.invalid_source()

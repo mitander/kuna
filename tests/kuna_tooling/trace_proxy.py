@@ -13,6 +13,7 @@ import socket
 import threading
 import time
 from contextlib import ExitStack
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypedDict
 
@@ -37,11 +38,62 @@ class TraceEvent(RequestEvent, total=False):
     status: int | None
     fault: str
     forwarded_bytes: int
+    private_prefix_bytes: int
+    private_retirement_ns: int
     response_bytes: int
     response_sha256: str
     response_headers: dict[str, str | None]
     response_xml: str
     error: str
+
+
+@dataclass(frozen=True)
+class InterruptPut:
+    """Cut one non-probe PUT. A client trial must first see its prefix in its own idle store."""
+
+    private_store: Path | None = None
+    recorded: threading.Event = field(default_factory=threading.Event, init=False, compare=False)
+
+    def send_prefix(self, connection: http.client.HTTPConnection, prefix: bytes) -> int | None:
+        store = self.private_store
+        if store is not None and any(p.name.startswith(".upload-") for p in store.iterdir()):
+            raise OSError("interrupted PUT requires an idle private store")
+
+        connection.endheaders()
+        connection.send(prefix)
+        if store is None:
+            return None
+
+        # Only the writer probe is active. Empty before forwarding, then exactly one private file
+        # with the request bytes after the 48-byte envelope, ties this observation to that PUT.
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            paths = [p for p in store.iterdir() if p.name.startswith(".upload-")]
+            if len(paths) > 1:
+                raise OSError("ambiguous private upload")
+            if paths:
+                with paths[0].open("rb") as upload:
+                    upload.seek(48)
+                    observed = upload.read(len(prefix) + 1)
+                if observed == prefix:
+                    return len(observed)
+                if not prefix.startswith(observed):
+                    raise OSError("wrong interrupted PUT prefix")
+            time.sleep(0.005)
+        raise TimeoutError("interrupted PUT prefix did not reach the private file")
+
+    def observe_retirement(self, disconnected_at_ns: int) -> int:
+        store = self.private_store
+        if store is None:
+            raise RuntimeError("retirement observation requires the writer's store")
+        while True:
+            pending = any(p.name.startswith(".upload-") for p in store.iterdir())
+            elapsed_ns = time.monotonic_ns() - disconnected_at_ns
+            if elapsed_ns > 2_000_000_000:
+                raise TimeoutError("private upload did not retire within two seconds of disconnect")
+            if not pending:
+                return elapsed_ns
+            time.sleep(0.01)
 
 
 class TraceProxy(http.server.ThreadingHTTPServer):
@@ -67,7 +119,7 @@ class TraceProxy(http.server.ThreadingHTTPServer):
         self.trace_path = trace_path
 
         self.phase = "setup"
-        self.should_interrupt_next_put = False
+        self.interrupt_next_put: InterruptPut | None = None
         self.should_drop_next_put_reply = False
 
         self.lock = threading.Lock()
@@ -230,35 +282,43 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
         backend_headers["Connection"] = "close"
 
         with proxy.lock:
-            should_interrupt_put = (
-                proxy.should_interrupt_next_put
-                and self.command == "PUT"
-                and not self.path.endswith(".sccache_check")
-            )
-            if should_interrupt_put:
-                proxy.should_interrupt_next_put = False
+            interruption = None
+            if self.command == "PUT" and not self.path.endswith(".sccache_check"):
+                interruption, proxy.interrupt_next_put = proxy.interrupt_next_put, None
 
         try:
-            if should_interrupt_put:
+            if interruption is not None:
                 backend_connection.putrequest(self.command, self.path)
                 for key, value in backend_headers.items():
                     backend_connection.putheader(key, value)
-                backend_connection.endheaders()
 
+                if interruption.private_store is not None and len(request_body) < 2:
+                    raise OSError("interruption requires a nonempty strict prefix")
                 partial_request_body = request_body[: max(1, len(request_body) // 2)]
-                backend_connection.send(partial_request_body)
+                observed_bytes = interruption.send_prefix(backend_connection, partial_request_body)
+                if observed_bytes is not None:
+                    event["private_prefix_bytes"] = observed_bytes
                 if backend_connection.sock is None:
                     raise RuntimeError("upstream disconnected before upload interruption")
+                disconnected_at_ns = time.monotonic_ns()
                 backend_connection.sock.shutdown(socket.SHUT_RDWR)
                 backend_connection.close()
+                self._disconnect_client()
 
                 event.update(
-                    status=None,
-                    fault="interrupted_upstream_put",
-                    forwarded_bytes=len(partial_request_body),
-                    response_bytes=0,
+                    status=None, forwarded_bytes=len(partial_request_body), response_bytes=0
                 )
-                self._disconnect_client()
+                if observed_bytes is not None:
+                    # The client already sees the failure. Its stats and shutdown cannot extend
+                    # the allowance for observing the private name disappear.
+                    try:
+                        event["private_retirement_ns"] = interruption.observe_retirement(
+                            disconnected_at_ns
+                        )
+                    except OSError as error:
+                        event["error"] = type(error).__name__
+                        return
+                event["fault"] = "interrupted_upstream_put"
                 return
 
             backend_connection.request(
@@ -314,6 +374,8 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
         finally:
             backend_connection.close()
             proxy.record(event)
+            if interruption is not None:
+                interruption.recorded.set()
 
     do_GET = handle_request
     do_PUT = handle_request

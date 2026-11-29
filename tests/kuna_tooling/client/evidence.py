@@ -7,7 +7,7 @@ as a second serialized acceptance interface. This module imports no producer rec
 
 from collections.abc import Mapping, Sequence
 
-from kuna_tooling.evidence_json import count, digest, object_record, require
+from kuna_tooling.evidence_json import count, digest, object_record, require, text
 
 _WRITER_BUILDS = ("uncached-clean", "populate", "warm", "crash-restart", "empty-restart")
 
@@ -170,15 +170,23 @@ def verify_faults(
     )
     require(count(probes["unavailable-startup"]["exit_code"]) > 0, "missing startup rejection")
 
+    interrupted_upload_path(trace)
+
+
+def interrupted_upload_path(trace: Sequence[Mapping[str, object]]) -> str:
+    """Identify the one physically observed, timely retired interruption before allowing repair."""
     faults = [record for record in trace if record.get("fault")]
     require(
         len(faults) == 1
         and faults[0]["fault"] == "interrupted_upstream_put"
         and faults[0]["method"] == "PUT"
         and faults[0]["phase"] == "interrupted"
-        and 0 < count(faults[0]["forwarded_bytes"]) < count(faults[0]["request_bytes"]),
+        and 0 < count(faults[0]["forwarded_bytes"]) < count(faults[0]["request_bytes"])
+        and count(faults[0].get("private_prefix_bytes")) == count(faults[0]["forwarded_bytes"])
+        and count(faults[0].get("private_retirement_ns")) <= 2_000_000_000,
         "missing interrupted upload observation",
     )
+    return text(faults[0]["path"])
 
 
 def verify_startup(traces: Sequence[Sequence[Mapping[str, object]]]) -> None:

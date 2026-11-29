@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from kuna_tooling.client.fixture import ClientFixture
 from kuna_tooling.resources import FixtureResources, retire_thread
-from kuna_tooling.trace_proxy import TraceEvent, TraceHandler, TraceProxy
+from kuna_tooling.trace_proxy import InterruptPut, TraceEvent, TraceHandler, TraceProxy
 from trace_backend_fixture import RecordingServer
 from transport_backend_fixture import Upstream
 
@@ -312,7 +312,7 @@ class TraceProxyTests(unittest.TestCase):
             client_connection.close()
 
     def test_interrupt_reaches_backend_as_partial_declared_body(self) -> None:
-        self.proxy.should_interrupt_next_put = True
+        self.proxy.interrupt_next_put = InterruptPut()
         connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=5)
         try:
             connection.request("PUT", "/prefix/a/b/c/abcdef", bytes(range(128)))
@@ -324,13 +324,31 @@ class TraceProxyTests(unittest.TestCase):
         self.assertTrue(self.backend.put_read_finished.wait(5))
         self.assertEqual(self.backend.declared_put_body_bytes, 128)
         self.assertEqual(self.backend.received_put_body, bytes(range(64)))
-        self.assertFalse(self.proxy.should_interrupt_next_put)
+        self.assertIsNone(self.proxy.interrupt_next_put)
 
         event = self.recorded_event()
         self.assertEqual(event["request_bytes"], 128)
         assert "forwarded_bytes" in event and "status" in event
         self.assertEqual(event["forwarded_bytes"], 64)
         self.assertIsNone(event["status"])
+        self.assertNotIn("private_prefix_bytes", event)
+
+    def test_forwarded_bytes_without_a_private_file_cannot_count_as_an_interruption(self) -> None:
+        self.proxy.interrupt_next_put = InterruptPut(private_store=self.root)
+        connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=5)
+        try:
+            connection.request("PUT", "/no-store", b"abcdefgh")
+            with connection.getresponse() as response:
+                self.assertEqual(response.status, 502)
+        finally:
+            connection.close()
+
+        self.assertTrue(self.backend.put_read_finished.wait(5))
+        self.assertEqual(self.backend.received_put_body, b"abcd")
+        event = self.recorded_event()
+        self.assertEqual(event.get("error"), "TimeoutError")
+        self.assertNotIn("private_prefix_bytes", event)
+        self.assertNotIn("fault", event)
 
 
 if __name__ == "__main__":

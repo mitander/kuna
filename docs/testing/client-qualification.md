@@ -51,10 +51,12 @@ physical effects while they happen.
 
 ### Check failure and recovery
 
-Reject invalid compilation without accepting cached output. An interrupted upload must remain
-invisible, and its private file must retire within the two-second conformance allowance **before**
-one repair and later warm reuse. A client write failure alone is not evidence of that retirement.
-Compare repaired outputs with an uncached control.
+Reject invalid compilation without accepting cached output. For the interrupted PUT, the proxy keeps
+the upstream socket open until it reads the forwarded prefix from a new private file in the writer's
+store. If no matching prefix appears, the trial fails: a 404 alone could mean Kuna never admitted
+the upload. The proxy disconnects both peers, then checks that the private file disappears within
+two seconds of the upstream disconnect. The writer must still see a miss **before** one repair and
+later warm reuse. Compare repaired outputs with an uncached control.
 
 Exercise backend absence during both runtime and startup. The current client can fall back at
 runtime yet reject startup. These observations do not establish bounded whole-build fallback.
