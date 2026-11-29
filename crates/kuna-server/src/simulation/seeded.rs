@@ -1101,9 +1101,9 @@ impl History {
         let job = submit_job(&mut self.execution.state, job)?;
         self.execution.state.executing(job.id())?;
         let mut selected = None;
-        let completion = job.evict(|value| {
-            selected = Some(value.key());
-            if let Key::Object(key) = value.key() {
+        let completion = job.evict(|key| {
+            selected = Some(key);
+            if let Key::Object(key) = key {
                 self.execution.namespace[(key.bytes()[0] - b'0') as usize] = None;
             }
             true

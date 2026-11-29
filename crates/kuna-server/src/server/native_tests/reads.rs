@@ -253,7 +253,7 @@ fn native_owned_eviction_keeps_charge_and_fence_after_unlink_and_observed_failur
         let owner = kuna_engine::inspection::NamespaceOwner::Eviction(job.id());
         let job = issue_job(&mut fixture.server.engine, job);
 
-        let completion = job.evict(|value| fixture.server.storage.evict(value.key()).is_ok());
+        let completion = job.evict(|key| fixture.server.storage.evict(key).is_ok());
         namespace::progress_other_key(&mut fixture, owner);
         assert_eq!(path.exists(), !succeeds);
         assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 51);
@@ -290,7 +290,7 @@ fn native_owned_eviction_keeps_charge_and_fence_after_unlink_and_observed_failur
             let job = fixture.server.engine.prepare_eviction(4).unwrap().unwrap();
             let completion = fixture
                 .execute_job(job, |job, storage| {
-                    job.evict(|value| storage.evict(value.key()).is_ok())
+                    job.evict(|key| storage.evict(key).is_ok())
                 })
                 .unwrap();
             assert!(fixture.server.engine.apply_eviction(completion).unwrap());

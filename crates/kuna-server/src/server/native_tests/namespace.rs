@@ -120,9 +120,9 @@ pub(super) fn progress_other_key(fixture: &mut Fixture, held: NamespaceOwner) {
     let job = fixture.server.engine.prepare_eviction(4).unwrap().unwrap();
     let owner = NamespaceOwner::Eviction(job.id());
     let job = issue_job(&mut fixture.server.engine, job);
-    let completion = job.evict(|value| {
-        assert_eq!(value.key(), Key::Probe);
-        fixture.server.storage.evict(value.key()).is_ok()
+    let completion = job.evict(|key| {
+        assert_eq!(key, Key::Probe);
+        fixture.server.storage.evict(key).is_ok()
     });
     assert!(!path.exists());
     assert_owners(fixture, &[held, owner]);

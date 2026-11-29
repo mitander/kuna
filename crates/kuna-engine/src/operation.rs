@@ -157,8 +157,8 @@ pub(crate) enum Work {
     Lifecycle(Lifecycle),
     /// Pinned open or chunk read.
     Read(crate::read::ReadWork),
-    /// Victim unlink with its namespace fence.
-    Eviction(crate::eviction::Eviction),
+    /// Exact victim entry whose key stays fenced until rollback or application.
+    Eviction(EntryId),
     /// Descriptor retirement before pin or fence release.
     Close(crate::close::CloseWork),
 }
@@ -180,7 +180,7 @@ impl Work {
             Self::Write(write) => write.entry,
             Self::Lifecycle(record) => record.entry,
             Self::Read(record) => record.entry,
-            Self::Eviction(record) => record.entry,
+            Self::Eviction(entry) => entry,
             Self::Close(record) => record.entry,
         }
     }

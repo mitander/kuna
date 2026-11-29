@@ -217,8 +217,8 @@ fn sim_victim_selection_skips_pending_keys_and_unknown_outcomes_retain_only_thei
     let unknown_publication_a = publication.publish(|_, _, _| true);
     let unlink_b = submit_job(&mut state, unlink_b).unwrap();
     state.executing(unlink_b_id).unwrap();
-    let unknown_unlink_b = unlink_b.evict(|value| {
-        assert_eq!(value.key(), key_for(1));
+    let unknown_unlink_b = unlink_b.evict(|key| {
+        assert_eq!(key, key_for(1));
         true
     });
 
@@ -248,8 +248,8 @@ fn sim_victim_selection_skips_pending_keys_and_unknown_outcomes_retain_only_thei
     let unlink_c = state.prepare_eviction(6).unwrap().unwrap();
     let unlink_c = submit_job(&mut state, unlink_c).unwrap();
     state.executing(unlink_c.id()).unwrap();
-    let completion = unlink_c.evict(|value| {
-        assert_eq!(value.key(), key_for(2));
+    let completion = unlink_c.evict(|key| {
+        assert_eq!(key, key_for(2));
         true
     });
     state.finished(completion.receipt()).unwrap();

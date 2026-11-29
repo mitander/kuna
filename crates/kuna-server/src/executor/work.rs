@@ -136,9 +136,7 @@ impl DiskJob {
             Self::Read(job) => DiskCompletion::Read(
                 job.read(|file, bytes, offset| files::read_at(file, bytes, offset)),
             ),
-            Self::Evict(job) => {
-                DiskCompletion::Eviction(job.evict(|value| store.evict(value.key()).is_ok()))
-            }
+            Self::Evict(job) => DiskCompletion::Eviction(job.evict(|key| store.evict(key).is_ok())),
             Self::Close(job) => DiskCompletion::Close(job.close()),
         };
         Returned { operation, completion, store }

@@ -4,25 +4,16 @@
 //! stored charge until application. Failed or unissued unlink retains the value. Lost outcomes
 //! retain the credit and fence.
 
-use kuna_core::{EntryId, Failure, Value};
+use kuna_core::{Failure, Key};
 
 use crate::{
     Engine, OperationError, Rejected,
     operation::{Completion, Job, Outcome, Work},
 };
 
-/// Selected unpinned victim facts retained until unlink and metadata application settle.
-#[derive(Clone, Copy)]
-pub(crate) struct Eviction {
-    /// Exact entry incarnation selected for eviction.
-    pub(crate) entry: EntryId,
-    /// Selected value used to locate the file and retain its charge.
-    pub(crate) value: Value,
-}
-
-/// Immutable victim facts owned through unlink and metadata application.
+/// The key to unlink. Engine retains the selected entry incarnation until settlement.
 pub struct EvictionOperation {
-    record: Eviction,
+    key: Key,
 }
 
 /// A victim unlink job sharing the ordinary submission and notification lifecycle.
@@ -33,8 +24,8 @@ pub type EvictionCompletion = Completion<EvictionOperation>;
 
 impl Job<EvictionOperation> {
     /// Executes unlink against the selected victim. False means observed failure, never ambiguity.
-    pub fn evict(self, unlink: impl FnOnce(Value) -> bool) -> EvictionCompletion {
-        let succeeded = unlink(self.payload.record.value);
+    pub fn evict(self, unlink: impl FnOnce(Key) -> bool) -> EvictionCompletion {
+        let succeeded = unlink(self.payload.key);
         Completion {
             job: self,
             outcome: Outcome::Eviction(succeeded),
@@ -81,10 +72,6 @@ impl Engine {
     }
 
     /// Releases unissued eviction credit/fence without discarding a value or changing its charge.
-    #[expect(
-        clippy::result_large_err,
-        reason = "Rollback returns inline selected-value ownership without allocation"
-    )]
     pub fn rollback_eviction(&mut self, job: EvictionJob) -> Result<(), Rejected<EvictionJob>> {
         if !matches!(self.preparing(job.id), Ok(Work::Eviction(_))) {
             return Err(Rejected { error: OperationError::State, owned: job });
@@ -98,15 +85,11 @@ impl Engine {
 
     /// Applies an observed unlink result before releasing credit/fence. Success alone reclaims the
     /// victim's stored charge. Failure retains the visible value for a later healthy attempt.
-    #[expect(
-        clippy::result_large_err,
-        reason = "Rejected outcomes retain inline victim facts without allocation"
-    )]
     pub fn apply_eviction(
         &mut self,
         completion: EvictionCompletion,
     ) -> Result<bool, Rejected<EvictionCompletion>> {
-        let (Ok(Work::Eviction(record)), Outcome::Eviction(succeeded)) =
+        let (Ok(Work::Eviction(entry)), Outcome::Eviction(succeeded)) =
             (self.awaiting(&completion), completion.outcome)
         else {
             return Err(Rejected {
@@ -115,7 +98,7 @@ impl Engine {
             });
         };
 
-        if succeeded && let Err(error) = self.core.evicted(record.entry) {
+        if succeeded && let Err(error) = self.core.evicted(entry) {
             return Err(Rejected {
                 error: OperationError::Core(error),
                 owned: completion,
@@ -139,16 +122,12 @@ impl Engine {
         if entry.reader_count() != 0 {
             return Ok(None);
         }
-        let value = entry.value();
-        if self.has_namespace_conflict(value.key()) {
+        let key = entry.value().key();
+        if self.has_namespace_conflict(key) {
             return Err(Failure::Busy);
         }
 
-        let record = Eviction { entry: entry.id(), value };
-        let id = self.prepare_operation(slot, Work::Eviction(record));
-        Ok(Some(Job {
-            id,
-            payload: EvictionOperation { record },
-        }))
+        let id = self.prepare_operation(slot, Work::Eviction(entry.id()));
+        Ok(Some(Job { id, payload: EvictionOperation { key } }))
     }
 }
