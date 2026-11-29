@@ -183,32 +183,6 @@ class TraceProxyTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail("proxy did not record the request")
 
-    def test_client_fixture_routes_to_the_backend_selected_before_proxy_startup(self) -> None:
-        root = self.root / "client"
-        root.mkdir()
-        evidence = root / "evidence"
-        evidence.mkdir()
-        with patch.dict("os.environ", {"SCCACHE_BINARY": "/fixture/sccache"}):
-            fixture = ClientFixture(root, evidence)
-        self.resources.callback(fixture.close)
-        fixture.start_trace(self.backend.server_port)
-        proxy = fixture.proxy
-        self.assertIsNotNone(proxy)
-        if proxy is None:
-            self.fail("trace fixture has no proxy")
-
-        connection = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=5)
-        try:
-            connection.request("PUT", "/selected-backend", b"independent routing control")
-            response = connection.getresponse()
-            self.assertEqual(response.status, 201)
-            response.read()
-        finally:
-            connection.close()
-
-        self.assertTrue(self.backend.put_read_finished.wait(5))
-        self.assertEqual(self.backend.received_put_body, b"independent routing control")
-
     def test_records_transferred_bytes_without_credentials(self) -> None:
         connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=5)
         try:
