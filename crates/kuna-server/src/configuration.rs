@@ -320,19 +320,64 @@ mod tests {
             vec!["cache", "65536"],
             vec!["cache", "8080", "--entries-max"],
             vec!["cache", "8080", "--unknown", "1"],
-            vec!["cache", "8080", "--entries-max", "1", "--entries-max", "2"],
             vec!["cache", "8080", "4096", "--disk-bytes-max", "8192"],
             vec!["cache", "8080", "--core-pool-bytes-max", "1", "--core-pool-bytes-max", "2"],
-            vec!["cache", "8080", "--entries-max", "0"],
             vec!["cache", "8080", "--entries-max", "-1"],
-            vec!["cache", "8080", "--entries-max", "4294967296"],
-            vec!["cache", "8080", "--disk-bytes-max", "47"],
             vec!["cache", "8080", "--disk-bytes-max", "18446744073709551616"],
-            vec!["cache", "8080", "--core-pool-bytes-max", "0"],
-            vec!["cache", "8080", "--core-pool-bytes-max", "1"],
-            vec!["cache", "8080", "--entries-max", "4294967295"],
         ] {
             assert!(parse(&arguments(&values)).is_err(), "accepted {values:?}");
+        }
+
+        for (options, expected, diagnostic) in [
+            (
+                vec!["--entries-max", "0"],
+                Error::Core(Failure::InvalidConfig),
+                "InvalidConfig",
+            ),
+            (
+                vec!["--entries-max", "4294967296"],
+                Error::Core(Failure::InvalidConfig),
+                "InvalidConfig",
+            ),
+            (
+                vec!["--disk-bytes-max", "47"],
+                Error::Core(Failure::InvalidConfig),
+                "InvalidConfig",
+            ),
+            (
+                vec!["--core-pool-bytes-max", "0"],
+                Error::InvalidPoolBytes,
+                "positive",
+            ),
+            (
+                vec!["--entries-max", "4", "--entries-max", "8"],
+                Error::InvalidOption,
+                "repeated",
+            ),
+        ] {
+            let mut values = arguments(&["cache", "8080"]);
+            values.extend(arguments(&options));
+            let error = parse(&values).unwrap_err();
+            assert_eq!(error, expected, "{options:?}");
+            assert!(
+                error.to_string().contains(diagnostic),
+                "{options:?}: {error}"
+            );
+        }
+
+        for (option, value, ceiling) in
+            [("--entries-max", "4294967295", 67_108_864), ("--core-pool-bytes-max", "1", 1)]
+        {
+            let error = parse(&arguments(&["cache", "8080", option, value])).unwrap_err();
+            assert!(
+                matches!(error, Error::PoolBudgetExceeded { required_bytes, max_bytes }
+                if max_bytes == ceiling && required_bytes > max_bytes),
+                "{option} {value}: {error}"
+            );
+            assert!(
+                error.to_string().contains("Core pools require"),
+                "{option} {value}: {error}"
+            );
         }
 
         let startup = parse(&arguments(&["cache", "8080", "--entries-max", "512"])).unwrap();

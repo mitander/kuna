@@ -849,38 +849,32 @@ class NativeServerTests(unittest.TestCase):
                 self.daemon.stop()
 
     def test_invalid_startup_limits_preserve_storage_before_recovery_and_bind(self) -> None:
-        for owned in (False, True):
-            root = self.root / f"invalid-{owned}"
-            root.mkdir()
-            if owned:
-                (root / ".kuna").write_bytes(b"")
-                (root / ".upload-1-1").write_bytes(b"private bytes must survive rejection")
-            storage_before_startup = {path.name: path.read_bytes() for path in root.iterdir()}
+        unmarked = self.root / "unmarked"
+        unmarked.mkdir()
+        marked = self.root / "marked"
+        marked.mkdir()
+        (marked / ".kuna").write_bytes(b"")
+        (marked / ".upload-1-1").write_bytes(b"private bytes must survive rejection")
 
-            for options, diagnostic in [
-                (["--entries-max", "0"], b"InvalidConfig"),
-                (["--disk-bytes-max", "47"], b"InvalidConfig"),
-                (["--entries-max", "4294967296"], b"InvalidConfig"),
-                (["--entries-max", "4294967295"], b"Core pools require"),
-                (["--core-pool-bytes-max", "1"], b"Core pools require"),
-                (["--core-pool-bytes-max", "0"], b"positive"),
-                (["--entries-max", "4", "--entries-max", "8"], b"repeated"),
-            ]:
-                with self.subTest(owned=owned, options=options):
-                    # The port is already bound. Invalid settings must fail before binding,
-                    # creating a marker or letting recovery unlink the test-owned private file.
-                    startup_rejection = subprocess.run(
-                        [str(binary_path()), str(root), str(self.daemon.port), *options],
-                        capture_output=True,
-                        timeout=3,
-                        check=False,
-                    )
-                    self.assertNotEqual(startup_rejection.returncode, 0)
-                    self.assertIn(diagnostic, startup_rejection.stderr)
-                    self.assertEqual(
-                        {path.name: path.read_bytes() for path in root.iterdir()},
-                        storage_before_startup,
-                    )
+        for root, options, diagnostic in [
+            (unmarked, ["--entries-max", "0"], b"InvalidConfig"),
+            (marked, ["--core-pool-bytes-max", "1"], b"Core pools require"),
+        ]:
+            with self.subTest(store=root.name):
+                storage_before_startup = {path.name: path.read_bytes() for path in root.iterdir()}
+                # The running daemon owns the port. Validation must report the limit, not a bind error.
+                startup_rejection = subprocess.run(
+                    [str(binary_path()), str(root), str(self.daemon.port), *options],
+                    capture_output=True,
+                    timeout=3,
+                    check=False,
+                )
+                self.assertNotEqual(startup_rejection.returncode, 0)
+                self.assertIn(diagnostic, startup_rejection.stderr)
+                self.assertEqual(
+                    {path.name: path.read_bytes() for path in root.iterdir()},
+                    storage_before_startup,
+                )
         self.assertEqual(self.daemon.request("GET", "/_inspect")[0], 200)
 
     def test_pressure_remains_bounded(self) -> None:
