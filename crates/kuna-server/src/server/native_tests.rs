@@ -757,7 +757,7 @@ fn native_on_demand_inspection_captures_all_current_slots_before_responding() {
 
 #[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
-fn native_enumeration_errors_never_claim_empty_or_finish_recovery() {
+fn native_store_io_errors_stop_startup_without_claiming_or_discarding_files() {
     let directory = OwnedDirectory::new();
     {
         let _fault = faults::install(Faults {
@@ -771,32 +771,41 @@ fn native_enumeration_errors_never_claim_empty_or_finish_recovery() {
     let storage = Files::open(&directory.0).unwrap();
 
     // Independent KUNA0001 bytes for "abc", including its literal SHA-256 digest.
-    let mut retained = b"KUNA0001".to_vec();
-    retained.extend_from_slice(&3_u64.to_le_bytes());
-    retained.extend_from_slice(&[
+    let abc_digest = [
         0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22,
         0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00,
         0x15, 0xad,
-    ]);
+    ];
+    let mut retained = b"KUNA0001".to_vec();
+    retained.extend_from_slice(&3_u64.to_le_bytes());
+    retained.extend_from_slice(&abc_digest);
     retained.extend_from_slice(b"abc");
     let path = directory.0.join("a".repeat(64));
     fs::write(&path, &retained).unwrap();
-    let mut state = Engine::new(Config::standard(1024), Limits::default()).unwrap();
-    {
-        let _fault = faults::install(Faults {
+
+    for fault in [
+        Faults {
             enumeration_calls_before_failure: Some(1),
             ..Faults::default()
-        });
+        },
+        Faults {
+            should_fail_envelope_read: true,
+            ..Faults::default()
+        },
+    ] {
+        let mut state = Engine::new(Config::standard(1024), Limits::default()).unwrap();
+        let _fault = faults::install(fault);
         assert!(matches!(storage.recover(&mut state), Err(files::Error::Io)));
         assert!(directory.0.join(".kuna").is_file());
+        assert_eq!(fs::read(&path).unwrap(), retained);
     }
 
     // Recovery starts with fresh metadata after failure, but keeps the same owned store.
-    assert_eq!(fs::read(&path).unwrap(), retained);
     let mut restarted = Engine::new(Config::standard(1024), Limits::default()).unwrap();
     storage.recover(&mut restarted).unwrap();
     assert_eq!(restarted.inspect(0).stored_bytes, 51);
-    assert!(restarted.lookup(key()).is_some());
+    let entry = restarted.lookup(key()).unwrap();
+    assert_eq!(restarted.entry(entry).unwrap().value().digest(), abc_digest);
 }
 
 #[test]
