@@ -105,6 +105,51 @@ fn native_worker_waiting_close_claims_the_setup_credit_before_a_buffered_write()
     assert_eq!(poller.fixture.server.engine.readers().count(), 0);
 }
 
+fn wait_for_upload_prefix(poller: &mut PollFixture, expected: &[u8]) -> PathBuf {
+    poller.until(|p| {
+        matches!(p.connections[0].request.as_ref().map(|r| &r.phase),
+            Some(Phase::Upload(upload)) if upload.progress.written_bytes == expected.len() as u64)
+    });
+    let upload = poller.fixture.server.engine.uploads().next().unwrap();
+    let private = poller.fixture.private_path(upload.entry());
+    assert_eq!(&fs::read(&private).unwrap()[48..], expected);
+    private
+}
+
+#[test]
+#[ignore = "real workers and HTTP upload deadline: cargo xtask native"]
+fn native_upload_progress_does_not_extend_the_request_deadline() {
+    let mut poller = PollFixture::new(Controls::default());
+    let mut peer = poller.request("PUT", b'a', 8, b"abc");
+    poller.turn();
+    assert!(poller.connections[0].request.is_some());
+    let accepted = poller.fixture.server.started.elapsed();
+    wait_for_upload_prefix(&mut poller, b"abc");
+
+    // Move elapsed server time, not the request's deadline. Keep the sender open throughout.
+    let origin_at_age = |age| Instant::now().checked_sub(accepted + age).unwrap();
+    poller.fixture.server.started = origin_at_age(Duration::from_secs(9));
+    peer.write_all(b"de").unwrap();
+    wait_for_upload_prefix(&mut poller, b"abcde");
+
+    poller.fixture.server.started = origin_at_age(Duration::from_millis(10_001));
+    poller.turn();
+    assert!(poller.connections[0].request.is_none());
+    assert!(poller.response(peer).is_empty());
+    poller.until(|p| p.settled(0).is_ok());
+    let miss = poller.request("GET", b'a', 0, b"");
+    assert!(poller.response(miss).starts_with(b"HTTP/1.1 404 "));
+
+    let put = poller.request("PUT", b'a', 5, b"fresh");
+    assert!(poller.response(put).starts_with(b"HTTP/1.1 201 "));
+    let get = poller.request("GET", b'a', 0, b"");
+    assert_eq!(
+        poller.response(get),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfresh"
+    );
+    poller.until(|p| p.settled(53).is_ok());
+}
+
 #[test]
 #[ignore = "real worker and half-closed HTTP upload: cargo xtask native"]
 fn native_worker_pending_write_counts_received_bytes_for_eof_but_only_applied_bytes_for_progress() {
@@ -123,12 +168,8 @@ fn native_worker_pending_write_counts_received_bytes_for_eof_but_only_applied_by
         });
         let _release = Release(Arc::clone(&gate));
         let mut peer = poller.request("PUT", b'a', declared, b"abc");
-        poller.until(|p| {
-            matches!(p.connections[0].request.as_ref().map(|r| &r.phase),
-            Some(Phase::Upload(upload)) if upload.progress.written_bytes == 3)
-        });
+        let private = wait_for_upload_prefix(&mut poller, b"abc");
         let upload = poller.fixture.server.engine.uploads().next().unwrap();
-        let private = poller.fixture.private_path(upload.entry());
 
         armed.store(true, Ordering::Release);
         peer.write_all(b"d").unwrap();
