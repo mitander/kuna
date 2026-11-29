@@ -91,7 +91,7 @@ fn native_worker_waiting_close_claims_the_setup_credit_before_a_buffered_write()
     );
     assert!(
         matches!(&poller.connections[0].request.as_ref().unwrap().phase,
-        Phase::Upload(upload) if upload.buffered_bytes == 5 && upload.written_bytes == 0)
+        Phase::Upload(Upload { progress, .. }) if progress.buffered_bytes == 5 && progress.written_bytes == 0)
     );
 
     next.release();
@@ -103,6 +103,70 @@ fn native_worker_waiting_close_claims_the_setup_credit_before_a_buffered_write()
     poller.until(|p| p.fixture.server.engine.operations().available == 1);
     poller.fixture.assert_charges(0, 53);
     assert_eq!(poller.fixture.server.engine.readers().count(), 0);
+}
+
+#[test]
+#[ignore = "real worker and half-closed HTTP upload: cargo xtask native"]
+fn native_worker_pending_write_counts_received_bytes_for_eof_but_only_applied_bytes_for_progress() {
+    for declared in [4, 8] {
+        let gate = Arc::new(Gate::default());
+        let held = Arc::clone(&gate);
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hold_next = Arc::clone(&armed);
+        let mut poller = PollFixture::new(Controls {
+            after_execute: Some(Arc::new(move |_| {
+                if hold_next.swap(false, Ordering::AcqRel) {
+                    held.hold();
+                }
+            })),
+            ..Controls::default()
+        });
+        let _release = Release(Arc::clone(&gate));
+        let mut peer = poller.request("PUT", b'a', declared, b"abc");
+        poller.until(|p| {
+            matches!(p.connections[0].request.as_ref().map(|r| &r.phase),
+            Some(Phase::Upload(upload)) if upload.progress.written_bytes == 3)
+        });
+        let upload = poller.fixture.server.engine.uploads().next().unwrap();
+        let private = poller.fixture.private_path(upload.entry());
+
+        armed.store(true, Ordering::Release);
+        peer.write_all(b"d").unwrap();
+        poller.until(|_| gate.entered());
+        let view = poller
+            .fixture
+            .server
+            .connection_view(0, &poller.connections[0])
+            .unwrap();
+        assert_eq!(view.upload, Some(upload.id()));
+        assert_eq!(view.transferred_bytes, 3);
+        assert_eq!(&fs::read(&private).unwrap()[48..], b"abcd");
+        peer.shutdown(Shutdown::Write).unwrap();
+
+        if declared == 4 {
+            // Drive a turn with EOF visible while the final byte is still awaiting application.
+            let request = poller.connections[0].request.as_ref().unwrap();
+            let mut fds = [PollFd::new(&request.socket, PollFlags::IN)];
+            assert_eq!(poll(&mut fds, Some(&WAIT.try_into().unwrap())).unwrap(), 1);
+            assert_eq!(request.socket.peek(&mut [0; 1]).unwrap(), 0);
+            poller.turn();
+            assert_eq!(
+                peer.read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            gate.release();
+            assert!(poller.response(peer).starts_with(b"HTTP/1.1 201 "));
+            let read = poller.request("GET", b'a', 0, b"");
+            assert!(poller.response(read).ends_with(b"\r\n\r\nabcd"));
+            poller.until(|p| p.settled(52).is_ok());
+        } else {
+            assert!(poller.response(peer).is_empty());
+            poller.fixture.assert_charges(0, 56);
+            assert!(private.exists());
+            gate.release();
+            poller.until(|p| p.settled(0).is_ok());
+        }
+    }
 }
 
 #[test]

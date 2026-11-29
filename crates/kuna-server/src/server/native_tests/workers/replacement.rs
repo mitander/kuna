@@ -71,12 +71,14 @@ fn hold_replacement(stage: &str) {
     let (mut connection, mut peer) = connected_pair();
     let request = connection.request.as_mut().unwrap();
     request.phase = Phase::Upload(Upload {
-        id,
-        entry,
+        progress: UploadProgress {
+            id,
+            entry,
+            body_bytes: 1,
+            written_bytes: 1,
+            buffered_bytes: 0,
+        },
         file,
-        body_bytes: 1,
-        written_bytes: 1,
-        buffered_bytes: 0,
     });
     poller.fixture.server.publish_upload(request).unwrap();
     poller.connections[0] = connection;

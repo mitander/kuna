@@ -20,7 +20,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use self::{
     connection::{
         Admission, Connection, Download, Output, Owner, Phase, Request, Response, Upload,
-        UploadStart,
+        UploadProgress,
     },
     jobs::{Continuation, Pending},
     transport::{Listener, Socket},
@@ -202,9 +202,9 @@ impl Server {
                             PollFlags::OUT
                         }
                         Phase::Headers { .. } => PollFlags::IN,
-                        Phase::Upload(upload)
-                            if upload.buffered_bytes == 0
-                                && upload.written_bytes < upload.body_bytes =>
+                        Phase::Upload(Upload { progress, .. })
+                            if progress.buffered_bytes == 0
+                                && progress.written_bytes < progress.body_bytes =>
                         {
                             PollFlags::IN
                         }
@@ -212,12 +212,11 @@ impl Server {
                     },
                 );
                 has_ready_work |= has_operation_credit
-                    && matches!(
-                        request.phase,
-                        Phase::Verify(_)
-                            | Phase::CreatingUpload(_)
-                            | Phase::Upload(Upload { buffered_bytes: 1.., .. })
-                    );
+                    && match &request.phase {
+                        Phase::Verify(_) | Phase::CreatingUpload(_) => true,
+                        Phase::Upload(upload) => upload.progress.buffered_bytes > 0,
+                        _ => false,
+                    };
                 has_ready_work |= has_operation_credit
                     && matches!(&request.phase, Phase::Admitting(admission)
                         if self.engine.admission_owner().is_none()
@@ -328,9 +327,9 @@ impl Server {
             Owner::Reservation(upload) => {
                 self.engine.cancel_upload(upload)?;
             }
-            Owner::Upload(upload) => {
-                self.retire(Closing::Private(upload.entry, upload.file))?;
-                self.engine.cancel_upload(upload.id)?;
+            Owner::Upload(Upload { progress, file }) => {
+                self.retire(Closing::Private(progress.entry, file))?;
+                self.engine.cancel_upload(progress.id)?;
             }
             Owner::Reader(reader) => self.engine.cancel_read(reader).map_err(operation_error)?,
             Owner::Read(read) => self.retire(Closing::Read(read))?,

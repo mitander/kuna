@@ -983,8 +983,8 @@ fn native_publication_errors_preserve_old_value_and_charge_until_cleanup_retry()
         let Phase::Upload(upload) = &connection.request.as_ref().unwrap().phase else {
             panic!("the incomplete upload must own its private descriptor");
         };
-        let entry = upload.entry;
-        let upload_id = upload.id;
+        let entry = upload.progress.entry;
+        let upload_id = upload.progress.id;
         let private = fixture.private_path(entry);
         let descriptor = DescriptorObservation::new(upload.file.file(), &private);
         let mut expected = vec![0; 48];

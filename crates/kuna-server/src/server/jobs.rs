@@ -5,12 +5,12 @@
 
 use std::fs::File;
 
-use kuna_engine::{Closing, OPERATIONS_MAX, OperationError, OperationId};
+use kuna_engine::{Closing, OPERATIONS_MAX, OperationError, OperationId, WriteJob};
 
 use super::{
     Admission, CONNECTION_COUNT, Connection, ConnectionView, DiskJob, Download, EntryState, Error,
-    Output, Phase, ReadFailure, Request, Response, Server, Upload, UploadStart, fatal_invariant,
-    operation_error, read_error, response,
+    Output, Phase, ReadFailure, Request, Response, Server, Upload, UploadProgress,
+    connection::PendingRequest, fatal_invariant, operation_error, read_error, response,
 };
 use crate::executor::{Event, Returned, work::DiskCompletion};
 
@@ -26,9 +26,9 @@ pub(super) struct Pending {
 /// A missing request suppresses delivery, not application of the physical result.
 pub(super) enum Continuation {
     /// Restore or retire the private owner returned by setup.
-    Setup(UploadStart),
+    Setup(UploadProgress),
     /// Apply body progress and route the returned private owner.
-    Write(UploadStart),
+    Write(UploadProgress),
     /// Apply the namespace outcome and reply to any still-live request.
     Publish {
         upload: kuna_core::UploadId,
@@ -50,6 +50,24 @@ pub(super) enum Continuation {
 }
 
 impl Server {
+    /// Pairs the request's cancellable upload and acknowledged offset with the prepared write.
+    /// The driver keeps the full progress record and must settle the job even after disconnect.
+    pub(super) fn queue_upload_write(
+        &mut self,
+        request: &mut Request,
+        job: WriteJob<File>,
+        progress: UploadProgress,
+    ) -> Result<(), Error> {
+        request.wait(
+            job.id(),
+            PendingRequest::Write {
+                upload: progress.id,
+                written_bytes: progress.written_bytes,
+            },
+        );
+        self.enqueue(DiskJob::Write(job), Continuation::Write(progress))
+    }
+
     /// Takes a prepared job and its continuation, then attempts nonblocking submission. A full
     /// queue leaves the job here for retry; even an error does not return ownership to the caller.
     pub(super) fn enqueue(
@@ -212,11 +230,11 @@ impl Server {
     ) -> Result<(), Error> {
         let (completion, _store) = returned.into_parts();
         match (continuation, completion) {
-            (Continuation::Setup(start), DiskCompletion::Setup(completion)) => {
+            (Continuation::Setup(progress), DiskCompletion::Setup(completion)) => {
                 let applied = checked(self.engine.apply_setup(completion));
                 let Some((request, buffer)) = current else {
                     if let Some(file) = applied.private {
-                        self.retire(Closing::Private(start.entry, file))?;
+                        self.retire(Closing::Private(progress.entry, file))?;
                     }
                     return Ok(());
                 };
@@ -224,7 +242,7 @@ impl Server {
                 if !applied.succeeded {
                     let was_created = applied.private.is_some();
                     if let Some(file) = applied.private {
-                        self.retire(Closing::Private(start.entry, file))?;
+                        self.retire(Closing::Private(progress.entry, file))?;
                     }
                     request.phase = Phase::Headers { used_bytes: 0 };
                     if was_created {
@@ -238,37 +256,26 @@ impl Server {
                     fatal_invariant();
                 }
                 request.phase = Phase::Upload(Upload {
-                    id: start.id,
-                    entry: start.entry,
+                    progress,
                     file: applied.private.ok_or(Error::State)?,
-                    body_bytes: start.body_bytes,
-                    written_bytes: 0,
-                    buffered_bytes: start.buffered_bytes,
                 });
 
-                if start.body_bytes == 0 {
+                if progress.body_bytes == 0 {
                     self.publish_upload(request)?;
-                } else if start.buffered_bytes > 0 && !self.has_close_debt() {
-                    self.write_upload_chunk(request, buffer, start.buffered_bytes)?;
+                } else if progress.buffered_bytes > 0 && !self.has_close_debt() {
+                    self.write_upload_chunk(request, buffer, progress.buffered_bytes)?;
                 }
                 Ok(())
             }
-            (Continuation::Write(start), DiskCompletion::Write(completion)) => {
+            (Continuation::Write(mut progress), DiskCompletion::Write(completion)) => {
                 let applied = checked(self.engine.apply_write(completion));
                 let Some((request, _)) = current else {
-                    return self.retire(Closing::Private(start.entry, applied.private));
+                    return self.retire(Closing::Private(progress.entry, applied.private));
                 };
 
-                let file = applied.private;
-                let written_bytes = start.written_bytes + applied.outcome.written_bytes() as u64;
-                request.phase = Phase::Upload(Upload {
-                    id: start.id,
-                    entry: start.entry,
-                    file,
-                    body_bytes: start.body_bytes,
-                    written_bytes,
-                    buffered_bytes: 0,
-                });
+                progress.written_bytes += applied.outcome.written_bytes() as u64;
+                progress.buffered_bytes = 0;
+                request.phase = Phase::Upload(Upload { progress, file: applied.private });
 
                 if !applied.delivered {
                     return Err(Error::State);
@@ -277,7 +284,7 @@ impl Server {
                     return Err(Error::Io);
                 }
 
-                if written_bytes == start.body_bytes {
+                if progress.written_bytes == progress.body_bytes {
                     self.publish_upload(request)?;
                 }
                 Ok(())
@@ -522,8 +529,8 @@ impl Server {
         };
         self.pending_by_id(id)
             .is_some_and(|pending| match &pending.continuation {
-                Continuation::Setup(start) | Continuation::Write(start) => {
-                    start.written_bytes + (start.buffered_bytes as u64) < start.body_bytes
+                Continuation::Setup(progress) | Continuation::Write(progress) => {
+                    progress.written_bytes + (progress.buffered_bytes as u64) < progress.body_bytes
                 }
                 Continuation::Admission(admission) => {
                     (admission.initial_bytes as u64) < admission.body_bytes

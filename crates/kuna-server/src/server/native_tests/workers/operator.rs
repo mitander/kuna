@@ -77,7 +77,7 @@ fn native_operator_partial_inspection_captures_current_data_at_header_completion
     poller.until(|p| {
         matches!(
             p.connections[0].request.as_ref().map(|request| &request.phase),
-            Some(Phase::Upload(upload)) if upload.written_bytes == 3
+            Some(Phase::Upload(upload)) if upload.progress.written_bytes == 3
         )
     });
     let deadline_ms = poller.connections[0].request.as_ref().unwrap().deadline_ms;

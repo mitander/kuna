@@ -9,8 +9,8 @@ use rustix::event::PollFlags;
 
 use super::{
     Admission, Connection, ConnectionAction, DiskJob, Download, Error, Output, Phase, Request,
-    Server, Upload, UploadStart, connection::PendingRequest, jobs::Continuation, operation_error,
-    read_rejection, receive, response, send, upload_rejection,
+    Server, Upload, UploadProgress, connection::PendingRequest, jobs::Continuation,
+    operation_error, read_rejection, receive, response, send, upload_rejection,
 };
 use crate::{
     files::TRANSFER_BYTES,
@@ -64,15 +64,15 @@ impl Server {
                 self.begin_read(request, buffer, key)?;
             }
             Phase::CreatingUpload(_) => self.create_upload(request)?,
-            Phase::Upload(upload) => {
-                if upload.written_bytes == upload.body_bytes {
+            Phase::Upload(Upload { progress, .. }) => {
+                if progress.written_bytes == progress.body_bytes {
                     self.publish_upload(request)?;
-                } else if upload.buffered_bytes > 0 {
-                    let count = upload.buffered_bytes;
+                } else if progress.buffered_bytes > 0 {
+                    let count = progress.buffered_bytes;
                     self.write_upload_chunk(request, buffer, count)?;
                 } else if events.contains(PollFlags::IN) {
                     let wanted = usize::try_from(
-                        (upload.body_bytes - upload.written_bytes).min(TRANSFER_BYTES as u64),
+                        (progress.body_bytes - progress.written_bytes).min(TRANSFER_BYTES as u64),
                     )
                     .expect("receive length is bounded by the usize transfer-buffer capacity");
                     let Some(count) = receive(&request.socket, &mut buffer[..wanted])? else {
@@ -304,7 +304,7 @@ impl Server {
             let Phase::Admitting(admission) = &request.phase else {
                 return Err(Error::State);
             };
-            request.phase = Phase::CreatingUpload(UploadStart {
+            request.phase = Phase::CreatingUpload(UploadProgress {
                 id,
                 entry: self.engine.upload(id).ok_or(Error::State)?.entry(),
                 body_bytes: admission.body_bytes,
@@ -366,24 +366,16 @@ impl Server {
         buffer: &mut [u8],
         count_bytes: usize,
     ) -> Result<(), Error> {
-        let mut upload = request.take_upload()?;
-        upload.buffered_bytes = count_bytes;
-        let start = UploadStart {
-            id: upload.id,
-            entry: upload.entry,
-            body_bytes: upload.body_bytes,
-            written_bytes: upload.written_bytes,
-            buffered_bytes: count_bytes,
-        };
+        let Upload { mut progress, file } = request.take_upload()?;
+        progress.buffered_bytes = count_bytes;
         let job = match self
             .engine
-            .prepare_write(upload.id, upload.file, &buffer[..count_bytes])
+            .prepare_write(progress.id, file, &buffer[..count_bytes])
         {
             Ok(job) => job,
             Err(rejected) => {
                 let (error, file) = rejected.into_parts();
-                upload.file = file;
-                request.phase = Phase::Upload(upload);
+                request.phase = Phase::Upload(Upload { progress, file });
                 return if pressure(error) {
                     Ok(())
                 } else {
@@ -392,14 +384,7 @@ impl Server {
             }
         };
 
-        request.wait(
-            job.id(),
-            PendingRequest::Write {
-                upload: start.id,
-                written_bytes: start.written_bytes,
-            },
-        );
-        self.enqueue(DiskJob::Write(job), Continuation::Write(start))
+        self.queue_upload_write(request, job, progress)
     }
 
     /// Prepares publication only after close debt settles. Rejection restores the private owner.
@@ -407,12 +392,12 @@ impl Server {
         if self.has_close_debt() {
             return Ok(());
         }
-        let upload = request.take_upload()?;
-        let job = match self.engine.prepare_publication(upload.id, upload.file) {
+        let Upload { progress, file } = request.take_upload()?;
+        let job = match self.engine.prepare_publication(progress.id, file) {
             Ok(job) => job,
             Err(rejected) => {
                 let (error, file) = rejected.into_parts();
-                request.phase = Phase::Upload(Upload { file, ..upload });
+                request.phase = Phase::Upload(Upload { progress, file });
                 return if pressure(error) || error == OperationError::Core(Failure::Busy) {
                     Ok(())
                 } else {
@@ -425,9 +410,9 @@ impl Server {
         self.enqueue(
             DiskJob::PublishClosed(job),
             Continuation::Publish {
-                upload: upload.id,
-                entry: upload.entry,
-                written_bytes: upload.written_bytes,
+                upload: progress.id,
+                entry: progress.entry,
+                written_bytes: progress.written_bytes,
             },
         )
     }

@@ -388,14 +388,17 @@ fn native_worker_late_setup_cannot_deliver_into_a_reused_connection_and_upload_s
     poller.until(|poller| poller.connections[slot].request.is_none());
 
     let mut c = poller.request("PUT", b'c', 20, b"fresh");
-    poller.until(|poller| matches!(poller.connections[slot].request.as_ref().map(|request| &request.phase), Some(Phase::Upload(upload)) if upload.written_bytes == 5));
+    poller.until(|poller| {
+        matches!(poller.connections[slot].request.as_ref().map(|request| &request.phase),
+            Some(Phase::Upload(upload)) if upload.progress.written_bytes == 5)
+    });
     let Phase::Upload(upload) = &poller.connections[slot].request.as_ref().unwrap().phase else {
         panic!("replacement request must own its private file")
     };
-    let replacement = upload.id;
+    let replacement = upload.progress.id;
     assert_eq!(old.slot(), replacement.slot());
     assert_ne!(old.generation(), replacement.generation());
-    let private = poller.fixture.private_path(upload.entry);
+    let private = poller.fixture.private_path(upload.progress.entry);
     let descriptor = DescriptorObservation::new(upload.file.file(), &private);
     gate.release();
     poller.until(|poller| {
@@ -479,7 +482,7 @@ fn native_worker_rejected_publication_remains_cancellable_without_replacing_old_
         .server
         .enqueue(
             DiskJob::Setup(job),
-            Continuation::Setup(UploadStart {
+            Continuation::Setup(UploadProgress {
                 id: other,
                 entry: other_entry,
                 body_bytes: 1,
@@ -490,12 +493,14 @@ fn native_worker_rejected_publication_remains_cancellable_without_replacing_old_
         .unwrap();
     let (mut connection, _peer) = connected_pair();
     connection.request.as_mut().unwrap().phase = Phase::Upload(Upload {
-        id: upload,
-        entry,
+        progress: UploadProgress {
+            id: upload,
+            entry,
+            body_bytes: 3,
+            written_bytes: 3,
+            buffered_bytes: 0,
+        },
         file,
-        body_bytes: 3,
-        written_bytes: 3,
-        buffered_bytes: 0,
     });
     poller
         .fixture
@@ -545,12 +550,14 @@ fn native_worker_late_publication_settles_without_responding_to_the_reused_slot(
     let (mut connection, mut peer) = connected_pair();
     let request = connection.request.as_mut().unwrap();
     request.phase = Phase::Upload(Upload {
-        id: upload,
-        entry,
+        progress: UploadProgress {
+            id: upload,
+            entry,
+            body_bytes: 5,
+            written_bytes: 5,
+            buffered_bytes: 0,
+        },
         file,
-        body_bytes: 5,
-        written_bytes: 5,
-        buffered_bytes: 0,
     });
     poller.fixture.server.publish_upload(request).unwrap();
     poller.connections[0] = connection;
@@ -945,7 +952,7 @@ fn run_fatal_child(mode: &str) {
         let entry = engine.upload(upload).unwrap().entry();
         engine.cancel_upload(upload).unwrap();
         let (mut connection, _peer) = connected_pair();
-        connection.request.as_mut().unwrap().phase = Phase::CreatingUpload(UploadStart {
+        connection.request.as_mut().unwrap().phase = Phase::CreatingUpload(UploadProgress {
             id: upload,
             entry,
             body_bytes: 0,

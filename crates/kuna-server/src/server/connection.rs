@@ -49,7 +49,7 @@ pub(super) enum Phase {
     /// A validated GET awaiting namespace settlement, with no issued read, pin or credit.
     OpeningRead(Key),
     /// Retain a reservation while waiting to prepare private-file setup.
-    CreatingUpload(UploadStart),
+    CreatingUpload(UploadProgress),
     /// Receive or write body bytes with the private descriptor locally owned.
     Upload(Upload),
     /// Wait for the driver to apply an operation result.
@@ -139,18 +139,18 @@ pub(super) struct Admission {
     pub(super) pressure: Option<AdmissionId>,
 }
 
-/// Copied upload facts retained while setup or a private write owns the descriptor.
+/// Driver-side upload identity and progress, retained with the idle file or its continuation.
 #[derive(Clone, Copy)]
-pub(super) struct UploadStart {
+pub(super) struct UploadProgress {
     /// Reservation identity used to resume or cancel the upload.
     pub(super) id: UploadId,
     /// Private entry that retains the reservation.
     pub(super) entry: EntryId,
     /// Full declared body length, excluding the envelope.
     pub(super) body_bytes: u64,
-    /// Body bytes already applied before this job.
+    /// Body bytes already acknowledged by write application.
     pub(super) written_bytes: u64,
-    /// Body bytes buffered for the next write or currently offered to the worker.
+    /// Received bytes awaiting preparation or write application. Not yet acknowledged.
     pub(super) buffered_bytes: usize,
 }
 
@@ -159,18 +159,10 @@ pub(super) struct UploadStart {
 /// this phase. A completion still owned by Engine has not yet advanced these counters.
 /// Cancellation keeps the full charge.
 pub(super) struct Upload {
-    /// Active reservation to use for write or publication preparation.
-    pub(super) id: UploadId,
-    /// Private entry associated with the owned file.
-    pub(super) entry: EntryId,
+    /// Progress to transfer to the driver continuation when submitting a write.
+    pub(super) progress: UploadProgress,
     /// Descriptor to transfer to the next job or retire on cancellation.
     pub(super) file: PrivateFile<File>,
-    /// Full declared body length, excluding the envelope.
-    pub(super) body_bytes: u64,
-    /// Acknowledged body prefix, including any progress before a write failure.
-    pub(super) written_bytes: u64,
-    /// Received prefix still waiting to be written.
-    pub(super) buffered_bytes: usize,
 }
 
 /// Second-pass streaming through the same verified descriptor, preserving its pin until close.
@@ -328,7 +320,7 @@ impl Request {
             Phase::Headers { .. } | Phase::OpeningRead(_) => (ConnectionPhase::Headers, None, None),
             Phase::Admitting(_) => (ConnectionPhase::Headers, None, None),
             Phase::CreatingUpload(upload) => (ConnectionPhase::Headers, Some(upload.id), None),
-            Phase::Upload(upload) => (ConnectionPhase::Upload, Some(upload.id), None),
+            Phase::Upload(upload) => (ConnectionPhase::Upload, Some(upload.progress.id), None),
             Phase::Pending { request, .. } => {
                 let (upload, reader) = request.owner().identities();
                 (request.tag(), upload, reader)
@@ -339,7 +331,7 @@ impl Request {
                 let (upload, reader) = match &response.retained {
                     Owner::None | Owner::Admission(_) => (None, None),
                     Owner::Reservation(upload) => (Some(*upload), None),
-                    Owner::Upload(upload) => (Some(upload.id), None),
+                    Owner::Upload(upload) => (Some(upload.progress.id), None),
                     Owner::Reader(reader) => (None, Some(*reader)),
                     Owner::Read(read) => (None, Some(read.reader())),
                 };
@@ -388,7 +380,7 @@ impl Phase {
             Self::Headers { .. } | Self::OpeningRead(_) | Self::Admitting(_) => Some(0),
             Self::CreatingUpload(upload) => Some(upload.written_bytes),
             Self::Pending { request, .. } => request.transferred_bytes(),
-            Self::Upload(upload) => Some(upload.written_bytes),
+            Self::Upload(upload) => Some(upload.progress.written_bytes),
             Self::Verify(read) => Some(read.verified_bytes()),
             Self::Send(download) => Some(download.read.streamed_bytes()),
             Self::Response(response) => Some(response.transferred_bytes),
@@ -401,7 +393,7 @@ impl Owner {
         match self {
             Self::None | Self::Admission(_) => (None, None),
             Self::Reservation(upload) => (Some(*upload), None),
-            Self::Upload(upload) => (Some(upload.id), None),
+            Self::Upload(upload) => (Some(upload.progress.id), None),
             Self::Reader(reader) => (None, Some(*reader)),
             Self::Read(read) => (None, Some(read.reader())),
         }

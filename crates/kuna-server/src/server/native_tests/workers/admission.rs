@@ -76,7 +76,7 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
         poller.until(|poller| {
             poller.connections.iter().any(|connection| {
                 matches!(connection.request.as_ref().map(|request| &request.phase),
-                Some(Phase::Upload(upload)) if upload.written_bytes == 4)
+                Some(Phase::Upload(upload)) if upload.progress.written_bytes == 4)
             })
         });
 
