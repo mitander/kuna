@@ -1,9 +1,9 @@
 # Client qualification
 
-Build ripgrep with and without sccache, compare the outputs, then interrupt the cache and build
-again. Those checks answer three different questions: did the build reuse compiler work, was the
-result correct, and what did an unavailable backend cost? The last one still blocks a claim of
-sccache support.
+Build ripgrep with and without sccache and compare compiler hits, output files and executable
+behavior. Then interrupt an upload and check that the next build repairs the missing entry. The
+separate [outage trials](#whole-build-outage-qualification) measure what a failed backend costs the
+whole build.
 
 ## Released client and fixture
 
@@ -58,8 +58,9 @@ the upload. The proxy disconnects both peers, then checks that the private file 
 two seconds of the upstream disconnect. The writer must still see a miss **before** one repair and
 later warm reuse. Compare repaired outputs with an uncached control.
 
-Exercise backend absence during both runtime and startup. The current client can fall back at
-runtime yet reject startup. These observations do not establish bounded whole-build fallback.
+Exercise backend absence during both runtime and startup. With sccache 0.18.0, the runtime probe
+compiles locally and matches its uncached output. Starting a new daemon against the absent backend
+fails.
 
 ### Rerun in a prepared checkout
 
@@ -76,22 +77,20 @@ timings as uninstrumented build performance.
 
 ## Worker-root reuse
 
-Warm hits qualify reuse in the writer's checkout. The second client starts sccache but doesn't
-compile ripgrep, so this trial establishes neither correct build outputs in a second root nor
-cross-root reuse. sccache 0.18.0 hashes the compilation working directory and relevant Cargo path
-inputs. Identical source in two directories needn't produce reusable keys.
+The writer rebuilds ripgrep at the same path. The second checkout exercises simultaneous daemon
+startup only. sccache 0.18.0 hashes the compilation working directory and relevant Cargo paths, so
+moving identical source to another directory can change its keys.
 
-Keep command success, the run summary, worker logs, HTTP traces and uncached references together.
-`client/client-completed.json` follows live acceptance and owned-process retirement. Saved client
-records are diagnostics, not a public certification interface. See
-[reading results](evidence.md#read-completed-results) for their interpretation.
+Keep command results, the run summary, worker logs, HTTP traces and uncached references together.
+The runner writes `client/client-completed.json` after the checks pass and its processes exit. See
+[reading results](evidence.md#read-completed-results) to interpret the saved records.
 
 ## Whole-build outage qualification
 
-Direct sccache has not met the
-[five-second additional whole-build outage allowance](../DESIGN.md#whole-build-outage-allowance). A
-relay-assisted experiment cannot establish acceptance for ordinary builds. Kuna doesn't provide a
-client companion to turn that experiment into the supported path.
+Compare a build using released sccache with a matched uncached build, including daemon startup and
+shutdown. The build must produce the same outputs within the
+[five-second additional whole-build outage allowance](../DESIGN.md#whole-build-outage-allowance).
+Use a relay to inject faults, not as a component the build needs for fallback.
 
 ### Client timeout boundaries
 
@@ -116,12 +115,8 @@ Qualification still needs direct-client trials for startup absence and stall, ru
 stall, interrupted GET and PUT, overload, and lost PUT reply. Keep these as separate trials against
 matched uncached references.
 
-For each trial, count startup, remote attempts, retries, local compilation and client retirement. A
-per-request timeout that starts again on every attempt, or a proxy deadline, is not a whole-build
-allowance. Supported client configuration or an upstream change remains unresolved.
-
-Do not kill an in-flight compiler and retry it against the same outputs. Do not classify a missing
-PUT reply as publication failure. Neither action resolves the unknown outcome.
+Let each compiler finish its original attempt. If a PUT reply disappears, compare the local build
+output with its reference. The server may already have published the entry.
 
 ### Why per-lookup timeouts are insufficient
 
@@ -129,8 +124,8 @@ The timeout experiment tested an upstream change,
 [sccache #2953](https://github.com/mozilla/sccache/pull/2953) at merge revision
 `dac6c807c65f5c9009efe492f458288a3c16248a`. It added `SCCACHE_CACHE_READ_TIMEOUT_SECS`, which starts
 again on each lookup. It doesn't cover startup or writes. A build with several levels of
-dependencies can therefore outwait the budget even if each lookup times out as configured. The
-released-client fixture still uses 0.18.0.
+dependencies can therefore outwait the budget even if each lookup times out as configured. The read
+timeout in the 0.18.0 fixture remains fixed at 60 seconds.
 
 A synthetic experiment used four independent chains of eight Rust libraries, four Cargo jobs, fixed
 compiler-visible paths and no incremental compilation. Cached compiler and executable outputs
@@ -147,6 +142,8 @@ Both stalled builds completed without watchdog assistance. Healthy reuse and sub
 each produced 32 hits. The windows excluded startup and final client retirement, so they already
 exceeded the five-second additional whole-build allowance without those costs.
 
-Four concurrent jobs didn't hide the waits along eight dependency levels. This synthetic build
-explains why a per-lookup timeout isn't the fix. A whole-build bound still has to preserve healthy
-hits, recovery and uncertain PUT outcomes on the released client.
+[sccache #3025](https://github.com/mozilla/sccache/pull/3025) proposes skipping reads from a backend
+after repeated timeouts, then probing it after a cooldown. On the same four-chain workload, the PR
+author reports a stalled build of 1.84 seconds against 0.71 seconds uncached on macOS. GETs stalled
+while PUTs succeeded. Writes still go to the backend. A stalled PUT timed through daemon shutdown
+tests the cost that read backoff leaves open.

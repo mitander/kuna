@@ -1,9 +1,9 @@
 # Kuna
 
 Kuna is a self-hosted artifact cache written in Rust. It runs on a single node, stores artifacts as
-ordinary files and serves them by key over HTTP. There's no separate database. The current
-experimental integration is [sccache](https://github.com/mozilla/sccache): one CI job publishes a
-compilation result, and another can reuse it through sccache's existing WebDAV backend.
+ordinary files and serves them by key over HTTP. There's no separate database. For compiler caching,
+Kuna v1 is the WebDAV backend for [sccache](https://github.com/mozilla/sccache). sccache chooses the
+key for each compilation and restores the outputs on a hit.
 
 Storage accounting matters when the cache fills up. Suppose a build is downloading an archive while
 another replaces it. A rename replaces the archive at that path, but it doesn't free the disk blocks
@@ -46,10 +46,10 @@ them. For the wire contract, see
 
 ### Connect sccache
 
-[Configure sccache 0.18.0 and run a clean rebuild](docs/sccache.md) to see compiler hits. No
-companion process or build wrapper beyond sccache is required. The integration is experimental.
-Compiler-visible paths affect reuse, and repeated waits for an unavailable backend can still stall
-or fail a build.
+[Configure sccache 0.18.0 and run a clean rebuild](docs/sccache.md) to see compiler hits. The
+[client tests](docs/testing/client-qualification.md) check that a clean ripgrep rebuild at the same
+path reuses compiler work and matches the uncached outputs. An unavailable cache can prevent sccache
+startup or delay a running build while it waits on lookups.
 
 ## Capacity and access
 

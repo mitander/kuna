@@ -161,12 +161,12 @@ source changes, run it again. Linux jobs retain results and failure logs for sev
 ## Maintained qualification scope
 
 The [artifact API](testing/artifact-qualification.md) qualifies with a reproducible byte-storage
-consumer. An application must separately establish correct reuse and bounded fallback. For sccache,
-[further profile qualification is paused](DESIGN.md#workflow-feasibility-decision) on whole-build
-outage cost, not on byte-storage correctness.
-[Installed service checks](testing/service-qualification.md) must use the exact supplied artifact.
-Access-boundary changes need transport/roles, the protected released-client journey and separate
-local identities. The last needs a separately authorized environment.
+consumer. For compiler caching, the [sccache client journey](testing/client-qualification.md) checks
+reuse and compares restored outputs with uncached builds. The
+[whole-build outage allowance](DESIGN.md#whole-build-outage-allowance) applies separately to
+fallback. [Installed service checks](testing/service-qualification.md) must use the exact supplied
+artifact. Access-boundary changes need transport/roles, the protected released-client journey and
+separate local identities. The last needs a separately authorized environment.
 
 HTTP benchmarks measure transfer, pressure and inspection costs. There's no numerical speed gate on
 the ordinary benchmark. Use matched comparisons to make performance recommendations. For the

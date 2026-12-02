@@ -22,11 +22,10 @@ key. A GET returns the complete stored value or fails. The key needn't be the ha
 calculates its own SHA-256 to detect storage corruption. A valid checksum can protect the wrong
 compiler result just as well as the right one.
 
-For sccache the split is straightforward. sccache hashes compiler inputs, requests an archive and
-restores the output on a usable hit. On a miss it can compile and upload the result. Kuna doesn't
-unpack archives, rewrite paths or run a compiler. Qualifying this integration means
-[comparing the outputs with uncached builds](testing/client-qualification.md), not just counting
-successful GETs.
+sccache is Kuna v1's compiler-cache client. It hashes compiler inputs, requests an archive from Kuna
+over WebDAV and restores the output on a usable hit. On a miss it can compile and upload the result.
+Kuna stores the archive as opaque bytes. The [client tests](testing/client-qualification.md) compare
+outputs restored by sccache 0.18.0 with outputs from an uncached build.
 
 For another application, start with the same object route and a dedicated loopback instance and
 store. Include the source identity, recipe version, settings and scope in an unambiguous,
@@ -680,13 +679,11 @@ whole-request deadline on the external probe. It can report a wedged owner, not 
 
 ### Whole-build outage allowance
 
-For sccache support, a failed backend may add at most five seconds to the **whole build**, compared
-with a matched uncached reference. Count startup, remote attempts, retries, local compilation and
-client retirement. A timeout renewed per lookup can cost five seconds many times along a dependency
-chain. Neither the server deadline nor the proxy timeout controls that sum. Direct sccache hasn't
-met the allowance. Changing that budget is a support decision and requires requalifying the affected
-client behavior. A relay in a fault fixture isn't the build path, and a required companion would be
-a different deployment decision.
+To qualify bounded fallback, a build using released sccache must finish with the same outputs as a
+matched uncached build and take at most five additional seconds during a cache outage. Measure the
+**whole build** from client startup through shutdown, including remote attempts, retries and local
+compilation. A per-lookup timeout starts over at each step in a dependency chain. Direct sccache
+hasn't met the allowance. Changing the allowance requires requalifying the affected client behavior.
 
 ### Workflow feasibility decision
 
@@ -696,11 +693,10 @@ each worker's uncached references. sccache hashes the compilation directory and 
 paths, so even identical source at different roots needn't share keys. Kuna doesn't normalize them.
 
 The [timeout experiment](testing/client-qualification.md#why-per-lookup-timeouts-are-insufficient)
-exceeded the outage allowance on successive clean builds. More cache capacity won't fix repeated
-waits. Further sccache profile and capacity qualification is paused until there's a credible
-aggregate bound that preserves healthy reuse, recovery and unknown PUT outcomes. The integration
-remains available at the 0.18.0 pin. Work on the standalone cache doesn't depend on that upstream
-change.
+exceeded the outage allowance on successive clean builds. Further compiler workload and capacity
+trials depend on bounding those waits while preserving healthy hits, reuse after recovery and the
+build's local output when a PUT reply is lost. Standalone artifact-cache qualification proceeds
+independently.
 
 ### Installed-service qualification
 
@@ -709,11 +705,9 @@ independently specified bytes, not a compiler or a sibling product. Each optiona
 five seconds total and no retries. Miss, rejection, invalid or incomplete data, and unavailability
 return control to the consumer. An uncertain PUT mustn't invalidate an already available result.
 
-An experimental Linux x86-64 0.1.0 service needs the same publication, capacity and access
-guarantees on the _installed_ archive, including the protected two-host API/operator route, worker
-failure, readiness, restart, upgrade and storage-preserving removal. See
+For the first Linux x86-64 service release (0.1.0), verify publication, capacity and access on the
+_installed_ archive. Exercise the protected two-host API/operator route, worker failure, readiness,
+restart, upgrade and storage-preserving removal. See
 [service qualification](testing/service-qualification.md). Application support additionally needs
-correct reuse, avoided work and bounded fallback for that workload. Passing the byte-storage trial
-buys none of those claims automatically. A production release follows experience with the
-experimental one. Comparisons with other caches matter when recommending one for a particular job,
-not as a prerequisite for building Kuna.
+correct reuse, avoided work and bounded fallback for that workload. A production release follows
+operating experience with the installed service.

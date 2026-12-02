@@ -1,8 +1,7 @@
-# Try Kuna with sccache
+# Use Kuna with sccache
 
-Point sccache's WebDAV backend at Kuna and run the same compilation twice. The useful signal is a
-**compiler cache hit after removing the target directory**, not Cargo reporting an unchanged target.
-This trial uses one compiler, checkout path and set of flags.
+Point sccache's WebDAV backend at Kuna and run the same compilation twice with the same compiler,
+checkout path and flags. Look for a **compiler cache hit after removing the target directory**.
 
 ## Connect sccache
 
@@ -22,8 +21,8 @@ sccache --start-server
 sccache --show-stats
 ```
 
-The cache location should be WebDAV. `rust-ci/v1` is part of the route, not an arbitrary namespace.
-Disable other backends and multilevel caching for this trial so hits can only come from Kuna.
+Check that the cache location is WebDAV. Use the `rust-ci/v1` prefix Kuna serves. Disable other
+backends and multilevel caching so hits in this rebuild can only come from Kuna.
 
 ## Check compiler reuse
 
@@ -48,10 +47,13 @@ among [sccache's Rust exceptions](https://github.com/mozilla/sccache/blob/v0.18.
 sccache --stop-server
 ```
 
-A hit at one checkout path doesn't imply a hit on another worker. sccache includes compiler-visible
-paths and settings in its keys. Kuna doesn't rewrite them. The
-[client qualification tests](testing/client-qualification.md) compare complete outputs against each
-worker's own uncached references.
+To share results across workers, keep compiler-visible paths and settings consistent. sccache
+includes them in its keys. The [client tests](testing/client-qualification.md) compare the writer's
+restored compiler outputs and executable against an uncached build at the same path.
+
+If Kuna is unavailable, sccache can refuse to start. If Kuna stops responding during a build,
+sccache can wait on each lookup before compiling locally. Those waits can exceed the
+[five-second whole-build outage allowance](DESIGN.md#whole-build-outage-allowance).
 
 ### Use the protected gateway
 
@@ -66,8 +68,3 @@ probe. On a miss the reader compiles locally without populating the cache. Versi
 these local write refusals as `cache_write_errors`, not successful writes. Writer credentials allow
 replacement of **any** entry, including another CI job's compiler output. There's no per-tenant
 isolation.
-
-The integration is experimental. An unavailable backend can delay lookups throughout a build or
-prevent sccache startup. Direct sccache hasn't met the
-[five-second additional whole-build allowance](DESIGN.md#whole-build-outage-allowance). TLS and a
-server-side request deadline don't bound repeated client waits or qualify an installed service.
