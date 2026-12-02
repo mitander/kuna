@@ -1,6 +1,8 @@
 //! Assemble an attributable native Linux archive. No installation, profile selection or support
 //! qualification occurs here. The source snapshot and checksums describe the exact build inputs.
 
+mod notices;
+
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -17,7 +19,11 @@ const NAME: &str = "kuna-linux-x86_64";
 /// Prepares an archive in a new destination directory whose parent already exists.
 /// A destination inside the checkout must be Git-ignored. Failure can leave partial output.
 pub(super) fn prepare(arguments: &[String]) -> Result<(), String> {
-    let output = output_path(arguments)?;
+    let (release_tag, output_arguments) = match arguments {
+        [option, tag, rest @ ..] if option == "--release-tag" => (Some(tag.as_str()), rest),
+        rest => (None, rest),
+    };
+    let output = output_path(output_arguments)?;
     if env::consts::OS != "linux" || env::consts::ARCH != "x86_64" {
         return Err(
             "package requires native Linux x86-64. Cross-compilation is not qualification".into(),
@@ -42,11 +48,40 @@ pub(super) fn prepare(arguments: &[String]) -> Result<(), String> {
         return Err("package output inside the checkout must be Git-ignored (use .build/)".into());
     }
 
-    let source = source_files()?;
+    let toolchain = toolchain()?;
+    let metadata = capture_bytes(Command::new("cargo").args([
+        &format!("+{toolchain}"),
+        "metadata",
+        "--format-version",
+        "1",
+        "--offline",
+        "--locked",
+        "--filter-platform",
+        TARGET,
+    ]))?;
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&metadata).map_err(|error| error.to_string())?;
+    let packages = metadata["packages"]
+        .as_array()
+        .ok_or("Cargo metadata missing packages")?;
+    let version = packages
+        .iter()
+        .find(|p| p["name"] == "kuna-server" && p["source"].is_null())
+        .and_then(|p| p["version"].as_str())
+        .ok_or("Cargo metadata missing kuna-server version")?;
+    if let Some(tag) = release_tag {
+        check_release_tag(tag, version)?;
+        require_clean_checkout()?;
+    }
+
     let revision = capture(Command::new("git").args(["rev-parse", "HEAD"]))?;
+    let source = if release_tag.is_some() {
+        committed_files(&root, &revision)?
+    } else {
+        source_files(false)?
+    };
     let delta = capture_bytes(Command::new("git").args(["diff", "--binary", "HEAD", "--"]))?;
 
-    let toolchain = toolchain()?;
     let compiler =
         capture(Command::new("rustup").args(["which", "--toolchain", &toolchain, "rustc"]))?;
     let compiler_version = capture(Command::new(&compiler).arg("-vV"))?;
@@ -60,23 +95,10 @@ pub(super) fn prepare(arguments: &[String]) -> Result<(), String> {
     let package = output.join(NAME);
     fs::create_dir(&package).map_err(|error| error.to_string())?;
 
-    for (path, expected) in &source {
-        let bytes = read(path)?;
-        if digest(&bytes) != *expected {
-            return Err(format!("source changed while copying: {path}"));
-        }
-        let snapshot = package.join("source").join(path);
-        put(&snapshot, &bytes)?;
-        fs::set_permissions(
-            &snapshot,
-            fs::metadata(path)
-                .map_err(|error| error.to_string())?
-                .permissions(),
-        )
-        .map_err(|error| error.to_string())?;
-    }
+    copy_sources(&root, &package.join("source"), &source)?;
     put(&package.join("source.patch"), &delta)?;
-    put(&package.join("README.md"), b"# Prepared Kuna Linux archive\n\nRead [the operator guide](source/docs/protected-access.md#use-a-prepared-linux-archive) before installation.\nThe executable is `bin/kuna`. Configuration templates are in `source/config/`.\nSource and its [license](source/LICENSE) are retained under `source/`.\nThis archive does not qualify an installed service, client or capacity profile.\n")?;
+    notices::copy(&package.join("licenses"), packages, &compiler)?;
+    put(&package.join("README.md"), b"# Prepared Kuna Linux archive\n\nRead [the operator guide](source/docs/protected-access.md#use-a-prepared-linux-archive) before installation.\nThe executable is `bin/kuna`. Configuration templates are in `source/config/`.\nKuna's [license](source/LICENSE) and [third-party notices](licenses/) accompany the executable.\nThis archive does not qualify an installed service, client or capacity profile.\n")?;
 
     let command = build_command(&toolchain, &compiler);
     let command_identity = format!("{command:?}");
@@ -105,9 +127,11 @@ pub(super) fn prepare(arguments: &[String]) -> Result<(), String> {
     let build = serde_json::json!({
         "schema_version": 1,
         "qualification": "package preparation only, no supported client, capacity or installed service",
+        "package_version": version,
+        "intended_release_tag": release_tag,
         "source_revision": revision,
         "source_files_sha256": source,
-        "source_delta": "source.patch plus the complete source/ snapshot (including nonignored new files)",
+        "source_delta": if release_tag.is_some() { "clean Git revision; source/ omits contributor agent instructions" } else { "source.patch plus the complete source/ snapshot (including nonignored new files)" },
         "toolchain": toolchain,
         "compiler": compiler_version,
         "cargo": cargo_version,
@@ -131,7 +155,13 @@ pub(super) fn prepare(arguments: &[String]) -> Result<(), String> {
         &serde_json::to_vec_pretty(&build).map_err(|error| error.to_string())?,
     )?;
 
-    if source_files()? != source {
+    if release_tag.is_some() {
+        require_clean_checkout()?;
+        if capture(Command::new("git").args(["rev-parse", "HEAD"]))? != revision {
+            return Err("release revision changed during packaging".into());
+        }
+    }
+    if source_files(release_tag.is_some())? != source {
         return Err("source changed during packaging. Discard this partial output and retry in a new directory".into());
     }
 
@@ -144,7 +174,7 @@ pub(super) fn prepare(arguments: &[String]) -> Result<(), String> {
     let archive = format!("{NAME}.tar.gz");
     super::run(
         Command::new("tar")
-            .arg("-czf")
+            .args(["--owner=0", "--group=0", "--numeric-owner", "-czf"])
             .arg(output.join(&archive))
             .arg("-C")
             .arg(&output)
@@ -175,7 +205,10 @@ fn output_path(arguments: &[String]) -> Result<PathBuf, String> {
             }
             Ok(path)
         }
-        _ => Err("usage: cargo xtask package --output NEW_DIR (parent must exist)".into()),
+        _ => Err(
+            "usage: cargo xtask package [--release-tag TAG] --output NEW_DIR (parent must exist)"
+                .into(),
+        ),
     }
 }
 
@@ -216,7 +249,58 @@ fn build_command(toolchain: &str, compiler: &str) -> Command {
     command
 }
 
-fn source_files() -> Result<BTreeMap<String, String>, String> {
+fn check_release_tag(tag: &str, version: &str) -> Result<(), String> {
+    if tag != format!("v{version}") {
+        return Err(format!(
+            "release tag {tag:?} does not match kuna-server v{version}"
+        ));
+    }
+    Ok(())
+}
+
+fn require_clean_checkout() -> Result<(), String> {
+    if !capture_bytes(Command::new("git").args([
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+    ]))?
+    .is_empty()
+    {
+        return Err(
+            "release packaging requires a clean checkout, including untracked files".into(),
+        );
+    }
+    Ok(())
+}
+
+// Use Git's blobs as the expected contents. A sparse or skip-worktree checkout can report clean
+// even when a template is missing or differs from the commit. The copy must match every digest.
+fn committed_files(root: &Path, revision: &str) -> Result<BTreeMap<String, String>, String> {
+    let paths = capture(Command::new("git").current_dir(root).args([
+        "ls-tree",
+        "--full-tree",
+        "-rz",
+        "--name-only",
+        revision,
+    ]))?;
+    let mut inventory = BTreeMap::new();
+    for path in paths.split('\0').filter(|path| !path.is_empty()) {
+        validate_path(path)?;
+        if Path::new(path).ends_with("AGENTS.md") {
+            continue;
+        }
+        let blob = capture_bytes(Command::new("git").current_dir(root).args([
+            "cat-file",
+            "blob",
+            &format!("{revision}:{path}"),
+        ]))?;
+        inventory.insert(path.to_owned(), digest(&blob));
+    }
+    Ok(inventory)
+}
+
+fn source_files(for_release: bool) -> Result<BTreeMap<String, String>, String> {
     let files = capture(Command::new("git").args([
         "ls-files",
         "-z",
@@ -227,6 +311,9 @@ fn source_files() -> Result<BTreeMap<String, String>, String> {
     let mut inventory = BTreeMap::new();
     for path in files.split('\0').filter(|path| !path.is_empty()) {
         validate_path(path)?;
+        if for_release && Path::new(path).ends_with("AGENTS.md") {
+            continue;
+        }
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_file() => {
                 inventory.insert(path.to_owned(), digest(&read(path)?));
@@ -236,6 +323,29 @@ fn source_files() -> Result<BTreeMap<String, String>, String> {
         }
     }
     Ok(inventory)
+}
+
+fn copy_sources(
+    root: &Path,
+    destination: &Path,
+    inventory: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    for (path, expected) in inventory {
+        let file = root.join(path);
+        let mode =
+            fs::symlink_metadata(&file).map_err(|error| format!("source {path}: {error}"))?;
+        if !mode.is_file() {
+            return Err(format!("source is not a regular file: {path}"));
+        }
+        let bytes = read(&file)?;
+        if digest(&bytes) != *expected {
+            return Err(format!("source differs from the inventoried bytes: {path}"));
+        }
+        let snapshot = destination.join(path);
+        put(&snapshot, &bytes)?;
+        fs::set_permissions(&snapshot, mode.permissions()).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn validate_path(path: &str) -> Result<(), String> {
@@ -328,6 +438,53 @@ fn capture_bytes(command: &mut Command) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_package_release_requires_committed_template_even_when_index_skips_it() {
+        // A tree object suffices as the release inventory. No commit, user identity or repository
+        // history is needed. Skip-worktree is how a sparse checkout hides a missing file from status.
+        let tmp =
+            capture(Command::new("mktemp").args(["-d", "-t", "kuna-package.XXXXXXXX"])).unwrap();
+        let root = Path::new(&tmp);
+        let git =
+            |args: &[&str]| capture(Command::new("git").current_dir(root).args(args)).unwrap();
+        git(&["init", "--quiet"]);
+        put(&root.join("config/kuna.service"), b"service\n").unwrap();
+        put(&root.join("AGENTS.md"), b"not distributed\n").unwrap();
+        git(&["add", "--", "config/kuna.service", "AGENTS.md"]);
+        let tree = git(&["write-tree"]);
+        git(&["update-index", "--skip-worktree", "config/kuna.service"]);
+        let source = committed_files(root, &tree).unwrap();
+        assert_eq!(source.keys().collect::<Vec<_>>(), ["config/kuna.service"]);
+        let snapshot = root.join("snapshot");
+        copy_sources(root, &snapshot, &source).unwrap();
+        assert_eq!(
+            read(snapshot.join("config/kuna.service")).unwrap(),
+            b"service\n"
+        );
+        put(&root.join("config/kuna.service"), b"changed\n").unwrap();
+        assert!(
+            copy_sources(root, &snapshot, &source)
+                .unwrap_err()
+                .contains("differs")
+        );
+        fs::remove_file(root.join("config/kuna.service")).unwrap();
+        assert!(git(&["diff-files", "--name-only"]).is_empty());
+        assert!(
+            copy_sources(root, &snapshot, &source)
+                .unwrap_err()
+                .contains("config/kuna.service")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unit_package_release_tag_must_match_the_server_version_exactly() {
+        check_release_tag("v0.1.0", "0.1.0").unwrap();
+        for tag in ["v0.1.1", "0.1.0", "v0.1.0-rc.1", ""] {
+            assert!(check_release_tag(tag, "0.1.0").is_err());
+        }
+    }
 
     #[test]
     fn unit_package_output_path_requires_explicit_output_without_parent_traversal() {

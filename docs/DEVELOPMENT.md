@@ -67,7 +67,7 @@ that file, not a hardcoded `target/release/kuna`.
 
 ## Prepare a Linux archive
 
-On native Linux x86-64 with the pinned compiler, a C linker, GNU `readelf`, Git and tar:
+On native Linux x86-64 with the pinned compiler, a C linker, GNU `readelf`, Git and GNU tar:
 
 ```sh
 mkdir -p .build
@@ -82,9 +82,25 @@ The build selects `x86_64-unknown-linux-gnu` and `-Ctarget-cpu=x86-64 -Clinker=c
 overflow checks enabled. It retains `CARGO_TARGET_DIR` but doesn't inherit ambient Rust flags or
 compiler wrappers. As in `native`, Cargo identifies the binary.
 
+For a release, use a fresh, clean checkout of the intended revision and pass the intended tag:
+
+```sh
+cargo xtask package --release-tag v0.1.0 --output .build/release
+```
+
+This checks the tag against Cargo's resolved `kuna-server` version before assembly. It neither
+creates a tag nor publishes anything. Each release source file must match its blob in that commit,
+except `AGENTS.md` files, which the release archive omits. Build with neutral checkout, home, Cargo,
+toolchain and target paths. Both the binary and the verbose Cargo log can contain absolute paths.
+Don't put credentials in the build environment. Review the binary strings, logs, source and the
+`tar -tvzf` member listing before release. Archive headers use numeric owner and group zero rather
+than the builder's identity.
+
 The output contains the staged tree, `kuna-linux-x86_64.tar.gz` and an outer `SHA256SUMS`. Inside
 are the binary, source, per-file hashes, Git delta, compiler/linker/libc and ELF runtime
-requirements, nginx configuration, service templates and operator docs. These identify the inputs
+requirements, nginx configuration, service templates and operator docs. `licenses/` holds the pinned
+standard library's notices and the locked crates' redistribution texts. Review the actual
+dependencies and their terms again when the lockfile or toolchain changes. These identify the inputs
 and binary. They aren't a signature or a promise of byte-reproducible builds. A source change during
 assembly fails the build without a completed outer checksum file. Inspect partial output in place
 and retry in a new directory.
@@ -93,6 +109,13 @@ and retry in a new directory.
 checkout. Test [that binary](testing/service-qualification.md#test-an-existing-binary), not a
 rebuild, when checking package behavior. Installed-service trials require a separately authorized
 disposable environment.
+
+Keep the final archive and checksum file from that run unchanged. Check that the release tag names
+the manifest's exact source revision and that the tag and assets haven't been published already. The
+push and tag checks run tests, not release uploads. After publication, download both files through
+the public consumer route without maintainer credentials. Verify the archive and executable against
+the qualified digests and run the [operator journey](protected-access.md#start-inspect-and-stop) on
+that download. Testing a file from the build directory doesn't test the download.
 
 ## Formatting
 

@@ -121,9 +121,10 @@ that probe. That alone doesn't diagnose a disk failure or justify a restart or f
 
 The archive is for a [disposable installation trial](#start-inspect-and-stop). It contains
 `bin/kuna`, the nginx template, two systemd units, a capacity file with no preset values, and the
-complete nonignored source (including new files). `build.json` identifies the inputs and executable
-by SHA-256, along with the Git revision and delta, compiler, target and flags. `runtime.txt` lists
-the ELF interpreter, shared libraries and required symbol versions.
+source snapshot and dependency notices. `build.json` identifies the inputs and executable by
+SHA-256, along with the package version, Git revision and delta, compiler, target and flags. A
+release build requires a clean revision. `runtime.txt` lists the ELF interpreter, shared libraries
+and required symbol versions.
 
 Configuration paths below are relative to `source/` in the archive. The docs remain in
 `source/docs/`. Supply nginx, certificates, passwords and any client separately. The
@@ -224,8 +225,9 @@ rendered settings outside the release so replacement cannot overwrite them.
 Copy `config/capacity.env.example` to `/etc/kuna/capacity.env`. Replace all three `SELECT_...`
 values with positive decimal integers chosen for the trial. They are not suggested defaults. Logical
 bytes include envelopes, upload reservations, old pinned values and cleanup. They are not filesystem
-headroom. Core pool bytes are not process RAM. Record all effective settings and the capacity
-qualification still missing. An unchanged template or an absent file must fail before recovery.
+headroom. Core pool bytes are not process RAM. Record the effective settings. Use the
+[trial settings](#start-inspect-and-stop) to reproduce the installed workload. An unchanged template
+or an absent file must fail before recovery.
 
 Render `config/protected.nginx.conf` into `/etc/kuna/proxy/nginx.conf` using the
 [placeholder table](#configure-nginx). Use `/run/kuna/data.sock` and `/run/kuna/operator.sock` for
@@ -254,16 +256,18 @@ so boot activation needs its own lifecycle qualification.
 ### Start, inspect and stop
 
 This checkout-free trial stores known bytes. It does not demonstrate useful application reuse. After
-the layout, certificate and account provisioning above, write these explicit **trial-only** settings
-to `/etc/kuna/capacity.env` as root, mode 0644:
+the layout, certificate and account provisioning above, write the settings from the
+[installed capacity trial](testing/service-qualification.md#installed-artifact-trial) to
+`/etc/kuna/capacity.env` as root, mode 0644:
 
 ```text
-KUNA_ENTRIES_MAX=32
-KUNA_DISK_BYTES_MAX=16777216
-KUNA_CORE_POOL_BYTES_MAX=8388608
+KUNA_ENTRIES_MAX=256
+KUNA_DISK_BYTES_MAX=1073741824
+KUNA_CORE_POOL_BYTES_MAX=67108864
 ```
 
-These values are not defaults or a qualified capacity recommendation. Render the proxy's data and
+Keep at least 1 GiB of physical space and 1,000 free inodes **in addition to** what the trial
+consumes. The 1 GiB logical limit does not reserve this headroom. Render the proxy's data and
 operator listeners on `127.0.0.1:18443` and `127.0.0.1:19443`, respectively. From the archive's
 `source/` directory, use the earlier configuration procedure to prepare its private files. Run nginx
 validation as `kunaproxy`, with its provisioned socket group. Then start the installed units:
@@ -309,8 +313,11 @@ as a writer. All three must return HTTP 401. Omit `--fail` for these expected re
 access to `/_inspect` on the **data** listener and operator access to a cache target on the operator
 listener must return 404. Those route checks are not substitutes for the three credential refusals.
 
-Repeat GET and `cmp` after restart and after the same-artifact replacement below. These steps check
-retained bytes, not application reuse.
+To replace the value, write different known bytes to `expected.bin` (for example,
+`printf 'second version\n' > expected.bin`). Repeat the PUT, GET and `cmp` above, stopping on any
+error. Keep this second expected file. After the restart and same-artifact replacement below, repeat
+**only** GET and `cmp`. A PUT after restart would repopulate the very value you're checking for
+retention. These steps check stored bytes, not application reuse.
 
 For a controlled stop, stop the proxy before Kuna:
 

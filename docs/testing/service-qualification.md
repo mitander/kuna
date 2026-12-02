@@ -91,6 +91,44 @@ confirm VM retirement and keep its state and evidence.
 Signals interrupt Kuna rather than draining it. These checks don't cover older-version upgrades or
 downgrades, boot enablement, compiler reuse, power loss or cancellation of a stuck syscall.
 
+### Installed artifact trial
+
+The unpublished archive with SHA-256
+`506f12757662cdb13b06e405166999cc165bbc2e8de0f6f6da7a1a4f864931de` passed the installed loopback
+trial and a matched private two-host trial. Its executable SHA-256 was
+`e13bee7ce22d535c5fb93495634291b4f0d8f2ea518b6affecd804ac64c24513`. It was built with Rust 1.100.0
+at `d5b6630b3cc2813fb02588cc460ae09a166ce59d` **with local changes**. The build manifest SHA-256 was
+`5619e46f053758cb3daea8696767403dfb5dd48bd61edeae62563c60f6946d26`. Neither the base revision alone
+nor the version number identifies those bytes.
+
+The server ran in a Debian 13 x86-64 guest with two vCPUs, 2 GiB RAM, no swap and SSD-backed local
+ext4. nginx 1.26.3 used bcrypt cost 12. The second host reached the guest's TLS endpoint over a
+private LAN relay and virtio-vsock, with a matching OpenSSL 3.5.9 loopback control. The
+[fixed workload](artifact-qualification.md#standalone-final-qualification-criteria) kept at most
+four requests in flight, at two offers/s and 0–8 MiB per body. The workload SHA-256 was
+`51949c7a2b72c0f8f40087698f0573f89b79a1ba3bd4b3ecfa30e00a1c1cc954`.
+
+| Observation                                    | Installed loopback | Private two-host route |
+| ---------------------------------------------- | -----------------: | ---------------------: |
+| Steady operations with correct results         |        7,200/7,200 |            7,200/7,200 |
+| Final reads of recently inserted values        |              96/96 |                  96/96 |
+| Worst window p99, successful GET / PUT         |  1.063 s / 0.470 s |      1.056 s / 0.545 s |
+| Slowest protected inspection under steady load |            0.451 s |                0.526 s |
+
+On loopback, the highest sampled summed lifetime RSS of Kuna and nginx was 16.72 MiB. The highest
+window average was 0.744 CPU cores. After replacement an open reader still held 8,392,704 allocated
+bytes on the old inode. All nine settled-store crash restarts retained the expected inventory. The
+slowest took 4.976 s. Collecting a pressure capture distinguished a retired pin, failed cleanup and
+exhausted execution credits in separate blinded cases. These are measurements, not disk quotas or
+worst-case latency guarantees.
+
+On the second host the consumer discarded a partial GET, kept its local result when a private PUT
+was interrupted, and didn't retry a published PUT whose reply it lost. The prepared-host quick start
+on loopback took 1.26 s for the authenticated PUT, GET, byte comparison and readiness probe, or 2.54
+s from archive verification with the archive already delivered. It excluded transfer and host
+provisioning. Neither that time nor the capacity results measure a new user's public download.
+Repeat affected checks on the final release artifact.
+
 ### First verified compiler reuse
 
 The target on a prepared machine is five minutes from downloading the package to a verified compiler
