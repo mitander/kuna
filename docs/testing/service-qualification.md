@@ -129,6 +129,33 @@ s from archive verification with the archive already delivered. It excluded tran
 provisioning. Neither that time nor the capacity results measure a new user's public download.
 Repeat affected checks on the final release artifact.
 
+### Run a pinned two-host recipe
+
+On the trusted operator Mac, check the selected private recipe without starting the guest:
+
+```sh
+python3 -ESB tests/qualify_two_host.py check "$RECIPE" --sha256 "$RECIPE_SHA256"
+```
+
+`RECIPE_SHA256` identifies the independently reviewed `observer-sources.json`, not the product
+archive. The recipe contains executable code. A checksum supplied by an untrusted recipe isn't
+approval to run it. The launcher checks every listed input and matches the archive, schedule and
+guest observer against the installed loopback control. Personal host configuration stays outside the
+checkout. Checking the recipe does not qualify the archive.
+
+When authorized to use that private route, choose an unused directory under a private parent:
+
+```sh
+python3 -ESB tests/qualify_two_host.py run "$RECIPE" --sha256 "$RECIPE_SHA256" --output "$NEW_RUN"
+```
+
+The command copies only verified inputs, not previous receipts. It runs the recipe once, without
+rebuilding. Follow `mac-campaign.log` in the printed directory for window progress. Acceptance
+requires the driver to finish its retirement and independent verification, exit successfully, and
+leave `campaign-reconciliation.json` for the selected archive and all six windows. On interruption
+or failure, retain the directory and inspect guest and relay ownership before any new run. Do not
+publish the raw directory: it contains private host state. Neither command publishes a release.
+
 ### First verified compiler reuse
 
 The target on a prepared machine is five minutes from downloading the package to a verified compiler
