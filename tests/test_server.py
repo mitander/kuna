@@ -660,7 +660,7 @@ class NativeServerTests(unittest.TestCase):
         self.assertEqual(self.daemon.request_raw(oversized)[0], 413)
         self.assertEqual(self.daemon.snapshot()["reserved_bytes"], 0)
 
-    def test_request_prefix_and_collection_body_limits_preserve_cached_values(self) -> None:
+    def test_rejected_requests_preserve_cached_bytes_and_storage_charges(self) -> None:
         self.assertEqual(self.daemon.request("PUT", self.path, b"retained")[0], 201)
         before = self.daemon.snapshot()
         files_before = {path.name: path.read_bytes() for path in self.root.iterdir()}
@@ -669,6 +669,8 @@ class NativeServerTests(unittest.TestCase):
         prefix = f"PUT {self.path} HTTP/1.1\r\nContent-Length: 100\r\nX-Pad: ".encode()
         unterminated_head = prefix + b"x" * (8192 - len(prefix))
         requests = [
+            (f"PUT {self.path} HTTP/1.1\r\n\r\n".encode(), 411),
+            (f"GET {self.path} HTTP/1.1\r\nContent-Length: 1\r\n\r\nx".encode(), 400),
             (unterminated_head, 431),
             (
                 b"PROPFIND /rust-ci/v1/ HTTP/1.1\r\nDepth: 0\r\nContent-Length: 1025\r\n\r\n",
@@ -847,6 +849,33 @@ class NativeServerTests(unittest.TestCase):
                 for key, value in retained_values.items():
                     self.assertEqual(self.daemon.request("GET", object_path(key)), (200, value))
                 self.daemon.stop()
+
+    def test_recovery_discards_excess_value_when_byte_budget_shrinks(self) -> None:
+        values = {"a" * 64: b"AAAA", "b" * 64: b"BBBB"}
+        for key, body in values.items():
+            self.assertEqual(self.daemon.request("PUT", object_path(key), body)[0], 201)
+        self.assertEqual(self.daemon.snapshot()["stored_bytes"], 104)
+
+        self.daemon.stop()
+        self.daemon = Daemon(self.root, disk_bytes_max=52)
+        self.daemon.start()
+
+        # Directory order isn't promised. Either whole object fits, but not both.
+        names = {path.name for path in self.root.iterdir()}
+        self.assertIn(names, [{".kuna", key} for key in values])
+        expected = {
+            key: (200, body) if key in names else (404, b"") for key, body in values.items()
+        }
+        for key, response in expected.items():
+            self.assertEqual(self.daemon.request("GET", object_path(key)), response)
+        self.assertEqual(self.daemon.snapshot()["stored_bytes"], 52)
+
+        self.daemon.stop()
+        self.daemon = Daemon(self.root)
+        self.daemon.start()
+        for key, response in expected.items():
+            self.assertEqual(self.daemon.request("GET", object_path(key)), response)
+        self.assertEqual(self.daemon.snapshot()["stored_bytes"], 52)
 
     def test_invalid_startup_limits_preserve_storage_before_recovery_and_bind(self) -> None:
         unmarked = self.root / "unmarked"

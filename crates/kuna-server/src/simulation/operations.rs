@@ -448,13 +448,26 @@ mod tests {
     use std::io;
 
     use kuna_core::{Config, Failure};
-    use kuna_engine::{Limits, OperationError};
+    use kuna_engine::{Limits, OperationError, WriteFailure};
 
     use super::*;
     use crate::simulation::{MODEL_CONFIG, MODEL_ENGINE_LIMITS};
 
     #[test]
     fn sim_owned_write_rejection_partial_error_and_unapplied_credit_control() {
+        for (terminal_write, expected_failure) in [
+            (Err(io::ErrorKind::StorageFull), WriteFailure::DiskFull),
+            (Ok(0), WriteFailure::WriteZero),
+            (Err(io::ErrorKind::Other), WriteFailure::Io),
+        ] {
+            check_partial_write(terminal_write, expected_failure);
+        }
+    }
+
+    fn check_partial_write(
+        terminal_write: Result<usize, io::ErrorKind>,
+        expected_failure: WriteFailure,
+    ) {
         let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
         let upload = state.begin_upload(key_for(0), 4).unwrap();
         let private = PrivateFile::new(io::Cursor::new(Vec::new()));
@@ -488,12 +501,19 @@ mod tests {
         let mut calls = 0;
         let completion = queued.unwrap().execute(|file, bytes| {
             calls += 1;
-            if calls == 1 {
-                file.write(&bytes[..3])
-            } else {
-                Err(io::ErrorKind::StorageFull.into())
+            match calls {
+                1 => {
+                    assert_eq!(bytes, b"abcd");
+                    file.write(&bytes[..3])
+                }
+                2 => {
+                    assert_eq!(bytes, b"d");
+                    terminal_write.map_err(io::Error::from)
+                }
+                _ => panic!("write retried after {expected_failure:?}"),
             }
         });
+        assert_eq!(calls, 2);
         assert_eq!(state.upload(upload).unwrap().written_bytes(), 0);
         assert_eq!(state.inspect(0).reserved_bytes, 52);
         let (error, completion) = state.apply_write(completion).err().unwrap().into_parts();
@@ -517,7 +537,7 @@ mod tests {
         let AppliedWrite { private, outcome, delivered } = state.apply_write(completion).unwrap();
         assert!(delivered);
         assert_eq!(outcome.written_bytes(), 3);
-        assert_eq!(outcome.failure(), Some(kuna_engine::WriteFailure::DiskFull));
+        assert_eq!(outcome.failure(), Some(expected_failure));
         assert_eq!(private.file().get_ref(), b"abc");
 
         // Published SHA-256 test vector, independent of the executor's hashing procedure.
@@ -536,6 +556,7 @@ mod tests {
         let garbage = state.cancel_upload(upload).unwrap();
         assert_eq!(state.inspect(0).stored_bytes, 52);
         cleanup(&mut state, garbage).unwrap();
+        assert_eq!(state.inspect(0).stored_bytes, 0);
         publish(&mut state, key_for(0), 4, digest_for(1)).unwrap();
         assert_eq!(state.inspect(0).stored_bytes, 52);
         check_credits(&state.operations(), [0; 4]).unwrap();
