@@ -234,7 +234,7 @@ rendered. Review still has to check the meaning.
 the change entry point. [Development](docs/DEVELOPMENT.md) has the commands,
 [Testing](docs/TESTING.md) the checks and [Design](docs/DESIGN.md) the architecture, limits and
 rationale. The testing references hold the detailed procedures and acceptance criteria. Keep local
-mechanics in code and rustdoc, and repository-specific agent constraints in [AGENTS.md](AGENTS.md).
+mechanics in code and rustdoc.
 
 Write for engineers who know their tools but haven't worked on this cache. Name the component or
 actor rather than implying a development team. Explain _why_ the old descriptor still counts, not

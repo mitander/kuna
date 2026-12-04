@@ -126,7 +126,7 @@ fn execute() -> Result<(), String> {
             .env("PYTHONDONTWRITEBYTECODE", "1")),
         "help" => {
             eprintln!(
-                "cargo xtask <setup [coverage|mutants]|fmt|fmt-check|python-check|docs-check|ci|unit|sim|native|package --output NEW_DIR|mutants [--list]|coverage [--output DIR]|explore [OPTIONS]|qualify [client] --output DIR|experiment SUITE --output DIR>"
+                "cargo xtask <setup [coverage|mutants]|fmt|fmt-check|python-check|docs-check|ci|unit|sim|native|package [--release-tag TAG] --output NEW_DIR|mutants [--list]|coverage [--output DIR]|explore [OPTIONS]|qualify [client] --output DIR|experiment SUITE --output DIR>"
             );
             Ok(())
         }

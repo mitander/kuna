@@ -49,5 +49,4 @@ the long checks, but required checks must pass on the source to merge. Privilege
 installed-service checks require separate authorization.
 
 Tests use disposable stores and loopback listeners. Don't use valuable data or a live service. Keep
-one editing process per checkout and leave unrelated work intact. For coding agents, see
-[AGENTS.md](AGENTS.md).
+one editing process per checkout and leave unrelated work intact.

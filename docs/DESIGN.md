@@ -22,10 +22,11 @@ key. A GET returns the complete stored value or fails. The key needn't be the ha
 calculates its own SHA-256 to detect storage corruption. A valid checksum can protect the wrong
 compiler result just as well as the right one.
 
-sccache is Kuna v1's compiler-cache client. It hashes compiler inputs, requests an archive from Kuna
-over WebDAV and restores the output on a usable hit. On a miss it can compile and upload the result.
-Kuna stores the archive as opaque bytes. The [client tests](testing/client-qualification.md) compare
-outputs restored by sccache 0.18.0 with outputs from an uncached build.
+sccache is the selected compiler-cache client, not part of the 0.1.0 service support claim. It
+hashes compiler inputs, requests an archive from Kuna over WebDAV and restores the output on a
+usable hit. On a miss it can compile and upload the result. Kuna stores the archive as opaque bytes.
+The [client tests](testing/client-qualification.md) compare outputs restored by sccache 0.18.0 with
+outputs from an uncached build.
 
 For another application, start with the same object route and a dedicated loopback instance and
 store. Include the source identity, recipe version, settings and scope in an unambiguous,
@@ -707,7 +708,9 @@ return control to the consumer. An uncertain PUT mustn't invalidate an already a
 
 For the first Linux x86-64 service release (0.1.0), verify publication, capacity and access on the
 _installed_ archive. Exercise the protected two-host API/operator route, worker failure, readiness,
-restart, upgrade and storage-preserving removal. See
-[service qualification](testing/service-qualification.md). Application support additionally needs
-correct reuse, avoided work and bounded fallback for that workload. A production release follows
-operating experience with the installed service.
+restart, same-artifact replacement and storage-preserving removal. The
+[installed trial](testing/service-qualification.md#installed-artifact-trial) qualified those paths
+only for its identified input. A public release also needs its own verified download. No upgrade
+from an older public version has been tested. Application support additionally needs correct reuse,
+avoided work and bounded fallback for that workload. A production release follows operating
+experience with the installed service.

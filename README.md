@@ -1,9 +1,10 @@
 # Kuna
 
 Kuna is a self-hosted artifact cache written in Rust. It runs on a single node, stores artifacts as
-ordinary files and serves them by key over HTTP. There's no separate database. For compiler caching,
-Kuna v1 is the WebDAV backend for [sccache](https://github.com/mozilla/sccache). sccache chooses the
-key for each compilation and restores the outputs on a hit.
+ordinary files and serves them by key over HTTP. There's no separate database. The experimental
+[0.1.0 release](docs/releases/0.1.0.md) targets the standalone artifact API. It hasn't been
+published yet. Compiler caching with [sccache](https://github.com/mozilla/sccache) is experimental:
+sccache chooses the key for each compilation and restores the outputs on a hit.
 
 Storage accounting matters when the cache fills up. Suppose a build is downloading an archive while
 another replaces it. A rename replaces the archive at that path, but it doesn't free the disk blocks
@@ -74,10 +75,11 @@ In the [standalone capacity trial](docs/testing/measurements.md#sustained-trial-
 scheduled GETs and PUTs passed through the protected route under byte and entry pressure. The trial
 used 256 entries and 1 GiB on a two-vCPU, 2-GiB guest. That's a result for a specific workload, not
 a hardware minimum. The
-[Linux archive and systemd procedure](docs/protected-access.md#use-a-prepared-linux-archive) are
-available for installation trials. The installed service isn't qualified yet. Other applications can
-exercise the [artifact API](docs/DESIGN.md#artifact-and-client-contract) on a dedicated instance
-independently of sccache.
+[Linux archive and systemd procedure](docs/protected-access.md#use-a-prepared-linux-archive) were
+also tested outside a checkout, on loopback and from a second trusted host. Those
+[installed results](docs/testing/service-qualification.md#installed-artifact-trial) belong to one
+unpublished archive, not every build carrying the same version. Applications can exercise the
+[artifact API](docs/DESIGN.md#artifact-and-client-contract) independently of sccache.
 
 ## Working on Kuna
 
