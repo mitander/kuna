@@ -169,12 +169,14 @@ Inside a block, put a blank line before a comment that starts a new phase. No bl
 at the start of an `impl`, function or branch, or when the comment explains the next line of the
 same operation. Use spacing to show phases rather than adding a comment to label each step.
 
-`Cargo.toml` sets workspace lint levels, including for xtask. Clippy's default groups warn locally
-and correctness stays at `deny`. Extra rules target unfinished code, unnecessary copies,
-conversions, byte order, discarded results, lock lifetimes, unsafe explanations and test intent.
-Compiler lints deny unsafe code and unused must-use results. CI denies warnings across maintained
-targets. Add a lint for a concrete failure mode, not for every available pedantic or restriction
-group.
+`Cargo.toml` sets workspace lint levels, including for xtask. Cargo rejects unused normal and build
+dependencies. Clippy's `-D warnings` doesn't promote Cargo manifest warnings to errors.
+
+Clippy's default groups warn locally and correctness stays at `deny`. Extra rules target unfinished
+code, unnecessary copies, conversions, byte order, discarded results, lock lifetimes, unsafe
+explanations and test intent. Compiler lints deny unsafe code and unused must-use results. CI denies
+warnings across maintained targets. Add a lint for a concrete failure mode, not for every available
+pedantic or restriction group.
 
 `clippy.toml` configures rules rather than selecting their level. It permits test `unwrap`, checks
 the test MSRV and private unsafe contracts, and treats cross-crate APIs as internal. Test `super::*`

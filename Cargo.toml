@@ -21,6 +21,9 @@ sha2 = "=0.10.9"
 debug = 1
 overflow-checks = true
 
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+
 [workspace.lints.rust]
 missing_docs = "deny"
 unsafe_code = "deny"
