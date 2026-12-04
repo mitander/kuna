@@ -34,6 +34,7 @@ def source_paths(root: Path) -> list[str]:
         root / "tests",
         root / "config",
         root / ".github/workflows",
+        root / ".github/actions",
     ]
     for directory in input_directories:
         input_paths.extend(

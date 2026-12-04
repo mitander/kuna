@@ -2,6 +2,8 @@ name: Checks
 
 on:
   push:
+    branches: [master]
+    tags: ['**']
   pull_request:
   workflow_dispatch:
 
@@ -13,17 +15,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
+  macos:
+    name: macOS checks
+    runs-on: macos-15
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
-    env:
-      REPLAY_KEY: replay-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
@@ -32,40 +31,21 @@ jobs:
       - name: Run deterministic checks
         shell: bash
         run: |
-          set -o pipefail
           mkdir -p .build/check-logs
           cargo xtask ci 2>&1 | tee .build/check-logs/ci.log
-      - name: Capture and publish an exact-source replay
-        id: replay
-        shell: bash
+      - name: Capture the release executable's replay
         run: |
           cargo xtask explore -- --seed 7 --events 1000 \
             > .build/check-logs/replay.json 2> .build/check-logs/replay.stderr
-          store=$(mktemp -d "$RUNNER_TEMP/kuna-replay.XXXXXXXX")
-          digest=$(python3 tests/ci_replay.py "$store" "$REPLAY_KEY" publish .build/check-logs/replay.json)
-          printf 'store=%s\nsha256=%s\n' "$store" "$digest" >> "$GITHUB_OUTPUT"
-      - name: Fetch and verify replay from Kuna
-        shell: bash
-        env:
-          REPLAY_STORE: ${{ steps.replay.outputs.store }}
-          REPLAY_SHA256: ${{ steps.replay.outputs.sha256 }}
-        run: |
-          python3 tests/ci_replay.py "$REPLAY_STORE" "$REPLAY_KEY" restore "$RUNNER_TEMP/replay.json" "$REPLAY_SHA256"
-      - name: Retain fetched replay
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: ./.github/actions/replay
         with:
-          name: verified-replay-${{ matrix.os }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/replay.json
-          if-no-files-found: error
-          retention-days: 7
+          source: .build/check-logs/replay.json
+          platform: macos-15
       - name: Run native checks
         shell: bash
-        run: |
-          set -o pipefail
-          cargo xtask native 2>&1 | tee .build/check-logs/native.log
+        run: cargo xtask native 2>&1 | tee .build/check-logs/native.log
       - name: Bound failure artifacts
         if: failure()
-        shell: bash
         run: |
           mkdir -p .build/check-failure
           for file in .build/check-logs/*; do
@@ -76,108 +56,39 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: check-failure-${{ matrix.os }}-${{ github.run_attempt }}
+          name: check-failure-macos-15-${{ github.run_attempt }}
           path: .build/check-failure
           if-no-files-found: warn
           retention-days: 7
 
   client:
-    name: Linux qualification (client)
-    needs: check
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      KUNA_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-client
-      KUNA_SOURCE_ID: ${{ github.sha }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '22'
-      - run: cargo fetch --locked
-      - name: Run the complete client journey
-        run: cargo xtask qualify client --output "$RUNNER_TEMP/qualification"
-      - name: Retain results and failure logs
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: linux-qualification-client-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/qualification
-          if-no-files-found: warn
-          retention-days: 7
-
-  bench:
-    name: Linux qualification (bench)
-    if: github.event_name == 'workflow_dispatch'
-    needs: check
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      KUNA_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-bench
-      KUNA_SOURCE_ID: ${{ github.sha }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '22'
-      - run: cargo fetch --locked
-      - name: Run the complete benchmark
-        run: cargo xtask experiment bench --output "$RUNNER_TEMP/qualification"
-      - name: Retain results and failure logs
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: linux-qualification-bench-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/qualification
-          if-no-files-found: warn
-          retention-days: 7
+    uses: ./.github/workflows/qualify.yml
+    with:
+      suite: client
 
   protected:
-    name: Linux qualification (protected)
-    needs: check
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      KUNA_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-protected
-      KUNA_SOURCE_ID: ${{ github.sha }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '22'
-      - name: Provision verified unprivileged transport tools
-        run: |
-          bash tests/setup-protected.sh "$RUNNER_TEMP/protected-tools"
-          cat "$RUNNER_TEMP/protected-tools/tools.env" >> "$GITHUB_ENV"
-      - run: cargo fetch --locked
-      - name: Run transport and writer/reader qualification
-        run: cargo xtask qualify protected --output "$RUNNER_TEMP/qualification"
-      - name: Retain results and failure logs
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: linux-qualification-protected-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/qualification
-            ${{ runner.temp }}/protected-tools/tools-sha256.txt
-            ${{ runner.temp }}/protected-tools/openssl-version.txt
-          if-no-files-found: warn
-          retention-days: 7
+    uses: ./.github/workflows/qualify.yml
+    with:
+      suite: protected
+
+  bench:
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/qualify.yml
+    with:
+      suite: bench
 
   required:
     name: Required checks
     if: always()
-    needs: [check, client, protected]
+    needs: [macos, client, protected]
     runs-on: ubuntu-24.04
     steps:
-      - name: Require ordinary checks and both client and protected qualification to pass
+      - name: Report and require every job result
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          jq -e '[.check, .client, .protected] | all(.result == "success")' <<< "$NEEDS_JSON"
+          {
+            printf '### Required checks\n\nCommit %s · attempt %s\n\n' "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT"
+            jq -r 'to_entries[] | "- \(.key): **\(.value.result)**"' <<< "$NEEDS_JSON"
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -e '[.macos, .client, .protected] | all(.result == "success")' <<< "$NEEDS_JSON"

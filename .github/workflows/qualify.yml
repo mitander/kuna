@@ -1,0 +1,80 @@
+name: Linux qualification
+
+on:
+  workflow_call:
+    inputs:
+      suite:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    name: Linux qualification (${{ inputs.suite }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      SUITE: ${{ inputs.suite }}
+      KUNA_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.suite }}
+      KUNA_SOURCE_ID: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Provision verified unprivileged transport tools
+        if: inputs.suite == 'protected'
+        run: |
+          bash tests/setup-protected.sh "$RUNNER_TEMP/protected-tools"
+          cat "$RUNNER_TEMP/protected-tools/tools.env" >> "$GITHUB_ENV"
+      - run: cargo fetch --locked
+      - name: Run the complete suite
+        run: |
+          if [[ "$SUITE" == bench ]]; then
+            cargo xtask experiment bench --output "$RUNNER_TEMP/qualification"
+          else
+            cargo xtask qualify "$SUITE" --output "$RUNNER_TEMP/qualification"
+          fi
+      - name: Require the suite report
+        run: test -s "$RUNNER_TEMP/qualification/summary.json"
+      - uses: ./.github/actions/replay
+        if: inputs.suite == 'client'
+        env:
+          KUNA_BINARY: ${{ runner.temp }}/qualification/kuna
+        with:
+          source: ${{ runner.temp }}/qualification/replay.json
+          platform: ubuntu-24.04
+      - name: Retain results and failure logs
+        id: evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-qualification-${{ inputs.suite }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qualification
+            ${{ runner.temp }}/protected-tools/tools-sha256.txt
+            ${{ runner.temp }}/protected-tools/openssl-version.txt
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Summarize qualification
+        if: always()
+        env:
+          ARTIFACT_URL: ${{ steps.evidence.outputs.artifact-url }}
+          JOB_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/job/${{ job.check_run_id }}
+        run: |
+          exec >> "$GITHUB_STEP_SUMMARY"
+          printf '### %s qualification\n\nCommit %s · attempt %s · [Job log](%s)\n\n' \
+            "$SUITE" "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT" "$JOB_URL"
+          if [[ -n "$ARTIFACT_URL" ]]; then
+            printf '[Download evidence](%s)\n\n' "$ARTIFACT_URL"
+          fi
+          report="$RUNNER_TEMP/qualification/summary.json"
+          if [[ -s "$report" ]]; then
+            jq -r -f tests/ci-qualification-summary.jq "$report"
+          else
+            printf 'No suite report is available. See the failed step in the job log.\n'
+          fi

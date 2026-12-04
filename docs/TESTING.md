@@ -119,25 +119,28 @@ selected work ran. See [reading a completed run](testing/evidence.md#read-comple
 
 ## Hosted CI
 
-On pushes, pull requests and manual dispatch, the [Checks workflow](../.github/workflows/check.yml)
-runs `ci`, release-executable replay and `native` on Ubuntu and macOS. The replay producer publishes
-its JSON through the just-built Kuna on loopback. A later step opens the same job-local store with a
-fresh Kuna process, fetches the replay and checks its bytes against the producer's SHA-256. Download
-`verified-replay-OS-ATTEMPT` for the fetched copy (seven days). No service spans jobs.
+The [Checks workflow](../.github/workflows/check.yml) runs on pushes to `master`, tag pushes, pull
+requests and manual dispatch. For a branch without a pull request, use manual dispatch. The macOS,
+Linux client and Linux protected jobs start independently. A macOS failure doesn't cancel Linux
+qualification.
 
-On failure, look for `check-failure-OS-ATTEMPT` (seven days). It keeps the last 1 MiB of available
-combined check logs, replay stderr and replay JSON. The reproduction record is flushed before seeded
-execution, so it can survive a panic. Early failures may leave only workflow logs. Save a full log
-if its tail isn't enough.
+Both macOS and the Linux client job run `ci` and `native` and publish a release-executable replay
+through Kuna on loopback. On Linux the client job uses the replay and executable it just qualified.
+A later step opens the same store with a fresh process, fetches the replay and checks its bytes
+against the producer's SHA-256. Download `verified-replay-OS-ATTEMPT` for the fetched copy (seven
+days). No service spans jobs.
+
+On macOS failure, `check-failure-macos-15-ATTEMPT` keeps the last 1 MiB of each available check log,
+replay stderr and replay JSON for seven days. The reproduction record is flushed before seeded
+execution, so it can survive a panic. Early failures may leave only workflow logs.
 
 ### Linux qualification
 
-After both ordinary jobs pass, the client and protected jobs run on fresh, unprivileged Linux
-runners. Manually dispatching Checks also runs the full
-[HTTP benchmark](testing/measurements.md#run-an-experiment). Pushes and pull requests do not run it.
-Each job uses the event checkout (the merge commit for a pull request), records the event SHA,
-builds its own executable, checks its live observations and includes workflow inputs in its source
-manifest.
+The client and protected jobs each run on a fresh, unprivileged Linux runner. Manually dispatching
+Checks also runs the full [HTTP benchmark](testing/measurements.md#run-an-experiment). Pushes and
+pull requests do not run it. Each job uses the event checkout (the merge commit for a pull request),
+records the event SHA, builds its own executable, checks its live observations and includes workflow
+inputs in its source manifest.
 
 The protected job tests TLS/Unix transport and writer/reader builds under one OS user, not local
 bypass protection between separate users. It provisions checksum-pinned nginx and
@@ -147,12 +150,16 @@ borrows another job's pass or recertifies a saved report.
 
 ### Required checks and artifacts
 
-`Required checks` requires success from the ordinary checks and the Linux client and protected jobs.
-A missing, skipped, canceled or failed required result does not pass. Read the benchmark job’s own
-result when measuring: it is not part of the aggregate. Branch rules must separately require the
-aggregate. Before claiming hosted enforcement, verify a successful run and a controlled required-job
-failure that also fails the aggregate. The workflow does not run the sustained capacity trial,
-privileged guests or installed-service checks.
+Start with `Required checks` on the Actions summary page. It reports the final macOS, client and
+protected job results. Missing, skipped, canceled or failed results do not pass. Each Linux suite
+summary links to its job log and available evidence. It shows the source and executable digests,
+phase timings and log filenames. A successful suite command must leave a nonempty `summary.json`.
+The job can still fail during replay or artifact upload. If no report is available, use the job log.
+
+Read the benchmark job's own result when measuring. It is not part of the aggregate. The aggregate
+reports a verdict but does not itself enforce branch protection. Before relying on it, verify a
+successful hosted run and a controlled required-job failure that also fails the aggregate. The
+workflow does not run the sustained capacity trial, privileged guests or installed-service checks.
 
 Required qualification must finish on the source to merge. A local commit can come first. If the
 source changes, run it again. Linux jobs retain results and failure logs for seven days as

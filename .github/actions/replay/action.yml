@@ -1,0 +1,34 @@
+name: Verify replay through Kuna
+description: Publish a replay and fetch it from the same store using a fresh Kuna process.
+inputs:
+  source:
+    description: Replay JSON produced by the tested executable
+    required: true
+  platform:
+    description: Runner label for the retained replay
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Publish replay to Kuna
+      id: publish
+      shell: bash
+      env:
+        SOURCE: ${{ inputs.source }}
+      run: |
+        store=$(mktemp -d "$RUNNER_TEMP/kuna-replay.XXXXXXXX")
+        digest=$(python3 tests/ci_replay.py "$store" "$GITHUB_RUN_ID" publish "$SOURCE")
+        printf 'store=%s\nsha256=%s\n' "$store" "$digest" >> "$GITHUB_OUTPUT"
+    - name: Fetch and verify replay from Kuna
+      shell: bash
+      env:
+        STORE: ${{ steps.publish.outputs.store }}
+        SHA256: ${{ steps.publish.outputs.sha256 }}
+      run: python3 tests/ci_replay.py "$STORE" "$GITHUB_RUN_ID" restore "$RUNNER_TEMP/replay.json" "$SHA256"
+    - name: Retain fetched replay
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: verified-replay-${{ inputs.platform }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/replay.json
+        if-no-files-found: error
+        retention-days: 7

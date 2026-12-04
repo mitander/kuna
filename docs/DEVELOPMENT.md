@@ -128,8 +128,9 @@ formatter is needed. See [Style](../STYLE.md#formatting-and-lints) for lint poli
 
 Start with [Linux qualification](TESTING.md#run-linux-qualification) to run the released client or
 [measurements](testing/measurements.md) to run a benchmark. [Hosted CI](TESTING.md#hosted-ci) runs
-the client and protected checks on each change and the HTTP benchmark on manual dispatch. There's no
-separate SDK or installed suite for a second artifact client. Each application needs its own
+the client and protected checks on pull requests and on pushes to `master` or tags. Manual dispatch
+also runs the HTTP benchmark. There's no separate SDK or installed suite for a second artifact
+client. Each application needs its own
 [reference workload](testing/artifact-qualification.md#qualify-a-selected-artifact-client).
 
 The checkout tooling lives under `tests/kuna_tooling/`. Start with the
