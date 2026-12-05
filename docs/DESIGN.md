@@ -50,7 +50,7 @@ guarantee. See the
 | GET returns 404         | No visible entry for a valid key. A bad route can also return 404. Eviction can turn a previous hit into a miss.                                                                                     |
 | Request rejected        | Invalid framing or limits can return 400/411/413/431. A competing upload for the same key can get 409. Upload pressure returns 507, read pressure 503. An admission can evict files and still fail.  |
 | Known I/O failure       | Kuna applies the observed failure, including any successful write prefix. The client may see 500, 507 or a closed connection. A 507 alone does not identify the failing operation.                   |
-| Corrupt value           | Kuna checks the envelope and hashes the body before sending 200. A corrupt entry can keep failing until replacement, eviction or restart. The runtime doesn't automatically retire it.               |
+| Corrupt value           | Kuna checks the envelope and hashes the body before sending 200. Confirmed corruption fails the detecting read and hides that incarnation from new reads. An I/O error alone leaves it visible.      |
 | Truncated GET after 200 | Verification succeeded, delivery didn't. A later read or socket write can fail. Require the complete declared body and validate it before use.                                                       |
 | PUT interrupted         | Before publication is accepted, an interrupted replacement leaves the old complete value or a miss. After acceptance, the server must settle publication even if nobody is waiting for the response. |
 | PUT reply lost          | The client doesn't know whether publication succeeded. Another PUT is a new replacement, not a harmless acknowledgment retry.                                                                        |
@@ -253,8 +253,9 @@ all-pinned). An admission can skip a fenced candidate and keep scanning.
 
 Read-open, publication, eviction and private descriptor close hold a fence. Preparation claims it,
 rollback of unissued work or application of a known outcome releases it. Successful unlink that
-hasn't been applied still holds the fence and charge. A failed eviction retains the visible value.
-An unknown result can't be retried as a known failure.
+hasn't been applied still holds the fence and charge. A failed unlink keeps the entry charged. A
+healthy value stays visible and a corrupt value stays hidden. An unknown result can't be retried as
+a known failure.
 
 A GET that encounters a fence waits in its connection slot, without taking a pin or credit. The
 driver retries on a later turn within the original deadline. A client that has sent its GET can
@@ -408,6 +409,11 @@ Unknown names, open failures, enumeration and I/O errors stop startup.
 enumeration error from end of directory. Recovery can allocate within its record limit. Never serve
 from a partially recovered index.
 
+A hidden corrupt entry still owns its pathname and charge. Replacement retires it just like a live
+value. Otherwise, once its readers close, the bounded cleanup sweep rechecks the incarnation and
+uses the ordinary eviction fence to unlink it. A failed unlink keeps the charge for another sweep. A
+late failure on an already replaced descriptor never authorizes removing the new name.
+
 A possible alternative is to validate names, types, envelopes and lengths at startup, rebuild _all_
 retained charges and defer hashes to GET. That could improve readiness time but leaves unread
 corruption occupying capacity. It needs version-specific retirement: proving A corrupt doesn't
@@ -485,7 +491,7 @@ discard retained files or exceed the recovery-record bound.
 
 ```text
 charge = declared_body_bytes + 48
-stored_bytes = live + reader-pinned retired + garbage charges
+stored_bytes = live + named corrupt + reader-pinned retired + garbage charges
 reserved_bytes + stored_bytes <= disk_bytes_max
 ```
 

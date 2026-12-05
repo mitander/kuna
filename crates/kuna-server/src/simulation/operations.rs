@@ -62,16 +62,17 @@ pub(super) fn audit_core_records(state: &Engine) -> Result<(), Error> {
         match entry.state() {
             EntryState::Free => require(reader_count == 0, "free entry pinned")?,
             EntryState::Private => reserved_bytes += value.body_bytes() + EXPECTED_ENVELOPE_BYTES,
-            EntryState::Live | EntryState::Retired | EntryState::Garbage => {
+            EntryState::Live | EntryState::Corrupt | EntryState::Retired | EntryState::Garbage => {
                 stored_bytes += value.body_bytes() + EXPECTED_ENVELOPE_BYTES
             }
         }
 
-        if entry.state() == EntryState::Live {
+        if matches!(entry.state(), EntryState::Live | EntryState::Corrupt) {
             for other in state.entries().skip(slot + 1) {
                 require(
-                    other.state() != EntryState::Live || value.key() != other.value().key(),
-                    "duplicate live key",
+                    !matches!(other.state(), EntryState::Live | EntryState::Corrupt)
+                        || value.key() != other.value().key(),
+                    "duplicate named key",
                 )?;
             }
         }

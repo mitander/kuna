@@ -244,6 +244,8 @@ pub enum EntryState {
     Private,
     /// Visible complete value.
     Live,
+    /// Confirmed corrupt value still owning its pathname and storage charge.
+    Corrupt,
     /// Unlinked complete value still pinned by a reader.
     Retired,
     /// Private storage charged until physical cleanup succeeds.
@@ -480,8 +482,13 @@ impl Core {
 
     /// Looks up a visible identity without pinning the value or making a later file open safe.
     pub fn lookup(&self, key: Key) -> Option<EntryId> {
+        self.named_entry(key)
+            .filter(|id| self.entries[id.slot].state == EntryState::Live)
+    }
+
+    fn named_entry(&self, key: Key) -> Option<EntryId> {
         self.entries.iter().enumerate().find_map(|(slot, entry)| {
-            (entry.state == EntryState::Live && entry.key == key)
+            (matches!(entry.state, EntryState::Live | EntryState::Corrupt) && entry.key == key)
                 .then_some(EntryId { slot, generation: entry.generation })
         })
     }

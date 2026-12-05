@@ -33,7 +33,7 @@ if upload.state != UploadState::Publishing {
 }
 
 let entry = self.entries[upload.entry.slot];
-if let Some(old) = self.lookup(entry.key) {
+if let Some(old) = self.named_entry(entry.key) {
     self.retire(old);
 }
 self.entries[upload.entry.slot].state = EntryState::Live;

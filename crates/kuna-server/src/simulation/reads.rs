@@ -543,6 +543,14 @@ fn sim_read_partial_error_and_eof_keep_pin_and_actual_progress() {
         let applied = state.apply_read(completion, &mut output).unwrap();
         assert_eq!(applied.outcome.read_bytes(), 1);
         assert_eq!(applied.outcome.failure(), Some(failure));
+        if failure == ReadFailure::UnexpectedEof {
+            assert!(
+                state
+                    .prepare_read::<ModelFile>(key_for(0))
+                    .unwrap()
+                    .is_none()
+            );
+        }
         assert!(state.reader(reader).is_some());
         let read = applied.read;
         assert_eq!(
@@ -642,6 +650,14 @@ fn sim_failed_open_retains_pin_through_replacement_until_close() {
         assert_eq!(applied.outcome.failure(), Some(failure));
         let read = applied.read;
         assert!(read.file().is_none());
+        if failure != ReadFailure::Io {
+            assert!(
+                state
+                    .prepare_read::<ModelFile>(key_for(0))
+                    .unwrap()
+                    .is_none()
+            );
+        }
 
         replace_abc_value(&mut state);
         assert_eq!(state.inspect(0).stored_bytes, 100);

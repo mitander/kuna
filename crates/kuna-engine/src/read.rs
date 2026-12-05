@@ -489,6 +489,15 @@ impl Engine {
             }
             _ => unreachable!("read execution matches its prepared kind"),
         }
+        match outcome.failure {
+            Some(
+                ReadFailure::Corrupt
+                | ReadFailure::MetadataMismatch
+                | ReadFailure::ChecksumMismatch
+                | ReadFailure::UnexpectedEof,
+            ) => self.core.confirmed_corrupt(work.entry),
+            None | Some(ReadFailure::Io) => {}
+        }
         self.release_operation(completion.job.id);
         Ok(AppliedRead { read, outcome })
     }

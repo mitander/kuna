@@ -344,10 +344,22 @@ impl Server {
             self.cleanup_cursor = (slot + 1) % entries_max;
             self.cleanup_remaining -= 1;
             let entry = self.engine.entry_at(slot).ok_or(Error::State)?;
-            if entry.state() != EntryState::Garbage
-                || !self.engine.can_cleanup(entry.id())
+            if !matches!(entry.state(), EntryState::Garbage | EntryState::Corrupt)
                 || self.has_close_debt()
             {
+                continue;
+            }
+            if entry.state() == EntryState::Corrupt {
+                match self.engine.prepare_corrupt_eviction(entry.id()) {
+                    Ok(Some(job)) => self.enqueue(DiskJob::Evict(job), Continuation::Cleanup)?,
+                    Ok(None)
+                    | Err(OperationError::OperationsFull | OperationError::Core(Failure::Busy)) => {
+                    }
+                    Err(error) => return Err(operation_error(error)),
+                }
+                continue;
+            }
+            if !self.engine.can_cleanup(entry.id()) {
                 continue;
             }
             let job = match self.engine.prepare_cleanup(entry.id()) {

@@ -237,6 +237,152 @@ fn native_envelope_failures_preserve_classification_and_ownership_until_close_ap
     }
 }
 
+fn checksum_failure(fixture: &mut Fixture) -> kuna_engine::ReadCompletion<fs::File> {
+    let path = fixture.directory.0.join("a".repeat(64));
+    let read = fixture.open_read();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(b"bad", 48)
+        .unwrap();
+    let job = fixture.server.engine.prepare_verification(read).unwrap();
+    fixture
+        .execute_job(job, |job, _| {
+            job.read(|file, bytes, offset| files::read_at(file, bytes, offset))
+        })
+        .unwrap()
+}
+
+#[test]
+#[ignore = "real filesystem and descriptors: cargo xtask native"]
+fn native_corrupt_cleanup_waits_for_unapplied_rename() {
+    let mut fixture = Fixture::new(4096);
+    let old = fixture.put(b"old");
+    let failure = checksum_failure(&mut fixture);
+    let (upload, file) = fixture.written_upload(b"next");
+    let job = fixture
+        .server
+        .engine
+        .prepare_publication(upload, file)
+        .unwrap();
+    let renamed = fixture
+        .execute_job(job, |job, storage| {
+            job.publish(|file, entry, value| storage.publish(file, entry, value).is_ok())
+        })
+        .unwrap();
+    let path = fixture.directory.0.join("a".repeat(64));
+    assert_eq!(&fs::read(&path).unwrap()[48..], b"next");
+    assert_eq!(fixture.server.engine.lookup(key()), Some(old));
+
+    let applied = fixture.server.engine.apply_read(failure, &mut []).unwrap();
+    assert_eq!(
+        applied.outcome.failure(),
+        Some(ReadFailure::ChecksumMismatch)
+    );
+    fixture.finish_read(applied.read);
+    fixture.cleanup_step().unwrap();
+    assert_eq!(
+        fixture.server.engine.entry(old).unwrap().state(),
+        EntryState::Corrupt
+    );
+    fixture.assert_charges(52, 51);
+    assert_eq!(&fs::read(&path).unwrap()[48..], b"next");
+
+    drop(
+        fixture
+            .server
+            .engine
+            .apply_publication(renamed)
+            .unwrap()
+            .private,
+    );
+    fixture.cleanup_step().unwrap();
+    assert!(fixture.server.engine.entry(old).is_none());
+    fixture.assert_charges(0, 52);
+    let read = fixture.open_read();
+    let mut bytes = [0; 4];
+    read.file().unwrap().read_exact_at(&mut bytes, 48).unwrap();
+    assert_eq!(&bytes, b"next");
+    fixture.finish_read(read);
+}
+
+#[test]
+#[ignore = "real filesystem and descriptors: cargo xtask native"]
+fn native_delayed_corruption_result_cannot_unlink_replacement() {
+    let mut fixture = Fixture::new(4096);
+    let old = fixture.put(b"old");
+    let completion = checksum_failure(&mut fixture);
+    let replacement = fixture.put(b"new");
+    let applied = fixture
+        .server
+        .engine
+        .apply_read(completion, &mut [])
+        .unwrap();
+    assert_eq!(
+        applied.outcome.failure(),
+        Some(ReadFailure::ChecksumMismatch)
+    );
+    fixture.cleanup_step().unwrap();
+    assert_eq!(fixture.server.engine.lookup(key()), Some(replacement));
+    assert!(
+        fixture
+            .server
+            .engine
+            .prepare_corrupt_eviction(old)
+            .unwrap()
+            .is_none()
+    );
+    fixture.assert_charges(0, 102);
+    fixture.finish_read(applied.read);
+    fixture.cleanup_step().unwrap();
+    fixture.assert_charges(0, 51);
+    let read = fixture.open_read();
+    let mut body = [0; 3];
+    read.file().unwrap().read_exact_at(&mut body, 48).unwrap();
+    assert_eq!(&body, b"new");
+    fixture.finish_read(read);
+}
+
+#[test]
+#[ignore = "real filesystem and descriptors: cargo xtask native"]
+fn native_corrupt_name_stays_charged_until_cleanup_succeeds() {
+    let mut fixture = Fixture::new(4096);
+    let entry = fixture.put(b"old");
+    let path = fixture.directory.0.join("a".repeat(64));
+    fs::write(&path, b"broken").unwrap();
+    let read = fixture.open_read();
+    let descriptor = DescriptorObservation::new(read.file().unwrap(), &path);
+    fixture.cleanup_step().unwrap();
+    descriptor.assert_open();
+    assert_eq!(fixture.server.engine.lookup(key()), None);
+    assert_eq!(fs::read(&path).unwrap(), b"broken");
+    fixture.assert_charges(0, 51);
+    fixture.finish_read(read);
+    descriptor.assert_closed();
+
+    let saved = path.with_extension("saved");
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+    fixture.cleanup_step().unwrap();
+    assert!(path.is_dir());
+    assert_eq!(
+        fixture.server.engine.entry(entry).unwrap().state(),
+        EntryState::Corrupt
+    );
+    fixture.assert_charges(0, 51);
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&saved, &path).unwrap();
+
+    // Drain starts at the tail of a sweep, with no pending job. The corrupt entry alone
+    // must keep it running until the next sweep can retry the unlink.
+    fixture.server.cleanup_cursor = entry.slot() + 1;
+    fixture.server.cleanup_remaining = 1;
+    fixture.server.drain(&mut fixture.connections);
+    assert!(!path.try_exists().unwrap());
+    fixture.assert_charges(0, 0);
+}
+
 #[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
 fn native_owned_eviction_keeps_charge_and_fence_after_unlink_and_observed_failure() {

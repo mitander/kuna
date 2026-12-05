@@ -4,7 +4,7 @@
 //! stored charge until application. Failed or unissued unlink retains the value. Lost outcomes
 //! retain the credit and fence.
 
-use kuna_core::{Failure, Key};
+use kuna_core::{EntryDescription, EntryId, EntryState, Failure, Key};
 
 use crate::{
     Engine, OperationError, Rejected,
@@ -71,6 +71,24 @@ impl Engine {
         }
     }
 
+    /// Prepares unlink only for the still-named corrupt incarnation. Pins and any same-key
+    /// namespace operation defer cleanup to a later sweep. Does not advance the pressure scan.
+    pub fn prepare_corrupt_eviction(
+        &mut self,
+        id: EntryId,
+    ) -> Result<Option<EvictionJob>, OperationError> {
+        let Some(entry) = self
+            .core
+            .entry(id)
+            .filter(|entry| entry.state() == EntryState::Corrupt)
+        else {
+            return Ok(None);
+        };
+        let slot = self.available_operation()?;
+        self.prepare_entry_eviction(slot, entry)
+            .map_err(OperationError::Core)
+    }
+
     /// Releases unissued eviction credit/fence without discarding a value or changing its charge.
     pub fn rollback_eviction(&mut self, job: EvictionJob) -> Result<(), Rejected<EvictionJob>> {
         if !matches!(self.preparing(job.id), Ok(Work::Eviction(_))) {
@@ -84,7 +102,7 @@ impl Engine {
     }
 
     /// Applies an observed unlink result before releasing credit/fence. Success alone reclaims the
-    /// victim's stored charge. Failure retains the visible value for a later healthy attempt.
+    /// victim's stored charge. Failure retains the entry and its charge without changing visibility.
     pub fn apply_eviction(
         &mut self,
         completion: EvictionCompletion,
@@ -119,6 +137,14 @@ impl Engine {
         let Some(entry) = self.core.next_eviction_entry() else {
             return Ok(None);
         };
+        self.prepare_entry_eviction(slot, entry)
+    }
+
+    fn prepare_entry_eviction(
+        &mut self,
+        slot: usize,
+        entry: EntryDescription,
+    ) -> Result<Option<EvictionJob>, Failure> {
         if entry.reader_count() != 0 {
             return Ok(None);
         }

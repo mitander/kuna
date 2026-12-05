@@ -43,7 +43,7 @@ pub(super) enum Continuation {
     Stream,
     /// Apply the selected victim outcome before resuming reclamation.
     Admission(Admission),
-    /// Settle observed removal of abandoned private storage.
+    /// Settle removal of abandoned private storage or a confirmed corrupt value.
     Cleanup,
     /// Release the pin or fence after physical descriptor retirement.
     Close,
@@ -181,10 +181,9 @@ impl Server {
             let is_settled = self.pending.iter().all(Option::is_none)
                 && self.engine.admission_owner().is_none()
                 && !self.has_close_debt()
-                && self
-                    .engine
-                    .entries()
-                    .all(|entry| entry.state() != EntryState::Garbage);
+                && self.engine.entries().all(|entry| {
+                    !matches!(entry.state(), EntryState::Garbage | EntryState::Corrupt)
+                });
             if is_settled {
                 break;
             }
@@ -375,6 +374,12 @@ impl Server {
                     // Resume on the next connection turn, not recursively while draining returns.
                     // Each turn has one bounded victim scan even when workers complete immediately.
                     request.phase = Phase::Admitting(admission);
+                }
+                Ok(())
+            }
+            (Continuation::Cleanup, DiskCompletion::Eviction(completion)) => {
+                if !checked(self.engine.apply_eviction(completion)) {
+                    self.record_io_failure(Error::Io);
                 }
                 Ok(())
             }

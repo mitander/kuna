@@ -158,7 +158,7 @@ impl Core {
         }
 
         let entry = self.entries[upload.entry.slot];
-        if let Some(old) = self.lookup(entry.key) {
+        if let Some(old) = self.named_entry(entry.key) {
             self.retire(old);
         }
         self.entries[upload.entry.slot].state = EntryState::Live;
@@ -267,6 +267,18 @@ impl Core {
         Ok(())
     }
 
+    /// Hides the observed incarnation without settling its name, pins or charge. A result for
+    /// an already replaced version cannot change the replacement.
+    pub fn confirmed_corrupt(&mut self, handle: EntryId) {
+        self.advance();
+        if let Some(entry) = self.entries.get_mut(handle.slot)
+            && entry.generation == handle.generation
+            && entry.state == EntryState::Live
+        {
+            entry.state = EntryState::Corrupt;
+        }
+    }
+
     /// Starts the sole eviction traversal at the oldest live publication.
     /// The coordinator must keep other traversals from resetting it mid-admission.
     pub fn start_eviction_scan(&mut self) {
@@ -294,7 +306,9 @@ impl Core {
     pub fn evicted(&mut self, handle: EntryId) -> Result<(), Failure> {
         self.advance();
         let entry = self.entries.get(handle.slot).ok_or(Failure::Stale)?;
-        if entry.generation != handle.generation || entry.state != EntryState::Live {
+        if entry.generation != handle.generation
+            || !matches!(entry.state, EntryState::Live | EntryState::Corrupt)
+        {
             return Err(Failure::Stale);
         }
         if entry.reader_count != 0 {

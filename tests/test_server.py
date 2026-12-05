@@ -329,9 +329,23 @@ class NativeServerTests(unittest.TestCase):
             stored.write(b"X")
         self.assertEqual(self.daemon.request("GET", self.path)[0], 500)
 
+        self.assertEqual(self.daemon.request("GET", self.path)[0], 404)
+        cleanup_deadline = time.monotonic() + 2
+        while self.daemon.snapshot()["stored_bytes"] != 0:
+            if time.monotonic() >= cleanup_deadline:
+                self.fail("corrupt value remained charged after its reader closed")
+            time.sleep(0.01)
+        self.assertFalse((self.root / self.key).exists())
+        self.assertEqual(self.daemon.request("PUT", self.path, b"healthy")[0], 201)
+        self.assertEqual(self.daemon.request("GET", self.path), (200, b"healthy"))
+
         self.daemon.stop(crash=True)
+        with (self.root / self.key).open("r+b") as stored:
+            stored.seek(48)
+            stored.write(b"X")
         self.daemon.start()
         self.assertEqual(self.daemon.request("GET", self.path)[0], 404)
+        self.assertFalse((self.root / self.key).exists())
 
         # A small receive window holds the verified reader before it can finish.
         # Change only this test-owned file to force a read EOF after the response headers.
