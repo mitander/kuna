@@ -85,7 +85,7 @@ def retired(name: str, *, evidence: dict[str, object] | None = None) -> dict[str
     try:
         directory.stat()
     except FileNotFoundError:
-        # Absence only proves retirement if we can still inspect the parent on cgroup v2.
+        # Absence only proves retirement if the parent cgroup is still readable on cgroup v2.
         (directory.parent / "cgroup.controllers").read_bytes()
         return state
     events = dict(line.split() for line in (directory / "cgroup.events").read_text().splitlines())

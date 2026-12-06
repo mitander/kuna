@@ -83,33 +83,14 @@ Qualification source manifest SHA-256:
 
 ## Historical standalone operating-envelope baseline
 
-The retired closed-loop study selected inputs for the [sustained trial](#sustained-trial-result). It
-asked whether the server could return correct mixed-size values near its limits, clean up after a
-disconnect and restart a populated store in time. It didn't measure sustained demand. A slow request
-delayed the next batch. The ordinary HTTP benchmark also used a different workload, so the whole
-timing difference can't be attributed to TLS.
-
-The candidate profile used 256 entries, 1 GiB logical storage and a 64 MiB Core-pool ceiling.
-Readers, trusted writers and operators used separate credentials over nginx 1.26.3 with TLS, cost-12
-bcrypt and private data/operator Unix sockets. The target was two x86-64 CPUs, 2 GiB RAM and local
-ext4 SSD storage. See the actual host conditions below. The larger 32-GiB/65,536-entry candidate
-wasn't selected.
-
-Each of two fresh stores received 112 × 8 MiB, 96 × 1 MiB, 16 × 64 KiB and 16 × 4 KiB values, plus
-one 48-byte envelope per value. After hashing all 240 files, the client ran 32 rounds at concurrency
-one, then 32 at concurrency four. Each round read two recent values, inserted and replaced one value
-each and read both writes. After arrivals stopped it read the last 16 inserts, held an 8-MiB reader
-across replacement, checked both versions and interrupted a partial upload. After one crash restart
-it compared the whole settled file inventory and read the 16 inserts again. The study allowed five
-seconds for each request and for cleanup, 30 seconds for readiness and 20 minutes and 1,500
-protected requests across both repetitions. File hashing outside the timed windows could warm later
-reads.
+An earlier study started two fresh stores near the 1-GiB limit and ran mixed reads, insertions and
+replacements at concurrency one and four through nginx with TLS and cost-12 bcrypt. It checked the
+settled file inventory after a crash restart. Each batch waited for the previous one, so a slow
+response reduced the offered load. The study helped choose the sustained workload, not qualify it.
 
 ### Baseline observations and decision
 
-Both repetitions completed all 659 data operations and one protected operator request each. The
-ordinary three-repetition HTTP benchmark and the full protected transport and writer/reader builds
-passed too.
+Both repetitions completed all 659 data operations and one protected operator request each.
 
 | Observation                                                         | Repetition 1 | Repetition 2 |
 | ------------------------------------------------------------------- | -----------: | -----------: |
@@ -135,32 +116,15 @@ standalone configuration SHA-256 is
 executable, configuration identity, raw operations/captures and command outcome together. These
 measurements do not automatically qualify later source changes.
 
-The actual environment was Debian 13's Linux 6.12.48 x86-64, with affinity restricted to CPUs 0 and
-1, about 23.4 GiB host RAM and loop-backed ext4 mounted with `rw,nosuid,nodev,relatime`. The receipt
-did not establish the backing device's SSD identity or effective cgroup memory/CPU limits. The page
-cache and other host activity were uncontrolled. This is not evidence of a 2-GiB machine, cold
-storage, remote-network performance or installed service cost. Phase-boundary `VmHWM` captures
-observe process lifetime RSS peaks, not page-cache/kernel memory. Summing individual peaks is
-conservative, not proof that they occurred simultaneously.
+The host ran Debian 13 on loop-backed ext4 with two CPUs allowed by affinity but about 23.4 GiB host
+RAM. Neither a 2-GiB memory limit nor SSD backing was established. Churn filled 255 entry slots
+while reducing allocated bytes in the directory from about 994 MiB to 747 MiB. That count also
+misses unlinked files still held open by readers.
 
-Population occupied 1,041,313,024 logical bytes and about 994 MiB of allocated file blocks. Churn
-eventually filled 255 entry slots but reduced allocated file bytes to about 747 MiB. Thus the study
-starts near the byte limit and reaches entry pressure, but does not establish sustained byte-full
-operation. Directory block counts also omit unlinked pinned descriptors. The pinned reader
-independently returned all old bytes while protected GET returned the replacement. Recovery
-preserved the entire independently checked settled inventory, not merely its count.
-
-The sustained trial retained 256 entries and eager recovery. The restart took about 3.3 seconds. At
-concurrency four, nginx used roughly 40 CPU seconds to Kuna's 1.74. That makes proxy and
-authentication cost worth measuring alongside server cost. The slowest GETs were in the retention
-and recovery probes, outside the mixed windows. Don't pool them into a single percentile. The
-[final criteria](artifact-qualification.md#standalone-final-qualification-criteria) call for
-separate byte-full and entry-full windows on a genuinely constrained guest. Installed checks still
-need their own run.
-
-Compiler-key retention needs its own representative workload, matched controls, declared budgets and
-acceptance. The [client workflow decision](../DESIGN.md#workflow-feasibility-decision) explains why
-build-profile qualification remains paused.
+Those observations shaped the [sustained trial](#sustained-trial-result): keep 256 slots and eager
+recovery, measure the proxy as well as Kuna, and test byte pressure separately from entry pressure
+on a genuinely constrained guest. The slowest GETs came during retention and recovery probes, so the
+steady-window percentiles exclude those probes.
 
 ## HTTP workloads
 

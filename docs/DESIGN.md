@@ -4,7 +4,8 @@ When a PUT replaces a cached file, the worker renames it, the coordinator record
 then the server replies with HTTP 201. Those events can't happen atomically. After rename but before
 the index update, a new reader could open the right filename with the wrong checksum. After the
 update but before the reply, the client could lose its connection without learning that the write
-succeeded. Kuna can prevent the first race. It can't eliminate the second.
+succeeded. The coordinator prevents the first race by delaying opens for that key. It can't tell a
+disconnected client whether its PUT succeeded.
 
 Kuna uses ordinary files on local disk, one process to manage them and one thread to decide what's
 visible. The rest of this page follows the [client contract](#artifact-and-client-contract),
@@ -18,22 +19,21 @@ visible. The rest of this page follows the [client contract](#artifact-and-clien
 ## Artifact and client contract
 
 A client chooses a key of exactly 64 lowercase hex digits. It can PUT different bytes at the same
-key. A GET returns the complete stored value or fails. The key needn't be the hash of the body: Kuna
-calculates its own SHA-256 to detect storage corruption. A valid checksum can protect the wrong
-compiler result just as well as the right one.
+key. A GET returns the complete stored value or fails. The key needn't be the hash of the body. The
+server computes a separate SHA-256 digest to detect storage corruption. A valid checksum can protect
+the wrong compiler result just as well as the right one.
 
-sccache is the selected compiler-cache client, not part of the 0.1.0 service support claim. It
-hashes compiler inputs, requests an archive from Kuna over WebDAV and restores the output on a
-usable hit. On a miss it can compile and upload the result. Kuna stores the archive as opaque bytes.
-The [client tests](testing/client-qualification.md) compare outputs restored by sccache 0.18.0 with
-outputs from an uncached build.
+Compiler caching with sccache is experimental. The client hashes compiler inputs, requests an
+archive over WebDAV and restores the output on a usable hit. On a miss it can compile and upload the
+result. To the server, the archive is opaque. The [client tests](testing/client-qualification.md)
+compare outputs restored by sccache 0.18.0 with outputs from an uncached build.
 
 For another application, start with the same object route and a dedicated loopback instance and
 store. Include the source identity, recipe version, settings and scope in an unambiguous,
 domain-separated key. Put any application version and provenance you need in the payload. On a hit,
 validate that payload and the caller's _current_ permission to use it. Versioned keys reduce
 accidental collisions. They don't isolate tenants: clients sharing a cache also share its eviction
-and capacity limits. The first client trials exclude shared-store interference.
+and capacity limits.
 
 The client owns refresh, derivation and fallback. Keep authoritative inputs, records and
 instructions outside the cache. Bound the total time spent on optional lookups, retries and
@@ -45,15 +45,15 @@ guarantee. See the
 
 ### Observable results and failure domains
 
-| Observation             | Meaning                                                                                                                                                                                              |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| GET returns 404         | No visible entry for a valid key. A bad route can also return 404. Eviction can turn a previous hit into a miss.                                                                                     |
-| Request rejected        | Invalid framing or limits can return 400/411/413/431. A competing upload for the same key can get 409. Upload pressure returns 507, read pressure 503. An admission can evict files and still fail.  |
-| Known I/O failure       | Kuna applies the observed failure, including any successful write prefix. The client may see 500, 507 or a closed connection. A 507 alone does not identify the failing operation.                   |
-| Corrupt value           | Kuna checks the envelope and hashes the body before sending 200. Confirmed corruption fails the detecting read and hides that incarnation from new reads. An I/O error alone leaves it visible.      |
-| Truncated GET after 200 | Verification succeeded, delivery didn't. A later read or socket write can fail. Require the complete declared body and validate it before use.                                                       |
-| PUT interrupted         | Before publication is accepted, an interrupted replacement leaves the old complete value or a miss. After acceptance, the server must settle publication even if nobody is waiting for the response. |
-| PUT reply lost          | The client doesn't know whether publication succeeded. Another PUT is a new replacement, not a harmless acknowledgment retry.                                                                        |
+| Observation             | Meaning                                                                                                                                                                                                |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| GET returns 404         | No visible entry for a valid key. A bad route can also return 404. Eviction can turn a previous hit into a miss.                                                                                       |
+| Request rejected        | Invalid framing or limits can return 400/411/413/431. A competing upload for the same key can get 409. Upload pressure returns 507, read pressure 503. An admission can evict files and still fail.    |
+| Known I/O failure       | The coordinator records the failure and any bytes written before it. The client may see 500, 507 or a closed connection. A 507 alone does not identify the failing operation.                          |
+| Corrupt value           | Before sending 200, the server checks the envelope and hashes the body. Confirmed corruption fails the detecting read and hides that incarnation from new reads. An I/O error alone leaves it visible. |
+| Truncated GET after 200 | Verification succeeded, delivery didn't. A later read or socket write can fail. Require the complete declared body and validate it before use.                                                         |
+| PUT interrupted         | Before publication is accepted, an interrupted replacement leaves the old complete value or a miss. After acceptance, the server must settle publication even if nobody is waiting for the response.   |
+| PUT reply lost          | The client doesn't know whether publication succeeded. Another PUT is a new replacement, not a harmless acknowledgment retry.                                                                          |
 
 An **unknown filesystem outcome** is a different problem from a lost HTTP reply. The server itself
 can't tell what happened. It must keep the operation credit, key fence, pins and charges that depend
@@ -127,16 +127,16 @@ a 48-byte envelope. With enough free capacity and no other work:
 | Last reader of A closes and its pin is released | B            | Nothing            |              0 |        2,096 |
 
 A pin keeps a version in the accounts. The open descriptor keeps that version's bytes accessible
-after rename. Kuna takes the pin and opens the file before it lets another operation change that
-name. It closes the descriptor before releasing the pin, even on the error-response path. Reserving
-just the size difference would undercount the overlap. A smaller replacement can therefore fail
-admission near capacity.
+after rename. The coordinator takes the pin and fences the key until the worker's open result has
+been applied. Even on the error-response path, the descriptor must close before the pin is released.
+Reserving just the size difference would undercount the overlap. A smaller replacement can therefore
+fail admission near capacity.
 
 ### GET verification
 
-Before sending HTTP 200, Kuna checks the envelope's digest and length against the pinned metadata
-and hashes the entire body, including an empty body. It then streams the body in a second pass from
-the same descriptor. The extra read catches damaged files before a success response without
+A GET checks the envelope's digest and length against the pinned metadata and hashes the entire
+body, including an empty body, before sending HTTP 200. It then streams the body in a second pass
+from the same descriptor. The extra read catches damaged files before a success response without
 allocating an object-sized buffer. Removing it would change the integrity guarantee. This assumes no
 external writers. Verification can't prevent a hardware or transmission error on the second pass.
 
@@ -180,11 +180,8 @@ credit, fence and admission claim until application. A known unlink failure reta
 its charge and ends the attempt. An unknown result keeps all outstanding obligations.
 
 Eviction isn't transactional. Pins, conflicts, unavailable identities, the scan limit or the
-deadline can defeat an admission after successful evictions. Publication order isn't LRU. CLOCK and
-a capped-bucket index are candidates, not implemented policies. A different index must handle
-full-key comparison, collision rejection and recovery overflow, and claim an index record before
-destructive eviction. A reason to change would be better retention or lower lookup cost on a
-measured workload, not a cheaper scan on an empty store.
+deadline can defeat an admission after successful evictions. Publication order isn't LRU: a popular
+value can be evicted before a newer one that nobody has read.
 
 ## Coordination and resource ownership
 
@@ -288,7 +285,7 @@ the driver to copy into connection-owned output. That copy lets a slow socket ho
 without holding a disk buffer. Cancellation suppresses delivery but not settlement: `apply_read`
 returns the pin and descriptor to the caller. The worker closes the descriptor, but only
 `apply_close` releases the pin. The
-[native close test](../crates/kuna-server/src/server/native_tests/workers.rs#L688) pauses between
+[native close test](../crates/kuna-server/src/server/native_tests/workers.rs#L716) pauses between
 those steps and checks that the pin, operation credit and old version's storage charge are still
 held. An unissued open or descriptor-free failed read can release its pin without a close job.
 Private close fences the key until applied. Read close needs only its pin.
@@ -314,10 +311,10 @@ driver doesn't allocate a retirement record per request.
 
 Idle stores need cleanup too. Maintenance scans at most 16 entries per opportunity, twice per poll
 turn. A full sweep takes `ceil(entries_max / 16)` opportunities and doesn't sleep between chunks.
-After finishing a sweep, Kuna waits up to 100 ms before starting another. This gives garbage a turn
-without letting repeated failed unlinks spin. With credits available, a lone garbage entry gets an
-opportunity within that idle interval plus a sweep. Removal still requires returning I/O and a
-successful unlink or confirmed absence. Credit pressure can defer it to the next sweep.
+The idle interval between sweeps is at most 100 ms. This gives garbage a turn without letting
+repeated failed unlinks spin. With credits available, a lone garbage entry gets an opportunity
+within that idle interval plus a sweep. Removal still requires returning I/O and a successful unlink
+or confirmed absence. Credit pressure can defer it to the next sweep.
 
 ### Native executor protocol
 
@@ -452,10 +449,10 @@ contract.
 | `GET /_inspect` or `/_inspect?slot=N`     | Bounded applied-state page. See [inspection](#inspection-and-replay).                                                       |
 
 Paths must match their ASCII spelling. The parser doesn't decode aliases or traversal into
-filesystem names. [httparse](https://docs.rs/httparse/) handles HTTP syntax. Kuna requires CRLF,
-rejects duplicate or nonnumeric lengths, Transfer-Encoding, nonidentity Content-Encoding,
-expectations and unsupported discovery depth. Every response closes the connection. There's no HEAD,
-DELETE, listing or conditional write API.
+filesystem names. [httparse](https://docs.rs/httparse/) handles HTTP syntax. The request parser
+requires CRLF and rejects duplicate or nonnumeric lengths, Transfer-Encoding, nonidentity
+Content-Encoding, expectations and unsupported discovery depth. Every response closes the
+connection. There's no HEAD, DELETE, listing or conditional write API.
 
 [`server/response.rs`](../crates/kuna-server/src/server/response.rs) encodes headers and the final
 CRLF for buffered and streamed responses. Indentation in the
@@ -543,12 +540,11 @@ guard pages and runtime overhead are additional. Neither this equation nor the R
 measures RSS. The meter totals calls and requested bytes, including startup and recovery. It doesn't
 measure live heap, allocator bookkeeping, libc, stacks, kernel buffers or page cache.
 
-The proposed v0.1 service profile uses two x86-64 CPUs, 2 GiB RAM, local ext4 on SSD, 256 entries, 1
-GiB logical storage, the 64-MiB Core ceiling and four concurrent consumer operations. Leave at least
-1 GiB free and 1,000 free inodes beyond the populated store. Include nginx 1.26.3 with TLS and
-cost-12 bcrypt in the budget. This is the
-[tested standalone workload](testing/measurements.md#sustained-trial-result), not a measured host
-minimum or an installed-service result. The larger 32-GiB/65,536-entry profile remains unselected.
+The [standalone trial](testing/measurements.md#sustained-trial-result) measured Kuna **and** nginx
+on two x86-64 CPUs with 2 GiB RAM and local ext4 on SSD. Its
+[workload and headroom requirements](testing/artifact-qualification.md#standalone-final-qualification-criteria)
+are a tested configuration, not a minimum host size. The [release notes](releases/0.1.0.md) report
+the separate measurements on the installed archive.
 
 When changing these limits, measure successful mixed work against a full cache. Separate GET and PUT
 tail latency, retention, CPU and RSS. Include proxy and cleanup costs. The metadata thread can
@@ -675,7 +671,7 @@ unknown, don't start. A store lock doesn't identify a socket's owner.
 Kuna still creates the two `0660` sockets, with no backend TCP listener. Neither service restarts
 automatically or clears backend endpoints on failure. To restart the backend, the operator must
 prove retirement and account for both names before clearing either. The
-[installed boot trial](testing/service-qualification.md#check-installed-boot) distinguish a
+[installed boot trial](testing/service-qualification.md#check-installed-boot) distinguishes a
 successful reboot from a test that repaired the installation itself.
 
 ### Proxy transport choices
@@ -743,7 +739,7 @@ hasn't met the allowance. Changing the allowance requires requalifying the affec
 
 ### Workflow feasibility decision
 
-A Myran pilot on Linux/ext4 with Rust 1.96.1 and sccache 0.18.0 got 108 of 108 eligible hits per
+A Linux/ext4 build trial with Rust 1.96.1 and sccache 0.18.0 got 108 of 108 eligible hits per
 variant at matching worker paths, but no full-CI speedup at 256 entries and 1 GiB. Outputs matched
 each worker's uncached references. sccache hashes the compilation directory and relevant Cargo
 paths, so even identical source at different roots needn't share keys. Kuna doesn't normalize them.
@@ -761,11 +757,10 @@ independently specified bytes, not a compiler or a sibling product. Each optiona
 five seconds total and no retries. Miss, rejection, invalid or incomplete data, and unavailability
 return control to the consumer. An uncertain PUT mustn't invalidate an already available result.
 
-For the first Linux x86-64 service release (0.1.0), verify publication, capacity and access on the
-_installed_ archive. Exercise the protected two-host API/operator route, worker failure, readiness,
-restart, same-artifact replacement and storage-preserving removal. The
-[installed trial](testing/service-qualification.md#installed-artifact-trial) qualified those paths
-only for its identified input. A public release also needs its own verified download. No upgrade
-from an older public version has been tested. Application support additionally needs correct reuse,
-avoided work and bounded fallback for that workload. A production release follows operating
-experience with the installed service.
+Test the installed archive when evaluating publication, capacity, protected access, worker failure,
+readiness, restart, same-artifact replacement and storage-preserving removal. The
+[installed trial](testing/service-qualification.md#installed-artifact-trial) and the
+[0.1.0 release](releases/0.1.0.md) have distinct archive hashes. Neither result transfers to a
+rebuild. Public distribution also needs a verified download. No cross-version upgrade has been
+tested. To support a particular application, check correct reuse, avoided work and bounded fallback
+on its workload.

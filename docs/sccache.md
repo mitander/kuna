@@ -21,8 +21,8 @@ sccache --start-server
 sccache --show-stats
 ```
 
-Check that the cache location is WebDAV. Use the `rust-ci/v1` prefix Kuna serves. Disable other
-backends and multilevel caching so hits in this rebuild can only come from Kuna.
+Check that the reported cache location is WebDAV. Keep the `rust-ci/v1` prefix and disable other
+backends and multilevel caching so every hit in this rebuild comes from the configured endpoint.
 
 ## Check compiler reuse
 
@@ -51,8 +51,8 @@ To share results across workers, keep compiler-visible paths and settings consis
 includes them in its keys. The [client tests](testing/client-qualification.md) compare the writer's
 restored compiler outputs and executable against an uncached build at the same path.
 
-If Kuna is unavailable, sccache can refuse to start. If Kuna stops responding during a build,
-sccache can wait on each lookup before compiling locally. Those waits can exceed the
+An unavailable backend can prevent sccache startup. During a build, each stalled lookup can delay
+local compilation. Those waits can exceed the
 [five-second whole-build outage allowance](DESIGN.md#whole-build-outage-allowance).
 
 ### Use the protected gateway

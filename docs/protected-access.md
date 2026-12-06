@@ -1,8 +1,9 @@
 # Configure protected access
 
-Put nginx in front of Kuna for remote access. nginx authenticates the request and terminates TLS.
-Kuna listens only on private Unix sockets: one for data, one for inspection. A reader can't publish,
-an operator can't read artifacts, and a writer can replace anything in the cache.
+For remote access, nginx terminates TLS and authenticates requests. It forwards them to Kuna over
+two private Unix sockets: one for data, one for inspection. The backend has no TCP listener. A
+reader can't publish, an operator can't read artifacts, and a writer can replace anything in the
+cache.
 
 For a foreground instance, start with [storage and sockets](#prepare-storage-and-sockets). For a
 systemd trial outside a checkout, start with the [prepared archive](#use-a-prepared-linux-archive).
@@ -23,21 +24,21 @@ and a private 0700 nginx instance directory owned by the proxy identity. Only th
 socket group, not end users. Trusted ancestors and ACLs must prevent outsiders from replacing these
 directories or bypassing their permissions. Mode bits alone do not establish cross-identity refusal.
 
-Kuna's protected startup form is:
+Start the backend with separate data and operator sockets:
 
 ```text
 kuna STORAGE_DIRECTORY --unix-socket DATA_PATH --operator-socket OPERATOR_PATH
 ```
 
-Use distinct absolute socket paths. Kuna checks the _opened_ store directory before writing its
-marker: it must belong to the effective user and deny all group/other access. Each socket parent
+Use distinct absolute socket paths. Before writing the marker, the server checks the _opened_ store
+directory: it must belong to the effective user and deny all group/other access. Each socket parent
 must be a real service-owned directory with the provisioned group, no group write and no access for
-others. Kuna creates each socket without replacing an existing entry, checks its group and sets mode
-0660 before serving. There's no backend TCP listener. Omit the operator socket and inspection
-competes for the same connection slots as cache traffic.
+others. At bind time, the server creates each socket without replacing an existing entry, checks its
+group and sets mode 0660 before serving. Omit the operator socket and inspection competes for the
+same connection slots as cache traffic.
 
-Kuna never automatically unlinks stale endpoints. Prove the old process has retired before removing
-only its endpoint. Never delete storage behind a live owner.
+Stale endpoints require manual removal. Prove the old process has retired before removing only its
+endpoint. Never delete storage behind a live owner.
 
 ## Configure nginx
 
@@ -326,9 +327,9 @@ sudo systemctl stop kuna-proxy.service
 sudo systemctl stop kuna.service
 ```
 
-**A service stop interrupts Kuna.** Signals don't initiate the drain used for recoverable driver
-errors. The next start verifies the store, and stopping doesn't tell a client whether its last PUT
-succeeded. Neither unit restarts automatically. Forced timeout escalation is disabled, so a
+**A service stop interrupts the backend.** Signals don't initiate the drain used for recoverable
+driver errors. The next start verifies the store, and stopping doesn't tell a client whether its
+last PUT succeeded. Neither unit restarts automatically. Forced timeout escalation is disabled, so a
 permanently blocked syscall can leave a stop pending indefinitely. Until the processes are gone,
 don't switch the release symlink, clear sockets or touch storage.
 
@@ -345,8 +346,9 @@ reboot with the specified ownership and mode. Repeat start and the protected rea
 
 ### Opt in for the next boot
 
-Use this only for an authorized trial. Start with a working manual installation, trusted `/run` and
-exclusive control of the service identities. The
+**The 0.1.0 release does not include the boot units.** Use its manual startup procedure. For an
+archive that includes the optional units and verifier, start with a working manual installation,
+trusted `/run` and exclusive control of the service identities. The
 [installed boot trial](testing/service-qualification.md#check-installed-boot) identifies the tested
 archive. Record a successful protected PUT and GET and keep the expected bytes and trusted CA
 outside `/run`. The drop-in requires Debian's `/usr/bin/python3` and the read-only verifier in the

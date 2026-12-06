@@ -138,10 +138,3 @@ The checkout tooling lives under `tests/kuna_tooling/`. Start with the
 [HTTP campaign](../tests/kuna_tooling/benchmark/campaign.py) for execution order, and with
 [the evidence checkers](testing/evidence.md#keep-acceptance-independent-of-the-workload) for what
 counts as a pass. The sustained capacity trial is an opt-in part of the benchmark.
-
-When replacing a harness, preserve what it observes and what it cleans up. For instance, compiler
-exit doesn't mean the sccache daemon is dead or its files are safe to remove. Keep shared process
-handling until its last caller moves. Retain independent byte checks, credential redaction, safe
-reads of evidence files and malformed-input fixtures. Two implementations that both pass but both
-need maintaining aren't a simplification. Porting all the tooling to Rust isn't a release
-requirement.

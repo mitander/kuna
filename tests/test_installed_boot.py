@@ -224,8 +224,8 @@ def endpoint_receipt() -> dict[str, object]:
     for name in NAMES:
         path = runtime / name
         access.require(stat.S_ISSOCK(path.lstat().st_mode), "not a socket entry")
-        # A name in /proc/net/unix survives rename. Connect through the entry we're
-        # recording and ask the kernel who actually listens there. Send no request.
+        # A name in /proc/net/unix survives rename. Connect through the current directory
+        # entry to identify its listener by peer credentials without sending a request.
         with socket.socket(socket.AF_UNIX) as probe:
             probe.settimeout(1)
             probe.connect(str(path))

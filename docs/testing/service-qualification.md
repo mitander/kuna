@@ -204,7 +204,10 @@ Repeat affected checks on the final release artifact.
 
 ### Run a pinned two-host recipe
 
-On the trusted operator Mac, check the selected private recipe without starting the guest:
+The two-host run requires a macOS operator host and a separately supplied, trusted recipe for the
+guest and relay. The checkout alone cannot reproduce it. To test capacity from a checkout, use the
+[standalone trial](measurements.md#run-the-sustained-capacity-trial) instead. If you have the
+recipe, check it without starting the guest:
 
 ```sh
 python3 -ESB tests/qualify_two_host.py check "$RECIPE" --sha256 "$RECIPE_SHA256"

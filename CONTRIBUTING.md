@@ -39,14 +39,11 @@ that the contract you wrote is true.
 
 ## Before review
 
-Read the finished diff. Changes to recovery, publication, access control or hostile-input handling
-need independent read-only review. Qualify an exact artifact by running it, not by cross-compiling a
-replacement. A missing required check or review leaves the change incomplete.
+Changes to recovery, publication, access control or hostile-input handling need independent
+read-only review. Include the checks you ran and what you observed. For an installed-package change,
+test the actual archive, not a local rebuild. Use only disposable stores and loopback listeners for
+native tests. Run privileged and installed-service tests only in a separately authorized disposable
+guest.
 
-[Hosted CI](docs/TESTING.md#hosted-ci) requires macOS checks and the unprivileged Linux client and
-protected jobs. Manual dispatch also runs the HTTP benchmark. A local commit can precede the long
-checks, but required checks must pass on the source to merge. Privileged guest and installed-service
-checks require separate authorization.
-
-Tests use disposable stores and loopback listeners. Don't use valuable data or a live service. Keep
-one editing process per checkout and leave unrelated work intact.
+[Hosted CI](docs/TESTING.md#hosted-ci) runs macOS checks and the Linux client and protected-access
+jobs on pull requests. The required checks must pass on the source to merge.

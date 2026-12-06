@@ -166,8 +166,8 @@ fn resume_with_broken_wake(poller: &mut PollFixture, gate: &Gate) {
     }
     gate.release();
 
-    // The worker queues Completed before attempting the wake. Don't poll the owner until the
-    // write actually fails, or a legitimate earlier HTTP acknowledgement could race us.
+    // The worker queues Completed before attempting the wake. Polling the owner here could
+    // acknowledge the PUT before the wake write fails.
     while poller.fixture.server.executor.failure().is_none() {
         assert!(Instant::now() < deadline, "completion wake did not fail");
         std::thread::yield_now();
