@@ -188,6 +188,8 @@ pub(super) struct Controls {
     pub(super) faults: Option<Arc<Mutex<crate::files::faults::Faults>>>,
     /// Leave the wake socket quiet even when an event is queued.
     pub(super) suppress_wake: bool,
+    /// Shut down the notification writer after publication, just before sending its completion.
+    pub(super) break_publication_wake: bool,
 }
 
 impl Executor {
@@ -504,6 +506,9 @@ impl Worker {
                 Err(_) => break,
             };
 
+            #[cfg(test)]
+            let break_wake = self.controls.break_publication_wake
+                && matches!(issued.job, DiskJob::PublishClosed(_));
             let id = issued.job.id();
             if !self.send(Event::Started(id)) {
                 break;
@@ -533,6 +538,13 @@ impl Worker {
 
             match outcome {
                 Ok(returned) => {
+                    #[cfg(test)]
+                    if break_wake {
+                        self.wake
+                            .writer
+                            .shutdown(std::net::Shutdown::Write)
+                            .unwrap();
+                    }
                     if !self.send(Event::Completed(returned)) {
                         break;
                     }

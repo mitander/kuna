@@ -338,8 +338,9 @@ noncancellable publication.
 
 A nonblocking Unix socket pair wakes the poll loop. The queue, not the wake byte, carries the
 outcome. Drain wake hints, check the queue once more before polling and check again after wake. Full
-wake sockets coalesce hints. A finite poll timeout covers missing hints. A broken wake stops
-admission but doesn't invalidate known results.
+wake sockets coalesce hints. A finite poll timeout covers missing hints. If a worker's wake write
+fails permanently, the executor stops accepting work. A result already in the return queue remains
+known. The failed notification doesn't undo a rename or authorize retrying it.
 
 Queued jobs, running jobs and returned completions retain the locked store via `Arc<Files>`.
 Returned fields drop descriptors before the lease. A caller extracting a completion must keep the
@@ -356,6 +357,11 @@ and joins finished workers. Inspection remains available during drain. Progress 
 returning I/O and eventually successful cleanup. A stuck call or permanent unlink failure can keep
 the process draining with the store locked. Signals terminate Kuna instead of initiating this
 sequence.
+
+A latched wake failure is not a recoverable poll failure. The driver can apply an already queued
+completion, but it aborts the process rather than promising to drain through a broken executor. If
+the client hasn't received a PUT acknowledgement, it cannot infer which version is on disk. After
+process exit, the next owner locks the store and verifies the named files during recovery.
 
 A worker exit guard sends a wake before its queues drop and marks failure on an escaping unwind. A
 caught job panic reports Unknown and retires the worker. The owner aborts on Unknown or an ownership

@@ -1,6 +1,12 @@
 //! Process death on each side of a physical replacement, before its result reaches the owner.
 
-use std::{os::unix::process::ExitStatusExt as _, process::Command};
+use std::{
+    os::unix::{
+        net::{UnixListener, UnixStream},
+        process::ExitStatusExt as _,
+    },
+    process::Command,
+};
 
 use super::*;
 
@@ -15,15 +21,18 @@ fn native_restart_serves_the_value_named_at_replacement_crash() {
         // the environment alone must never allow writes or recursive cleanup in the caller's cwd.
         rustix::process::fchdir(io::stdin()).expect("child needs the parent's scratch directory");
         match mode.as_str() {
-            "before" | "after" => hold_replacement(&mode),
+            "before" | "after" | "broken-wake" => hold_replacement(&mode),
             "recover-A" => verify_restart("before", b'A'),
             "recover-B" => verify_restart("after", b'B'),
+            "recover-wake" => verify_restart("broken-wake", b'B'),
             _ => panic!("unexpected replacement child mode: {mode}"),
         }
         return;
     }
 
-    for (stage, restart) in [("before", "recover-A"), ("after", "recover-B")] {
+    for (stage, restart) in
+        [("before", "recover-A"), ("after", "recover-B"), ("broken-wake", "recover-wake")]
+    {
         let directory = OwnedDirectory::new();
         let spawn = |mode| {
             Command::new(std::env::current_exe().unwrap())
@@ -33,10 +42,40 @@ fn native_restart_serves_the_value_named_at_replacement_crash() {
                 .spawn()
                 .unwrap()
         };
+        // Keep the client socket outside the dying server so a buffered reply survives its exit.
+        let listener = UnixListener::bind(directory.0.join("client")).unwrap();
         let held = directory.0.join(HELD);
-        let status = wait_for_child(spawn(stage), || held.exists());
-        assert_eq!(status.signal(), Some(9), "{stage}: expected forced death");
+        let mut client = None;
+        let status = wait_for_child(spawn(stage), || {
+            if client.is_some() || !held.exists() {
+                return false;
+            }
+            listener.set_nonblocking(true).unwrap();
+            client = Some(listener.accept().unwrap().0);
+            assert!(matches!(
+                Files::open(&directory.0.join("store")),
+                Err(files::Error::Io)
+            ));
+            if stage == "broken-wake" {
+                fs::write(directory.0.join("release"), []).unwrap();
+                return false;
+            }
+            true
+        });
+        if stage == "broken-wake" {
+            assert!(directory.0.join("wake-failed").exists());
+            assert!(!directory.0.join("retried").exists());
+            assert_eq!(status.signal(), Some(6), "server must abort, not return");
+        } else {
+            assert_eq!(status.signal(), Some(9), "{stage}: expected forced death");
+        }
         assert_eq!(fs::read(held).unwrap(), stage.as_bytes());
+        let mut response = Vec::new();
+        let mut client = client.unwrap();
+        // The child has been reaped. Expect EOF, not a wait for a surviving socket owner.
+        client.set_nonblocking(true).unwrap();
+        client.read_to_end(&mut response).unwrap();
+        assert!(response.is_empty(), "unexpected PUT reply: {response:?}");
 
         // No store lease or Engine handle crosses the process boundary. Start on the crash image only
         // after wait has confirmed that the worker and the lock owner are both gone.
@@ -54,7 +93,18 @@ fn hold_replacement(stage: &str) {
 
     let gate = Arc::new(Gate::default());
     let held = Arc::clone(&gate);
-    let mut controls = Controls::default();
+    let broken_wake = stage == "broken-wake";
+    let mut controls = Controls {
+        break_publication_wake: broken_wake,
+        ..Controls::default()
+    };
+    if broken_wake {
+        controls.after_started = Some(Arc::new(|_| {
+            if std::path::Path::new(HELD).exists() {
+                fs::write("retried", []).unwrap();
+            }
+        }));
+    }
     let hook = if stage == "before" {
         &mut controls.after_started
     } else {
@@ -68,7 +118,10 @@ fn hold_replacement(stage: &str) {
     let (id, file) = poller.fixture.written_upload(b"B");
     let entry = poller.fixture.server.engine.upload(id).unwrap().entry();
     let private = poller.fixture.private_path(entry);
-    let (mut connection, mut peer) = connected_pair();
+    let socket = UnixStream::connect("client").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let mut connection = Connection::new();
+    connection.request = Some(Request::new(socket, REQUEST_LIFETIME_MS));
     let request = connection.request.as_mut().unwrap();
     request.phase = Phase::Upload(Upload {
         progress: UploadProgress {
@@ -92,16 +145,45 @@ fn hold_replacement(stage: &str) {
         assert!(!private.try_exists().unwrap());
     }
     assert_eq!(poller.fixture.server.engine.lookup(key()), Some(old));
-    peer.set_nonblocking(true).unwrap();
-    assert_eq!(
-        peer.read(&mut [0; 1]).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
 
     fs::write("observed", stage).unwrap();
     fs::rename("observed", HELD).unwrap();
-    std::thread::sleep(WAIT);
-    panic!("parent did not terminate the held replacement");
+    if !broken_wake {
+        std::thread::sleep(WAIT);
+        panic!("parent did not terminate the held replacement");
+    }
+    resume_with_broken_wake(&mut poller, &gate);
+}
+
+fn resume_with_broken_wake(poller: &mut PollFixture, gate: &Gate) {
+    let deadline = Instant::now() + WAIT;
+    while !std::path::Path::new("release").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "parent did not check the live lock"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    gate.release();
+
+    // The worker queues Completed before attempting the wake. Don't poll the owner until the
+    // write actually fails, or a legitimate earlier HTTP acknowledgement could race us.
+    while poller.fixture.server.executor.failure().is_none() {
+        assert!(Instant::now() < deadline, "completion wake did not fail");
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        poller.fixture.server.executor.failure(),
+        Some(crate::executor::Error::Wake)
+    );
+    fs::write("wake-failed", []).unwrap();
+    let result = poller
+        .fixture
+        .server
+        .serve(&poller.listener, &mut poller.connections);
+    eprintln!("broken wake returned from serving: {result:?}");
+    // Don't let the fixture's own drain-on-drop disguise a return from the serving loop.
+    std::process::exit(1);
 }
 
 fn verify_restart(stage: &str, expected: u8) {

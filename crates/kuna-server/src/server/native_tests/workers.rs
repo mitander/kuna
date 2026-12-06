@@ -845,7 +845,7 @@ fn native_worker_drain_waits_for_owned_io_then_settles_closes_and_joins() {
 
 fn wait_for_child(
     mut child: std::process::Child,
-    kill_when: impl Fn() -> bool,
+    mut kill_when: impl FnMut() -> bool,
 ) -> std::process::ExitStatus {
     let deadline = Instant::now() + WAIT;
     loop {

@@ -112,13 +112,7 @@ pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
         config.core_pool_bytes,
         config.core_pool_bytes_max,
     );
-    loop {
-        if let Err(error) = server.poll_turn(&listener, &mut connections) {
-            server.drain(&mut connections);
-            eprintln!("drained: {}", error.tag());
-            return Err(error.into());
-        }
-    }
+    Ok(server.serve(&listener, &mut connections)?)
 }
 
 fn install_fatal_hook() {
@@ -163,6 +157,20 @@ impl Server {
 
     fn now_ms(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn serve(
+        &mut self,
+        listener: &Listener,
+        connections: &mut [Connection; CONNECTION_COUNT],
+    ) -> Result<(), Error> {
+        loop {
+            if let Err(error) = self.poll_turn(listener, connections) {
+                self.drain(connections);
+                eprintln!("drained: {}", error.tag());
+                return Err(error);
+            }
+        }
     }
 
     fn poll_turn(

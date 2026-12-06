@@ -780,6 +780,51 @@ fn native_executor_broken_wake_stops_admission_but_retains_known_results() {
 }
 
 #[test]
+#[ignore = "actual publication and broken wake socket: cargo xtask native"]
+fn native_executor_failed_publication_wake_preserves_matching_success() {
+    let store = Store::new();
+    let mut engine = engine(2);
+    let controls = Controls {
+        break_publication_wake: true,
+        ..Controls::default()
+    };
+    let mut executor =
+        Executor::start_controlled(&engine, store.files(), settings(2, 1), controls).unwrap();
+    let upload = engine.begin_upload(Key::Probe, 0).unwrap();
+    let entry = engine.upload(upload).unwrap().entry();
+    let private = setup(&mut executor, &mut engine, upload);
+    let job = engine.prepare_publication(upload, private).unwrap();
+    let id = submit(
+        &mut engine,
+        &mut executor,
+        job,
+        DiskJob::PublishClosed,
+        publication_job,
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + WAIT_MAX;
+    while executor.failure().is_none() {
+        assert!(Instant::now() < deadline, "publication wake did not fail");
+        thread::yield_now();
+    }
+    assert_eq!(executor.failure(), Some(Error::Wake));
+    assert!(matches!(executor.try_next().unwrap(), Some(Event::Started(started)) if started == id));
+    engine.executing(id).unwrap();
+    let Some(Event::Completed(returned)) = executor.try_next().unwrap() else {
+        panic!("a failed wake must leave the known publication in the return queue");
+    };
+    assert_eq!(returned.id(), id);
+    assert!(engine.finished(returned.receipt()).unwrap());
+    let (DiskCompletion::Publication(completion), _store) = returned.into_parts() else {
+        panic!("expected publication completion");
+    };
+    assert!(engine.apply_publication(completion).unwrap().succeeded);
+    assert_eq!(engine.lookup(Key::Probe), Some(entry));
+    finish(&mut executor, true);
+}
+
+#[test]
 #[ignore = "actual threads, files and wake sockets: cargo xtask native"]
 fn native_executor_panic_after_rename_retains_unknown_credit_and_conflict() {
     let store = Store::new();
