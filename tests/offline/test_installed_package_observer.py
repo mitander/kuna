@@ -25,6 +25,17 @@ from test_installed_package import (
 
 
 class InstalledPackageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        hierarchy = Path(directory.name)
+        system_slice = hierarchy / "system.slice"
+        system_slice.mkdir()
+        (system_slice / "cgroup.controllers").touch()
+        mount = patch("test_installed_package.CGROUP_ROOT", hierarchy)
+        mount.start()
+        self.addCleanup(mount.stop)
+
     def test_operator_account_replacement_keeps_both_credentials_for_redaction(self) -> None:
         trial = InstalledTrial(Path("/unused/archive"), "0" * 64, Path("/unused/results"))
         for password, hashed in (("first", "$2y$12$first"), ("second", "$2b$12$second")):

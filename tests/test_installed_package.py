@@ -28,6 +28,7 @@ from pathlib import Path, PurePosixPath
 
 import test_access_permissions as access
 
+CGROUP_ROOT = Path("/sys/fs/cgroup")
 UNITS = ("kuna-proxy.service", "kuna.service")
 STORE = Path("/var/lib/kuna")
 RUNTIME = Path("/run/kuna")
@@ -77,12 +78,18 @@ def retired(name: str, *, evidence: dict[str, object] | None = None) -> dict[str
     access.require(state["MainPID"] == "0", f"{name} still has a main process")
     access.require(state["ActiveState"] in ("inactive", "failed"), f"{name} did not retire")
 
-    control_group = state["ControlGroup"]
-    if control_group:
-        cgroup_directory = Path("/sys/fs/cgroup") / control_group.lstrip("/")
-        if cgroup_directory.exists():
-            for processes in cgroup_directory.rglob("cgroup.procs"):
-                access.require(not processes.read_text().strip(), f"live descendants in {name}")
+    # The trial units use system.slice. systemd can clear ControlGroup before a caller
+    # observes the final state. cgroup v2's populated flag includes nested groups.
+    group = state["ControlGroup"] or f"/system.slice/{name}"
+    directory = CGROUP_ROOT / group.lstrip("/")
+    try:
+        directory.stat()
+    except FileNotFoundError:
+        # Absence only proves retirement if we can still inspect the parent on cgroup v2.
+        (directory.parent / "cgroup.controllers").read_bytes()
+        return state
+    events = dict(line.split() for line in (directory / "cgroup.events").read_text().splitlines())
+    access.require(events.get("populated") == "0", f"live descendants in {name}")
     return state
 
 
@@ -505,9 +512,7 @@ class InstalledTrial:
         self.check_value()
         self.observations["operator_rotation"] = {"old_status": old_status, "new_status": 200}
 
-    def check_access(self) -> None:
-        self.start()
-
+    def check_routes(self, *, read_only: bool) -> None:
         observed_roles: list[dict[str, object]] = []
         for method, path, role, operator, expected_status in (
             ("GET", TARGET, None, False, 401),
@@ -519,6 +524,8 @@ class InstalledTrial:
             ("GET", "/_inspect", "writer", False, 404),
             ("GET", TARGET, "operator", True, 404),
         ):
+            if read_only and method != "GET":
+                continue
             status, _ = self.request(
                 method,
                 path,
@@ -541,11 +548,16 @@ class InstalledTrial:
             )
         self.observations["roles"] = observed_roles
 
+    def check_access(self) -> None:
+        self.start()
+        self.check_routes(read_only=False)
         access.require(
             self.request("PUT", TARGET, role="writer", body=PAYLOAD)[0] == 201, "publication failed"
         )
         self.check_value()
+        self.check_process_boundary()
 
+    def check_process_boundary(self) -> None:
         permission_checks: list[Mapping[str, object]] = []
         for user in ("kunaoutside", "kunaproxy"):
             for kind, path in (("store", STORE), ("object", STORE / ("a" * 64))):

@@ -75,7 +75,7 @@ fn execute() -> Result<(), String> {
         "python-check" => {
             let tools = tools::Tools::local();
             tools.check()?;
-            run(Command::new(&tools.ruff).args(["check", "tests"]))?;
+            run(Command::new(&tools.ruff).args(["check", "tests", "config"]))?;
             tools.check_python_types()
         }
         "ci" => check_ci(),
@@ -223,7 +223,7 @@ fn format_commands(mode: FormatMode, tools: &tools::Tools) -> Vec<Command> {
     if matches!(mode, FormatMode::Write) {
         ruff_check.args(["--fix", "--select=I001", "--exit-zero"]);
     }
-    ruff_check.arg("tests");
+    ruff_check.args(["tests", "config"]);
     commands.push(ruff_check);
 
     let mut ruff_format = Command::new(&tools.ruff);
@@ -235,7 +235,7 @@ fn format_commands(mode: FormatMode, tools: &tools::Tools) -> Vec<Command> {
             "check"
         }
     };
-    ruff_format.arg("tests");
+    ruff_format.args(["tests", "config"]);
     commands.push(ruff_format);
     commands.push(tools.dprint_command(operation));
 
@@ -387,8 +387,9 @@ mod tests {
                         "--select=I001",
                         "--exit-zero",
                         "tests",
+                        "config",
                     ],
-                    vec!["ruff", "format", "--no-cache", "tests"],
+                    vec!["ruff", "format", "--no-cache", "tests", "config"],
                     vec!["dprint", "fmt", "--config", "dprint.json"],
                 ],
             ),
@@ -396,8 +397,8 @@ mod tests {
                 FormatMode::Check,
                 vec![
                     vec!["cargo", "fmt", "--all", "--check"],
-                    vec!["ruff", "check", "--no-cache", "tests"],
-                    vec!["ruff", "format", "--no-cache", "--check", "tests"],
+                    vec!["ruff", "check", "--no-cache", "tests", "config"],
+                    vec!["ruff", "format", "--no-cache", "--check", "tests", "config"],
                     vec!["dprint", "check", "--config", "dprint.json"],
                     vec!["bash", "-n", "tests/setup-client.sh"],
                     vec!["bash", "-n", "tests/setup-protected.sh"],

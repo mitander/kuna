@@ -91,6 +91,79 @@ confirm VM retirement and keep its state and evidence.
 Signals interrupt Kuna rather than draining it. These checks don't cover older-version upgrades or
 downgrades, boot enablement, compiler reuse, power loss or cancellation of a stuck syscall.
 
+### Check installed boot
+
+The unpublished archive with SHA-256
+`9fc4f770bdb5159611ed946a220a6194eda5aa2a88d4d5dd1180cace8f168dd1` passed the two-reboot trial on
+Debian 13 x86-64 KVM with nginx 1.26.3. After the first reboot, the operator observed ready
+admission and the reader retrieved the pre-reboot bytes without another PUT or service start. The
+stored envelope and body matched. Neither credential nor local socket checks found a bypass. Eight
+same-boot conflicts failed before store recovery. On the second reboot the preparer refused a
+pre-existing directory. Its sentinel and the store were unchanged. Neither the backend nor the
+gateway had a running process when the observer checked. The supervisor confirmed the guest stopped.
+This result applies to that archive and the smoke settings, not to power loss or a future release.
+
+Use a **different fresh guest** from the removal trial, with the same archive, private marker,
+accounts, trusted observer directory and package prerequisites. Also provision `acl` (`getfacl` and
+`setfacl`), cgroup v2 and the root-owned `tests/test_installed_boot.py` beside the two installed
+observers. Restrict access to `/var/lib/kuna-boot-trial`: it contains reusable credentials in
+`credentials.private`. Never export the directory as an evidence bundle.
+
+Run the following phases as guest root with `KUNA_ISOLATED_PACKAGE_TEST=1` in the environment. From
+`/opt/kuna-package-check/`:
+
+```sh
+python3 -EB test_installed_boot.py prepare --archive kuna-linux-x86_64.tar.gz
+# After an authorized normal reboot of the same guest and disk:
+python3 -EB test_installed_boot.py observe
+python3 -EB test_installed_boot.py refusals
+# After a second authorized normal reboot with the preparation conflict armed:
+python3 -EB test_installed_boot.py observe-conflict
+```
+
+A successful `observe` writes `boot-observed.json`. It does not repair the installation. `refusals`
+is a separate, mutating phase. It first verifies that a live descendant prevents retirement and
+waits for that child to exit. It then tests the startup refusals and installs a trial-only pre-start
+hook for the next boot. That hook seeds a wrong-owner directory and records its identity before the
+real preparer runs. Keep the successful command statuses, archive and JSON receipts, excluding
+private credentials. On failure retain the guest for diagnosis. The supervisor must prove guest
+retirement separately.
+
+The [boot design](../DESIGN.md#installed-boot-and-restart) needs these checks on the **same**
+disposable installation. The [installed observer](../../tests/test_installed_package.py) provisions
+`/run/kuna`, clears endpoints during restart and explicitly starts the units. Repeating that
+sequence after reboot would hide a broken boot dependency.
+
+1. Install the exact archive once, with boot disabled. PUT known bytes as a writer through verified
+   loopback TLS and GET and compare them as a reader. Opt in for the next boot. Keep the expected
+   bytes, archive and unit identities, and kernel boot ID outside `/run`. Keep credentials private
+   and out of evidence.
+2. Reboot normally. Reconnect to the same guest and disk and require a different kernel boot ID. Do
+   not provision, start units, clear endpoints or PUT again. Using the same CA and a deadline, poll
+   `GET /_inspect` as the operator for `readiness: "ready"` and `data_admission_open: true`. GET the
+   value as a reader and compare it with the original bytes. Independently check the on-disk
+   envelope, digest and body. Verify the running executable, directory and socket metadata, both
+   loopback proxy listeners and no backend TCP listener. Repeat the read-only checks: anonymous,
+   reader and writer inspection on the operator listener gets 401, wrong-listener requests get 404,
+   and the outsider still can't use either socket or the store.
+
+Test refusal at both boundaries. Pre-create `/run/kuna` before the preparer runs in the **new**
+boot, including a wrong-owner directory with a sentinel child. Preparation must fail, not fix it.
+With the preparer inactive and the directory missing, a same-boot gateway start must not create it.
+With preparation already successful, try gateway starts with wrong directory ownership, group, mode
+or ACL, a symlink, an unexpected file and a conflict at `operator.sock` with `data.sock` absent.
+Include a live socket with the expected owner. Compare names, types, device/inode, ownership,
+permissions and sentinel bytes (including link targets) before and after refusal. No new sibling
+socket, request forwarded to the foreign listener or fallback listener is acceptable. Include a
+recognized private upload in the stopped fixture's store: its survival distinguishes refusal before
+recovery from a late bind failure on an otherwise unchanged store.
+
+Keep a controlled process alive for the retirement check. A stop request or an empty main PID with a
+populated control group must not lead to unlink, configuration restoration or a replacement start.
+Keep the evidence and fixtures until retirement is independently established. The observer's
+`clear_endpoints()` checks unit state and socket type in a guest it owns. It is not a general
+socket-ownership test or a service cleanup hook.
+
 ### Installed artifact trial
 
 The unpublished archive with SHA-256

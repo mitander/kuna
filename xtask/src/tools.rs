@@ -459,7 +459,7 @@ mod tests {
     fn unit_python_check_uses_local_checker_and_strict_scope() {
         let config: serde_json::Value =
             serde_json::from_str(include_str!("../../pyrightconfig.json")).unwrap();
-        assert_eq!(config["include"], serde_json::json!(["tests"]));
+        assert_eq!(config["include"], serde_json::json!(["tests", "config"]));
         assert_eq!(config["extraPaths"], serde_json::json!(["tests"]));
         assert_eq!(config["typeCheckingMode"], "strict");
         assert_eq!(config["pythonVersion"], "3.10");

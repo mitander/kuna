@@ -629,6 +629,49 @@ endpoints automatically.
 [Storage and socket provisioning](protected-access.md#prepare-storage-and-sockets) gives the exact
 modes and checks.
 
+### Installed boot and restart
+
+A normal Debian reboot gives the host a fresh `/run`. A service restart doesn't: a socket name can
+still belong to a live listener. The optional
+[boot setup](protected-access.md#opt-in-for-the-next-boot) automates creation on fresh boot, not
+removal on restart. Boot stays disabled in the manual installation.
+
+Opting in selects two units for the next boot: a root `Type=oneshot` preparer and the gateway, which
+already requires and starts after Kuna. The preparer creates one leaf under the trusted, root-owned
+`/run` with an exclusive `mkdir` (mode `0700`, no `-p`). Only after success may it set
+`kuna:kuna-edge` and mode `2750` on that new directory. Any existing entry, even a correctly owned
+directory, fails preparation untouched. The preparer has no stop hook and never touches the store or
+proxy configuration.
+
+An opt-in drop-in for `kuna.service` uses
+[`Requisite=` and `After=`](https://manpages.debian.org/trixie/systemd/systemd.unit.5.en.html) for
+the preparer. Its success must precede sandbox setup, which needs `/run/kuna` to exist.
+`RemainAfterExit=yes` keeps the preparer active across stops of Kuna. Unlike `Requires=`,
+`Requisite=` won't start an inactive preparer: an ordinary start cannot recreate a missing directory
+or turn a failed boot check into a repair.
+
+This extra unit buys a narrow permission: create, never repair. systemd's
+[`RuntimeDirectory=`](https://manpages.debian.org/trixie/systemd/systemd.exec.5.en.html) can
+recursively change ownership on a mismatch and normally removes the directory at stop. Even a
+`tmpfiles.d` directory rule with create-only mode, user and group can
+[relabel an existing directory](https://github.com/systemd/systemd/blob/v257.13/src/tmpfiles/tmpfiles.c#L973-L1079).
+
+On **every backend start**, a read-only `ExecStartPre` check running as `kuna` must open the
+directory without following a link, verify the exact owner, group and mode, reject unexpected access
+or default ACLs, and require it to be empty. An unreadable directory, either socket name or any
+other entry fails the start before the gateway can use it. A bind error is too late:
+[server startup](../crates/kuna-server/src/server.rs) can create a store marker or remove private
+uploads during recovery before binding `data.sock`, then `operator.sock`. Keep the exclusive store
+lock and no-replace binds. The check assumes trusted ancestors and no competing launcher using the
+service identity between check and bind. If that exclusion or the previous owner's retirement is
+unknown, don't start. A store lock doesn't identify a socket's owner.
+
+Kuna still creates the two `0660` sockets, with no backend TCP listener. Neither service restarts
+automatically or clears backend endpoints on failure. To restart the backend, the operator must
+prove retirement and account for both names before clearing either. The
+[installed boot trial](testing/service-qualification.md#check-installed-boot) distinguish a
+successful reboot from a test that repaired the installation itself.
+
 ### Proxy transport choices
 
 nginx was selected after tests of a stalled response body over both TCP and Unix upstreams. Its

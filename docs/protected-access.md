@@ -120,11 +120,11 @@ that probe. That alone doesn't diagnose a disk failure or justify a restart or f
 ## Use a prepared Linux archive
 
 The archive is for a [disposable installation trial](#start-inspect-and-stop). It contains
-`bin/kuna`, the nginx template, two systemd units, a capacity file with no preset values, and the
-source snapshot and dependency notices. `build.json` identifies the inputs and executable by
-SHA-256, along with the package version, Git revision and delta, compiler, target and flags. A
-release build requires a clean revision. `runtime.txt` lists the ELF interpreter, shared libraries
-and required symbol versions.
+`bin/kuna`, the nginx template, backend and gateway units, optional boot files, a capacity file with
+no preset values, and the source snapshot and dependency notices. `build.json` identifies the inputs
+and executable by SHA-256, along with the package version, Git revision and delta, compiler, target
+and flags. A release build requires a clean revision. `runtime.txt` lists the ELF interpreter,
+shared libraries and required symbol versions.
 
 Configuration paths below are relative to `source/` in the archive. The docs remain in
 `source/docs/`. Supply nginx, certificates, passwords and any client separately. The
@@ -250,8 +250,8 @@ sudo systemd-analyze verify /etc/systemd/system/kuna.service \
   /etc/systemd/system/kuna-proxy.service
 ```
 
-Keep service enablement at boot off for this trial. The runtime directory is provisioned manually,
-so boot activation needs its own lifecycle qualification.
+Keep service enablement at boot off for this trial. The runtime directory is provisioned manually.
+Neither manual unit requires the optional boot files.
 
 ### Start, inspect and stop
 
@@ -332,13 +332,54 @@ succeeded. Neither unit restarts automatically. Forced timeout escalation is dis
 permanently blocked syscall can leave a stop pending indefinitely. Until the processes are gone,
 don't switch the release symlink, clear sockets or touch storage.
 
-Before another start, establish both units are stopped, their control groups contain no processes,
-and no independently launched owner uses this store or these sockets. A stop request alone is not
-that evidence. Inspect `/run/kuna` and remove **only** the two known socket entries after proving
-retirement. Leave unrelated entries alone and investigate them. Recreate `/run/kuna` with the
-specified ownership/mode after reboot. Then repeat start and the protected readiness observation.
-This manual endpoint step is deliberate: neither the service manager nor Kuna owns automatic
-stale-endpoint replacement.
+Before restarting the backend, exclude other launches. Verify that both units are inactive or failed
+with no main PID, their old control groups and descendants are empty or gone, and no independent
+process owns the store or either endpoint. A stop request, timeout or failed connection doesn't
+prove retirement. Inspect the whole runtime directory before unlinking anything. Match each
+remaining name to the socket this invocation created, for example by its device and inode recorded
+while the listener owned it, under exclusive control of the directory. A familiar name, socket type
+and owner alone aren't proof. If either identity is uncertain or there's an unexpected entry, leave
+everything in place and investigate. Otherwise remove only the proven retired sockets, keeping other
+launches excluded through restart. For a manual installation, recreate the absent directory after
+reboot with the specified ownership and mode. Repeat start and the protected readiness observation.
+
+### Opt in for the next boot
+
+Use this only for an authorized trial. Start with a working manual installation, trusted `/run` and
+exclusive control of the service identities. The
+[installed boot trial](testing/service-qualification.md#check-installed-boot) identifies the tested
+archive. Record a successful protected PUT and GET and keep the expected bytes and trusted CA
+outside `/run`. The drop-in requires Debian's `/usr/bin/python3` and the read-only verifier in the
+selected release. Do not copy it into the service-owned runtime directory.
+
+From the verified archive's `source/`, install the optional units as root. First check that no
+existing preparer, drop-in or enablement belongs to another installation. The following commands
+assume both optional destination paths are new. Do not merge with unknown overrides. Keep the vendor
+nginx service disabled and masked. Do not enable a separate backend start or use `--now`:
+
+```sh
+(
+set -eu
+sudo mkdir -m 0755 /etc/systemd/system/kuna.service.d
+sudo install -o root -g root -m 0644 config/kuna.service.d/boot.conf /etc/systemd/system/kuna.service.d/
+sudo install -o root -g root -m 0644 config/kuna-prepare.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemd-analyze verify kuna-prepare.service kuna.service kuna-proxy.service
+sudo systemctl enable kuna-prepare.service kuna-proxy.service
+)
+```
+
+This selects the **next boot**. Do not start the preparer against the current `/run/kuna`. After a
+separately authorized normal reboot, check protected readiness and repeat only the reader GET and
+byte comparison. If preparation or startup failed, inspect all three units and the remaining names.
+Don't clear a conflict or start a fallback. For same-boot restarts leave the preparer active and
+follow the retirement procedure above. The backend requires an empty directory on every opted-in
+start.
+
+To return to manual operation, first stop the gateway and backend and prove retirement as above.
+Disable `kuna-proxy.service` and `kuna-prepare.service`, then stop the preparer. It has no removal
+hook. Remove only the two verified optional files you installed, `rmdir` the drop-in directory if
+empty, and run `systemctl daemon-reload`. This neither clears socket names nor removes the store.
 
 ### Replace, recover and remove
 
@@ -365,8 +406,9 @@ is not promised.
 **Removal keeps `/var/lib/kuna` and its owner by default.** Deleting retained data requires a
 separate explicit request naming that directory.
 
-1. Stop both units and confirm retirement as above. Disable these units if previously enabled,
-   remove their administrator-installed unit files and reload systemd.
+1. If opted in, first return to manual operation as described above. Stop both units and confirm
+   retirement. Disable these units if previously enabled, remove their administrator-installed unit
+   files and reload systemd.
 2. Check that `current` and each release directory belong to this installation before removing them.
    Remove the two known socket entries. Use `rmdir /run/kuna` only if empty.
 3. Remove this instance's rendered configuration, account files, keys and capacity file, then the

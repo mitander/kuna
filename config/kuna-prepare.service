@@ -1,0 +1,18 @@
+[Unit]
+Description=Create the private Kuna runtime directory on fresh boot
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+# mkdir must succeed exclusively before either metadata change is allowed.
+ExecStart=/usr/bin/mkdir -m 0700 /run/kuna
+ExecStart=/usr/bin/chown kuna:kuna-edge /run/kuna
+ExecStart=/usr/bin/chmod 2750 /run/kuna
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run
+
+[Install]
+WantedBy=multi-user.target
