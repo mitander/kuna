@@ -1,11 +1,6 @@
-//! Fixed fault scenarios using the real server and storage adapter, not a second cache.
-//!
-//! These tests own temporary files and loopback sockets. The deterministic gate skips them.
-//! Run them with `cargo xtask native`. Tests inject only syscall outcomes, not Core policy,
-//! recovery or request order. The Python fixture checks external HTTP and client behavior.
-//!
-//! Helpers prepare ordinary starting state or observe resources. Each scenario keeps its fault
-//! scope, held results, application and cleanup order explicit.
+//! Native fault tests drive the server and storage adapter against disposable files and loopback
+//! sockets. Run them with `cargo xtask native`. Scenarios can hold an I/O result before the server
+//! applies it, then check the descriptor, pin or charge on either side of that transition.
 
 mod namespace;
 mod reads;

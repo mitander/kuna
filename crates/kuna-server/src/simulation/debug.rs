@@ -66,6 +66,7 @@ pub(crate) fn debug_flow(stop_after: DebugStage) -> Result<DebugResult, Error> {
         return Ok(result);
     }
 
+    // A lazy iterator would read the “before” state after inspection too.
     let before_entries: Vec<_> = state.entries().collect();
     let before_uploads: Vec<_> = state.uploads().collect();
     let before_reads: Vec<_> = state.readers().collect();

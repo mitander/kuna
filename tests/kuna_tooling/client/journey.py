@@ -264,8 +264,7 @@ def run(source_root: Path, evidence: Path) -> None:
         cleanup.callback(writer_suite.stop_backend)
         uncached_probe_reference = _exercise_workers(writer_suite, second_worker, evidence)
 
-    # The independent final inventory also catches omitted work. No completion can
-    # precede client/backend/proxy retirement or bypass these live observations.
+    # Check the final request inventory after the clients, backend and proxies have stopped.
     if writer_worker.proxy is None or second_worker.proxy is None:
         raise RuntimeError("client journey requires both observed routes")
     verify_faults(

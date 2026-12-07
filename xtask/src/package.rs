@@ -213,7 +213,6 @@ fn output_path(arguments: &[String]) -> Result<PathBuf, String> {
 }
 
 fn toolchain() -> Result<String, String> {
-    // Keep the compiler pin at its existing owner instead of introducing a package-specific pin.
     let text =
         String::from_utf8(read("rust-toolchain.toml")?).map_err(|error| error.to_string())?;
     text.lines()

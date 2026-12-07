@@ -1,8 +1,9 @@
 //! JSON captures tied to the source, for seeded exploration and a separate fixed debugging history.
 //!
-//! Seeded execution first flushes a reproduction record to stderr, including before a panic.
-//! Returned simulation failures also include a stdout capture. Bad arguments or output errors can
-//! prevent either record. A seed alone won't reproduce a history after the source changes.
+//! Before the first seeded event, the runner flushes a reproduction record to stderr. A panic can
+//! prevent the final stdout capture. A returned simulation error produces a failed capture instead.
+//! Bad arguments or output errors can prevent either record. Replay needs matching source, not just
+//! the seed.
 
 use std::io::{self, Write};
 
@@ -56,9 +57,7 @@ struct Capture<'a> {
 
 /// Runs `[--seed N] [--events N] [--debug-stage STAGE]` and writes one bounded capture to stdout.
 /// Defaults are seed 1, 1,000 events and the complete debugging history. At most one million events
-/// are accepted. Seeded execution first flushes reproduction identity to stderr. A returned
-/// simulation failure writes a failed stdout capture. A panic can prevent that final capture.
-/// Bad arguments or output errors can prevent either record.
+/// are accepted.
 pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let Options { seed, events, debug_stage } = parse_options(arguments)?;
 

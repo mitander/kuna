@@ -345,8 +345,7 @@ impl Engine {
                 return Err(OperationError::State);
             }
 
-            // Sealing fills the digest. Copy execution facts after that transition, not when
-            // checking the key-local conflict above.
+            // Read the value again: sealing set the digest the publication job must write.
             let value = self
                 .core
                 .entry(description.entry())

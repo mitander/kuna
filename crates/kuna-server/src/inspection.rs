@@ -187,7 +187,6 @@ mod tests {
     fn unit_operation_labels_preserve_literal_wire_spelling() {
         use kuna_engine::inspection::OperationKind;
 
-        // Literal labels keep the expected wire spelling independent of the serializer.
         let mut output = [0; 32];
         for (kind, expected) in [
             (OperationKind::Setup, b"\"setup\"".as_slice()),
@@ -214,7 +213,6 @@ mod tests {
         let core_before = state.inspect(0);
         let engine_before = state.operations();
 
-        // Literal fields catch leaked value facts and changes in identity/namespace spelling.
         let expected: serde_json::Value =
             serde_json::from_str(include_str!("fixtures/pending_read.json")).unwrap();
         let mut output = [0; CAPTURE_BYTES_MAX];
@@ -330,8 +328,8 @@ mod tests {
             file_io_concurrency_max: 1,
         };
 
-        // Complete literal fields catch exposed keys, digests or new fields. JSON object order
-        // and whitespace are not schema promises. The encoder still has to fit the HTTP budget.
+        // Compare whole objects to catch extra fields, including leaked keys or digests.
+        // Field order and whitespace can change as long as the response still fits.
         let expected: serde_json::Value =
             serde_json::from_str(include_str!("fixtures/capture.json")).unwrap();
         let mut output = [0; CAPTURE_BYTES_MAX];
