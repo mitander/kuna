@@ -23,19 +23,28 @@ def source_paths(root: Path) -> list[str]:
         "xtask/Cargo.toml",
     ]
 
+    input_directories: list[Path] = []
     for package_root in (root / "crates").iterdir():
-        input_paths.append(str((package_root / "Cargo.toml").relative_to(root)))
+        manifest = package_root / "Cargo.toml"
+        if not package_root.is_dir() or not manifest.is_file():
+            continue
+        source = package_root / "src"
+        if not source.is_dir():
+            raise ValueError(f"missing package source directory: {source.relative_to(root)}")
+        input_directories.append(source)
+        input_paths.append(str(manifest.relative_to(root)))
         if (package_root / "build.rs").is_file():
             input_paths.append(str((package_root / "build.rs").relative_to(root)))
 
-    input_directories = [
-        *root.glob("crates/*/src"),
-        root / "xtask/src",
-        root / "tests",
-        root / "config",
-        root / ".github/workflows",
-        root / ".github/actions",
-    ]
+    input_directories.extend(
+        [
+            root / "xtask/src",
+            root / "tests",
+            root / "config",
+            root / ".github/workflows",
+            root / ".github/actions",
+        ]
+    )
     for directory in input_directories:
         input_paths.extend(
             str(path.relative_to(root))

@@ -25,6 +25,14 @@ pub(super) fn check(root: &Path) -> Result<(), String> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(root.join("crates")).map_err(|error| error.to_string())? {
         let package = entry.map_err(|error| error.to_string())?.path();
+        if !package.is_dir()
+            || !package
+                .join("Cargo.toml")
+                .try_exists()
+                .map_err(|error| error.to_string())?
+        {
+            continue;
+        }
         collect_source_paths(&package.join("src"), &mut paths)?;
         if package.join("build.rs").is_file() {
             paths.push(package.join("build.rs"));

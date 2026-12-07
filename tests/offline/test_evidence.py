@@ -201,6 +201,22 @@ class AssembledEvidenceTests(EvidenceFixture):
         with self.assertRaisesRegex(ValueError, "executable digest differs"):
             self.verify()
 
+    def test_product_inputs_ignore_nonpackages_but_require_each_packages_source(self) -> None:
+        self.assembled(None)
+        crates = self.source_root / "crates"
+        (crates / ".DS_Store").touch()
+        scratch = crates / "scratch"
+        (scratch / "src").mkdir(parents=True)
+        (scratch / "src/lib.rs").touch()
+        self.verify()
+
+        (scratch / "Cargo.toml").touch()
+        with self.assertRaisesRegex(ValueError, "inventory differs"):
+            self.verify()
+        shutil.rmtree(scratch / "src")
+        with self.assertRaisesRegex(ValueError, "missing package source directory"):
+            self.verify()
+
     def test_rehashing_an_incomplete_manifest_does_not_hide_omitted_source(self) -> None:
         self.assembled(None)
         manifest = b"".join(

@@ -33,6 +33,14 @@ fn main() {
     let mut source_paths = Vec::new();
     for entry in fs::read_dir(workspace_root.join("crates")).expect("enumerate product packages") {
         let package_directory = entry.expect("read product package").path();
+        if !package_directory.is_dir()
+            || !package_directory
+                .join("Cargo.toml")
+                .try_exists()
+                .expect("check package manifest")
+        {
+            continue;
+        }
         let relative_directory = package_directory
             .strip_prefix(&workspace_root)
             .expect("package is in workspace");
