@@ -44,7 +44,6 @@ class QualificationRunTests(unittest.TestCase):
 
     def test_prepare_once_and_check_before_passing_the_selected_work(self) -> None:
         common_phase_names = [
-            "bootstrap",
             "setup",
             "ci",
             "native",

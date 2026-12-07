@@ -21,7 +21,7 @@ class AssembledEvidenceTests(EvidenceFixture):
             if suite_artifacts.exists():
                 shutil.rmtree(suite_artifacts)
 
-        phase_names = ["bootstrap", "setup", "ci", "native", "replay", "replay-again", "versions"]
+        phase_names = ["setup", "ci", "native", "replay", "replay-again", "versions"]
         if suite is not None:
             (self.artifacts / suite).mkdir()
             if suite == "client":

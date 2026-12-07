@@ -62,7 +62,7 @@ class QualificationRun:
         self.root = root
         self.artifacts = artifacts
         self.summary: RunSummary = {
-            "schema_version": 4,
+            "schema_version": 5,
             "suite": suite,
             "status": "running",
             "run_id": os.environ.get("KUNA_RUN_ID"),
@@ -147,7 +147,6 @@ class QualificationRun:
 
     def prepare(self) -> None:
         self.identify_source()
-        self.phase("bootstrap", ["cargo", "fetch", "--locked"])
         self.phase("setup", ["cargo", "xtask", "setup"])
         self.phase("ci", ["cargo", "xtask", "ci"])
         self.phase("native", ["cargo", "xtask", "native"])

@@ -264,6 +264,7 @@ bash tests/setup-protected.sh "$PWD/.build/protected-tools"
 set -a
 . .build/protected-tools/tools.env
 set +a
+cargo fetch --locked
 cargo xtask qualify protected --output .build/protected-results
 ```
 

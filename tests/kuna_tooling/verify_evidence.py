@@ -49,7 +49,7 @@ def verify_assembled_data(
 
 
 def _expected_phase_names(suite: object) -> list[str]:
-    phase_names = ["bootstrap", "setup", "ci", "native", "replay", "replay-again", "versions"]
+    phase_names = ["setup", "ci", "native", "replay", "replay-again", "versions"]
     if suite in ("client", "protected"):
         phase_names += ["client-clone", "client-identity", "client-prepare"]
         phase_names += (

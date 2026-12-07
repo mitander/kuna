@@ -104,11 +104,12 @@ Use a fresh owned Linux x86-64 checkout with rustup, a C linker, Python 3.10+, N
 curl, tar, unzip and SHA-256 tools. Choose a new or empty output directory:
 
 ```sh
+cargo fetch --locked
 cargo xtask qualify client --output .build/linux-results
 ```
 
-The runner prepares tools, runs `ci` and `native`, saves and replays that executable, then prepares
-the pinned fixture and runs the
+The run summary starts with tool setup, after the initial Cargo fetch. The runner runs `ci` and
+`native`, saves and replays that executable, then prepares the pinned fixture and runs the
 [sccache builds](testing/client-qualification.md#run-the-client-journey). The suite checks its
 observations before it reports completion. Omitting the suite runs common checks and replay only.
 There is no implicit `all`. [Benchmarks](testing/measurements.md#run-an-experiment) are separate.

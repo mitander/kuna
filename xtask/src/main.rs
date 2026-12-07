@@ -2,7 +2,7 @@
 //!
 //! Run `cargo xtask help` for commands. `fmt` writes canonical formatting, while `ci` runs the
 //! deterministic completion gate without opening sockets. `native` adds real files and loopback
-//! sockets. Only explicit `setup` installs contributor tools and fetches Cargo dependencies.
+//! sockets. Fetch locked workspace dependencies before invoking xtask. `setup` installs tools.
 //! Client qualification and measurement commands forward to the maintained Python tooling.
 
 mod documentation;
@@ -63,10 +63,7 @@ fn execute() -> Result<(), String> {
     match lane.as_str() {
         "setup" if lane_arguments == ["mutants"] => tools::setup_mutants(),
         "setup" if lane_arguments == ["coverage"] => tools::setup_coverage(),
-        "setup" if lane_arguments.is_empty() => {
-            tools::setup()?;
-            cargo(&["fetch", "--locked"])
-        }
+        "setup" if lane_arguments.is_empty() => tools::setup(),
         "setup" => Err("setup accepts only the optional 'coverage' or 'mutants' selection".into()),
         "package" => package::prepare(&lane_arguments),
         "fmt" => format(FormatMode::Write),

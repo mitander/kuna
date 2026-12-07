@@ -16,11 +16,12 @@ The workspace pins Rust 1.100.0 in `rust-toolchain.toml` and uses one `Cargo.loc
 ripgrep/sccache fixture has its own lockfile, output collector and compiler (Rust 1.98.0). Changing
 the server compiler doesn't change the client workload.
 
-Setup downloads the checksum-pinned tools without changing shell configuration, hooks or the default
-toolchain. Subsequent checks use locked, offline resolution and local dprint plugins. If a tool is
-missing, the check asks for setup rather than fetching it. Rustup itself can still install a missing
-toolchain _before_ xtask starts. Set `RUSTUP_AUTO_INSTALL=0` to make that fail instead.
-[Coverage and mutation testing](testing/diagnostics.md) have separate setup commands.
+`cargo fetch --locked` prepares the workspace dependencies before the offline `xtask` alias can
+start. Setup downloads the checksum-pinned contributor tools without changing shell configuration,
+hooks or the default toolchain. Subsequent checks use locked, offline resolution and local dprint
+plugins. If a tool is missing, the check asks for setup rather than fetching it. Rustup itself can
+still install a missing toolchain _before_ xtask starts. Set `RUSTUP_AUTO_INSTALL=0` to make that
+fail instead. [Coverage and mutation testing](testing/diagnostics.md) have separate setup commands.
 
 ## Edit and check
 
