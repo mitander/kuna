@@ -158,9 +158,11 @@ phase timings and log filenames. A successful suite command must leave a nonempt
 The job can still fail during replay or artifact upload. If no report is available, use the job log.
 
 Read the benchmark job's own result when measuring. It is not part of the aggregate. The aggregate
-reports a verdict but does not itself enforce branch protection. Before relying on it, verify a
-successful hosted run and a controlled required-job failure that also fails the aggregate. The
-workflow does not run the sustained capacity trial, privileged guests or installed-service checks.
+reports a verdict but does not itself enforce branch protection. Offline wiring tests use Ruby's
+YAML parser and exercise the configured report guard and verdict command with missing and failed
+results. They require Ruby and jq on hosted runners. Before relying on it, verify a successful
+hosted run and a controlled required-job failure that also fails the aggregate. The workflow does
+not run the sustained capacity trial, privileged guests or installed-service checks.
 
 Required qualification must finish on the source to merge. A local commit can come first. If the
 source changes, run it again. Linux jobs retain results and failure logs for seven days as

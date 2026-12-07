@@ -83,7 +83,11 @@ jobs:
     needs: [macos, client, protected]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Report and require every job result
+        id: verdict
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
@@ -91,4 +95,4 @@ jobs:
             printf '### Required checks\n\nCommit %s · attempt %s\n\n' "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT"
             jq -r 'to_entries[] | "- \(.key): **\(.value.result)**"' <<< "$NEEDS_JSON"
           } >> "$GITHUB_STEP_SUMMARY"
-          jq -e '[.macos, .client, .protected] | all(.result == "success")' <<< "$NEEDS_JSON"
+          jq -e -f tests/ci-required.jq <<< "$NEEDS_JSON"

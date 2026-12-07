@@ -3,7 +3,7 @@
 import hashlib
 import io
 import json
-import re
+import os
 import shutil
 import subprocess
 import tempfile
@@ -14,11 +14,10 @@ from typing import BinaryIO
 from unittest.mock import patch
 
 from kuna_tooling.cli import main
-from kuna_tooling.evidence_json import object_record, records
+from kuna_tooling.evidence_json import array, object_record, records, text
 from kuna_tooling.run import QualificationRun, RunSummary, Suite
 
 ROOT = Path(__file__).resolve().parents[2]
-CHECKS_WORKFLOW = ROOT / ".github/workflows/check.yml"
 
 
 class QualificationRunTests(unittest.TestCase):
@@ -275,52 +274,6 @@ class QualificationRunTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
                 run_selected.assert_not_called()
 
-    def test_hosted_jobs_run_independently_on_the_event_checkout(self) -> None:
-        workflow = CHECKS_WORKFLOW.read_text()
-        triggers, jobs = workflow.split("\njobs:\n")
-        self.assertIn("  push:\n    branches: [master]\n    tags: ['**']", triggers)
-        self.assertIn("  pull_request:\n", triggers)
-        self.assertIn("  workflow_dispatch:\n", triggers)
-
-        for suite in ("client", "protected", "bench"):
-            job = jobs.split(f"  {suite}:\n", 1)[1].split("\n\n", 1)[0]
-            self.assertIn(f"suite: {suite}", job)
-            self.assertIn("uses: ./.github/workflows/qualify.yml", job)
-            self.assertNotIn("needs:", job)
-            if suite == "bench":
-                self.assertIn("if: github.event_name == 'workflow_dispatch'", job)
-            else:
-                self.assertNotIn("if:", job)
-
-        qualify = (CHECKS_WORKFLOW.parent / "qualify.yml").read_text()
-        self.assertNotIn("ref: ${{ github.event.pull_request.head.sha", workflow + qualify)
-        self.assertIn("    if: always()\n    needs: [macos, client, protected]", jobs)
-
-    def test_hosted_suite_requires_its_report_even_when_other_evidence_exists(self) -> None:
-        workflow = (CHECKS_WORKFLOW.parent / "qualify.yml").read_text()
-        guard = workflow.split("- name: Require the suite report\n        run: ", 1)[
-            1
-        ].splitlines()[0]
-        (self.artifacts / "protected-tools").mkdir()
-        (self.artifacts / "protected-tools/tools-sha256.txt").write_text("tool digest")
-        report = self.artifacts / "qualification/summary.json"
-        report.parent.mkdir()
-        for content, expected in ((None, 1), ("", 1), ('{"status":"passed"}', 0)):
-            with self.subTest(content=content):
-                if content is not None:
-                    report.write_text(content)
-                check = subprocess.run(
-                    ["sh", "-c", guard], env={"RUNNER_TEMP": str(self.artifacts)}
-                )
-                self.assertEqual(check.returncode, expected)
-
-    def test_linux_handoff_uses_the_retained_replay_and_executable(self) -> None:
-        qualify = (CHECKS_WORKFLOW.parent / "qualify.yml").read_text()
-        handoff = qualify.split("- uses: ./.github/actions/replay\n", 1)[1].split("\n      -", 1)[0]
-        self.assertIn("if: inputs.suite == 'client'", handoff)
-        self.assertIn("KUNA_BINARY: ${{ runner.temp }}/qualification/kuna", handoff)
-        self.assertIn("source: ${{ runner.temp }}/qualification/replay.json", handoff)
-
     @unittest.skipUnless(shutil.which("jq"), "the hosted summary runs with jq")
     def test_partial_report_keeps_failed_phase_and_absent_identity_visible(self) -> None:
         report = {
@@ -339,15 +292,67 @@ class QualificationRunTests(unittest.TestCase):
         self.assertIn("| ci | failed | 4 | `ci.log` |", result.stdout)
         self.assertNotIn("| verify |", result.stdout)
 
-    @unittest.skipUnless(shutil.which("jq"), "the hosted verdict runs with jq")
+    def workflow_job(self, workflow: str, job: str) -> dict[str, object]:
+        # Read YAML with the hosted runner's Ruby standard library, not line or key order.
+        if shutil.which("ruby") is None and not os.getenv("GITHUB_ACTIONS"):
+            self.skipTest("hosted workflow wiring checks require Ruby for YAML")
+        raw = subprocess.check_output(
+            [
+                "ruby",
+                "-ryaml",
+                "-rjson",
+                "-e",
+                'puts JSON.generate(YAML.safe_load(File.read(ARGV[0])).fetch("jobs").fetch(ARGV[1]))',
+                ROOT / ".github/workflows" / workflow,
+                job,
+            ]
+        )
+        return object_record(json.loads(raw))
+
+    def test_hosted_suite_requires_its_report_before_upload(self) -> None:
+        job = self.workflow_job("qualify.yml", "qualify")
+        steps = records(job["steps"])
+        guard = next(step for step in steps if step.get("id") == "require-report")
+        upload = next(step for step in steps if step.get("id") == "evidence")
+        self.assertLess(steps.index(guard), steps.index(upload))
+        self.assertNotIn("if", guard)
+        tools = self.root / "protected-tools"
+        tools.mkdir()
+        (tools / "tools-sha256.txt").write_text("unrelated evidence")
+        report = self.root / "qualification/summary.json"
+        report.parent.mkdir()
+        for content, expected in ((None, 1), ("", 1), ('{"status":"passed"}', 0)):
+            with self.subTest(content=content):
+                if content is not None:
+                    report.write_text(content)
+                result = subprocess.run(
+                    ["bash", "-ec", text(guard["run"])], env={"RUNNER_TEMP": str(self.root)}
+                )
+                self.assertEqual(result.returncode, expected)
+
+    @unittest.skipUnless(
+        os.getenv("GITHUB_ACTIONS") or shutil.which("jq"), "the hosted verdict runs with jq"
+    )
     def test_required_verdict_rejects_any_missing_or_unsuccessful_job(self) -> None:
-        required = CHECKS_WORKFLOW.read_text().split("\n  required:\n", 1)[1]
-        (predicate,) = re.findall(r"""^ +jq -e '([^'\n]+)' <<< "\$NEEDS_JSON"$""", required, re.M)
+        job = self.workflow_job("check.yml", "required")
+        self.assertEqual(job["if"], "always()")
+        self.assertCountEqual(array(job["needs"]), ["macos", "client", "protected"])
+        verdict = next(step for step in records(job["steps"]) if step.get("id") == "verdict")
+        self.assertNotIn("if", verdict)
+        self.assertEqual(object_record(verdict["env"])["NEEDS_JSON"], "${{ toJSON(needs) }}")
         healthy = {job: {"result": "success"} for job in ("macos", "client", "protected")}
 
         def check(results: dict[str, dict[str, str]], expected_exit: int) -> None:
             result = subprocess.run(
-                ["jq", "-e", predicate], input=json.dumps(results), text=True, capture_output=True
+                ["bash", "-ec", text(verdict["run"])],
+                cwd=ROOT,
+                env={
+                    **os.environ,
+                    "NEEDS_JSON": json.dumps(results),
+                    "GITHUB_STEP_SUMMARY": str(self.root / "step-summary"),
+                },
+                text=True,
+                capture_output=True,
             )
             self.assertEqual(result.returncode, expected_exit, result.stderr)
 

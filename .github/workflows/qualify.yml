@@ -40,6 +40,7 @@ jobs:
             cargo xtask qualify "$SUITE" --output "$RUNNER_TEMP/qualification"
           fi
       - name: Require the suite report
+        id: require-report
         run: test -s "$RUNNER_TEMP/qualification/summary.json"
       - uses: ./.github/actions/replay
         if: inputs.suite == 'client'
