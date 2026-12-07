@@ -463,17 +463,17 @@ buffer. Overflow is an error, never a successful partial response.
 ### Startup options
 
 ```text
-kuna STORAGE_DIRECTORY (PORT | --unix-socket ABSOLUTE_PATH) [DISK_BYTES_MAX]
-     [--disk-bytes-max N] [--entries-max N] [--core-pool-bytes-max N]
-     [--operator-socket ABSOLUTE_PATH]
+kuna STORAGE_DIRECTORY (PORT | --unix-socket DATA_PATH) [DISK_BYTES_MAX | --disk-bytes-max N]
+     [--entries-max N] [--core-pool-bytes-max N] [--operator-socket OPERATOR_PATH]
 ```
 
-Named options follow the directory and data endpoint in any order. `--operator-socket` requires Unix
-data mode and a distinct absolute path. Repeated options and combining named and positional byte
-limits are errors. Pool counts must be nonzero, fit u32 and have representable allocation layouts.
-The byte budget must fit at least a 48-byte envelope and the Core-pool ceiling must be positive.
-Validation precedes pool allocation, store recovery and listener binding. Lowering limits can
-discard retained files or exceed the recovery-record bound.
+`kuna --help` lists the serving and replay modes. `kuna --version` prints the package version.
+Neither opens a store or listener. Named startup options follow the directory and data endpoint in
+any order. `--operator-socket` requires Unix data mode and a distinct absolute path. Repeated
+options and combining named and positional byte limits are errors. Pool counts must be nonzero, fit
+u32 and have representable allocation layouts. The byte budget must fit at least a 48-byte envelope
+and the Core-pool ceiling must be positive. Validation precedes pool allocation, store recovery and
+listener binding. Lowering limits can discard retained files or exceed the recovery-record bound.
 
 | Resource                                  |                                   Limit |
 | ----------------------------------------- | --------------------------------------: |

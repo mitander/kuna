@@ -160,6 +160,33 @@ class RequestDeadlineTests(unittest.TestCase):
             self.assertTrue(saw_eof, "client did not receive EOF while the peer remained open")
 
 
+class CommandLineTests(unittest.TestCase):
+    def test_help_and_version_do_not_need_a_store(self) -> None:
+        with tempfile.TemporaryDirectory() as work:
+            for option in ("--help", "-h", "--version", "-V"):
+                with self.subTest(option=option):
+                    result = subprocess.run(
+                        [binary_path(), option],
+                        cwd=work,
+                        capture_output=True,
+                        timeout=5,
+                        check=True,
+                    )
+                    self.assertEqual(result.stderr, b"")
+                    if option in ("--help", "-h"):
+                        for operand in (
+                            b"STORAGE_DIRECTORY",
+                            b"--operator-socket",
+                            b"DISK_BYTES_MAX | --disk-bytes-max N",
+                            b"operator socket requires Unix data mode",
+                            b"kuna explore",
+                        ):
+                            self.assertIn(operand, result.stdout)
+                    else:
+                        self.assertRegex(result.stdout, rb"^kuna \d+\.\d+\.\d+[^\s]*\n$")
+            self.assertEqual(list(Path(work).iterdir()), [])
+
+
 class ReplayEvidenceTests(unittest.TestCase):
     def test_reproduction_binds_a_stationary_artifact_file_and_requested_history(self) -> None:
         directory = tempfile.TemporaryDirectory(prefix="kuna-replay-artifact-")

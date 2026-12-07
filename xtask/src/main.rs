@@ -124,9 +124,15 @@ fn execute() -> Result<(), String> {
             .arg(&lane)
             .args(&lane_arguments)
             .env("PYTHONDONTWRITEBYTECODE", "1")),
-        "help" => {
-            eprintln!(
-                "cargo xtask <setup [coverage|mutants]|fmt|fmt-check|python-check|docs-check|ci|unit|sim|native|package [--release-tag TAG] --output NEW_DIR|mutants [--list]|coverage [--output DIR]|explore [OPTIONS]|qualify [client] --output DIR|experiment SUITE --output DIR>"
+        "help" | "--help" | "-h" => {
+            println!(
+                "Usage: cargo xtask COMMAND\n\n\
+                Setup:    setup [coverage|mutants]\n\
+                Check:    fmt, fmt-check, python-check, docs-check, unit, sim, ci, native\n\
+                Inspect:  explore [OPTIONS], mutants [--list], coverage [--output DIR]\n\
+                Qualify:  qualify [client|protected] --output DIR\n\
+                Measure:  experiment bench --output DIR\n\
+                Package:  package [--release-tag TAG] --output NEW_DIR"
             );
             Ok(())
         }

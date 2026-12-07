@@ -10,7 +10,8 @@ use kuna_core::{Config, Failure};
 const DISK_BYTES_DEFAULT: u64 = 1024 * 1024 * 1024;
 const CORE_POOL_BYTES_DEFAULT: usize = 64 * 1024 * 1024;
 
-const USAGE: &str = "expected STORAGE_DIRECTORY (PORT | --unix-socket ABSOLUTE_PATH) [DISK_BYTES_MAX] [--disk-bytes-max N] [--entries-max N] [--core-pool-bytes-max N] [--operator-socket ABSOLUTE_PATH]";
+/// Startup operands and options, shared by help and invalid-invocation diagnostics.
+pub(super) const ARGUMENTS: &str = "STORAGE_DIRECTORY (PORT | --unix-socket DATA_PATH) [DISK_BYTES_MAX | --disk-bytes-max N] [--entries-max N] [--core-pool-bytes-max N] [--operator-socket OPERATOR_PATH]";
 
 /// Exactly one transport. Unix-socket mode never creates a TCP listener.
 #[derive(Debug, Eq, PartialEq)]
@@ -170,7 +171,7 @@ pub(super) fn parse(arguments: &[String]) -> Result<ServerConfig, Error> {
 impl fmt::Display for Error {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Usage => output.write_str(USAGE),
+            Self::Usage => write!(output, "expected {ARGUMENTS}"),
             Self::MissingValue => output.write_str("missing server option value"),
             Self::InvalidOption => output.write_str("unknown or repeated server option"),
             Self::InvalidPort => output.write_str("PORT must be an unsigned 16-bit integer"),
