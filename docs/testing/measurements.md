@@ -60,8 +60,8 @@ successful exit and benchmark completion after the fixtures retire.
 Run the [protected transport suite](service-qualification.md#transport-and-roles) with the same Kuna
 binary, nginx binary and template for absent upstream, incomplete delivery and lost replies. Match
 its `kuna_sha256`, `proxy_sha256` and `config_sha256` to the executable, nginx and template hashes
-in `capacity-identity.json`. The benchmark marker does not cover that separate suite. Neither the
-small retention regression nor the exploratory baseline qualifies sustained capacity.
+in `capacity-identity.json`. The benchmark marker does not cover that separate suite. The small
+retention regression alone does not qualify sustained capacity.
 
 ### Sustained trial result
 
@@ -80,51 +80,6 @@ integration.
 Qualification source manifest SHA-256:
 `e00c6acee130dacd3164b20ff04162903a84f3c884e297478da704e7681e81f6`. Tested executable SHA-256:
 `ecff7c8ccb4d3a1dfafad14051b9fbeb688024a689e420de91f28bdfd01907b5`.
-
-## Historical standalone operating-envelope baseline
-
-An earlier study started two fresh stores near the 1-GiB limit and ran mixed reads, insertions and
-replacements at concurrency one and four through nginx with TLS and cost-12 bcrypt. It checked the
-settled file inventory after a crash restart. Each batch waited for the previous one, so a slow
-response reduced the offered load. The study helped choose the sustained workload, not qualify it.
-
-### Baseline observations and decision
-
-Both repetitions completed all 659 data operations and one protected operator request each.
-
-| Observation                                                         | Repetition 1 | Repetition 2 |
-| ------------------------------------------------------------------- | -----------: | -----------: |
-| Mixed C1 successful operations/s                                    |        4.474 |        4.422 |
-| Mixed C4 successful operations/s                                    |        4.525 |        4.520 |
-| Mixed C4 GET p99                                                    |     884.3 ms |     884.7 ms |
-| Mixed C4 PUT p99                                                    |     863.8 ms |     862.4 ms |
-| Largest successful GET latency, including retention/recovery probes |   2,517.3 ms |   3,188.6 ms |
-| Kuna + nginx lifetime high-water sum                                |    14.51 MiB |    14.46 MiB |
-| Mixed C4 Kuna/nginx CPU seconds                                     | 1.74 / 39.68 | 1.74 / 39.70 |
-| Mixed C4 wall time                                                  |      42.43 s |      42.48 s |
-| Interrupted-upload settlement                                       |      43.1 ms |      53.0 ms |
-| Eager retained-store readiness                                      |      3.321 s |      3.326 s |
-| Protected operator request, otherwise idle                          |     209.3 ms |     210.8 ms |
-
-The measured source inventory SHA-256 is
-`f8dc2554c328697bfa72e78b9009ea26bb104a87b95a441da45a0879f7d0353a`, based on revision
-`856297c304536003b4236f56923f234e5cad0b97` plus the baseline-tooling/documentation delta. The exact
-Linux executable SHA-256 is `5a0eee442850111cfdd43c86380ad1110b1c17679d7e450f04e28921fe46f072`. The
-standalone configuration SHA-256 is
-`a136741c50bef2a2e2961041d20659b7e3614602f82da1375921fc106592eaac` and nginx executable SHA-256 is
-`b83988533e668d51ae1a7c54bd9dfb7e77f75da9736559b4ea6ee29f76896413`. Retain the original manifest,
-executable, configuration identity, raw operations/captures and command outcome together. These
-measurements do not automatically qualify later source changes.
-
-The host ran Debian 13 on loop-backed ext4 with two CPUs allowed by affinity but about 23.4 GiB host
-RAM. Neither a 2-GiB memory limit nor SSD backing was established. Churn filled 255 entry slots
-while reducing allocated bytes in the directory from about 994 MiB to 747 MiB. That count also
-misses unlinked files still held open by readers.
-
-Those observations shaped the [sustained trial](#sustained-trial-result): keep 256 slots and eager
-recovery, measure the proxy as well as Kuna, and test byte pressure separately from entry pressure
-on a genuinely constrained guest. The slowest GETs came during retention and recovery probes, so the
-steady-window percentiles exclude those probes.
 
 ## HTTP workloads
 
@@ -167,6 +122,27 @@ not server counters, to classify the outcome.
 
 Offline `tests/offline/test_benchmark.py` checks the status inventory, lengths, same-length wrong
 bodies, swapped keys, streaming, hashing and outcome accounting as part of `ci`.
+
+## Compare releases
+
+Use the [0.1.0 installed results](../releases/0.1.0.md#what-the-archive-served) as the first
+reference for the standalone profile. They describe what that archive served at two offered
+operations per second, not its maximum throughput. Compare loopback with loopback and the two-host
+route with the same network path. Don't compare the closed-loop HTTP benchmark with either one.
+
+For a 0.x change that could affect service cost, name the question before testing. For example:
+**does replacement raise PUT latency under byte pressure?** Run the reference archive and the
+candidate on the same host with the same limits, proxy, workload and fresh-store procedure. Repeat
+both and alternate their order. Compare successful PUT p99 in the byte-pressure windows, alongside
+missed offers, errors and retention. A faster p99 with failed writes is not an improvement. If the
+difference is within the spread between repeats, report it as inconclusive.
+
+Keep the numbers in the release notes with the archive digest, route, workload and host conditions.
+If the workload or environment changes, start a new series or rerun the reference under the new
+conditions. For 1.0, use the
+[fixed acceptance criteria](artifact-qualification.md#standalone-final-qualification-criteria) on
+the exact distribution. Passing that gate and getting faster than a previous release are two
+different results.
 
 ## Backend comparisons
 

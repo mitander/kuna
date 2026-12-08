@@ -20,10 +20,12 @@ and lifecycle checks.
 
 ### Standalone final qualification criteria
 
-These are the pass criteria, set from the
-[historical closed-loop measurements](measurements.md#baseline-observations-and-decision) for the
-[standalone service profile](../DESIGN.md#worker-memory-qualification-model). Keep them fixed during
-a run. If the profile is untenable, report the failure and change the profile explicitly.
+The
+[earlier closed-loop trial](https://github.com/mitander/kuna/blob/v0.1.0/docs/testing/measurements.md#baseline-observations-and-decision)
+waited for each batch to finish, so a slow server received less work. This trial schedules arrivals
+independently and tests byte and entry pressure separately. Keep the pass criteria for the
+[standalone service profile](../DESIGN.md#worker-memory-qualification-model) fixed during a run. If
+the profile is untenable, report the failure and change the profile explicitly.
 
 Use Debian 13 x86-64, two CPUs and a demonstrated 2-GiB service memory envelope without swap, local
 ext4 SSD storage and the unchanged nginx 1.26.3/cost-12 profile. The configured limits remain 256
