@@ -83,6 +83,7 @@ class WorkloadResult(TypedDict):
     cpu_seconds: float
     statuses: dict[str, int]
     process: ProcessUsage
+    inspection_count: int
     inspection_p99_ms: float | None
 
 
@@ -251,6 +252,7 @@ def workload(
         "cpu_seconds": server_usage_after["cpu_seconds"] - server_usage_before["cpu_seconds"],
         "statuses": status_counts,
         "process": server_usage_after,
+        "inspection_count": len(inspection_latencies_ms),
         "inspection_p99_ms": latency_summary(inspection_latencies_ms)["p99"],
     }
 

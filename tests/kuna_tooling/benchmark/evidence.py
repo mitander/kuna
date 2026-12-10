@@ -164,3 +164,9 @@ def verify_benchmark(
             and [window.get("initial_store") for window in windows[-2:]] == ["empty"] * 2,
             "missing matched inspection pair",
         )
+        inspection_off, inspection_on = windows[-2:]
+        require(count(inspection_off["inspection_count"]) == 0, "inspection-off count differs")
+        require(
+            count(inspection_on["inspection_count"]) == count(inspection_on["offered"]),
+            "inspection-on count differs",
+        )

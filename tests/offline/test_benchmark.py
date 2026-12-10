@@ -170,6 +170,12 @@ class BenchmarkCommandTests(unittest.TestCase):
         # Reflect one requested workload, not another campaign inventory. The real
         # driver chooses work and the independent observer decides what was required.
         unique_key_count = operation_count if key_count is None else key_count
+        rejected_count = 1 if pressure else 0
+        successful_count = operation_count - rejected_count
+        statuses = {"201" if method == "PUT" else "200": successful_count}
+        if rejected_count:
+            statuses["503"] = rejected_count
+        outcome_counts = {"success": successful_count, "rejection": rejected_count}
         return {
             "method": method,
             "size_bytes": size_bytes,
@@ -177,13 +183,15 @@ class BenchmarkCommandTests(unittest.TestCase):
             "operations": operation_count,
             "pressure": pressure,
             "inspection": include_inspection,
+            "inspection_count": operation_count if include_inspection else 0,
+            "inspection_p99_ms": 1.0 if include_inspection else None,
             "offered": operation_count,
-            "successful": operation_count,
-            "rejected": 0,
-            "admitted": {"confirmed": operation_count, "unknown": 0},
-            "statuses": {"201" if method == "PUT" else "200": operation_count},
+            "successful": successful_count,
+            "rejected": rejected_count,
+            "admitted": {"confirmed": successful_count, "unknown": 0},
+            "statuses": statuses,
             "latency_ms": {
-                name: {"count": operation_count if name == "success" else 0}
+                name: {"count": outcome_counts.get(name, 0)}
                 for name in ("success", "rejection", "miss", "error", "timeout")
             },
             "workload": {
@@ -237,7 +245,12 @@ class BenchmarkCommandTests(unittest.TestCase):
         windows = json.loads((repetition / "benchmark.json").read_text())
         self.assertEqual(len(windows), 17)
         self.assertEqual(
-            [window["inspection"] for window in windows if window["pressure"]], [False, True]
+            [
+                (window["inspection"], window["inspection_count"])
+                for window in windows
+                if window["pressure"]
+            ],
+            [(False, 0), (True, 384)],
         )
         for arm in (False, True):
             self.assertTrue((repetition / f"inspection-initial-{arm}-capture.json").exists())
@@ -322,6 +335,9 @@ class BenchmarkCommandTests(unittest.TestCase):
             (0, "cardinality/size/reuse", {"workload": {"expected_digest_bytes": 0}}),
             (14, "cold-page advice", {"workload": {"page_advice_files": 0}}),
             (16, "matched inspection pair", {"initial_store": "retained"}),
+            (16, "inspection-on count", {"inspection_count": 383, "inspection_p99_ms": 1.0}),
+            (16, "inspection-on count", {"inspection_count": 0, "inspection_p99_ms": None}),
+            (15, "inspection-off count", {"inspection_count": 1, "inspection_p99_ms": 1.0}),
             (0, "workload differs", {"operations": 0}),
         )
         for case, (index, error, fields) in enumerate(cases):
@@ -763,12 +779,18 @@ class BenchmarkObserverTests(unittest.TestCase):
                 self.requests.clear()
                 without_inspection = self.run_workload("PUT", pressure=True)
                 puts = self.requests.copy()
+                self.assertEqual(
+                    without_inspection["inspection_count"], puts.count(("GET", "/_inspect"))
+                )
                 self.assertIsNone(without_inspection["inspection_p99_ms"])
                 self.assertEqual(without_inspection["statuses"], {str(status): 2})
                 self.assertEqual([method for method, _ in puts], ["PUT", "PUT"])
 
                 self.requests.clear()
                 with_inspection = self.run_workload("PUT", pressure=True, include_inspection=True)
+                self.assertEqual(
+                    with_inspection["inspection_count"], self.requests.count(("GET", "/_inspect"))
+                )
                 self.assertIsNotNone(with_inspection["inspection_p99_ms"])
                 self.assertEqual(
                     with_inspection["workload"]["unique_keys"], len({path for _, path in puts})
