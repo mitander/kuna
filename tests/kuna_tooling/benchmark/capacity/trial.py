@@ -338,6 +338,54 @@ def partial_put(
     return result
 
 
+def _unlinked_allocation_bytes(daemon_pid: int, old_inode: os.stat_result, file_bytes: int) -> int:
+    for fd in Path(f"/proc/{daemon_pid}/fd").iterdir():
+        try:
+            stat = fd.stat()
+        except FileNotFoundError:
+            continue
+        if os.path.samestat(old_inode, stat) and stat.st_nlink == 0:
+            allocated_bytes = stat.st_blocks * 512
+            require(allocated_bytes >= stat.st_size == file_bytes, "lost pinned blocks")
+            return allocated_bytes
+    raise RuntimeError("old inode no longer pinned")
+
+
+def _pinned_replacement(
+    daemon: Daemon, window: Window, daemon_pid: int, record: dict[str, object]
+) -> Value:
+    old = Value(9000, 8 * MIB)
+    new = replace(old, version=1)
+    window.batch([("PUT", old)], 1)
+    path = daemon.root / old.key
+    old_inode = path.stat()
+
+    proxy = window.proxy
+    headers = {"Authorization": proxy.authorization("reader")}
+    with bounded_connection(proxy.connection(), 5) as conn:
+        if conn.sock is None:
+            raise RuntimeError("no protected reader socket")
+        conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+        conn.request("GET", object_path(old.key), headers=headers)
+        with conn.getresponse() as response:
+            require(response.status == 200, "pin did not start")
+            window.batch([("PUT", new)], 1)
+            require(
+                not os.path.samestat(old_inode, path.stat()), "replacement did not change inode"
+            )
+            allocated_bytes = _unlinked_allocation_bytes(daemon_pid, old_inode, old.size_bytes + 48)
+            readers = array(object_record(inspection(daemon)["core"])["readers"])
+            require(
+                sum(r is not None for r in readers) == 1, "old reader retired before observation"
+            )
+            require(
+                response.read(old.size_bytes + 1) == old.payload() and response.length in (None, 0),
+                "wrong pinned body",
+            )
+            record["pinned_allocated_bytes"] = allocated_bytes
+    return new
+
+
 def faults(
     daemon: Daemon, window: Window, expected: dict[str, Value], record: dict[str, object]
 ) -> None:
@@ -351,43 +399,10 @@ def faults(
         if method == "PUT":
             expected[value.key] = value
 
-    old = Value(9000, 8 * MIB)
-    new = replace(old, version=1)
-    healthy("PUT", old)
-    path = daemon.root / old.key
-    inode = path.stat()
-    headers = {"Authorization": proxy.authorization("reader")}
-    with bounded_connection(proxy.connection(), 5) as conn:
-        if conn.sock is None:
-            raise RuntimeError("no protected reader socket")
-        conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
-        conn.request("GET", object_path(old.key), headers=headers)
-        with conn.getresponse() as response:
-            require(response.status == 200, "pin did not start")
-            healthy("PUT", new)
-            require(not os.path.samestat(inode, path.stat()), "replacement did not change inode")
-            for fd in Path(f"/proc/{process.pid}/fd").iterdir():
-                try:
-                    stat = fd.stat()
-                except FileNotFoundError:
-                    continue
-                if os.path.samestat(inode, stat) and stat.st_nlink == 0:
-                    break
-            else:
-                raise RuntimeError("old inode no longer pinned")
-            require(
-                stat.st_blocks * 512 >= stat.st_size == old.size_bytes + 48, "lost pinned blocks"
-            )
-            readers = array(object_record(inspection(daemon)["core"])["readers"])
-            require(
-                sum(r is not None for r in readers) == 1, "old reader retired before observation"
-            )
-            require(
-                response.read(old.size_bytes + 1) == old.payload() and response.length in (None, 0),
-                "wrong pinned body",
-            )
-            record["pinned_allocated_bytes"] = stat.st_blocks * 512
+    new = _pinned_replacement(daemon, window, process.pid, record)
+    expected[new.key] = new
     healthy("GET", new)
+    headers = {"Authorization": proxy.authorization("reader")}
     with bounded_connection(proxy.connection(), 5) as conn:
         conn.request("GET", object_path(new.key), headers=headers)
         with conn.getresponse() as response:
