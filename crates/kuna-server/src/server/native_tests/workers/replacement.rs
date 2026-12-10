@@ -92,7 +92,7 @@ fn hold_replacement(stage: &str) {
     let visible = fixture.directory.0.join("a".repeat(64));
 
     let gate = Arc::new(Gate::default());
-    let held = Arc::clone(&gate);
+    let target = OperationTarget::default();
     let broken_wake = stage == "broken-wake";
     let mut controls = Controls {
         break_publication_wake: broken_wake,
@@ -110,13 +110,16 @@ fn hold_replacement(stage: &str) {
     } else {
         &mut controls.after_execute
     };
-    *hook = Some(Arc::new(move |_| held.hold()));
+    *hook = Some(target.hold(&gate));
     let mut poller = PollFixture::start(fixture, controls);
     let _release = Release(Arc::clone(&gate));
 
     // Settle setup and body writes in the fixture. Only publication goes to the native worker.
     let (id, file) = poller.fixture.written_upload(b"B");
     let entry = poller.fixture.server.engine.upload(id).unwrap().entry();
+    target.select(&mut poller, move |op, _| {
+        op.kind == Some(OperationKind::Publish) && op.upload == Some(id)
+    });
     let private = poller.fixture.private_path(entry);
     let socket = UnixStream::connect("client").unwrap();
     socket.set_nonblocking(true).unwrap();

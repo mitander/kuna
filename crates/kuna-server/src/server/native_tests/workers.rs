@@ -7,10 +7,15 @@ mod upload;
 
 use std::{
     sync::{
-        Condvar, Mutex,
+        Condvar, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
+};
+
+use kuna_engine::{
+    OperationId,
+    inspection::{OperationKind, OperationView},
 };
 
 use super::*;
@@ -52,6 +57,65 @@ struct Release(Arc<Gate>);
 impl Drop for Release {
     fn drop(&mut self) {
         self.0.release();
+    }
+}
+
+/// Latch one matching offer before enqueue. Both worker phases compare the same incarnation,
+/// even if another job of the same kind starts while the target is held.
+#[derive(Default)]
+struct OperationTarget {
+    id: Arc<OnceLock<OperationId>>,
+}
+
+impl OperationTarget {
+    fn select(
+        &self,
+        poller: &mut PollFixture,
+        matches: impl Fn(OperationView, Key) -> bool + Send + 'static,
+    ) {
+        let target = Arc::clone(&self.id);
+        poller.fixture.server.executor.observe_offer = Some(Box::new(move |engine, id| {
+            if target.get().is_some() {
+                return;
+            }
+            let op = engine
+                .operations()
+                .operations
+                .into_iter()
+                .flatten()
+                .find(|op| op.operation == id)
+                .expect("offered job must be prepared");
+            if matches(op, engine.entry(op.entry).unwrap().value().key()) {
+                target.set(id).unwrap();
+            }
+        }));
+    }
+
+    fn select_key(&self, poller: &mut PollFixture, kind: OperationKind, key: Key) {
+        self.select(poller, move |op, name| op.kind == Some(kind) && name == key);
+    }
+
+    fn select_write(&self, poller: &mut PollFixture, upload: UploadId, offset_bytes: u64) {
+        self.select(poller, move |op, _| {
+            op.kind.is_none() && op.upload == Some(upload) && op.offset_bytes == offset_bytes
+        });
+    }
+
+    fn on_match(
+        &self,
+        action: impl Fn(OperationId) + Send + Sync + 'static,
+    ) -> Arc<dyn Fn(OperationId) + Send + Sync> {
+        let target = Arc::clone(&self.id);
+        Arc::new(move |id| {
+            if target.get() == Some(&id) {
+                action(id);
+            }
+        })
+    }
+
+    fn hold(&self, gate: &Arc<Gate>) -> Arc<dyn Fn(OperationId) + Send + Sync> {
+        let gate = Arc::clone(gate);
+        self.on_match(move |_| gate.hold())
     }
 }
 
@@ -99,6 +163,7 @@ impl PollFixture {
             .unwrap();
     }
 
+    #[track_caller]
     fn until(&mut self, mut check: impl FnMut(&Self) -> bool) {
         let deadline = Instant::now() + WAIT;
         while !check(self) {
@@ -225,20 +290,16 @@ fn native_worker_fenced_get_serves_open_and_half_closed_clients_and_retires_wait
         let mut fixture = Fixture::new(4096);
         fixture.put(b"old");
         let gate = Arc::new(Gate::default());
-        let held = Arc::clone(&gate);
-        let issued = AtomicUsize::new(0);
+        let target = OperationTarget::default();
         let mut poller = PollFixture::start(
             fixture,
             Controls {
-                after_started: Some(Arc::new(move |_| {
-                    if issued.fetch_add(1, Ordering::Relaxed) == 0 {
-                        held.hold();
-                    }
-                })),
+                after_started: Some(target.hold(&gate)),
                 ..Controls::default()
             },
         );
         let _release = Release(Arc::clone(&gate));
+        target.select_key(&mut poller, OperationKind::ReadOpen, key());
         let first = poller.request("GET", b'a', 0, b"");
         poller.until(|_| gate.entered());
         let waiting = poller.request("GET", b'a', 0, b"");
@@ -311,17 +372,12 @@ fn native_worker_fenced_get_serves_open_and_half_closed_clients_and_retires_wait
 #[ignore = "real workers and HTTP: cargo xtask native"]
 fn native_worker_held_setup_allows_other_http_then_disconnect_settles_without_traffic() {
     let gate = Arc::new(Gate::default());
-    let count = Arc::new(AtomicUsize::new(0));
-    let held = Arc::clone(&gate);
-    let issued = Arc::clone(&count);
+    let target = OperationTarget::default();
     let mut poller = PollFixture::new(Controls {
-        after_started: Some(Arc::new(move |_| {
-            if issued.fetch_add(1, Ordering::Relaxed) == 0 {
-                held.hold();
-            }
-        })),
+        after_started: Some(target.hold(&gate)),
         ..Controls::default()
     });
+    target.select_key(&mut poller, OperationKind::Setup, key());
     let _release = Release(Arc::clone(&gate));
     let a = poller.request("PUT", b'a', 100, b"part");
     poller.until(|_| gate.entered());
@@ -359,16 +415,12 @@ fn native_worker_held_setup_allows_other_http_then_disconnect_settles_without_tr
 #[ignore = "real workers and reused HTTP ownership: cargo xtask native"]
 fn native_worker_late_setup_cannot_deliver_into_a_reused_connection_and_upload_slot() {
     let gate = Arc::new(Gate::default());
-    let held = Arc::clone(&gate);
-    let count = AtomicUsize::new(0);
+    let target = OperationTarget::default();
     let mut poller = PollFixture::new(Controls {
-        after_started: Some(Arc::new(move |_| {
-            if count.fetch_add(1, Ordering::Relaxed) == 0 {
-                held.hold();
-            }
-        })),
+        after_started: Some(target.hold(&gate)),
         ..Controls::default()
     });
+    target.select_key(&mut poller, OperationKind::Setup, key());
     let _release = Release(Arc::clone(&gate));
     let a = poller.request("PUT", b'a', 100, b"part");
     poller.until(|_| gate.entered());
@@ -534,11 +586,11 @@ fn native_worker_late_publication_settles_without_responding_to_the_reused_slot(
     let mut fixture = Fixture::new(4096);
     let old = fixture.put(b"old");
     let gate = Arc::new(Gate::default());
-    let held = Arc::clone(&gate);
+    let target = OperationTarget::default();
     let mut poller = PollFixture::start(
         fixture,
         Controls {
-            after_execute: Some(Arc::new(move |_| held.hold())),
+            after_execute: Some(target.hold(&gate)),
             ..Controls::default()
         },
     );
@@ -547,6 +599,9 @@ fn native_worker_late_publication_settles_without_responding_to_the_reused_slot(
     let entry = poller.fixture.server.engine.upload(upload).unwrap().entry();
     let descriptor = DescriptorObservation::new(file.file(), &poller.fixture.private_path(entry));
     let visible = poller.fixture.directory.0.join("a".repeat(64));
+    target.select(&mut poller, move |op, _| {
+        op.kind == Some(OperationKind::Publish) && op.upload == Some(upload)
+    });
     let (mut connection, mut peer) = connected_pair();
     let request = connection.request.as_mut().unwrap();
     request.phase = Phase::Upload(Upload {
@@ -716,26 +771,10 @@ fn native_worker_envelope_io_failure_allows_fresh_read_of_unchanged_value() {
 fn native_worker_close_holds_pin_and_credit_before_and_after_physical_closure() {
     let before = Arc::new(Gate::default());
     let after = Arc::new(Gate::default());
-    let close_id = Arc::new(Mutex::new(None));
-    let count = Arc::new(AtomicUsize::new(0));
-    let started_count = Arc::clone(&count);
-    let started_gate = Arc::clone(&before);
-    let started_id = Arc::clone(&close_id);
-    let completed_gate = Arc::clone(&after);
-    let completed_id = Arc::clone(&close_id);
+    let target = OperationTarget::default();
     let mut poller = PollFixture::new(Controls {
-        after_started: Some(Arc::new(move |id| {
-            // setup, body, publication, open, verify, stream, close
-            if started_count.fetch_add(1, Ordering::Relaxed) == 6 {
-                *started_id.lock().unwrap() = Some(id);
-                started_gate.hold();
-            }
-        })),
-        after_execute: Some(Arc::new(move |id| {
-            if *completed_id.lock().unwrap() == Some(id) {
-                completed_gate.hold();
-            }
-        })),
+        after_started: Some(target.hold(&before)),
+        after_execute: Some(target.hold(&after)),
         ..Controls::default()
     });
     let _release_before = Release(Arc::clone(&before));
@@ -765,8 +804,21 @@ fn native_worker_close_holds_pin_and_credit_before_and_after_physical_closure() 
         read.file().unwrap(),
         &poller.fixture.directory.0.join("a".repeat(64)),
     );
+    let reader = read.reader();
+    target.select(&mut poller, move |op, _| {
+        op.kind == Some(OperationKind::Close) && op.reader == Some(reader)
+    });
+
+    // Another close on the same entry must bypass both gates.
+    let other = poller.fixture.open_read();
+    let other_reader = other.reader();
+    poller.fixture.server.retire(Closing::Read(other)).unwrap();
+    assert!(
+        target.id.get().is_none(),
+        "selected the other reader's close"
+    );
     assert!(poller.response(a).ends_with(b"\r\n\r\nold"));
-    poller.until(|_| before.entered());
+    poller.until(|p| before.entered() && p.fixture.server.engine.reader(other_reader).is_none());
     descriptor.assert_open();
     assert_eq!(poller.fixture.server.engine.readers().count(), 1);
     assert_eq!(poller.fixture.server.engine.operations().available, 7);
@@ -921,10 +973,7 @@ fn run_fatal_child(mode: &str) {
     let worker_marker = marker.clone();
     let worker_panic = mode == "worker";
 
-    // The PUT runs setup, body write, then publication. Hold setup or panic after publication.
-    let trigger_operation_index = if worker_panic { 2 } else { 0 };
-    let calls = Arc::new(AtomicUsize::new(0));
-    let executed = Arc::clone(&calls);
+    let target = OperationTarget::default();
     let store = PathBuf::from(std::env::var_os("KUNA_NATIVE_FATAL_STORE").unwrap());
     fs::create_dir(&store).unwrap();
     let fixture = Fixture::in_directory(4096, OwnedDirectory(store));
@@ -932,14 +981,12 @@ fn run_fatal_child(mode: &str) {
         Controls::default()
     } else {
         Controls {
-            after_execute: Some(Arc::new(move |_| {
-                if executed.fetch_add(1, Ordering::Relaxed) == trigger_operation_index {
-                    fs::write(&worker_marker, b"filesystem owner reached").unwrap();
-                    if worker_panic {
-                        panic!("injected worker panic after publication");
-                    }
-                    held.hold();
+            after_execute: Some(target.on_match(move |_| {
+                fs::write(&worker_marker, b"filesystem owner reached").unwrap();
+                if worker_panic {
+                    panic!("injected worker panic after publication");
                 }
+                held.hold();
             })),
             ..Controls::default()
         }
@@ -968,6 +1015,12 @@ fn run_fatal_child(mode: &str) {
         return;
     }
 
+    let kind = if worker_panic {
+        OperationKind::Publish
+    } else {
+        OperationKind::Setup
+    };
+    target.select_key(&mut poller, kind, key());
     install_fatal_hook();
     let _peer = poller.request("PUT", b'a', 3, b"old");
     if worker_panic {

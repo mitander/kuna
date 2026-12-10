@@ -96,24 +96,20 @@ fn protected_operator_diagnosis() {
         let mut fixture = Fixture::new(106);
         fixture.put(b"old");
         let close = Arc::new(Gate::default());
-        let held = Arc::clone(&close);
-
-        // Seeding precedes worker startup: open, verify and stream precede the fourth job, close.
-        let count = AtomicUsize::new(0);
+        let target = OperationTarget::default();
         let mut poller = PollFixture::start(
             fixture,
             Controls {
-                after_execute: Some(Arc::new(move |_| {
-                    if count.fetch_add(1, Ordering::Relaxed) == 3 {
-                        held.hold();
-                    }
-                })),
+                after_execute: Some(target.hold(&close)),
                 ..Controls::default()
             },
         );
         let _release = Release(Arc::clone(&close));
         let path = enable(&mut poller);
 
+        target.select(&mut poller, |op, name| {
+            op.kind == Some(OperationKind::Close) && op.reader.is_some() && name == key()
+        });
         let read = poller.request("GET", b'a', 0, b"");
         assert!(poller.response(read).ends_with(b"\r\n\r\nold"));
         poller.until(|_| close.entered());

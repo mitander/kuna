@@ -19,7 +19,12 @@ use crate::files::Files;
 /// Production aliases DiskExecutor directly to Executor, with no optional executor or dispatch.
 pub(crate) struct DiskExecutor {
     backend: Backend,
+    /// Observe the prepared operation on the owner thread before a native worker can start it.
+    pub(crate) observe_offer: Option<OfferObserver>,
 }
+
+/// Test-only selection by immutable Engine facts, not permission to issue or settle work.
+pub(crate) type OfferObserver = Box<dyn Fn(&kuna_engine::Engine, kuna_engine::OperationId) + Send>;
 
 enum Backend {
     Native(Executor),
@@ -38,7 +43,10 @@ struct Controlled {
 
 impl From<Executor> for DiskExecutor {
     fn from(executor: Executor) -> Self {
-        Self { backend: Backend::Native(executor) }
+        Self {
+            backend: Backend::Native(executor),
+            observe_offer: None,
+        }
     }
 }
 
@@ -58,6 +66,7 @@ impl DiskExecutor {
         let (wake_reader, wake_writer) = UnixStream::pair().unwrap();
         wake_reader.set_nonblocking(true).unwrap();
         Self {
+            observe_offer: None,
             backend: Backend::Controlled(Controlled {
                 jobs: VecDeque::with_capacity(kuna_engine::OPERATIONS_MAX),
                 events: VecDeque::with_capacity(2 * kuna_engine::OPERATIONS_MAX),

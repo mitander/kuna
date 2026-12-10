@@ -125,16 +125,13 @@ fn finish_tail(
 fn exercise(schedule: Schedule) {
     let gate = Arc::new(Gate::default());
     let held = Arc::clone(&gate);
-    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let hold_next = Arc::clone(&armed);
+    let target = OperationTarget::default();
     let (worker, held_operation) = mpsc::sync_channel(1);
     let suppress_wake = schedule == Schedule::NoWakeHint;
     let (mut poller, mut peers) = four_uploads(Controls {
-        after_execute: Some(Arc::new(move |operation| {
-            if hold_next.swap(false, Ordering::AcqRel) {
-                worker.send(operation).unwrap();
-                held.hold();
-            }
+        after_execute: Some(target.on_match(move |operation| {
+            worker.send(operation).unwrap();
+            held.hold();
         })),
         suppress_wake,
         ..Controls::default()
@@ -147,11 +144,10 @@ fn exercise(schedule: Schedule) {
             upload_progress(c).is_some_and(|upload| upload.written_bytes == count)
         })
     });
-    let private = poller
-        .fixture
-        .private_path(upload_progress(&poller.connections[0]).unwrap().entry);
+    let upload = upload_progress(&poller.connections[0]).unwrap();
+    let private = poller.fixture.private_path(upload.entry);
 
-    armed.store(true, Ordering::Release);
+    target.select_write(&mut poller, upload.id, 3);
     peers[0].write_all(b"d").unwrap();
     poller.until(|_| gate.entered());
     assert_eq!(

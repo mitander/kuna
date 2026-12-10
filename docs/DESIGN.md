@@ -285,10 +285,10 @@ the driver to copy into connection-owned output. That copy lets a slow socket ho
 without holding a disk buffer. Cancellation suppresses delivery but not settlement: `apply_read`
 returns the pin and descriptor to the caller. The worker closes the descriptor, but only
 `apply_close` releases the pin. The
-[native close test](../crates/kuna-server/src/server/native_tests/workers.rs#L716) pauses between
-those steps and checks that the pin, operation credit and old version's storage charge are still
-held. An unissued open or descriptor-free failed read can release its pin without a close job.
-Private close fences the key until applied. Read close needs only its pin.
+[native close test](../crates/kuna-server/src/server/native_tests/workers.rs) pauses between those
+steps and checks that the pin, operation credit and old version's storage charge are still held. An
+unissued open or descriptor-free failed read can release its pin without a close job. Private close
+fences the key until applied. Read close needs only its pin.
 
 ### HTTP continuations and passive maintenance
 

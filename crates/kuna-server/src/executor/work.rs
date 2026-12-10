@@ -69,6 +69,11 @@ impl DiskJob {
         engine: &mut kuna_engine::Engine,
         executor: &mut super::DiskExecutor,
     ) -> Result<OperationId, (kuna_engine::OperationError, Self)> {
+        #[cfg(test)]
+        if let Some(observe) = &executor.observe_offer {
+            observe(engine, self.id());
+        }
+
         macro_rules! offer {
             ($job:expr, $variant:ident) => {
                 engine

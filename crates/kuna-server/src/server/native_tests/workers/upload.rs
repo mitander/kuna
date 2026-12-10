@@ -29,6 +29,7 @@ fn native_worker_waiting_close_claims_the_setup_credit_before_a_buffered_write()
         },
         Controls {
             after_started: Some(Arc::new(move |_| {
+                // Hold the next job regardless of kind: this history tests which job wins the credit.
                 match count.fetch_add(1, Ordering::Relaxed) {
                     0 => held_setup.hold(),
                     1 => held_next.hold(),
@@ -157,15 +158,9 @@ fn native_upload_progress_does_not_extend_the_request_deadline() {
 fn native_worker_pending_write_counts_received_bytes_for_eof_but_only_applied_bytes_for_progress() {
     for declared in [4, 8] {
         let gate = Arc::new(Gate::default());
-        let held = Arc::clone(&gate);
-        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let hold_next = Arc::clone(&armed);
+        let target = OperationTarget::default();
         let mut poller = PollFixture::new(Controls {
-            after_execute: Some(Arc::new(move |_| {
-                if hold_next.swap(false, Ordering::AcqRel) {
-                    held.hold();
-                }
-            })),
+            after_execute: Some(target.hold(&gate)),
             ..Controls::default()
         });
         let _release = Release(Arc::clone(&gate));
@@ -173,7 +168,7 @@ fn native_worker_pending_write_counts_received_bytes_for_eof_but_only_applied_by
         let private = wait_for_upload_prefix(&mut poller, b"abc");
         let upload = poller.fixture.server.engine.uploads().next().unwrap();
 
-        armed.store(true, Ordering::Release);
+        target.select_write(&mut poller, upload.id(), 3);
         peer.write_all(b"d").unwrap();
         poller.until(|_| gate.entered());
         let view = poller

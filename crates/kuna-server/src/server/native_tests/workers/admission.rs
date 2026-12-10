@@ -43,28 +43,13 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
         seed(&mut fixture);
 
         let before_unlink = Arc::new(Gate::default());
-        let started_gate = Arc::clone(&before_unlink);
         let before_return = Arc::new(Gate::default());
-        let return_gate = Arc::clone(&before_return);
-        let unlink_id = Arc::new(Mutex::new(None));
-        let started_unlink_id = Arc::clone(&unlink_id);
-        let return_unlink_id = Arc::clone(&unlink_id);
-        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let worker_armed = Arc::clone(&armed);
+        let target = OperationTarget::default();
         let mut poller = PollFixture::start(
             fixture,
             Controls {
-                after_started: Some(Arc::new(move |id| {
-                    if worker_armed.swap(false, Ordering::AcqRel) {
-                        *started_unlink_id.lock().unwrap() = Some(id);
-                        started_gate.hold();
-                    }
-                })),
-                after_execute: Some(Arc::new(move |id| {
-                    if *return_unlink_id.lock().unwrap() == Some(id) {
-                        return_gate.hold();
-                    }
-                })),
+                after_started: Some(target.hold(&before_unlink)),
+                after_execute: Some(target.hold(&before_return)),
                 ..Controls::default()
             },
         );
@@ -72,6 +57,7 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
         let _release_before_unlink = Release(Arc::clone(&before_unlink));
         let _release_before_return = Release(Arc::clone(&before_return));
 
+        target.select_key(&mut poller, OperationKind::Evict, object(b'a'));
         let mut sender = poller.request("PUT", b'e', 50, b"keep");
         poller.until(|poller| {
             poller.connections.iter().any(|connection| {
@@ -83,7 +69,6 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
         // Four 49-byte complete values plus one 98-byte full reservation fill 294 bytes.
         poller.fixture.assert_charges(98, 196);
 
-        armed.store(true, Ordering::Release);
         let payload = [b'f'; 98];
         let incoming = poller.request("PUT", b'f', 98, if cancelled { b"part" } else { &payload });
         poller.until(|_| before_unlink.entered());
@@ -96,7 +81,7 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
             .pressure_admission
             .unwrap()
             .pending;
-        assert!(pending_unlink.is_some());
+        assert_eq!(pending_unlink, Some(*target.id.get().unwrap()));
         let view = operator::capture(&mut poller, &operator_path);
         assert!(!view["engine"]["pressure_admission"].is_null());
         assert!(
