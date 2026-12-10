@@ -226,25 +226,7 @@ impl Operator {
                 *used_bytes += count;
                 let received = &connection.request_prefix[..*used_bytes];
                 if let Some(head_bytes) = protocol::complete_head_bytes(received) {
-                    let inspection = match protocol::parse(&received[..head_bytes]) {
-                        Err(_) => Err(response::INVALID_REQUEST),
-                        Ok(head) => match protocol::route(head.target) {
-                            Ok(Route::Inspection(slot)) => {
-                                if head.method != Method::Get
-                                    || head.content_length.unwrap_or(0) != 0
-                                {
-                                    Err(response::METHOD_NOT_ALLOWED)
-                                } else if received.len() != head_bytes {
-                                    Err(response::INVALID_BODY)
-                                } else {
-                                    Ok(slot)
-                                }
-                            }
-                            _ => Err(response::NOT_FOUND),
-                        },
-                    };
-
-                    match inspection {
+                    match classify_operator_head(received, head_bytes) {
                         Ok(slot) => {
                             let views = std::array::from_fn(|slot| {
                                 server.connection_view(slot, &connections[slot])
@@ -274,6 +256,23 @@ impl Operator {
         }
         Ok(ConnectionAction::KeepOpen)
     }
+}
+
+fn classify_operator_head(
+    received: &[u8],
+    head_bytes: usize,
+) -> Result<usize, response::Message<'static>> {
+    let head = protocol::parse(&received[..head_bytes]).map_err(|_| response::INVALID_REQUEST)?;
+    let Ok(Route::Inspection(slot)) = protocol::route(head.target) else {
+        return Err(response::NOT_FOUND);
+    };
+    if head.method != Method::Get || head.content_length.unwrap_or(0) != 0 {
+        return Err(response::METHOD_NOT_ALLOWED);
+    }
+    if received.len() != head_bytes {
+        return Err(response::INVALID_BODY);
+    }
+    Ok(slot)
 }
 
 #[cfg(test)]

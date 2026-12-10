@@ -55,6 +55,54 @@ pub(super) fn capture(poller: &mut PollFixture, path: &std::path::Path) -> serde
 }
 
 #[test]
+#[ignore = "real Unix socket operator routing: cargo xtask native"]
+fn native_operator_complete_head_selects_page_or_first_rejection() {
+    let mut poller = PollFixture::new(Controls::default());
+    let path = enable(&mut poller);
+    let bytes = response(&mut poller, request(&path, "/_inspect?slot=2"));
+    assert!(bytes.starts_with(b"HTTP/1.1 200 "));
+    let head_bytes = protocol::complete_head_bytes(&bytes).unwrap();
+    let page: serde_json::Value = serde_json::from_slice(&bytes[head_bytes..]).unwrap();
+    assert_eq!(page["core"]["entries"][0]["slot"], 2);
+
+    for (input, status, body) in [
+        (
+            "POST / HTTP/1.1\r\nContent-Length: bad\r\n\r\nx",
+            400,
+            "invalid request\n",
+        ),
+        (
+            "POST / HTTP/1.1\r\nContent-Length: 1\r\n\r\nx",
+            404,
+            "not found\n",
+        ),
+        ("GET /_inspect?slot=no HTTP/1.1\r\n\r\n", 404, "not found\n"),
+        ("POST /_inspect HTTP/1.1\r\n\r\nx", 405, ""),
+        (
+            "GET /_inspect HTTP/1.1\r\nContent-Length: 1\r\n\r\nx",
+            405,
+            "",
+        ),
+        (
+            "GET /_inspect HTTP/1.1\r\nContent-Length: 0\r\n\r\nx",
+            400,
+            "",
+        ),
+    ] {
+        let mut peer = UnixStream::connect(&path).unwrap();
+        peer.write_all(input.as_bytes()).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let bytes = response(&mut poller, peer);
+        assert!(
+            bytes.starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
+            "{input:?}"
+        );
+        let head_bytes = protocol::complete_head_bytes(&bytes).unwrap();
+        assert_eq!(&bytes[head_bytes..], body.as_bytes(), "{input:?}");
+    }
+}
+
+#[test]
 #[ignore = "real fragmented operator input and applied upload progress: cargo xtask native"]
 fn native_operator_partial_inspection_captures_current_data_at_header_completion() {
     let mut poller = PollFixture::new(Controls::default());
