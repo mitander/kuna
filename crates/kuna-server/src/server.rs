@@ -79,6 +79,8 @@ struct Server {
     event_position: u64,
     io_failure_count: u64,
     last_io_failure: Option<&'static str>,
+    #[cfg(test)]
+    poll_probe: Option<native_tests::PollProbe>,
 }
 
 /// Recovers owned storage, starts bounded workers, then opens the selected local listener.
@@ -152,6 +154,8 @@ impl Server {
             event_position: 0,
             io_failure_count: 0,
             last_io_failure: None,
+            #[cfg(test)]
+            poll_probe: None,
         }
     }
 
@@ -199,26 +203,29 @@ impl Server {
         let mut has_ready_work = self.cleanup_remaining > 0;
         for (index, connection) in connections.iter().enumerate() {
             if let Some(request) = &connection.request {
-                poll_fds[index + 1] = PollFd::new(
-                    &request.socket,
-                    match &request.phase {
-                        Phase::Response(_) => PollFlags::OUT,
-                        Phase::Send(download)
-                            if download.output.sent_bytes < download.output.used_bytes
-                                || has_operation_credit =>
-                        {
-                            PollFlags::OUT
-                        }
-                        Phase::Headers { .. } => PollFlags::IN,
-                        Phase::Upload(Upload { progress, .. })
-                            if progress.buffered_bytes == 0
-                                && progress.written_bytes < progress.body_bytes =>
-                        {
-                            PollFlags::IN
-                        }
-                        _ => PollFlags::empty(),
-                    },
-                );
+                let interest = match &request.phase {
+                    Phase::Response(_) => PollFlags::OUT,
+                    Phase::Send(download)
+                        if download.output.sent_bytes < download.output.used_bytes
+                            || has_operation_credit =>
+                    {
+                        PollFlags::OUT
+                    }
+                    Phase::Headers { .. } => PollFlags::IN,
+                    Phase::Upload(Upload { progress, .. })
+                        if progress.buffered_bytes == 0
+                            && progress.written_bytes < progress.body_bytes =>
+                    {
+                        PollFlags::IN
+                    }
+                    _ => PollFlags::empty(),
+                };
+                #[cfg(test)]
+                let interest = self
+                    .poll_probe
+                    .as_mut()
+                    .map_or(interest, |probe| probe.register(index, interest));
+                poll_fds[index + 1] = PollFd::new(&request.socket, interest);
                 has_ready_work |= has_operation_credit
                     && match &request.phase {
                         Phase::Verify(_) | Phase::CreatingUpload(_) => true,
@@ -241,8 +248,18 @@ impl Server {
             },
         };
 
+        #[cfg(test)]
+        if let Some(probe) = &mut self.poll_probe {
+            probe.before_poll();
+        }
         match poll(&mut poll_fds, Some(&timeout)) {
-            Ok(_) => {}
+            Ok(_ready) =>
+            {
+                #[cfg(test)]
+                if let Some(probe) = &mut self.poll_probe {
+                    probe.record(&poll_fds, timeout, _ready);
+                }
+            }
             Err(rustix::io::Errno::INTR) => return Ok(()),
             Err(_) => return Err(Error::Io),
         }

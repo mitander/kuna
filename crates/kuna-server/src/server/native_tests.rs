@@ -34,6 +34,65 @@ use crate::{
     protocol,
 };
 
+/// Observes one connection across the real poll. A negative control can omit its read interest,
+/// but cannot provide readiness flags or change the driver's chosen timeout.
+pub(super) struct PollProbe {
+    slot: usize,
+    omit_read_interest: bool,
+    before_first_wait: Option<Box<dyn FnOnce() + Send>>,
+    requested: PollFlags,
+    last: Option<PollSample>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PollSample {
+    requested: PollFlags,
+    registered: PollFlags,
+    events: PollFlags,
+    wake: PollFlags,
+    timeout: Timespec,
+    ready: usize,
+}
+
+impl PollProbe {
+    /// Records the driver's interest and, for the negative control only, removes read interest.
+    pub(super) fn register(&mut self, slot: usize, interest: PollFlags) -> PollFlags {
+        if slot != self.slot {
+            return interest;
+        }
+        self.requested = interest;
+        self.registered()
+    }
+
+    fn registered(&self) -> PollFlags {
+        if self.omit_read_interest {
+            self.requested - PollFlags::IN
+        } else {
+            self.requested
+        }
+    }
+
+    /// Releases the held operation after the final queue check, not between driver turns.
+    pub(super) fn before_poll(&mut self) {
+        self.last = None;
+        if let Some(release) = self.before_first_wait.take() {
+            release();
+        }
+    }
+
+    /// Records a successful kernel return. No sample is produced by an interrupted poll.
+    pub(super) fn record(&mut self, fds: &[PollFd<'_>], timeout: Timespec, ready: usize) {
+        self.last = Some(PollSample {
+            requested: self.requested,
+            registered: self.registered(),
+            events: fds[self.slot + 1].revents(),
+            wake: fds[CONNECTION_COUNT + 1].revents(),
+            timeout,
+            ready,
+        });
+    }
+}
+
 static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct OwnedDirectory(PathBuf);

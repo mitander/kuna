@@ -1,5 +1,7 @@
 //! Upload setup under operation pressure and with delayed body input.
 
+mod progress;
+
 use super::*;
 use kuna_engine::inspection::OperationKind;
 
