@@ -176,6 +176,23 @@ struct PinnedValue {
     was_pressure_rejected: bool,
 }
 
+#[derive(PartialEq, Eq)]
+enum UploadOwner {
+    None,
+    PrivateFile,
+    WriteJob,
+    PublicationJob,
+    PublicationCompletion,
+}
+
+#[derive(PartialEq, Eq)]
+enum ReadOwner {
+    None,
+    PinnedRead,
+    CloseJob,
+    CloseCompletion,
+}
+
 // These are actual owned resources, kept apart from Model's expected upload/pin records. The
 // after-event check must still detect missing or extra owners instead of trusting this grouping.
 #[derive(Default)]
@@ -1337,21 +1354,19 @@ impl History {
         )?;
         for (pin, resources) in self.model.pinned.iter().zip(&self.execution.reads) {
             let expected = match pin {
-                None => [false; 3],
+                None => ReadOwner::None,
                 Some(pin) => match pin.close {
-                    None | Some(CloseIntent::Waiting) => [true, false, false],
-                    Some(CloseIntent::Prepared(_)) => [false, true, false],
+                    None | Some(CloseIntent::Waiting) => ReadOwner::PinnedRead,
+                    Some(CloseIntent::Prepared(_)) => ReadOwner::CloseJob,
                     Some(CloseIntent::Executed(_) | CloseIntent::Notified(_)) => {
-                        [false, false, true]
+                        ReadOwner::CloseCompletion
                     }
                 },
             };
             require(
-                [
-                    resources.read.is_some(),
-                    resources.close.is_some(),
-                    resources.completion.is_some(),
-                ] == expected,
+                resources.read.is_some() == (expected == ReadOwner::PinnedRead)
+                    && resources.close.is_some() == (expected == ReadOwner::CloseJob)
+                    && resources.completion.is_some() == (expected == ReadOwner::CloseCompletion),
                 "read resource owners",
             )?;
             if let (Some(pin), Some(read)) = (pin, &resources.read) {
@@ -1366,23 +1381,26 @@ impl History {
         }
         for (request, resources) in self.model.pending.iter().zip(&self.execution.uploads) {
             let expected = match request {
-                None => [false; 4],
+                None => UploadOwner::None,
                 Some(request) => match request.pending_io {
-                    None => [!request.is_private_closed, false, false, false],
-                    Some(PendingIo::Write { .. }) => [false, true, false, false],
+                    None if request.is_private_closed => UploadOwner::None,
+                    None => UploadOwner::PrivateFile,
+                    Some(PendingIo::Write { .. }) => UploadOwner::WriteJob,
                     Some(PendingIo::Publish { stage: PublicationStage::Queued, .. }) => {
-                        [false, false, true, false]
+                        UploadOwner::PublicationJob
                     }
-                    Some(PendingIo::Publish { .. }) => [false, false, false, true],
+                    Some(PendingIo::Publish {
+                        stage: PublicationStage::Executed { .. } | PublicationStage::Notified { .. },
+                        ..
+                    }) => UploadOwner::PublicationCompletion,
                 },
             };
             require(
-                [
-                    resources.private.is_some(),
-                    resources.write.is_some(),
-                    resources.publication.is_some(),
-                    resources.completion.is_some(),
-                ] == expected,
+                resources.private.is_some() == (expected == UploadOwner::PrivateFile)
+                    && resources.write.is_some() == (expected == UploadOwner::WriteJob)
+                    && resources.publication.is_some() == (expected == UploadOwner::PublicationJob)
+                    && resources.completion.is_some()
+                        == (expected == UploadOwner::PublicationCompletion),
                 "private resource owners",
             )?;
             if let (Some(request), Some(file)) = (request, &resources.private) {
@@ -1483,6 +1501,29 @@ mod tests {
         ));
         history.execution.reads[0].read = file;
         history.check().unwrap();
+
+        let idle_slot = read.read_index;
+        let closing_slot = 1;
+        let closing = Selection { read_index: closing_slot, ..read };
+        assert!(history.begin_read(&closing).unwrap());
+        assert!(history.end_read(&closing).unwrap());
+        history.check().unwrap();
+        assert!(history.execute_close(closing_slot).unwrap());
+        history.check().unwrap();
+
+        // The idle read must not hide an extra completion. Remove its donor intent too, so a
+        // missing completion in the donor slot cannot cause the expected resource error.
+        let closing_pin = history.model.pinned[closing_slot].take();
+        history.execution.reads[idle_slot].completion =
+            history.execution.reads[closing_slot].completion.take();
+        assert!(matches!(
+            history.check(),
+            Err(Error::Check("read resource owners"))
+        ));
+        history.execution.reads[closing_slot].completion =
+            history.execution.reads[idle_slot].completion.take();
+        history.model.pinned[closing_slot] = closing_pin;
+        history.check().unwrap();
     }
 
     fn publication_history() -> History {
@@ -1569,6 +1610,14 @@ mod tests {
             history.check(),
             Err(Error::Check("private resource owners"))
         ));
+
+        // The extra job stays extra even alongside the other upload's expected idle file.
+        history.execution.uploads[1].publication = history.execution.uploads[0].publication.take();
+        assert!(matches!(
+            history.check(),
+            Err(Error::Check("private resource owners"))
+        ));
+        history.execution.uploads[0].publication = history.execution.uploads[1].publication.take();
         history.model.pending[0] = intent;
         history.check().unwrap();
     }
@@ -1603,7 +1652,7 @@ mod tests {
     }
 
     #[test]
-    fn sim_publication_resource_checks_reject_a_private_file_in_place_of_a_job() {
+    fn sim_publication_resource_checks_reject_an_unexpected_private_file() {
         let mut history = publication_history();
         let publication = history.execution.uploads[0].publication.take();
         let physical_bytes =
@@ -1614,8 +1663,12 @@ mod tests {
             history.check(),
             Err(Error::Check("private resource owners"))
         ));
-        drop(history.execution.uploads[0].private.take());
         history.execution.uploads[0].publication = publication;
+        assert!(matches!(
+            history.check(),
+            Err(Error::Check("private resource owners"))
+        ));
+        drop(history.execution.uploads[0].private.take());
         history.check().unwrap();
     }
 
