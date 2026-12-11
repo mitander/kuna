@@ -77,6 +77,25 @@ const PLUGINS: [(&str, &str); 3] = [
     ),
 ];
 
+/// An installed tool and the runtime or plugins needed to use it.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Tool {
+    /// Local dprint binary and checksum-pinned document plugins.
+    Dprint,
+    /// Local Ruff binary for Python linting and formatting.
+    Ruff,
+    /// Rustfmt in the checkout's selected Rust toolchain.
+    Rustfmt,
+    /// Local Pyright installation and its Node.js runtime.
+    Pyright,
+}
+
+/// Tools used by both formatting modes.
+pub(super) const FORMAT_TOOLS: &[Tool] = &[Tool::Dprint, Tool::Ruff, Tool::Rustfmt];
+
+/// Tools used by the standalone Python lint and type check.
+pub(super) const PYTHON_TOOLS: &[Tool] = &[Tool::Ruff, Tool::Pyright];
+
 /// Paths to this checkout's tools. The paths alone don't mean the tools are installed or verified.
 pub(super) struct Tools {
     root: PathBuf,
@@ -97,24 +116,36 @@ impl Tools {
         }
     }
 
-    /// Checks installed tool versions and plugin checksums without installing anything.
-    /// Missing tools and version or checksum mismatches report how to run setup.
-    pub(super) fn check(&self) -> Result<(), String> {
-        for (path, expected) in [
-            (
-                self.root.join("bin/dprint"),
-                format!("dprint {DPRINT_VERSION}"),
-            ),
-            (self.ruff.clone(), format!("ruff {RUFF_VERSION}")),
-        ] {
-            let observed = capture_stdout(Command::new(path).arg("--version"))
-                .map_err(|error| format!("{error}\nRun cargo xtask setup."))?;
-            if observed != expected {
-                return Err(format!(
-                    "expected {expected}, found {observed}. Run cargo xtask setup."
-                ));
+    /// Checks only the requested local tools, without downloading or installing anything.
+    pub(super) fn check(&self, required: &[Tool]) -> Result<(), String> {
+        for tool in required {
+            match tool {
+                Tool::Dprint => self.check_dprint()?,
+                Tool::Ruff => check_version(&self.ruff, &format!("ruff {RUFF_VERSION}"))?,
+                Tool::Rustfmt => {
+                    capture_stdout(rustup_without_auto_install().args(["which", "rustfmt"]))
+                        .map_err(|error| format!("{error}\nRun cargo xtask setup."))?;
+                }
+                Tool::Pyright => self.check_pyright()?,
             }
         }
+        Ok(())
+    }
+
+    fn check_dprint(&self) -> Result<(), String> {
+        check_version(
+            &self.root.join("bin/dprint"),
+            &format!("dprint {DPRINT_VERSION}"),
+        )?;
+
+        let plugins = self.root.join("plugins");
+        for (name, digest) in PLUGINS {
+            verify_checksum(&plugins.join(name), digest)?;
+        }
+        Ok(())
+    }
+
+    fn check_pyright(&self) -> Result<(), String> {
         check_node()?;
         let observed = capture_stdout(self.pyright_command().arg("--version"))
             .map_err(|error| format!("{error}\nInstall Node.js and run cargo xtask setup."))?;
@@ -123,18 +154,11 @@ impl Tools {
                 "expected pyright {PYRIGHT_VERSION}, found {observed}. Run cargo xtask setup."
             ));
         }
-        verify_checksum(&self.root.join("pyright.tgz"), PYRIGHT_SHA256)?;
-
-        for (name, digest) in PLUGINS {
-            verify_checksum(&self.root.join("plugins").join(name), digest)?;
-        }
-        capture_stdout(rustup_without_auto_install().args(["which", "rustfmt"]))
-            .map_err(|error| format!("{error}\nRun cargo xtask setup."))?;
-        Ok(())
+        verify_checksum(&self.root.join("pyright.tgz"), PYRIGHT_SHA256)
     }
 
     /// Checks coverage tools and the active compiler's LLVM tools without downloading anything.
-    /// Ordinary checks have no instrumentation dependency and use `check` instead.
+    /// Ordinary checks have no instrumentation dependency.
     pub(super) fn check_coverage(&self) -> Result<(), String> {
         coverage_supported()?;
         let version = capture_stdout(
@@ -199,7 +223,7 @@ impl Tools {
     }
 
     /// Checks all maintained Python with the repository's strict configuration.
-    /// Requires the local tools to have passed `check`. Does not install tools or open sockets.
+    /// Requires a successful Pyright preflight. Does not install tools or open sockets.
     pub(super) fn check_python_types(&self) -> Result<(), String> {
         run(self
             .pyright_command()
@@ -292,7 +316,8 @@ pub(super) fn setup() -> Result<(), String> {
         )?;
     }
 
-    tools.check()?;
+    tools.check(FORMAT_TOOLS)?;
+    tools.check_pyright()?;
     tools.dprint("output-file-paths")
 }
 
@@ -343,6 +368,17 @@ pub(super) fn setup_mutants() -> Result<(), String> {
         .arg("cargo-mutants"))?;
 
     tools.mutants().map(|_| ())
+}
+
+fn check_version(path: &Path, expected: &str) -> Result<(), String> {
+    let observed = capture_stdout(Command::new(path).arg("--version"))
+        .map_err(|error| format!("{}: {error}\nRun cargo xtask setup.", path.display()))?;
+    if observed != expected {
+        return Err(format!(
+            "expected {expected}, found {observed}. Run cargo xtask setup."
+        ));
+    }
+    Ok(())
 }
 
 fn check_node() -> Result<(), String> {
@@ -483,10 +519,21 @@ mod tests {
     }
 
     #[test]
+    fn unit_focused_checks_require_only_the_tools_they_run() {
+        assert_eq!(FORMAT_TOOLS, [Tool::Dprint, Tool::Ruff, Tool::Rustfmt]);
+        assert_eq!(PYTHON_TOOLS, [Tool::Ruff, Tool::Pyright]);
+    }
+
+    #[test]
     fn unit_missing_tools_do_not_install() {
         let missing = env::temp_dir().join(format!("kuna-absent-tools-{}", std::process::id()));
         assert!(!missing.exists());
-        assert!(Tools::at(&missing).check().is_err());
+        let tools = Tools::at(&missing);
+        for (required, missing_tool) in [(FORMAT_TOOLS, "dprint"), (PYTHON_TOOLS, "ruff")] {
+            let error = tools.check(required).unwrap_err();
+            assert!(error.contains(missing_tool), "{error}");
+            assert!(error.contains("cargo xtask setup"), "{error}");
+        }
         assert!(Tools::at(&missing).check_coverage().is_err());
         assert!(Tools::at(&missing).mutants().is_err());
         assert!(!missing.exists());

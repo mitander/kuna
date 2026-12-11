@@ -35,6 +35,9 @@ offline Python tests, bounded simulation and a release build. No socket, client 
 this gate. [Testing](TESTING.md#required-checks-for-a-change) lists the additional checks by change
 type.
 
+After setup, `fmt` and `fmt-check` don't need Node or Pyright. `python-check` needs Ruff and Pyright
+with Node.js 22+, but not rustfmt, dprint or its plugins.
+
 | Focused command                    | What it checks                                                                                         |
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | `cargo xtask fmt-check`            | Formatting, Python lints and shell syntax                                                              |

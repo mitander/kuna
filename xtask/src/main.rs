@@ -71,7 +71,7 @@ fn execute() -> Result<(), String> {
         "docs-check" => check_documentation(),
         "python-check" => {
             let tools = tools::Tools::local();
-            tools.check()?;
+            tools.check(tools::PYTHON_TOOLS)?;
             run(Command::new(&tools.ruff).args(["check", "tests", "config"]))?;
             tools.check_python_types()
         }
@@ -138,8 +138,10 @@ fn execute() -> Result<(), String> {
 }
 
 fn check_ci() -> Result<(), String> {
+    let tools = tools::Tools::local();
+    tools.check(&[tools::Tool::Pyright])?;
     format(FormatMode::Check)?;
-    tools::Tools::local().check_python_types()?;
+    tools.check_python_types()?;
 
     // Cargo 1.100's build.warnings=deny does not fail raw JSON diagnostic runs. Keep
     // compiler warning denial so the gate remains strict regardless of output format.
@@ -203,7 +205,7 @@ fn mutation_command(tool: &Path, arguments: &[String]) -> Command {
 
 fn format(mode: FormatMode) -> Result<(), String> {
     let tools = tools::Tools::local();
-    tools.check()?;
+    tools.check(tools::FORMAT_TOOLS)?;
 
     for mut command in format_commands(mode, &tools) {
         run(&mut command)?;
