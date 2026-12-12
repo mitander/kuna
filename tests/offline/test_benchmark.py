@@ -6,25 +6,17 @@ import io
 import itertools
 import json
 import os
-import subprocess
-import sys
 import tempfile
 import unittest
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from kuna_tooling.benchmark.campaign import (
-    AllocationCapture,
-    benchmark,
-    capture,
-    require_bounded_allocations,
-)
-from kuna_tooling.benchmark.campaign import (
-    main as benchmark_main,
-)
+from kuna_tooling.benchmark import campaign
+from kuna_tooling.benchmark.campaign import AllocationCapture
 from kuna_tooling.benchmark.evidence import verify_benchmark
 from kuna_tooling.benchmark.workload import (
     ExpectedValue,
@@ -35,100 +27,46 @@ from kuna_tooling.benchmark.workload import (
 from kuna_tooling.evidence_json import object_record
 from kuna_tooling.http_wire import ResponseObservation, request_connection
 
+from offline.import_isolation import assert_import_isolated
+
 
 class BenchmarkScheduleTests(unittest.TestCase):
     def test_campaign_import_does_not_load_client_or_capacity_scenarios(self) -> None:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import sys; import kuna_tooling.benchmark.campaign; "
-                "unexpected = {'kuna_tooling.client', 'kuna_tooling.trace_proxy', "
-                "'kuna_tooling.benchmark.capacity.trial'} & sys.modules.keys(); "
-                "raise SystemExit(str(unexpected) if unexpected else 0)",
-            ],
-            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
+        assert_import_isolated(
+            "import kuna_tooling.benchmark.campaign",
+            forbidden={
+                "kuna_tooling.client",
+                "kuna_tooling.trace_proxy",
+                "kuna_tooling.benchmark.capacity.trial",
+            },
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_allocation_failure_retains_captures_and_retires_the_daemon(self) -> None:
-        initial: AllocationCapture = {
-            "application_allocations": 100,
-            "application_allocated_bytes": 1000,
-        }
-        final: AllocationCapture = {
-            "application_allocations": 105,
-            "application_allocated_bytes": 1256,
-        }
-
-        def successful(
-            _port: int,
-            _pid: int,
-            _size_bytes: int,
-            _concurrency: int,
-            operation_count: int,
-            _method: str,
-            **_options: object,
-        ) -> dict[str, object]:
-            return {"successful": operation_count}
-
-        with tempfile.TemporaryDirectory() as directory:
-            evidence = Path(directory)
-            with (
-                patch("kuna_tooling.benchmark.campaign.Daemon") as daemon,
-                patch("kuna_tooling.benchmark.campaign.capture", side_effect=[initial, final]),
-                patch(
-                    "kuna_tooling.benchmark.campaign.workload", side_effect=successful
-                ) as workloads,
-                self.assertRaisesRegex(
-                    RuntimeError, "allocator delta outside bounded runtime budget"
-                ),
-            ):
-                benchmark(evidence)
-
-            # All 15 non-pressure windows share one daemon and one total allocation budget.
-            self.assertEqual(workloads.call_count, 15)
-            daemon.return_value.stop.assert_called_once()
-            self.assertEqual(
-                json.loads((evidence / "bench-initial-capture-False.json").read_text()), initial
-            )
-            self.assertEqual(json.loads((evidence / "bench-capture-False.json").read_text()), final)
-            self.assertFalse((evidence / "benchmark.json").exists())
 
     def test_allocation_budget_allows_only_bounded_cached_worker_contexts(self) -> None:
         initial: AllocationCapture = {
             "application_allocations": 100,
             "application_allocated_bytes": 1000,
         }
-        for allocation_count_delta, allocated_bytes_delta in ((0, 0), (3, 192), (4, 256)):
-            with self.subTest(
-                count_delta=allocation_count_delta, bytes_delta=allocated_bytes_delta
-            ):
-                require_bounded_allocations(
-                    initial,
-                    {
-                        "application_allocations": 100 + allocation_count_delta,
-                        "application_allocated_bytes": 1000 + allocated_bytes_delta,
-                    },
-                )
-        for allocation_count_delta, allocated_bytes_delta in ((5, 256), (4, 257), (-1, 0), (0, -1)):
-            with (
-                self.subTest(count_delta=allocation_count_delta, bytes_delta=allocated_bytes_delta),
-                self.assertRaisesRegex(
-                    RuntimeError, "allocator delta outside bounded runtime budget"
-                ),
-            ):
-                require_bounded_allocations(
-                    initial,
-                    {
-                        "application_allocations": 100 + allocation_count_delta,
-                        "application_allocated_bytes": 1000 + allocated_bytes_delta,
-                    },
-                )
+        for calls, size, allowed in (
+            (0, 0, True),
+            (3, 192, True),
+            (4, 256, True),
+            (5, 256, False),
+            (4, 257, False),
+            (-1, 0, False),
+            (0, -1, False),
+        ):
+            final: AllocationCapture = {
+                "application_allocations": initial["application_allocations"] + calls,
+                "application_allocated_bytes": initial["application_allocated_bytes"] + size,
+            }
+            with self.subTest(calls=calls, size=size):
+                if allowed:
+                    campaign.require_bounded_allocations(initial, final)
+                else:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "allocator delta outside bounded runtime budget"
+                    ):
+                        campaign.require_bounded_allocations(initial, final)
 
 
 class BenchmarkCommandTests(unittest.TestCase):
@@ -139,22 +77,21 @@ class BenchmarkCommandTests(unittest.TestCase):
         cleanup.enter_context(
             patch.dict(os.environ, {"KUNA_BENCH_REPETITIONS": "1", "KUNA_BENCH_STANDALONE": "0"})
         )
-        self.daemon = cleanup.enter_context(patch("kuna_tooling.benchmark.campaign.Daemon"))
-        cleanup.enter_context(
-            patch(
-                "kuna_tooling.benchmark.campaign.capture",
+        self.daemon = cleanup.enter_context(patch.object(campaign, "Daemon"))
+        self.capture = cleanup.enter_context(
+            patch.object(
+                campaign,
+                "capture",
                 return_value={"application_allocations": 0, "application_allocated_bytes": 0},
             )
         )
-        cleanup.enter_context(
-            patch("kuna_tooling.benchmark.campaign.workload", side_effect=self.observed)
+        self.workloads = cleanup.enter_context(
+            patch.object(campaign, "workload", side_effect=self._observed_window)
         )
-        cleanup.enter_context(
-            patch("kuna_tooling.benchmark.campaign.measurement_identity", return_value={})
-        )
+        cleanup.enter_context(patch.object(campaign, "measurement_identity", return_value={}))
 
-    def observed(
-        self,
+    @staticmethod
+    def _observed_window(
         port: int,
         pid: int,
         size_bytes: int,
@@ -212,8 +149,31 @@ class BenchmarkCommandTests(unittest.TestCase):
     def run_command(self, name: str = "run") -> Path:
         evidence = self.root / name
         with patch.dict(os.environ, {"KUNA_ARTIFACT_DIR": str(evidence)}):
-            benchmark_main()
+            campaign.main()
         return evidence
+
+    def test_allocation_failure_retains_captures_and_retires_the_daemon(self) -> None:
+        initial: AllocationCapture = {
+            "application_allocations": 100,
+            "application_allocated_bytes": 1000,
+        }
+        final: AllocationCapture = {
+            "application_allocations": 105,
+            "application_allocated_bytes": 1256,
+        }
+
+        self.capture.side_effect = [initial, final]
+        with self.assertRaisesRegex(RuntimeError, "allocator delta outside bounded runtime budget"):
+            campaign.benchmark(self.root)
+
+        # All 15 non-pressure windows share one daemon and one total allocation budget.
+        self.assertEqual(self.workloads.call_count, 15)
+        self.daemon.return_value.stop.assert_called_once()
+        self.assertEqual(
+            json.loads((self.root / "bench-initial-capture-False.json").read_text()), initial
+        )
+        self.assertEqual(json.loads((self.root / "bench-capture-False.json").read_text()), final)
+        self.assertFalse((self.root / "benchmark.json").exists())
 
     def test_completion_follows_live_acceptance_and_all_daemon_retirement(self) -> None:
         accepted: list[int] = []
@@ -229,7 +189,7 @@ class BenchmarkCommandTests(unittest.TestCase):
             accepted.append(len(repetitions))
 
         with (
-            patch("kuna_tooling.benchmark.campaign.verify_benchmark", side_effect=accept),
+            patch.object(campaign, "verify_benchmark", accept),
             patch("kuna_tooling.benchmark.capacity.trial.capacity") as capacity,
         ):
             del os.environ["KUNA_BENCH_STANDALONE"]
@@ -308,68 +268,82 @@ class BenchmarkCommandTests(unittest.TestCase):
                     len(list(evidence.glob("bench-repeat-*/benchmark.json"))), expected
                 )
 
-    def test_bad_live_facts_prevent_completion(self) -> None:
-        # Internally consistent unique-key work still fails the independent hot-set
-        # requirement. Matching derived counters must not hide the wrong workload.
-        unique_only = {
-            "unique_keys": 128,
-            "size_distribution": [{"body_bytes": 65536, "objects": 128}],
-            "unique_body_bytes": 65536 * 128,
-            "retained_payload_bytes": 65536 * 128,
-            "expected_digest_bytes": 128 * 32,
-            "reused_operations": 0,
-            "repeated_put_attempts": 0,
-        }
-        cases: tuple[tuple[int, str, dict[str, object]], ...] = (
-            (0, "outcome accounting", {"admitted": {"confirmed": 0, "unknown": 0}}),
-            (
-                12,
-                "cardinality/size/reuse",
-                {"workload": {**unique_only, "first_offered_put_keys": 128}},
-            ),
-            (
-                13,
-                "cardinality/size/reuse",
-                {"workload": {**unique_only, "first_offered_put_keys": 0}},
-            ),
-            (0, "cardinality/size/reuse", {"workload": {"expected_digest_bytes": 0}}),
-            (14, "cold-page advice", {"workload": {"page_advice_files": 0}}),
-            (16, "matched inspection pair", {"initial_store": "retained"}),
-            (16, "inspection-on count", {"inspection_count": 383, "inspection_p99_ms": 1.0}),
-            (16, "inspection-on count", {"inspection_count": 0, "inspection_p99_ms": None}),
-            (15, "inspection-off count", {"inspection_count": 1, "inspection_p99_ms": 1.0}),
-            (0, "workload differs", {"operations": 0}),
-        )
-        for case, (index, error, fields) in enumerate(cases):
+    def _retired_windows(self) -> list[dict[str, object]]:
+        # Save healthy diagnostics once. Mutate only the live results given to the command.
+        repetition = self.root / "run/bench-repeat-0"
+        repetition.mkdir(parents=True)
+        windows = campaign.benchmark(repetition)
+        self.assertEqual(self.daemon.return_value.start.call_count, 3)
+        self.assertEqual(self.daemon.return_value.stop.call_count, 3)
+        return [dict(window) for window in windows]
 
-            def changed(
-                evidence: Path, *, index: int = index, fields: dict[str, object] = fields
-            ) -> list[dict[str, object]]:
-                # Leave saved diagnostics healthy. The executing command must reject
-                # these bad live facts without relying on a later file reread.
-                windows = [dict(window) for window in benchmark(evidence)]
-                if "workload" in fields:
-                    windows[index]["workload"] = {
-                        **object_record(windows[index]["workload"]),
-                        **object_record(fields["workload"]),
-                    }
-                else:
-                    windows[index].update(fields)
-                return windows
+    def assert_rejected(self, windows: list[dict[str, object]], error: str) -> None:
+        with (
+            patch.object(campaign, "benchmark", return_value=windows),
+            self.assertRaisesRegex(ValueError, error),
+        ):
+            self.run_command()
+        self.assertFalse((self.root / "run/benchmark-completed.json").exists())
+        self.assertTrue((self.root / "run/bench-repeat-0/bench-capture-False.json").exists())
+
+    def test_bad_live_facts_prevent_completion(self) -> None:
+        windows = self._retired_windows()
+        transfer = next(window for window in windows if window["size_bytes"] == 4096)
+        transfer_workload = object_record(transfer["workload"])
+        (cold,) = (
+            window
+            for window in windows
+            if window["method"] == "GET"
+            and window["operations"] == 16
+            and window["size_bytes"] == 1048576
+        )
+        cold_workload = object_record(cold["workload"])
+        inspection = {window["inspection"]: window for window in windows if window["pressure"]}
+
+        cases: tuple[tuple[dict[str, object], str, dict[str, object]], ...] = (
+            (transfer, "outcome accounting", {"admitted": {"confirmed": 0, "unknown": 0}}),
+            (transfer, "workload differs", {"operations": 0}),
+            (transfer_workload, "cardinality/size/reuse", {"expected_digest_bytes": 0}),
+            (cold_workload, "cold-page advice", {"page_advice_files": 0}),
+            (cold_workload, "invalid observation count", {"page_advice_files": True}),
+            (cold, "invalid observation count", {"concurrency": True}),
+            (inspection[True], "workload differs", {"inspection": 1}),
+            (inspection[False], "matched inspection pair", {"comparison": "pressure"}),
+            (inspection[True], "matched inspection pair", {"initial_store": "retained"}),
+            (
+                inspection[True],
+                "inspection-on count",
+                {"inspection_count": 383, "inspection_p99_ms": 1.0},
+            ),
+            (
+                inspection[True],
+                "inspection-on count",
+                {"inspection_count": 0, "inspection_p99_ms": None},
+            ),
+            (
+                inspection[False],
+                "inspection-off count",
+                {"inspection_count": 1, "inspection_p99_ms": 1.0},
+            ),
+        )
+        for target, error, fields in cases:
+            with self.subTest(fields=fields), patch.dict(target, fields):
+                self.assert_rejected(windows, error)
+
+    def test_hot_set_requires_reuse_of_sixteen_distinct_paths(self) -> None:
+        windows = self._retired_windows()
+        hot = {window["method"]: window for window in windows if window["operations"] == 128}
+        for method in ("PUT", "GET"):
+            # Internally consistent unique-key work must still fail the hot-set requirement.
+            unique_only = self._observed_window(0, 0, 65536, 8, 128, method, key_count=128)
+            with self.subTest(method=method, keys=128), patch.dict(hot[method], unique_only):
+                self.assert_rejected(windows, "cardinality/size/reuse")
 
             with (
-                self.subTest(index=index, fields=fields),
-                patch("kuna_tooling.benchmark.campaign.benchmark", side_effect=changed),
-                self.assertRaisesRegex(ValueError, error),
+                self.subTest(method=method, keys=1),
+                patch.dict(hot[method], self._collapsed_hot_set(method)),
             ):
-                self.run_command(str(case))
-            self.assertFalse((self.root / str(case) / "benchmark-completed.json").exists())
-            self.assertTrue(
-                (self.root / str(case) / "bench-repeat-0/bench-capture-False.json").exists()
-            )
-        self.assertEqual(
-            self.daemon.return_value.start.call_count, self.daemon.return_value.stop.call_count
-        )
+                self.assert_rejected(windows, "cardinality/size/reuse")
 
     def _collapsed_hot_set(self, method: str) -> WorkloadResult:
         timed_path: str | None = None
@@ -394,13 +368,10 @@ class BenchmarkCommandTests(unittest.TestCase):
             return ResponseObservation(201, 0, hashlib.sha256(b"").digest())
 
         with (
-            patch(
-                "kuna_tooling.benchmark.workload.concurrent.futures.ThreadPoolExecutor"
-            ) as executor,
-            patch("kuna_tooling.benchmark.workload.request", side_effect=receive),
+            patch.object(ThreadPoolExecutor, "map", side_effect=map_to_first_path),
+            patch("kuna_tooling.benchmark.workload.request", receive),
             patch("kuna_tooling.benchmark.workload.process_usage", return_value={"cpu_seconds": 0}),
         ):
-            executor.return_value.__enter__.return_value.map.side_effect = map_to_first_path
             result = workload(0, 0, 65536, 8, 128, method, key_count=16)
 
         self.assertEqual(result["successful"], 128)
@@ -410,44 +381,18 @@ class BenchmarkCommandTests(unittest.TestCase):
         self.assertEqual(len(payload_digests), 16 if method == "GET" else 1)
         return result
 
-    def test_successful_one_path_hot_set_prevents_completion(self) -> None:
-        for window_index, method in ((12, "PUT"), (13, "GET")):
+    def test_incomplete_or_reordered_windows_prevent_completion(self) -> None:
+        windows = self._retired_windows()
+        self.assert_rejected([], "incomplete benchmark windows")
+        self.assert_rejected(
+            [w for w in windows if not w["inspection"]], "incomplete benchmark windows"
+        )
+        self.assert_rejected(list(reversed(windows)), "workload differs")
 
-            def run_with_collapsed_hot_set(
-                evidence: Path, *, window_index: int = window_index, method: str = method
-            ) -> list[Mapping[str, object]]:
-                windows: list[Mapping[str, object]] = list(benchmark(evidence))
-                windows[window_index] = self._collapsed_hot_set(method)
-                return windows
-
-            with (
-                self.subTest(method=method),
-                patch(
-                    "kuna_tooling.benchmark.campaign.benchmark",
-                    side_effect=run_with_collapsed_hot_set,
-                ),
-            ):
-                with self.assertRaisesRegex(ValueError, "cardinality/size/reuse"):
-                    self.run_command(method)
-                self.assertFalse((self.root / method / "benchmark-completed.json").exists())
-
-    def test_empty_missing_windows_and_missing_repetitions_prevent_completion(self) -> None:
-        for count in (0, 16):
-
-            def incomplete(evidence: Path, *, count: int = count) -> Sequence[Mapping[str, object]]:
-                return benchmark(evidence)[:count]
-
-            with (
-                self.subTest(count=count),
-                patch("kuna_tooling.benchmark.campaign.benchmark", side_effect=incomplete),
-                self.assertRaisesRegex(ValueError, "incomplete benchmark windows"),
-            ):
-                self.run_command(str(count))
-            self.assertFalse((self.root / str(count) / "benchmark-completed.json").exists())
-
+    def test_missing_repetitions_prevent_completion(self) -> None:
         with (
             patch.dict(os.environ, {"KUNA_BENCH_REPETITIONS": "3"}),
-            patch("kuna_tooling.benchmark.campaign.range", return_value=range(1), create=True),
+            patch.object(campaign, "range", return_value=range(1), create=True),
             self.assertRaisesRegex(ValueError, "repetition count differs"),
         ):
             self.run_command("missing-repeat")
@@ -466,45 +411,41 @@ class BenchmarkCommandTests(unittest.TestCase):
         self.daemon.return_value.stop.side_effect = RuntimeError("retirement failed")
         with self.assertRaisesRegex(RuntimeError, "retirement failed"):
             self.run_command("retirement")
+
+        # No process was started by this stand-in. Remove the deliberately retained empty store.
+        self.daemon.call_args.args[0].rmdir()
         self.assertFalse((self.root / "retirement/benchmark-completed.json").exists())
 
 
 class InspectionValidationTests(unittest.TestCase):
-    def test_allocation_capture_preserves_the_full_serialized_record(self) -> None:
-        observation = {
+    def test_capture_preserves_valid_records_and_always_closes_the_connection(self) -> None:
+        valid = {
             "application_allocations": 2,
             "application_allocated_bytes": 128,
             "core": {"entries": [None]},
         }
-        connection = Mock()
-        response = connection.getresponse.return_value
-        response.status = 200
-        response.read.return_value = json.dumps(observation).encode()
-        with patch(
-            "kuna_tooling.benchmark.campaign.http.client.HTTPConnection", return_value=connection
-        ):
-            self.assertEqual(capture(0), observation)
-        connection.close.assert_called_once()
-
-    def test_invalid_allocation_capture_closes_the_connection(self) -> None:
-        invalid_observations: tuple[object, ...] = (
+        observations: tuple[object, ...] = (
+            valid,
             [],
             {},
             {"application_allocations": True, "application_allocated_bytes": 128},
             {"application_allocations": 2, "application_allocated_bytes": "128"},
         )
-        for observation in invalid_observations:
-            with self.subTest(observation=observation):
-                connection = Mock()
+        for observation in observations:
+            with (
+                self.subTest(observation=observation),
+                patch.object(http.client, "HTTPConnection") as connect,
+            ):
+                connection = connect.return_value
                 response = connection.getresponse.return_value
                 response.status = 200
                 response.read.return_value = json.dumps(observation).encode()
-                with patch(
-                    "kuna_tooling.benchmark.campaign.http.client.HTTPConnection",
-                    return_value=connection,
-                ):
+
+                if observation is valid:
+                    self.assertEqual(campaign.capture(0), valid)
+                else:
                     with self.assertRaisesRegex(RuntimeError, "invalid allocation counters"):
-                        capture(0)
+                        campaign.capture(0)
                 connection.close.assert_called_once()
 
 
@@ -606,12 +547,7 @@ class BenchmarkObserverTests(unittest.TestCase):
 
         cleanup = ExitStack()
         self.addCleanup(cleanup.close)
-        cleanup.enter_context(
-            patch(
-                "kuna_tooling.benchmark.workload.http.client.HTTPConnection",
-                side_effect=self.make_connection,
-            )
-        )
+        cleanup.enter_context(patch.object(http.client, "HTTPConnection", self.make_connection))
         cleanup.enter_context(
             patch(
                 "kuna_tooling.benchmark.workload.process_usage",
@@ -620,23 +556,14 @@ class BenchmarkObserverTests(unittest.TestCase):
         )
         clock = itertools.count()
         cleanup.enter_context(
-            patch("kuna_tooling.benchmark.workload.time.monotonic", side_effect=lambda: next(clock))
+            patch("kuna_tooling.benchmark.workload.time.monotonic", lambda: next(clock))
         )
 
     def make_connection(self, *_args: object, **_options: object) -> Mock:
         connection = Mock()
-        request_arguments: tuple[str, str, bytes | None] | None = None
 
-        def send(
-            method: str, path: str, body: bytes | None, _headers: dict[str, str] | None = None
-        ) -> None:
-            nonlocal request_arguments
+        def send(method: str, path: str, body: bytes | None, _headers: dict[str, str]) -> None:
             self.requests.append((method, path))
-            request_arguments = method, path, body
-
-        def receive() -> Mock:
-            assert request_arguments is not None
-            method, path, body = request_arguments
             if method == "PUT":
                 status, payload = self.put_status, b""
                 if status == 201:
@@ -645,15 +572,13 @@ class BenchmarkObserverTests(unittest.TestCase):
             elif path == "/_inspect":
                 status, payload = 200, b"{}"
             else:
-                status = self.get_status
-                payload = self.get_body(path, self.values[path])
+                status, payload = self.get_status, self.get_body(path, self.values[path])
 
-            response = Mock(status=status, length=0)
+            response = connection.getresponse.return_value
+            response.status, response.length = status, 0
             response.read.side_effect = io.BytesIO(payload).read
-            return response
 
         connection.request.side_effect = send
-        connection.getresponse.side_effect = receive
         self.connections.append(connection)
         return connection
 
@@ -714,23 +639,23 @@ class BenchmarkObserverTests(unittest.TestCase):
             self.run_workload("GET")
 
     def test_pressure_failures_do_not_count_as_successful_throughput(self) -> None:
-        for status in (503, 507):
+        for status, outcome, unknown in (
+            (503, "rejection", 0),
+            (507, "error", 2),
+            (500, "error", 2),
+        ):
             with self.subTest(status=status):
                 self.put_status = status
                 result = self.run_workload("PUT", pressure=True)
                 self.assertEqual(result["statuses"], {str(status): 2})
                 self.assertEqual(result["successful_mib_per_second"], 0)
                 self.assertEqual(result["successful"], 0)
+                self.assertEqual(result["admitted"], {"confirmed": 0, "unknown": unknown})
+                self.assertEqual(result["latency_ms"][outcome]["count"], 2)
                 self.assertEqual(result["latency_ms"]["success"]["count"], 0)
                 self.assertIsNone(result["latency_ms"]["success"]["p99"])
 
-    def test_errors_misses_and_timeouts_have_separate_latency(self) -> None:
-        self.put_status = 500
-        result = self.run_workload("PUT", pressure=True)
-        self.assertEqual(result["latency_ms"]["error"]["count"], 2)
-        self.assertEqual(result["admitted"], {"confirmed": 0, "unknown": 2})
-
-        self.put_status = 201
+    def test_misses_and_timeouts_have_separate_latency(self) -> None:
         self.get_status = 404
         result = self.run_workload("GET")
         self.assertEqual(result["latency_ms"]["miss"]["count"], 2)
@@ -739,12 +664,6 @@ class BenchmarkObserverTests(unittest.TestCase):
             result = self.run_workload("PUT")
         self.assertEqual(result["latency_ms"]["timeout"]["count"], 2)
         self.assertEqual(result["successful_mib_per_second"], 0)
-
-    def test_rejection_is_not_recorded_as_an_admission(self) -> None:
-        self.put_status = 503
-        result = self.run_workload("PUT", pressure=True)
-        self.assertEqual(result["admitted"], {"confirmed": 0, "unknown": 0})
-        self.assertEqual(result["latency_ms"]["rejection"]["count"], 2)
 
     def test_reuse_reports_independent_cardinality_and_payload_cost(self) -> None:
         for method in ("GET", "PUT"):
@@ -796,9 +715,10 @@ class BenchmarkObserverTests(unittest.TestCase):
                     with_inspection["workload"]["unique_keys"], len({path for _, path in puts})
                 )
                 self.assertEqual(with_inspection["statuses"], {str(status): 2})
-                self.assertEqual(
-                    self.requests, [puts[0], ("GET", "/_inspect"), puts[1], ("GET", "/_inspect")]
-                )
+                expected: list[tuple[str, str]] = []
+                for put in puts:
+                    expected.extend((put, ("GET", "/_inspect")))
+                self.assertEqual(self.requests, expected)
 
 
 if __name__ == "__main__":

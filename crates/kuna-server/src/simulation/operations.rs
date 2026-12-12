@@ -1014,74 +1014,59 @@ mod tests {
 
     #[test]
     fn sim_restart_between_publication_stages_admits_only_complete_values() {
-        #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-        enum CrashStage {
-            SetupApplied,
-            WriteApplied,
-            Sealed,
-            RenameExecuted,
-            MetadataApplied,
-        }
+        use sha2::{Digest as _, Sha256};
 
-        for (crash_stage, expected_version) in [
-            (CrashStage::SetupApplied, 1),
-            (CrashStage::WriteApplied, 1),
-            (CrashStage::Sealed, 1),
-            (CrashStage::RenameExecuted, 2),
-            (CrashStage::MetadataApplied, 2),
-        ] {
-            let mut state = Engine::new(Config::standard(4096), MODEL_ENGINE_LIMITS).unwrap();
-            let mut physical_namespace_version = 1;
-            publish(&mut state, key_for(0), 32, digest_for(1)).unwrap();
-            let upload = state.begin_upload(key_for(0), 32).unwrap();
-            let mut private = Some(setup(&mut state, upload).unwrap());
-            let mut completion = None;
+        let key = key_for(0);
+        let body = b"next";
+        let old = (key, 3, Digest::from(Sha256::digest(b"old")));
+        let next = (key, 4, Digest::from(Sha256::digest(body)));
 
-            if crash_stage >= CrashStage::WriteApplied {
-                let job =
-                    issue_write(&mut state, upload, private.take().unwrap(), &[0; 32], 0).unwrap();
-                let AppliedWrite { private: returned, delivered, .. } =
-                    complete_write(&mut state, job, false, 0).unwrap();
-                assert!(delivered);
-                private = Some(returned);
-            }
-            if crash_stage >= CrashStage::Sealed {
-                state.seal(upload, digest_for(2)).unwrap();
-            }
-            if crash_stage >= CrashStage::RenameExecuted {
-                let job = state
-                    .prepare_publication(upload, private.take().unwrap())
-                    .unwrap();
-                let job = submit_job(&mut state, job).unwrap();
-                state.executing(job.id()).unwrap();
-                completion = Some(job.publish(|_, _, _| {
-                    physical_namespace_version = 2;
-                    true
-                }));
-            }
-            if crash_stage >= CrashStage::MetadataApplied {
-                drop(
-                    apply_publication(&mut state, completion.take().unwrap())
-                        .unwrap()
-                        .private,
-                );
-            }
-
-            // Reconstruct from the modeled namespace, not the discarded Engine or native files.
-            state = Engine::new(Config::standard(4096), MODEL_ENGINE_LIMITS).unwrap();
-            let recovered_digest = digest_for(physical_namespace_version);
-            publish(&mut state, key_for(0), 32, recovered_digest).unwrap();
-
-            assert_eq!(
-                state
-                    .entry(state.lookup(key_for(0)).unwrap())
-                    .unwrap()
-                    .value()
-                    .digest(),
-                digest_for(expected_version),
-                "crash after {crash_stage:?}",
-            );
+        // Only the named value survives a crash, not the running Engine or its private uploads.
+        let restart = |(named_key, body_bytes, digest)| {
+            let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
+            state.recover_value(named_key, body_bytes, digest).unwrap();
             audit_core_records(&state).unwrap();
-        }
+            state
+        };
+        let visible = |state: &Engine| {
+            let value = state.entry(state.lookup(key).unwrap()).unwrap().value();
+            (value.key(), value.body_bytes(), value.digest())
+        };
+
+        let mut named = old;
+        let mut state = restart(named);
+        let upload = state.begin_upload(key, body.len() as u64).unwrap();
+        let private = setup(&mut state, upload).unwrap();
+        assert_eq!(visible(&state), old);
+        assert_eq!(visible(&restart(named)), old, "after setup");
+
+        let job = issue_write(&mut state, upload, private, body, 0).unwrap();
+        let AppliedWrite { private, delivered, .. } =
+            complete_write(&mut state, job, false, 0).unwrap();
+        assert!(delivered);
+        assert_eq!(visible(&state), old);
+        assert_eq!(visible(&restart(named)), old, "after write");
+
+        state.seal(upload, private.digest()).unwrap();
+        assert_eq!(visible(&state), old);
+        assert_eq!(visible(&restart(named)), old, "after seal");
+
+        let job = state.prepare_publication(upload, private).unwrap();
+        let job = submit_job(&mut state, job).unwrap();
+        state.executing(job.id()).unwrap();
+        let completion = job
+            .publish(|file, _, value| {
+                assert_eq!(file.get_ref(), body);
+                named = (value.key(), value.body_bytes(), value.digest());
+                true
+            })
+            .close_publication_file();
+        assert_eq!(visible(&state), old);
+        assert_eq!(visible(&restart(named)), next, "after rename");
+
+        let applied = apply_publication(&mut state, completion).unwrap();
+        assert!(applied.succeeded);
+        assert_eq!(visible(&state), next);
+        assert_eq!(visible(&restart(named)), next, "after metadata application");
     }
 }

@@ -1,11 +1,8 @@
 """Challenge live client expectations with small facts, not serialized campaign replicas."""
 
-import os
-import subprocess
-import sys
 import unittest
 from copy import deepcopy
-from pathlib import Path
+from unittest.mock import patch
 
 from kuna_tooling.client.evidence import (
     require_output,
@@ -17,6 +14,17 @@ from kuna_tooling.client.evidence import (
 )
 from kuna_tooling.client.records import ProbeResult
 from kuna_tooling.evidence_json import object_record
+
+from offline.import_isolation import assert_import_isolated
+
+
+def _build_counts(hits: int, errors: int = 0) -> dict[str, object]:
+    return {
+        "cache_hits": {"counts": {"Rust": hits}},
+        "cache_misses": {"counts": {"Rust": 33 - hits}},
+        "cache_writes": 33 - hits - errors,
+        "cache_write_errors": errors,
+    }
 
 
 def build(name: str, *, worker: str = "a", hits: int = 0, errors: int = 0) -> dict[str, object]:
@@ -34,14 +42,7 @@ def build(name: str, *, worker: str = "a", hits: int = 0, errors: int = 0) -> di
             )
             for index in range(count)
         },
-        "stats": {
-            "stats": {
-                "cache_hits": {"counts": {"Rust": hits}},
-                "cache_misses": {"counts": {"Rust": 33 - hits}},
-                "cache_writes": 33 - hits - errors,
-                "cache_write_errors": errors,
-            }
-        },
+        "stats": {"stats": _build_counts(hits, errors)},
     }
 
 
@@ -61,12 +62,23 @@ def startup_trace(status: int = 201) -> list[dict[str, object]]:
 
 def writer_builds() -> list[dict[str, object]]:
     return [
-        build(name, hits=33 if name in ("warm", "crash-restart") else 0)
-        for name in ("uncached-clean", "populate", "warm", "crash-restart", "empty-restart")
+        build("uncached-clean"),
+        build("populate"),
+        build("warm", hits=33),
+        build("crash-restart", hits=33),
+        build("empty-restart"),
     ]
 
 
-def writer_fault_history() -> tuple[list[dict[str, object]], ProbeResult, dict[str, object]]:
+def reader_builds() -> list[dict[str, object]]:
+    return [
+        build("reader-warm", hits=33),
+        build("reader-miss-control", worker="b"),
+        build("reader-miss", worker="b", errors=33),
+    ]
+
+
+def writer_fault_history() -> tuple[list[dict[str, object]], ProbeResult]:
     uncached_reference: ProbeResult = {
         "argv": ["rustc", "cache_probe.rs"],
         "exit_code": 0,
@@ -99,82 +111,112 @@ def writer_fault_history() -> tuple[list[dict[str, object]], ProbeResult, dict[s
         exit_code=1, artifact_sha256=None, artifact_manifest={"cache_probe.d": "d" * 64}
     )
     probes["unavailable-startup"]["exit_code"] = 1
-    records = [*writer_builds(), *probes.values()]
-    fault: dict[str, object] = {
-        "fault": "interrupted_upstream_put",
-        "method": "PUT",
-        "phase": "interrupted",
-        "forwarded_bytes": 1,
-        "private_prefix_bytes": 1,
-        "private_retirement_ns": 250_000,
-        "path": "/incomplete",
-        "request_bytes": 2,
-    }
-    return records, uncached_reference, fault
+    return [*writer_builds(), *probes.values()], uncached_reference
+
+
+def repair_trace() -> list[dict[str, object]]:
+    path = "/rust-ci/v1/a/a/a/" + "a" * 64
+    return [
+        {
+            "request_number": 3,
+            "path": path,
+            "phase": "interrupted",
+            "method": "PUT",
+            "status": None,
+            "fault": "interrupted_upstream_put",
+            "forwarded_bytes": 1,
+            "private_prefix_bytes": 1,
+            "private_retirement_ns": 250_000,
+            "request_bytes": 2,
+            "request_sha256": "b" * 64,
+        },
+        {"request_number": 5, "path": path, "phase": "repaired", "method": "GET", "status": 404},
+        {
+            "request_number": 7,
+            "path": path,
+            "phase": "repaired",
+            "method": "PUT",
+            "status": 201,
+            "request_bytes": 3,
+            "request_sha256": "c" * 64,
+        },
+        {
+            "request_number": 9,
+            "path": path,
+            "phase": "probe-warm",
+            "method": "GET",
+            "status": 200,
+            "response_bytes": 3,
+            "response_sha256": "c" * 64,
+        },
+    ]
 
 
 class ClientObservationTests(unittest.TestCase):
     def test_client_evidence_import_does_not_load_producers(self) -> None:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import sys; import kuna_tooling.client.evidence; "
-                "unexpected = {'kuna_tooling.client.journey', 'kuna_tooling.client.ripgrep', "
-                "'kuna_tooling.client.compiler_probe', 'kuna_tooling.client.fixture', "
-                "'kuna_tooling.client.sccache', 'kuna_tooling.client.records'} & sys.modules.keys(); "
-                "raise SystemExit(str(unexpected) if unexpected else 0)",
-            ],
-            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
+        assert_import_isolated(
+            "import kuna_tooling.client.evidence",
+            forbidden={
+                "kuna_tooling.client.journey",
+                "kuna_tooling.client.ripgrep",
+                "kuna_tooling.client.compiler_probe",
+                "kuna_tooling.client.fixture",
+                "kuna_tooling.client.sccache",
+                "kuna_tooling.client.records",
+            },
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_writer_requires_all_builds_and_worker_local_nonempty_artifacts(self) -> None:
         healthy = writer_builds()
         verify_writer(healthy)
-        for index in range(5):
-            with self.subTest(missing=index), self.assertRaisesRegex(ValueError, "inventory"):
+        for index, record in enumerate(healthy):
+            with (
+                self.subTest(missing=record["name"]),
+                self.assertRaisesRegex(ValueError, "writer build inventory"),
+            ):
                 verify_writer(healthy[:index] + healthy[index + 1 :])
-        for defect in (
-            "empty",
-            "wrong-binary",
-            "wrong-artifact",
-            "missing-metadata",
-            "failed-command",
-        ):
-            records = deepcopy(healthy)
-            if defect == "empty":
-                for record in records:
-                    record["artifact_manifest"] = {}
-            elif defect == "wrong-binary":
-                records[2]["binary_sha256"] = "b" * 64
-            elif defect == "wrong-artifact":
-                object_record(records[2]["artifact_manifest"])["debug/deps/lib0.rlib"] = "b" * 64
-            elif defect == "missing-metadata":
-                del object_record(records[2]["artifact_manifest"])["debug/deps/lib0.rmeta"]
-            else:
-                records[2]["exit_code"] = 1
-            with self.subTest(defect=defect), self.assertRaises(ValueError):
-                verify_writer(records)
+
+        empty = writer_builds()
+        for record in empty:
+            record["artifact_manifest"] = {}
+        with self.assertRaisesRegex(ValueError, "artifact inventory"):
+            verify_writer(empty)
         with self.assertRaisesRegex(ValueError, "this worker"):
             require_output(build("warm", worker="b"), healthy[0])
 
+    def test_writer_rejects_failed_or_changed_warm_outputs(self) -> None:
+        def reject_warm(**changes: object) -> None:
+            records = writer_builds()
+            records[2].update(changes)
+            with self.assertRaisesRegex(ValueError, "uncached control"):
+                verify_writer(records)
+
+        reject_warm(exit_code=1)
+        reject_warm(binary_sha256="b" * 64)
+
+        artifacts = object_record(build("warm")["artifact_manifest"])
+        reject_warm(artifact_manifest={**artifacts, "debug/deps/lib0.rlib": "b" * 64})
+        del artifacts["debug/deps/lib0.rmeta"]
+        reject_warm(artifact_manifest=artifacts)
+
     def test_writer_checks_population_restart_and_strict_writes(self) -> None:
         for index in range(1, 5):
-            for change in ("hit", "write-error", "unsettled-write"):
+            for change in (
+                # Separate wrong reuse with balanced totals from missing or extra compilations.
+                _build_counts(hits=1),
+                {"cache_misses": {"counts": {"Rust": 1}}, "cache_writes": 1},
+                {"cache_hits": {"counts": {"Rust": 1}}},
+                {"cache_write_errors": 1},
+                {"cache_writes": 1},
+            ):
                 records = writer_builds()
-                counters = object_record(object_record(records[index]["stats"])["stats"])
-                if change == "hit":
-                    counters["cache_hits"] = {"counts": {"Rust": 1}}
-                elif change == "write-error":
-                    counters["cache_write_errors"] = 1
-                else:
-                    counters["cache_writes"] = 1
-                with self.subTest(index=index, change=change), self.assertRaises(ValueError):
+                record = records[index]
+                counters = object_record(object_record(record["stats"])["stats"])
+                counters.update(change)
+                with (
+                    self.subTest(build=record["name"], change=change),
+                    self.assertRaisesRegex(ValueError, "hit/write control"),
+                ):
                     verify_writer(records)
 
     def test_worker_paths_source_and_compiler_environment_are_independent_expectations(
@@ -222,7 +264,16 @@ class ClientObservationTests(unittest.TestCase):
                 verify_workers(changed)
 
     def test_startup_requires_both_workers_actual_get_and_put(self) -> None:
-        verify_startup([startup_trace(), startup_trace()])
+        peer = startup_trace()
+        peer.append({**peer[0], "method": "PROPFIND", "path": "/rust-ci/v1/"})
+        verify_startup([startup_trace(), peer])
+        for request in (
+            {**peer[0], "phase": "earlier-startup"},
+            {**peer[0], "path": "/rust-ci/v1/a/a/a/" + "a" * 64},
+            repair_trace()[0],
+        ):
+            with self.subTest(request=request), self.assertRaisesRegex(ValueError, "startup-only"):
+                verify_startup([startup_trace(), [*peer, request]])
         for worker in (0, 1):
             for missing in ("GET", "PUT", "both"):
                 traces = [startup_trace(), startup_trace()]
@@ -264,8 +315,9 @@ class ClientObservationTests(unittest.TestCase):
             verify_startup(traces)
 
     def test_faults_use_uncached_probe_not_mutual_agreement_and_reject_invalid_output(self) -> None:
-        records, uncached_reference, fault = writer_fault_history()
-        verify_faults(records, uncached_reference, [fault], b"error[E0425]")
+        records, uncached_reference = writer_fault_history()
+        trace = repair_trace()
+        verify_faults(records, uncached_reference, trace, b"error[E0425]")
 
         for change in (
             {"exit_code": 0},
@@ -279,14 +331,14 @@ class ClientObservationTests(unittest.TestCase):
             )
             invalid_source.update(change)
             with self.subTest(change=change), self.assertRaises(ValueError):
-                verify_faults(changed, uncached_reference, [fault], b"error[E0425]")
+                verify_faults(changed, uncached_reference, trace, b"error[E0425]")
 
         changed = deepcopy(records)
         for record in changed:
             if record["name"] in ("interrupted", "repaired", "probe-warm", "unavailable-runtime"):
                 record["artifact_sha256"] = "e" * 64
         with self.assertRaisesRegex(ValueError, "uncached control"):
-            verify_faults(changed, uncached_reference, [fault], b"error[E0425]")
+            verify_faults(changed, uncached_reference, trace, b"error[E0425]")
 
         changed_reference = {
             **uncached_reference,
@@ -296,8 +348,16 @@ class ClientObservationTests(unittest.TestCase):
             },
         }
         with self.assertRaisesRegex(ValueError, "uncached control"):
-            verify_faults(records, changed_reference, [fault], b"error[E0425]")
+            verify_faults(records, changed_reference, trace, b"error[E0425]")
 
+        with self.assertRaisesRegex(ValueError, "invalid source"):
+            verify_faults(records, uncached_reference, trace, b"backend error")
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            verify_faults(records[:-1], uncached_reference, trace, b"E0425")
+
+    def test_interruption_requires_physical_prefix_and_timely_retirement(self) -> None:
+        records, reference = writer_fault_history()
+        fault, *repair = repair_trace()
         for observed_bytes in (None, 0, 2, True):
             sender_only = fault.copy()
             if observed_bytes is None:
@@ -305,30 +365,71 @@ class ClientObservationTests(unittest.TestCase):
             else:
                 sender_only["private_prefix_bytes"] = observed_bytes
             with self.subTest(private_prefix_bytes=observed_bytes), self.assertRaises(ValueError):
-                verify_faults(records, uncached_reference, [sender_only], b"E0425")
+                verify_faults(records, reference, [sender_only, *repair], b"E0425")
 
         for elapsed_ns in (None, -1, 2_000_000_001):
+            late = {**fault, "private_retirement_ns": elapsed_ns}
             with self.subTest(elapsed_ns=elapsed_ns), self.assertRaises(ValueError):
-                verify_faults(
-                    records,
-                    uncached_reference,
-                    [{**fault, "private_retirement_ns": elapsed_ns}],
-                    b"E0425",
-                )
+                verify_faults(records, reference, [late, *repair], b"E0425")
 
-        for observed, log in (([], b"E0425"), ([fault], b"backend error")):
-            with self.assertRaises(ValueError):
-                verify_faults(records, uncached_reference, observed, log)
-        with self.assertRaisesRegex(ValueError, "inventory"):
-            verify_faults(records[:-1], uncached_reference, [fault], b"E0425")
+    def test_repair_requires_all_transfers_on_one_canonical_key(self) -> None:
+        records, reference = writer_fault_history()
+        trace = repair_trace()
+        for event in trace:
+            missing = [other for other in trace if other is not event]
+            with self.subTest(missing=event), self.assertRaises(ValueError):
+                verify_faults(records, reference, missing, b"E0425")
+            with (
+                self.subTest(wrong_key=event),
+                patch.dict(event, path="/rust-ci/v1/b/b/b/" + "b" * 64),
+                self.assertRaisesRegex(ValueError, "repair"),
+            ):
+                verify_faults(records, reference, trace, b"E0425")
+
+        for path in ("/incomplete", "/rust-ci/v1/a/b/c/" + "a" * 64, "/rust-ci/v1/a/a/a/aaa"):
+            malformed = [{**event, "path": path} for event in trace]
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "object path"):
+                verify_faults(records, reference, malformed, b"E0425")
+
+    def test_repair_follows_request_order_not_handler_completion_order(self) -> None:
+        records, reference = writer_fault_history()
+        fault, miss, publication, warm = repair_trace()
+        startup = {**startup_trace()[1], "phase": "repaired-startup"}
+        discovery = {"phase": "repaired", "method": "PROPFIND", "path": "/rust-ci/v1/"}
+        first_miss = {**miss, "phase": "interrupted", "request_number": 1}
+        observed = [first_miss, fault, startup, discovery, publication, miss, warm]
+        verify_faults(records, reference, observed, b"E0425")
+
+        for event, change in (
+            (miss, {"status": 200}),
+            (publication, {"status": 409}),
+            (warm, {"status": 404}),
+            (publication, {"request_number": 4}),
+            (publication, {"request_number": miss["request_number"]}),
+        ):
+            with (
+                self.subTest(change=change),
+                patch.dict(event, change),
+                self.assertRaisesRegex(ValueError, "repair"),
+            ):
+                verify_faults(records, reference, observed, b"E0425")
+
+    def test_warm_download_must_match_repair_not_interrupted_archive(self) -> None:
+        records, reference = writer_fault_history()
+        fault, miss, publication, warm = repair_trace()
+        for change in ({"response_sha256": fault["request_sha256"]}, {"response_bytes": 2}):
+            trace = [fault, miss, publication, {**warm, **change}]
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "archive"):
+                verify_faults(records, reference, trace, b"E0425")
 
     def test_reader_exception_does_not_relax_writers_or_allow_changed_artifacts(self) -> None:
-        records = [
-            build("reader-warm", hits=33),
-            build("reader-miss-control", worker="b"),
-            build("reader-miss", worker="b", errors=33),
-        ]
+        records = reader_builds()
         verify_reader(records, build("writer-reference"))
+        for index in range(len(records)):
+            with self.subTest(missing=index), self.assertRaisesRegex(ValueError, "inventory"):
+                verify_reader(records[:index] + records[index + 1 :], build("writer-reference"))
+        with self.assertRaisesRegex(ValueError, "uncached control"):
+            verify_reader(records, build("writer-reference", worker="b"))
         records[2] = build("reader-miss", worker="a", errors=33)
         with self.assertRaisesRegex(ValueError, "uncached control"):
             verify_reader(records, build("writer-reference"))

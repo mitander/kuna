@@ -1,17 +1,14 @@
 """Challenge common identity and post-retirement completion independently of dispatch."""
 
-import os
 import shutil
-import subprocess
-import sys
 import unittest
 from copy import deepcopy
-from pathlib import Path
 
 from kuna_tooling.evidence_json import array, object_record
 from kuna_tooling.verify_evidence import verify_assembled_data
 
-from .evidence_fixture import EvidenceFixture, sha256
+from offline.evidence_fixture import EvidenceFixture, sha256
+from offline.import_isolation import assert_import_isolated
 
 
 class AssembledEvidenceTests(EvidenceFixture):
@@ -74,25 +71,20 @@ class AssembledEvidenceTests(EvidenceFixture):
         verify_assembled_data(self.artifacts, self.source_root, self.summary)
 
     def test_outer_acceptance_does_not_import_client_or_workload_implementations(self) -> None:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import sys; from kuna_tooling import verify_evidence; "
-                "unexpected = {'kuna_tooling.client.journey', 'kuna_tooling.client.evidence', "
-                "'kuna_tooling.client.ripgrep', 'kuna_tooling.client.compiler_probe', "
-                "'kuna_tooling.client.fixture', 'kuna_tooling.benchmark.campaign', "
-                "'kuna_tooling.benchmark.evidence', 'kuna_tooling.benchmark.capacity.evidence', "
-                "'kuna_tooling.run'} & sys.modules.keys(); "
-                "raise SystemExit(str(unexpected) if unexpected else 0)",
-            ],
-            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
+        assert_import_isolated(
+            "from kuna_tooling import verify_evidence",
+            forbidden={
+                "kuna_tooling.client.journey",
+                "kuna_tooling.client.evidence",
+                "kuna_tooling.client.ripgrep",
+                "kuna_tooling.client.compiler_probe",
+                "kuna_tooling.client.fixture",
+                "kuna_tooling.benchmark.campaign",
+                "kuna_tooling.benchmark.evidence",
+                "kuna_tooling.benchmark.capacity.evidence",
+                "kuna_tooling.run",
+            },
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_selected_work_accepts_complete_identity_and_post_retirement_completion(self) -> None:
         for suite in (None, "client", "bench", "protected"):

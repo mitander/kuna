@@ -7,6 +7,8 @@ import socket
 import subprocess
 import tempfile
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, TypedDict, TypeGuard
 
@@ -210,6 +212,35 @@ class Daemon:
                 return response.status, response.read()
             finally:
                 response.close()
+
+    def settled_inspection(self, headers: dict[str, str] | None = None) -> bytes:
+        # Receiving the HTTP response body does not settle the read's asynchronous descriptor close.
+        settlement_deadline = time.monotonic() + 2
+        while True:
+            status, response_body = self.request("GET", "/_inspect", headers=headers)
+            if status != 200:
+                raise RuntimeError(f"inspection returned {status}")
+            inspection = json.loads(response_body)
+            if inspection["core"]["transfers_truncated"] is not False:
+                raise RuntimeError("inspection transfers truncated")
+            if (
+                all(operation is None for operation in inspection["engine"]["operations"])
+                and inspection["close_debt"] == 0
+                and all(reader is None for reader in inspection["core"]["readers"])
+            ):
+                return response_body
+            if time.monotonic() >= settlement_deadline:
+                raise RuntimeError(f"server did not settle: {response_body.decode()}")
+            time.sleep(0.01)
+
+    @contextmanager
+    def expect_unchanged_core(self) -> Generator[None, None, None]:
+        """Settle prior reads, then compare the entire Core page without waiting after the action."""
+        before = json.loads(self.settled_inspection())["core"]
+        yield
+        after = self.snapshot()
+        if after != before:
+            raise AssertionError(f"Core changed: {before!r} != {after!r}")
 
     def snapshot(self) -> CoreSnapshot:
         return self._inspection()["core"]

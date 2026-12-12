@@ -35,6 +35,7 @@ class RequestEvent(TypedDict):
 
 
 class TraceEvent(RequestEvent, total=False):
+    request_number: int
     status: int | None
     fault: str
     forwarded_bytes: int
@@ -123,6 +124,7 @@ class TraceProxy(http.server.ThreadingHTTPServer):
         self.should_drop_next_put_reply = False
 
         self.lock = threading.Lock()
+        self.requests_started = 0
         self.records: list[TraceEvent] = []
 
     def start(self) -> None:
@@ -282,6 +284,10 @@ class TraceHandler(http.server.BaseHTTPRequestHandler):
         backend_headers["Connection"] = "close"
 
         with proxy.lock:
+            # Number requests before forwarding. A client can issue its next request before
+            # this handler finishes recording the previous response.
+            proxy.requests_started += 1
+            event["request_number"] = proxy.requests_started
             interruption = None
             if self.command == "PUT" and not self.path.endswith(".sccache_check"):
                 interruption, proxy.interrupt_next_put = proxy.interrupt_next_put, None

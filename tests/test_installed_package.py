@@ -139,6 +139,17 @@ def inventory() -> dict[str, str]:
     return {path.name: digest(path) for path in STORE.iterdir() if path.is_file()}
 
 
+def wait_for_upload_prefixes(store: Path) -> dict[str, bytes]:
+    # Creation and the placeholder envelope can both precede the first body write.
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        uploads = {path.name: path.read_bytes() for path in store.glob(".upload-*")}
+        if len(uploads) == 16 and all(data[48:] == b"x" for data in uploads.values()):
+            return uploads
+        time.sleep(0.01)
+    raise RuntimeError("did not observe all 16 private upload prefixes")
+
+
 def _switch_current(next_link: Path, *, release: Path) -> None:
     """Select a release after retirement without leaving current unlinked."""
     next_link.symlink_to(release)
@@ -663,13 +674,8 @@ class InstalledTrial:
                         "Host: local\r\nContent-Length: 65536\r\n\r\nx"
                     ).encode()
                 )
-            deadline = time.monotonic() + 3
-            while len(list(STORE.glob(".upload-*"))) != 16 and time.monotonic() < deadline:
-                time.sleep(0.01)
-            private_uploads_before = {
-                path.name: path.read_bytes() for path in STORE.glob(".upload-*")
-            }
-            access.require(len(private_uploads_before) == 16, "fixture did not hold all data slots")
+
+            private_uploads_before = wait_for_upload_prefixes(STORE)
 
             started = time.monotonic()
             status, body = self.request("GET", "/_inspect", role="operator", operator=True)

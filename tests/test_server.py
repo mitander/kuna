@@ -543,33 +543,15 @@ class NativeServerTests(unittest.TestCase):
             self.assertNotEqual(startup_rejection.returncode, 0)
             self.assertEqual(unknown_upload_path.read_bytes(), b"unrecognized user data")
 
-    def _settled_inspection(self, headers: dict[str, str] | None = None) -> bytes:
-        # Receiving the HTTP response body does not settle the read's asynchronous descriptor close.
-        settlement_deadline = time.monotonic() + 2
-        while True:
-            status, response_body = self.daemon.request("GET", "/_inspect", headers=headers)
-            self.assertEqual(status, 200)
-            inspection = json.loads(response_body)
-            self.assertFalse(inspection["core"]["transfers_truncated"])
-            if (
-                all(operation is None for operation in inspection["engine"]["operations"])
-                and inspection["close_debt"] == 0
-                and all(reader is None for reader in inspection["core"]["readers"])
-            ):
-                return response_body
-            if time.monotonic() >= settlement_deadline:
-                self.fail(f"server did not settle: {response_body.decode()}")
-            time.sleep(0.01)
-
     def test_bounded_buffers_and_redacted_steady_inspection(self) -> None:
-        initial_inspection = json.loads(self._settled_inspection())
+        initial_inspection = json.loads(self.daemon.settled_inspection())
         payload = b"opaque payload marker" * 8192
 
         for _ in range(8):
             self.assertEqual(self.daemon.request("PUT", self.path, payload)[0], 201)
             self.assertEqual(self.daemon.request("GET", self.path), (200, payload))
 
-        body = self._settled_inspection(
+        body = self.daemon.settled_inspection(
             headers={"Authorization": "Basic private-credential-marker"}
         )
         final_inspection = json.loads(body)
@@ -668,24 +650,24 @@ class NativeServerTests(unittest.TestCase):
         probe = "/rust-ci/v1/.sccache_check"
         self.assertEqual(self.daemon.request("PUT", probe, b"Hello, World!")[0], 201)
         self.assertEqual(self.daemon.request("GET", probe), (200, b"Hello, World!"))
-        before_discovery = json.loads(self._settled_inspection())["core"]
 
-        status, body = self.daemon.request(
-            "PROPFIND", "/rust-ci/v1/", b"<allprop/>", {"Depth": "0"}
-        )
-        self.assertEqual(status, 207)
-        properties = xml.fromstring(body)
-        self.assertEqual(properties.tag, "{DAV:}multistatus")
-        self.assertEqual(properties.findtext("./{DAV:}response/{DAV:}href"), "/rust-ci/v1/")
-        self.assertEqual(
-            properties.findtext("./{DAV:}response/{DAV:}propstat/{DAV:}status"), "HTTP/1.1 200 OK"
-        )
-        self.assertEqual(
-            properties.findtext(".//{DAV:}getlastmodified"), "Thu, 01 Jan 1970 00:00:00 GMT"
-        )
-        self.assertIsNotNone(properties.find(".//{DAV:}resourcetype/{DAV:}collection"))
-        self.assertEqual(self.daemon.request("MKCOL", "/rust-ci/v1/")[0], 405)
-        self.assertEqual(self.daemon.snapshot(), before_discovery)
+        with self.daemon.expect_unchanged_core():
+            status, body = self.daemon.request(
+                "PROPFIND", "/rust-ci/v1/", b"<allprop/>", {"Depth": "0"}
+            )
+            self.assertEqual(status, 207)
+            properties = xml.fromstring(body)
+            self.assertEqual(properties.tag, "{DAV:}multistatus")
+            self.assertEqual(properties.findtext("./{DAV:}response/{DAV:}href"), "/rust-ci/v1/")
+            self.assertEqual(
+                properties.findtext("./{DAV:}response/{DAV:}propstat/{DAV:}status"),
+                "HTTP/1.1 200 OK",
+            )
+            self.assertEqual(
+                properties.findtext(".//{DAV:}getlastmodified"), "Thu, 01 Jan 1970 00:00:00 GMT"
+            )
+            self.assertIsNotNone(properties.find(".//{DAV:}resourcetype/{DAV:}collection"))
+            self.assertEqual(self.daemon.request("MKCOL", "/rust-ci/v1/")[0], 405)
 
     def test_malformed_framing_oversize_and_traversal(self) -> None:
         requests = [

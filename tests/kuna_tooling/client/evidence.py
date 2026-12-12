@@ -5,9 +5,11 @@ what the driver chose to execute. Callers retain raw observations for diagnosis,
 as a second serialized acceptance interface. This module imports no producer records.
 """
 
+import re
 from collections.abc import Mapping, Sequence
 
 from kuna_tooling.evidence_json import count, digest, object_record, require, text
+from kuna_tooling.server import object_path
 
 _WRITER_BUILDS = ("uncached-clean", "populate", "warm", "crash-restart", "empty-restart")
 
@@ -170,7 +172,42 @@ def verify_faults(
     )
     require(count(probes["unavailable-startup"]["exit_code"]) > 0, "missing startup rejection")
 
-    interrupted_upload_path(trace)
+    _verify_repair(trace)
+
+
+def _verify_repair(trace: Sequence[Mapping[str, object]]) -> None:
+    path = interrupted_upload_path(trace)
+    transfers = [
+        event
+        for event in trace
+        if (event.get("fault") or event["phase"] in ("repaired", "probe-warm"))
+        and event["method"] in ("GET", "PUT")
+        and event["path"] != "/rust-ci/v1/.sccache_check"
+    ]
+    # Handlers append after sending their replies, not necessarily in request order.
+    transfers.sort(key=lambda event: count(event.get("request_number")))
+    require(
+        len({event["request_number"] for event in transfers}) == len(transfers)
+        and [
+            (event["phase"], event["method"], event["path"], event.get("status"))
+            for event in transfers
+        ]
+        == [
+            ("interrupted", "PUT", path, None),
+            ("repaired", "GET", path, 404),
+            ("repaired", "PUT", path, 201),
+            ("probe-warm", "GET", path, 200),
+        ],
+        "missing or out-of-order repair of interrupted object",
+    )
+
+    # Recompiling the same outputs can produce a different archive. Only the repair was published.
+    _, _, repair, warm = transfers
+    require(
+        0 < count(repair.get("request_bytes")) == count(warm.get("response_bytes"))
+        and digest(repair.get("request_sha256")) == digest(warm.get("response_sha256")),
+        "warm download differs from repaired archive",
+    )
 
 
 def interrupted_upload_path(trace: Sequence[Mapping[str, object]]) -> str:
@@ -186,7 +223,13 @@ def interrupted_upload_path(trace: Sequence[Mapping[str, object]]) -> str:
         and count(faults[0].get("private_retirement_ns")) <= 2_000_000_000,
         "missing interrupted upload observation",
     )
-    return text(faults[0]["path"])
+    path = text(faults[0]["path"])
+    key = path.rsplit("/", 1)[-1]
+    require(
+        re.fullmatch(r"[0-9a-f]{64}", key) is not None and path == object_path(key),
+        "invalid interrupted object path",
+    )
+    return path
 
 
 def verify_startup(traces: Sequence[Sequence[Mapping[str, object]]]) -> None:

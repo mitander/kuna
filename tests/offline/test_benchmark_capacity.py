@@ -2,10 +2,7 @@
 
 import hashlib
 import json
-import os
 import signal
-import subprocess
-import sys
 import tempfile
 import threading
 import unittest
@@ -29,6 +26,8 @@ from kuna_tooling.benchmark.capacity.records import Operation, Pressure, Value, 
 from kuna_tooling.benchmark.capacity.steady import steady
 from kuna_tooling.benchmark.capacity.trial import capacity, sample, save_workload_plan, workload
 from kuna_tooling.evidence_json import array, object_record
+
+from offline.import_isolation import assert_import_isolated
 
 
 class ManualClock:
@@ -155,24 +154,18 @@ class ObserverFixture:
 
 class CapacityPlanTests(unittest.TestCase):
     def test_capacity_evidence_import_does_not_load_live_work(self) -> None:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import sys; import kuna_tooling.benchmark.capacity.evidence; "
-                "unexpected = {'kuna_tooling.benchmark.capacity.trial', "
-                "'kuna_tooling.benchmark.capacity.steady', 'kuna_tooling.benchmark.capacity.fixture', "
-                "'kuna_tooling.benchmark.campaign', 'kuna_tooling.benchmark.workload', "
-                "'kuna_tooling.server', 'kuna_tooling.protected_access'} & sys.modules.keys(); "
-                "raise SystemExit(str(unexpected) if unexpected else 0)",
-            ],
-            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
+        assert_import_isolated(
+            "import kuna_tooling.benchmark.capacity.evidence",
+            forbidden={
+                "kuna_tooling.benchmark.capacity.trial",
+                "kuna_tooling.benchmark.capacity.steady",
+                "kuna_tooling.benchmark.capacity.fixture",
+                "kuna_tooling.benchmark.campaign",
+                "kuna_tooling.benchmark.workload",
+                "kuna_tooling.server",
+                "kuna_tooling.protected_access",
+            },
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_offers_and_retention_name_the_declared_publications(self) -> None:
         pressures: tuple[Pressure, ...] = ("byte", "entry")

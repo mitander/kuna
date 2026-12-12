@@ -21,7 +21,44 @@ from test_installed_package import (
     main,
     stop,
     stop_and_clear,
+    wait_for_upload_prefixes,
 )
+
+
+class SaturationUploadTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.store = Path(directory.name)
+        self.envelope = b"KUNA0001" + bytes(40)
+        self.expected = {f".upload-{i}-1": self.envelope + b"x" for i in range(16)}
+        for name, data in self.expected.items():
+            (self.store / name).write_bytes(data)
+        self.last = self.store / ".upload-15-1"
+
+    def test_snapshot_waits_for_the_last_body_write(self) -> None:
+        self.last.write_bytes(self.envelope)
+
+        def finish_write(_seconds: float) -> None:
+            with self.last.open("ab") as upload:
+                upload.write(b"x")
+
+        with patch("test_installed_package.time") as clock:
+            clock.monotonic.side_effect = (0, 0, 1, 3)
+            clock.sleep.side_effect = finish_write
+            self.assertEqual(wait_for_upload_prefixes(self.store), self.expected)
+
+    def test_missing_upload_or_inexact_prefix_times_out(self) -> None:
+        for body in (None, b"", b"y", b"xx"):
+            with self.subTest(body=body), patch("test_installed_package.time") as clock:
+                if body is None:
+                    self.last.unlink()
+                else:
+                    self.last.write_bytes(self.envelope + body)
+
+                clock.monotonic.side_effect = (0, 0, 3)
+                with self.assertRaisesRegex(RuntimeError, "16 private upload prefixes"):
+                    wait_for_upload_prefixes(self.store)
 
 
 class InstalledPackageTests(unittest.TestCase):

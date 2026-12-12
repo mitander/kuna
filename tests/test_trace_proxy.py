@@ -7,8 +7,8 @@ import queue
 import socket
 import tempfile
 import threading
-import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -174,29 +174,33 @@ class TraceProxyTests(unittest.TestCase):
             self.fail("client fixture did not start its trace route")
         self.proxy = fixture.proxy
 
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, bytes]:
+        with closing(
+            http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=5)
+        ) as connection:
+            connection.request(method, path, body, headers or {})
+            with connection.getresponse() as response:
+                return response.status, response.read()
+
     def recorded_event(self) -> TraceEvent:
-        for _ in range(100):
-            with self.proxy.lock:
-                if self.proxy.records:
-                    self.assertEqual(len(self.proxy.records), 1)
-                    return self.proxy.records[0]
-            time.sleep(0.01)
-        self.fail("proxy did not record the request")
+        self.proxy.stop()
+        self.assertEqual(len(self.proxy.records), 1)
+        return self.proxy.records[0]
 
     def test_records_transferred_bytes_without_credentials(self) -> None:
-        connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=5)
-        try:
-            connection.request(
-                "PUT",
-                "/prefix/a/b/c/abcdef",
-                b"complete bundle",
-                {"Authorization": "Bearer synthetic-test-value"},
-            )
-            response = connection.getresponse()
-            self.assertEqual(response.status, 201)
-            response.read()
-        finally:
-            connection.close()
+        status, _ = self.request(
+            "PUT",
+            "/prefix/a/b/c/abcdef",
+            b"complete bundle",
+            {"Authorization": "Bearer synthetic-test-value"},
+        )
+        self.assertEqual(status, 201)
 
         self.assertTrue(self.backend.put_read_finished.wait(5))
         self.assertEqual(self.backend.received_put_body, b"complete bundle")
@@ -208,23 +212,35 @@ class TraceProxyTests(unittest.TestCase):
         self.assertNotIn("synthetic-test-value", json.dumps(event))
 
     def test_records_complete_downloads_without_changing_the_value(self) -> None:
-        connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=5)
-        try:
-            connection.request("GET", "/prefix/a/b/c/key")
-            response = connection.getresponse()
-            self.assertEqual(response.status, 200)
-            response_body = response.read()
-        finally:
-            connection.close()
-
         expected_body = b"independent complete backend value" * 4
-        self.assertEqual(response_body, expected_body)
+        self.assertEqual(self.request("GET", "/prefix/a/b/c/key"), (200, expected_body))
         self.assertTrue(self.backend.received_get.is_set())
 
         event = self.recorded_event()
         self.assertEqual(event.get("status"), 200)
         self.assertEqual(event.get("response_bytes"), len(expected_body))
         self.assertEqual(event.get("response_sha256"), hashlib.sha256(expected_body).hexdigest())
+
+    def test_request_numbers_survive_a_slow_trace_writer(self) -> None:
+        record = self.proxy.record
+        put_recorded = threading.Event()
+
+        def record_put_first(event: TraceEvent) -> None:
+            if event["method"] == "GET":
+                put_recorded.wait(timeout=5)
+            record(event)
+            if event["method"] == "PUT":
+                put_recorded.set()
+
+        with patch.object(self.proxy, "record", record_put_first):
+            self.assertEqual(self.request("GET", "/key")[0], 200)
+            self.assertEqual(self.request("PUT", "/key", b"value")[0], 201)
+            self.proxy.stop()
+
+        self.assertEqual(
+            [(event["method"], event.get("request_number")) for event in self.proxy.records],
+            [("PUT", 2), ("GET", 1)],
+        )
 
     def test_interrupted_handler_start_keeps_the_started_thread_owned(self) -> None:
         handler_entered = threading.Event()
@@ -313,13 +329,8 @@ class TraceProxyTests(unittest.TestCase):
 
     def test_interrupt_reaches_backend_as_partial_declared_body(self) -> None:
         self.proxy.interrupt_next_put = InterruptPut()
-        connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=5)
-        try:
-            connection.request("PUT", "/prefix/a/b/c/abcdef", bytes(range(128)))
-            with self.assertRaises(http.client.RemoteDisconnected):
-                connection.getresponse()
-        finally:
-            connection.close()
+        with self.assertRaises(http.client.RemoteDisconnected):
+            self.request("PUT", "/prefix/a/b/c/abcdef", bytes(range(128)))
 
         self.assertTrue(self.backend.put_read_finished.wait(5))
         self.assertEqual(self.backend.declared_put_body_bytes, 128)
@@ -335,13 +346,7 @@ class TraceProxyTests(unittest.TestCase):
 
     def test_forwarded_bytes_without_a_private_file_cannot_count_as_an_interruption(self) -> None:
         self.proxy.interrupt_next_put = InterruptPut(private_store=self.root)
-        connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=5)
-        try:
-            connection.request("PUT", "/no-store", b"abcdefgh")
-            with connection.getresponse() as response:
-                self.assertEqual(response.status, 502)
-        finally:
-            connection.close()
+        self.assertEqual(self.request("PUT", "/no-store", b"abcdefgh")[0], 502)
 
         self.assertTrue(self.backend.put_read_finished.wait(5))
         self.assertEqual(self.backend.received_put_body, b"abcd")

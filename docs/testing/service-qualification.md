@@ -309,6 +309,11 @@ export SCCACHE_BINARY="$PWD/.cache-client-tools/sccache-v0.18.0-x86_64-unknown-l
 python3 -m kuna_tooling.protected_client --output /absolute/path/to/new-protected-client-results
 ```
 
+If `/tmp` is small, set `TMPDIR` to a writable directory on the build disk. The protected client
+uses it for Cargo targets and Kuna stores, keeping Unix sockets and nginx files in a short private
+directory under `/tmp`. For the full `cargo xtask qualify protected` command, keep `TMPDIR` short
+too. The native Rust tests bind their own Unix sockets under it.
+
 The journey keeps the pinned compiler, roots, flags and independent uncached output controls. Writer
 population, warm reuse and restart must work through TLS/Unix. Reader warm hits and cold misses must
 leave stored bytes unchanged with zero cache writes. sccache reports local read-only write refusals

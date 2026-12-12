@@ -55,8 +55,13 @@ Reject invalid compilation without accepting cached output. For the interrupted 
 the upstream socket open until it reads the forwarded prefix from a new private file in the writer's
 store. If no matching prefix appears, the trial fails: a 404 alone could mean Kuna never admitted
 the upload. The proxy disconnects both peers, then checks that the private file disappears within
-two seconds of the upstream disconnect. The writer must still see a miss **before** one repair and
-later warm reuse. Compare repaired outputs with an uncached control.
+two seconds of the upstream disconnect. The writer checks for a miss directly at Kuna **before**
+starting the repair build.
+
+For the same key, the trace must then show the repair build's GET (404) and PUT (201), followed by
+the warm build's GET (200). Compare the warm response length and SHA-256 with the repair PUT. The
+interrupted archive can differ even when the compiler outputs match. Compare the outputs of all
+three builds with the uncached control.
 
 Exercise backend absence during both runtime and startup. With sccache 0.18.0, the runtime probe
 compiles locally and matches its uncached output. Starting a new daemon against the absent backend

@@ -6,26 +6,37 @@ repetitions and windows are expectations here, not a second saved-report format.
 
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
-from kuna_tooling.evidence_json import count, number, object_record, require
+from kuna_tooling.evidence_json import count, object_record, require
 
 
-def benchmark_windows() -> list[tuple[str, int, int, int, bool, bool]]:
-    # Deriving these from dispatch would let a missing workload validate itself.
-    transfer_windows = [
-        (method, size_bytes, concurrency, operation_count, False, False)
-        for size_bytes, operation_count in [(4096, 64), (1048576, 32), (8388608, 16)]
+@dataclass(frozen=True)
+class _ExpectedWindow:
+    method: str
+    size_bytes: int
+    concurrency: int
+    operations: int
+    key_count: int | None = None
+    cold_pages: bool = False
+    pressure: bool = False
+    inspection: bool = False
+
+
+# Deriving these from dispatch would let a missing workload validate itself.
+_EXPECTED_WINDOWS = (
+    *(
+        _ExpectedWindow(method, size_bytes, concurrency, operations)
+        for size_bytes, operations in ((4096, 64), (1048576, 32), (8388608, 16))
         for concurrency in (1, 8)
         for method in ("PUT", "GET")
-    ]
-    return [
-        *transfer_windows,
-        ("PUT", 65536, 8, 128, False, False),
-        ("GET", 65536, 8, 128, False, False),
-        ("GET", 1048576, 1, 16, False, False),
-        ("PUT", 65536, 8, 384, True, False),
-        ("PUT", 65536, 8, 384, True, True),
-    ]
+    ),
+    _ExpectedWindow("PUT", 65536, 8, 128, key_count=16),
+    _ExpectedWindow("GET", 65536, 8, 128, key_count=16),
+    _ExpectedWindow("GET", 1048576, 1, 16, cold_pages=True),
+    _ExpectedWindow("PUT", 65536, 8, 384, pressure=True),
+    _ExpectedWindow("PUT", 65536, 8, 384, pressure=True, inspection=True),
+)
 
 
 def verify_benchmark_outcomes(window: Mapping[str, object]) -> None:
@@ -112,61 +123,50 @@ def verify_benchmark(
     )
     require(len(repetitions) == repetition_count, "benchmark repetition count differs")
 
-    expected_windows = benchmark_windows()
     for windows in repetitions:
-        require(len(windows) == len(expected_windows), "incomplete benchmark windows")
-        for window_index, (window, expected_window) in enumerate(
-            zip(windows, expected_windows, strict=True)
-        ):
+        require(len(windows) == len(_EXPECTED_WINDOWS), "incomplete benchmark windows")
+        for window, expected in zip(windows, _EXPECTED_WINDOWS, strict=True):
             require(
-                tuple(
-                    window[key]
-                    for key in (
-                        "method",
-                        "size_bytes",
-                        "concurrency",
-                        "operations",
-                        "pressure",
-                        "inspection",
-                    )
-                )
-                == expected_window,
+                window["method"] == expected.method
+                and count(window["size_bytes"]) == expected.size_bytes
+                and count(window["concurrency"]) == expected.concurrency
+                and count(window["operations"]) == expected.operations
+                and window["pressure"] is expected.pressure
+                and window["inspection"] is expected.inspection,
                 "benchmark workload differs",
             )
             verify_benchmark_outcomes(window)
 
-            offered_count = count(window["offered"])
             workload = object_record(window["workload"])
-            key_count = 16 if window_index in (12, 13) else offered_count
-            body_bytes = number(window["size_bytes"])
+            key_count = expected.operations if expected.key_count is None else expected.key_count
+            reused = expected.operations - key_count
             require(
                 count(workload["unique_keys"]) == key_count
                 and workload["size_distribution"]
-                == [{"body_bytes": body_bytes, "objects": key_count}]
-                and count(workload["unique_body_bytes"]) == key_count * body_bytes
-                and count(workload["retained_payload_bytes"]) == key_count * body_bytes
+                == [{"body_bytes": expected.size_bytes, "objects": key_count}]
+                and count(workload["unique_body_bytes"]) == key_count * expected.size_bytes
+                and count(workload["retained_payload_bytes"]) == key_count * expected.size_bytes
                 and count(workload["expected_digest_bytes"]) == key_count * 32
-                and count(workload["reused_operations"]) == offered_count - key_count
+                and count(workload["reused_operations"]) == reused
                 and count(workload["first_offered_put_keys"])
-                == (key_count if window["method"] == "PUT" else 0)
+                == (key_count if expected.method == "PUT" else 0)
                 and count(workload["repeated_put_attempts"])
-                == (offered_count - key_count if window["method"] == "PUT" else 0),
+                == (reused if expected.method == "PUT" else 0),
                 "benchmark cardinality/size/reuse controls differ",
             )
 
-        page_advice_file_count = object_record(windows[14]["workload"])["page_advice_files"]
-        require(
-            isinstance(page_advice_file_count, (int, float)) and page_advice_file_count > 0,
-            "missing cold-page advice observation",
-        )
-        require(
-            [window.get("comparison") for window in windows[-2:]] == ["inspection_pair"] * 2
-            and [window.get("initial_store") for window in windows[-2:]] == ["empty"] * 2,
-            "missing matched inspection pair",
-        )
-        inspection_off, inspection_on = windows[-2:]
-        require(count(inspection_off["inspection_count"]) == 0, "inspection-off count differs")
-        require(
-            count(inspection_on["inspection_count"]) == count(inspection_on["offered"]),
-            "inspection-on count differs",
-        )
+            if expected.cold_pages:
+                require(
+                    count(workload["page_advice_files"]) > 0, "missing cold-page advice observation"
+                )
+            if expected.pressure:
+                require(
+                    window.get("comparison") == "inspection_pair"
+                    and window.get("initial_store") == "empty",
+                    "missing matched inspection pair",
+                )
+                inspections = count(window["inspection_count"])
+                if expected.inspection:
+                    require(inspections == expected.operations, "inspection-on count differs")
+                else:
+                    require(inspections == 0, "inspection-off count differs")

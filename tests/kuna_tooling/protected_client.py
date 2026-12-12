@@ -40,12 +40,16 @@ def reject_retained_credentials(evidence: Path, values: list[str]) -> None:
 
 def run(evidence: Path) -> None:
     with FixtureResources() as resources:
-        work = resources.directory(prefix="kuna-access-client-", parent=Path("/tmp"))
+        # Cargo targets and Kuna stores need the job's scratch space. Only the Unix sockets
+        # and nginx files need short paths independent of TMPDIR.
+        work = resources.directory(prefix="kuna-access-client-")
+        runtime = resources.directory(prefix="kuna-access-", parent=Path("/tmp"))
+        client_socket = runtime / "sccache.sock"
         proxy = ProtectedNginx(
             Path(os.environ["NGINX_BINARY"]),
-            work / "http.sock",
-            operator_socket=work / "operator.sock",
-            workspace=resources.directory(prefix="kuna-access-", parent=Path("/tmp")),
+            runtime / "http.sock",
+            operator_socket=runtime / "operator.sock",
+            workspace=runtime,
         )
         # Redaction follows every retirement, including cleanup logs written after a failure.
         resources.callback(lambda: reject_retained_credentials(evidence, proxy.sensitive_values()))
@@ -75,6 +79,7 @@ def run(evidence: Path) -> None:
         writer_fixture = ClientFixture(
             work,
             evidence,
+            socket_path=client_socket,
             cache_endpoint=endpoint,
             webdav_credentials=("writer", proxy.passwords["writer"]),
             tls_ca=proxy.ca_certificate,
@@ -96,6 +101,7 @@ def run(evidence: Path) -> None:
         reader_fixture = ClientFixture(
             work,
             reader_evidence,
+            socket_path=client_socket,
             cache_endpoint=endpoint,
             webdav_credentials=("reader", proxy.passwords["reader"]),
             webdav_read_only=True,

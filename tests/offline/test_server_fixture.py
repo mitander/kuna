@@ -8,7 +8,6 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-import test_server
 from kuna_tooling.server import Daemon
 
 
@@ -206,97 +205,58 @@ class InspectionValidationTests(unittest.TestCase):
         unused_port_patch.start()
         self.addCleanup(unused_port_patch.stop)
 
-    def test_discovery_baseline_waits_for_each_read_close_owner_without_hiding_mutation(
+    def _inspection_response(
         self,
-    ) -> None:
-        properties = b"""\
-<D:multistatus xmlns:D="DAV:">
-  <D:response>
-    <D:href>/rust-ci/v1/</D:href>
-    <D:propstat>
-      <D:status>HTTP/1.1 200 OK</D:status>
-      <D:prop>
-        <D:getlastmodified>Thu, 01 Jan 1970 00:00:00 GMT</D:getlastmodified>
-        <D:resourcetype><D:collection/></D:resourcetype>
-      </D:prop>
-    </D:propstat>
-  </D:response>
-</D:multistatus>
-"""
-
-        def exercise(owner: str, *, mutate_during_discovery: bool) -> None:
-            operations: list[object] = [None]
-            readers: list[object] = [None]
-            close_debt = 0
-            if owner == "operation":
-                operations = [{"phase": "awaiting_application"}]
-            elif owner == "close_debt":
-                close_debt = 1
-            else:
-                readers = [{"slot": 0}]
-            core = {
+        *,
+        operation: object = None,
+        close_debt: int = 0,
+        reader: object = None,
+        transfers_truncated: bool = False,
+        event_position: int = 8,
+    ) -> tuple[int, bytes]:
+        inspection = {
+            "engine": {"operations": [None, operation]},
+            "close_debt": close_debt,
+            "core": {
                 "reserved_bytes": 0,
                 "stored_bytes": 61,
                 "disk_bytes_max": 1024,
-                "revision": 8,
-                "readers": [None],
-                "transfers_truncated": False,
-            }
-            inspection_count = 0
-            discovery_started = False
+                "event_position": event_position,
+                "readers": [None, reader],
+                "transfers_truncated": transfers_truncated,
+            },
+        }
+        return 200, json.dumps(inspection).encode()
 
-            def request(
-                method: str,
-                path: str,
-                body: bytes | None = None,
-                headers: dict[str, str] | None = None,
-            ) -> tuple[int, bytes]:
-                nonlocal inspection_count, discovery_started
-                if (method, path) == ("GET", "/_inspect"):
-                    inspection_count += 1
-                    has_pending_owner = inspection_count == 1
-                    revision = 8
-                    if has_pending_owner:
-                        revision = 7
-                    elif discovery_started and mutate_during_discovery:
-                        revision = 9
-                    observation = {
-                        "engine": {"operations": operations if has_pending_owner else [None]},
-                        "close_debt": close_debt if has_pending_owner else 0,
-                        "core": {
-                            **core,
-                            "revision": revision,
-                            "readers": readers if has_pending_owner else [None],
-                        },
-                    }
-                    return 200, json.dumps(observation).encode()
-                if path == "/rust-ci/v1/.sccache_check":
-                    if method == "PUT":
-                        return 201, b""
-                    if method == "GET":
-                        return 200, b"Hello, World!"
-                if (method, path) == ("PROPFIND", "/rust-ci/v1/"):
-                    self.assertGreaterEqual(inspection_count, 2)
-                    discovery_started = True
-                    return 207, properties
-                if (method, path) == ("MKCOL", "/rust-ci/v1/"):
-                    return 405, b""
-                self.fail(f"unexpected request: {method} {path}")
+    def test_read_only_action_starts_only_after_each_close_owner_clears(self) -> None:
+        daemon = Daemon(Path("unused"))
+        settled = self._inspection_response(event_position=9)
+        daemon.request = Mock(
+            side_effect=[
+                self._inspection_response(operation={"phase": "awaiting_application"}),
+                self._inspection_response(close_debt=1),
+                self._inspection_response(reader={"generation": 1}),
+                settled,
+                settled,
+            ]
+        )
 
-            # Exercise the native assertion's observation order without a live daemon.
-            scenario = test_server.NativeServerTests(
-                "test_probe_round_trip_and_read_only_discovery"
-            )
-            scenario.daemon = Daemon(Path("unused"))
-            scenario.daemon.request = Mock(side_effect=request)
-            with patch("test_server.time.sleep"):
-                scenario.test_probe_round_trip_and_read_only_discovery()
+        with patch("kuna_tooling.server.time.sleep"), daemon.expect_unchanged_core():
+            self.assertEqual(daemon.request.call_count, 4)
 
-        for owner in ("operation", "close_debt", "reader"):
-            with self.subTest(owner=owner):
-                exercise(owner, mutate_during_discovery=False)
-                with self.assertRaises(AssertionError):
-                    exercise(owner, mutate_during_discovery=True)
+    def test_read_only_action_rejects_core_mutation_even_with_equal_charges(self) -> None:
+        daemon = Daemon(Path("unused"))
+        daemon.request = Mock(return_value=self._inspection_response())
+
+        with self.assertRaisesRegex(AssertionError, "Core changed"), daemon.expect_unchanged_core():
+            daemon.request.return_value = self._inspection_response(event_position=9)
+
+    def test_settled_inspection_rejects_truncated_transfers(self) -> None:
+        daemon = Daemon(Path("unused"))
+        daemon.request = Mock(side_effect=[self._inspection_response(transfers_truncated=True)])
+
+        with self.assertRaisesRegex(RuntimeError, "truncated"):
+            daemon.settled_inspection()
 
     def test_core_snapshot_preserves_unconsumed_observations(self) -> None:
         core = {
