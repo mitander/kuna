@@ -69,6 +69,58 @@ class BenchmarkScheduleTests(unittest.TestCase):
                         campaign.require_bounded_allocations(initial, final)
 
 
+def _observed_window(
+    port: int,
+    pid: int,
+    size_bytes: int,
+    concurrency: int,
+    operation_count: int,
+    method: str,
+    *,
+    pressure: bool = False,
+    include_inspection: bool = False,
+    key_count: int | None = None,
+    cold_pages_root: Path | None = None,
+) -> dict[str, object]:
+    unique_key_count = operation_count if key_count is None else key_count
+    rejected_count = 1 if pressure else 0
+    successful_count = operation_count - rejected_count
+    statuses = {"201" if method == "PUT" else "200": successful_count}
+    if rejected_count:
+        statuses["503"] = rejected_count
+    outcome_counts = {"success": successful_count, "rejection": rejected_count}
+    return {
+        "method": method,
+        "size_bytes": size_bytes,
+        "concurrency": concurrency,
+        "operations": operation_count,
+        "pressure": pressure,
+        "inspection": include_inspection,
+        "inspection_count": operation_count if include_inspection else 0,
+        "inspection_p99_ms": 1.0 if include_inspection else None,
+        "offered": operation_count,
+        "successful": successful_count,
+        "rejected": rejected_count,
+        "admitted": {"confirmed": successful_count, "unknown": 0},
+        "statuses": statuses,
+        "latency_ms": {
+            name: {"count": outcome_counts.get(name, 0)}
+            for name in ("success", "rejection", "miss", "error", "timeout")
+        },
+        "workload": {
+            "unique_keys": unique_key_count,
+            "size_distribution": [{"body_bytes": size_bytes, "objects": unique_key_count}],
+            "unique_body_bytes": size_bytes * unique_key_count,
+            "retained_payload_bytes": size_bytes * unique_key_count,
+            "expected_digest_bytes": unique_key_count * 32,
+            "reused_operations": operation_count - unique_key_count,
+            "first_offered_put_keys": unique_key_count if method == "PUT" else 0,
+            "repeated_put_attempts": operation_count - unique_key_count if method == "PUT" else 0,
+            "page_advice_files": 1 if cold_pages_root is not None else 0,
+        },
+    }
+
+
 class BenchmarkCommandTests(unittest.TestCase):
     def setUp(self) -> None:
         cleanup = ExitStack()
@@ -86,65 +138,9 @@ class BenchmarkCommandTests(unittest.TestCase):
             )
         )
         self.workloads = cleanup.enter_context(
-            patch.object(campaign, "workload", side_effect=self._observed_window)
+            patch.object(campaign, "workload", side_effect=_observed_window)
         )
         cleanup.enter_context(patch.object(campaign, "measurement_identity", return_value={}))
-
-    @staticmethod
-    def _observed_window(
-        port: int,
-        pid: int,
-        size_bytes: int,
-        concurrency: int,
-        operation_count: int,
-        method: str,
-        *,
-        pressure: bool = False,
-        include_inspection: bool = False,
-        key_count: int | None = None,
-        cold_pages_root: Path | None = None,
-    ) -> dict[str, object]:
-        # Reflect one requested workload, not another campaign inventory. The real
-        # driver chooses work and the independent observer decides what was required.
-        unique_key_count = operation_count if key_count is None else key_count
-        rejected_count = 1 if pressure else 0
-        successful_count = operation_count - rejected_count
-        statuses = {"201" if method == "PUT" else "200": successful_count}
-        if rejected_count:
-            statuses["503"] = rejected_count
-        outcome_counts = {"success": successful_count, "rejection": rejected_count}
-        return {
-            "method": method,
-            "size_bytes": size_bytes,
-            "concurrency": concurrency,
-            "operations": operation_count,
-            "pressure": pressure,
-            "inspection": include_inspection,
-            "inspection_count": operation_count if include_inspection else 0,
-            "inspection_p99_ms": 1.0 if include_inspection else None,
-            "offered": operation_count,
-            "successful": successful_count,
-            "rejected": rejected_count,
-            "admitted": {"confirmed": successful_count, "unknown": 0},
-            "statuses": statuses,
-            "latency_ms": {
-                name: {"count": outcome_counts.get(name, 0)}
-                for name in ("success", "rejection", "miss", "error", "timeout")
-            },
-            "workload": {
-                "unique_keys": unique_key_count,
-                "size_distribution": [{"body_bytes": size_bytes, "objects": unique_key_count}],
-                "unique_body_bytes": size_bytes * unique_key_count,
-                "retained_payload_bytes": size_bytes * unique_key_count,
-                "expected_digest_bytes": unique_key_count * 32,
-                "reused_operations": operation_count - unique_key_count,
-                "first_offered_put_keys": unique_key_count if method == "PUT" else 0,
-                "repeated_put_attempts": operation_count - unique_key_count
-                if method == "PUT"
-                else 0,
-                "page_advice_files": 1 if cold_pages_root is not None else 0,
-            },
-        }
 
     def run_command(self, name: str = "run") -> Path:
         evidence = self.root / name
@@ -226,31 +222,45 @@ class BenchmarkCommandTests(unittest.TestCase):
         self.assertEqual(list((self.root / "retired").iterdir()), [])
 
     def test_capacity_extension_finishes_before_completion(self) -> None:
-        def extension(evidence: Path) -> None:
+        def identity(_evidence: Path, configuration: object) -> dict[str, object]:
+            return {"configuration": configuration}
+
+        def extension(evidence: Path, **_options: bool) -> None:
             self.assertEqual(self.daemon.return_value.stop.call_count, 3)
             self.assertFalse((evidence / "benchmark-completed.json").exists())
 
-        with (
-            patch.dict(os.environ, {"KUNA_BENCH_STANDALONE": "capacity"}),
-            patch(
-                "kuna_tooling.benchmark.capacity.trial.capacity", side_effect=extension
-            ) as capacity,
-        ):
-            evidence = self.run_command("capacity")
-        capacity.assert_called_once_with(evidence.resolve())
-        self.assertTrue((evidence / "benchmark-completed.json").exists())
+        for mode, options in (("capacity", {}), ("capacity-diagnostic", {"diagnose_puts": True})):
+            with (
+                self.subTest(mode=mode),
+                patch.dict(os.environ, KUNA_BENCH_STANDALONE=mode),
+                patch.object(campaign, "measurement_identity", identity),
+                patch(
+                    "kuna_tooling.benchmark.capacity.trial.capacity", side_effect=extension
+                ) as capacity,
+            ):
+                self.daemon.reset_mock()
+                evidence = self.run_command(mode)
+                capacity.assert_called_once_with(evidence.resolve(), **options)
+                saved = json.loads((evidence / "benchmark-identity.json").read_bytes())
+                self.assertEqual(saved["configuration"]["standalone"], mode)
+                self.assertTrue((evidence / "benchmark-completed.json").exists())
 
     def test_failed_capacity_window_prevents_benchmark_completion(self) -> None:
-        with (
-            patch.dict(os.environ, {"KUNA_BENCH_STANDALONE": "capacity"}),
-            patch(
-                "kuna_tooling.benchmark.capacity.trial.capacity",
-                side_effect=ValueError("missed offer"),
-            ),
-            self.assertRaisesRegex(ValueError, "missed offer"),
+        for mode, error in (
+            ("capacity", ValueError("missed offer")),
+            ("capacity-diagnostic", ValueError("incomplete nginx PUT diagnostics")),
+            ("capacity-diagnostic", RuntimeError("primary failure")),
+            ("capacity-diagnostic", OSError("unconfirmed exit")),
         ):
-            self.run_command("failed-capacity")
-        self.assertFalse((self.root / "failed-capacity/benchmark-completed.json").exists())
+            with (
+                self.subTest(mode=mode, error=error),
+                patch.dict(os.environ, KUNA_BENCH_STANDALONE=mode),
+                patch("kuna_tooling.benchmark.capacity.trial.capacity", side_effect=error),
+            ):
+                name = f"{mode}-{type(error).__name__}"
+                with self.assertRaisesRegex(type(error), str(error)):
+                    self.run_command(name)
+                self.assertFalse((self.root / name / "benchmark-completed.json").exists())
 
     def test_default_and_explicit_repetitions_execute_the_complete_work(self) -> None:
         for value, expected in ((None, 3), ("1", 1), ("2", 2), ("4", 4), ("5", 5)):
@@ -268,37 +278,86 @@ class BenchmarkCommandTests(unittest.TestCase):
                     len(list(evidence.glob("bench-repeat-*/benchmark.json"))), expected
                 )
 
-    def _retired_windows(self) -> list[dict[str, object]]:
-        # Save healthy diagnostics once. Mutate only the live results given to the command.
+    def test_healthy_diagnostics_do_not_excuse_a_missing_live_inspection(self) -> None:
         repetition = self.root / "run/bench-repeat-0"
         repetition.mkdir(parents=True)
         windows = campaign.benchmark(repetition)
-        self.assertEqual(self.daemon.return_value.start.call_count, 3)
-        self.assertEqual(self.daemon.return_value.stop.call_count, 3)
-        return [dict(window) for window in windows]
-
-    def assert_rejected(self, windows: list[dict[str, object]], error: str) -> None:
+        windows[-1]["inspection_count"] = 383
         with (
             patch.object(campaign, "benchmark", return_value=windows),
-            self.assertRaisesRegex(ValueError, error),
+            self.assertRaisesRegex(ValueError, "inspection-on count"),
         ):
             self.run_command()
+        saved = json.loads((repetition / "benchmark.json").read_text())
+        self.assertEqual(saved[-1]["inspection_count"], 384)
         self.assertFalse((self.root / "run/benchmark-completed.json").exists())
-        self.assertTrue((self.root / "run/bench-repeat-0/bench-capture-False.json").exists())
 
-    def test_bad_live_facts_prevent_completion(self) -> None:
-        windows = self._retired_windows()
-        transfer = next(window for window in windows if window["size_bytes"] == 4096)
+    def test_missing_repetitions_prevent_completion(self) -> None:
+        with (
+            patch.dict(os.environ, {"KUNA_BENCH_REPETITIONS": "3"}),
+            patch.object(campaign, "range", return_value=range(1), create=True),
+            self.assertRaisesRegex(ValueError, "repetition count differs"),
+        ):
+            self.run_command("missing-repeat")
+        self.assertFalse((self.root / "missing-repeat/benchmark-completed.json").exists())
+
+    def test_invalid_overrides_and_failed_retirement_cannot_complete(self) -> None:
+        for value in ("0", "6", "invalid"):
+            with (
+                self.subTest(value=value),
+                patch.dict(os.environ, {"KUNA_BENCH_REPETITIONS": value}),
+                self.assertRaises(ValueError),
+            ):
+                self.run_command(value)
+            self.assertFalse((self.root / value / "benchmark-completed.json").exists())
+        self.daemon.return_value.start.assert_not_called()
+        self.daemon.return_value.stop.side_effect = RuntimeError("retirement failed")
+        with self.assertRaisesRegex(RuntimeError, "retirement failed"):
+            self.run_command("retirement")
+
+        # No process was started by this stand-in. Remove the deliberately retained empty store.
+        self.daemon.call_args.args[0].rmdir()
+        self.assertFalse((self.root / "retirement/benchmark-completed.json").exists())
+
+
+class BenchmarkWindowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.controls = {
+            "repetitions": 1,
+            "response_hashing": True,
+            "transfer_quota_bytes": 1073741824,
+            "pressure_quota_bytes": 16777216,
+        }
+        transfers = [
+            _observed_window(0, 0, size, concurrency, operations, method)
+            for size, operations in ((4096, 64), (1048576, 32), (8388608, 16))
+            for concurrency in (1, 8)
+            for method in ("PUT", "GET")
+        ]
+        self.hot = {
+            method: _observed_window(0, 0, 65536, 8, 128, method, key_count=16)
+            for method in ("PUT", "GET")
+        }
+        self.cold = _observed_window(0, 0, 1048576, 1, 16, "GET", cold_pages_root=Path())
+        self.inspection = {
+            enabled: {
+                **_observed_window(
+                    0, 0, 65536, 8, 384, "PUT", pressure=True, include_inspection=enabled
+                ),
+                "comparison": "inspection_pair",
+                "initial_store": "empty",
+            }
+            for enabled in (False, True)
+        }
+        self.windows = [*transfers, *self.hot.values(), self.cold, *self.inspection.values()]
+        verify_benchmark([self.windows], self.controls)
+
+    def test_bad_observations_fail_acceptance(self) -> None:
+        transfer = self.windows[0]
         transfer_workload = object_record(transfer["workload"])
-        (cold,) = (
-            window
-            for window in windows
-            if window["method"] == "GET"
-            and window["operations"] == 16
-            and window["size_bytes"] == 1048576
-        )
+        cold = self.cold
         cold_workload = object_record(cold["workload"])
-        inspection = {window["inspection"]: window for window in windows if window["pressure"]}
+        inspection = self.inspection
 
         cases: tuple[tuple[dict[str, object], str, dict[str, object]], ...] = (
             (transfer, "outcome accounting", {"admitted": {"confirmed": 0, "unknown": 0}}),
@@ -327,23 +386,23 @@ class BenchmarkCommandTests(unittest.TestCase):
             ),
         )
         for target, error, fields in cases:
-            with self.subTest(fields=fields), patch.dict(target, fields):
-                self.assert_rejected(windows, error)
+            with (
+                self.subTest(fields=fields),
+                patch.dict(target, fields),
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                verify_benchmark([self.windows], self.controls)
 
     def test_hot_set_requires_reuse_of_sixteen_distinct_paths(self) -> None:
-        windows = self._retired_windows()
-        hot = {window["method"]: window for window in windows if window["operations"] == 128}
-        for method in ("PUT", "GET"):
-            # Internally consistent unique-key work must still fail the hot-set requirement.
-            unique_only = self._observed_window(0, 0, 65536, 8, 128, method, key_count=128)
-            with self.subTest(method=method, keys=128), patch.dict(hot[method], unique_only):
-                self.assert_rejected(windows, "cardinality/size/reuse")
-
-            with (
-                self.subTest(method=method, keys=1),
-                patch.dict(hot[method], self._collapsed_hot_set(method)),
-            ):
-                self.assert_rejected(windows, "cardinality/size/reuse")
+        for method, window in self.hot.items():
+            unique_only = _observed_window(0, 0, 65536, 8, 128, method, key_count=128)
+            for keys, observation in ((128, unique_only), (1, self._collapsed_hot_set(method))):
+                with (
+                    self.subTest(method=method, keys=keys),
+                    patch.dict(window, observation),
+                    self.assertRaisesRegex(ValueError, "cardinality/size/reuse"),
+                ):
+                    verify_benchmark([self.windows], self.controls)
 
     def _collapsed_hot_set(self, method: str) -> WorkloadResult:
         timed_path: str | None = None
@@ -381,40 +440,11 @@ class BenchmarkCommandTests(unittest.TestCase):
         self.assertEqual(len(payload_digests), 16 if method == "GET" else 1)
         return result
 
-    def test_incomplete_or_reordered_windows_prevent_completion(self) -> None:
-        windows = self._retired_windows()
-        self.assert_rejected([], "incomplete benchmark windows")
-        self.assert_rejected(
-            [w for w in windows if not w["inspection"]], "incomplete benchmark windows"
-        )
-        self.assert_rejected(list(reversed(windows)), "workload differs")
-
-    def test_missing_repetitions_prevent_completion(self) -> None:
-        with (
-            patch.dict(os.environ, {"KUNA_BENCH_REPETITIONS": "3"}),
-            patch.object(campaign, "range", return_value=range(1), create=True),
-            self.assertRaisesRegex(ValueError, "repetition count differs"),
-        ):
-            self.run_command("missing-repeat")
-        self.assertFalse((self.root / "missing-repeat/benchmark-completed.json").exists())
-
-    def test_invalid_overrides_and_failed_retirement_cannot_complete(self) -> None:
-        for value in ("0", "6", "invalid"):
-            with (
-                self.subTest(value=value),
-                patch.dict(os.environ, {"KUNA_BENCH_REPETITIONS": value}),
-                self.assertRaises(ValueError),
-            ):
-                self.run_command(value)
-            self.assertFalse((self.root / value / "benchmark-completed.json").exists())
-        self.daemon.return_value.start.assert_not_called()
-        self.daemon.return_value.stop.side_effect = RuntimeError("retirement failed")
-        with self.assertRaisesRegex(RuntimeError, "retirement failed"):
-            self.run_command("retirement")
-
-        # No process was started by this stand-in. Remove the deliberately retained empty store.
-        self.daemon.call_args.args[0].rmdir()
-        self.assertFalse((self.root / "retirement/benchmark-completed.json").exists())
+    def test_incomplete_or_reordered_windows_fail_acceptance(self) -> None:
+        with self.assertRaisesRegex(ValueError, "incomplete benchmark windows"):
+            verify_benchmark([self.windows[:-1]], self.controls)
+        with self.assertRaisesRegex(ValueError, "workload differs"):
+            verify_benchmark([list(reversed(self.windows))], self.controls)
 
 
 class InspectionValidationTests(unittest.TestCase):

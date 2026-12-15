@@ -466,11 +466,33 @@ def faults(
     quiet(daemon)
 
 
+def _check_reservation(daemon: Daemon, expected: dict[str, Value], body_bytes: int) -> None:
+    reservation_deadline_at_seconds = time.monotonic() + 2
+    while not any(daemon.root.glob(".upload-*")):
+        require(
+            time.monotonic() < reservation_deadline_at_seconds,
+            "multi-victim reservation not reached",
+        )
+        time.sleep(0.005)
+
+    core = object_record(inspection(daemon)["core"])
+    surviving_paths = [path for path in daemon.root.iterdir() if path.name in expected]
+    require(
+        len(surviving_paths) == 253
+        and sum(path.stat().st_size for path in surviving_paths) == 253 * 4 * MIB
+        and core["reserved_bytes"] == body_bytes + 48
+        and core["stored_bytes"] == 253 * 4 * MIB,
+        "incorrect multi-victim reservation",
+    )
+
+
 def multi_victim(
     daemon: Daemon,
     proxy: ProtectedNginx,
     campaign_deadline_at_seconds: float,
     record: dict[str, object],
+    *,
+    diagnose_puts: bool = False,
 ) -> None:
     # A 4-MiB charge per seed fills both limits. An 8-MiB body needs three victims, not two.
     seed = [Value(20000 + i, 4 * MIB - 48) for i in range(256)]
@@ -489,26 +511,12 @@ def multi_victim(
     body = value.payload()
     with bounded_connection(proxy.connection(), 5) as conn:
         send_prefix(conn, proxy, value, body[:7])
-        reservation_deadline_at_seconds = time.monotonic() + 2
-        while not any(daemon.root.glob(".upload-*")):
-            require(
-                time.monotonic() < reservation_deadline_at_seconds,
-                "multi-victim reservation not reached",
-            )
-            time.sleep(0.005)
-
-        core = object_record(inspection(daemon)["core"])
-        surviving_paths = [path for path in daemon.root.iterdir() if path.name in expected]
-        require(
-            len(surviving_paths) == 253
-            and sum(path.stat().st_size for path in surviving_paths) == 253 * 4 * MIB
-            and core["reserved_bytes"] == len(body) + 48
-            and core["stored_bytes"] == 253 * 4 * MIB,
-            "incorrect multi-victim reservation",
-        )
-
+        _check_reservation(daemon, expected, len(body))
         conn.send(body[7:])
         with conn.getresponse() as response:
+            # This request bypasses Window.operation so the reservation can be inspected mid-PUT.
+            if diagnose_puts:
+                record["split_put"] = {"method": "PUT", "key": value.key, "status": response.status}
             require(
                 response.status == 201 and response.read(1) == b"" and response.length in (None, 0),
                 "multi-victim PUT failed",
@@ -647,13 +655,7 @@ def trial(
     resources(daemon, proxy)
 
 
-def capacity(evidence: Path) -> None:
-    pressures: tuple[Pressure, ...] = ("byte", "entry")
-    workloads: dict[Pressure, Workload] = {pressure: workload(pressure) for pressure in pressures}
-    for pressure, planned in workloads.items():
-        check_plan(pressure, planned)
-
-    executable = Path(os.environ["NGINX_BINARY"])
+def _guest_profile() -> dict[str, object]:
     release = platform.freedesktop_os_release()
     memory = {
         k: int(v.split()[0]) * 1024
@@ -676,24 +678,33 @@ def capacity(evidence: Path) -> None:
         "wrong capacity guest profile",
     )
 
+    return {"memory": memory, "os": release, "filesystem": filesystem_type}
+
+
+def capacity(evidence: Path, *, diagnose_puts: bool = False) -> None:
+    pressures: tuple[Pressure, ...] = ("byte", "entry")
+    workloads: dict[Pressure, Workload] = {pressure: workload(pressure) for pressure in pressures}
+    for pressure, planned in workloads.items():
+        check_plan(pressure, planned)
+
+    executable = Path(os.environ["NGINX_BINARY"])
+    guest = _guest_profile()
     workload_sha256 = save_workload_plan(evidence / "capacity-workload.json", workloads)
+    configuration: dict[str, object] = {
+        "entries": 256,
+        "logical_bytes": GIB,
+        "pool_bytes_max": 64 * MIB,
+        "rounds": 200,
+        "repetitions": 3,
+    }
+    if diagnose_puts:
+        configuration["put_diagnostics"] = True
     write_json(
         evidence / "capacity-identity.json",
         {
             "workload_sha256": workload_sha256,
-            **measurement_identity(
-                evidence,
-                {
-                    "entries": 256,
-                    "logical_bytes": GIB,
-                    "pool_bytes_max": 64 * MIB,
-                    "rounds": 200,
-                    "repetitions": 3,
-                },
-            ),
-            "memory": memory,
-            "os": release,
-            "filesystem": filesystem_type,
+            **measurement_identity(evidence, configuration),
+            **guest,
             "nginx_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
             "template_sha256": hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
             "verifier_template_sha256": hashlib.sha256(VERIFIER_CONFIG.read_bytes()).hexdigest(),
@@ -717,7 +728,10 @@ def capacity(evidence: Path) -> None:
             name = "multi-victim" if repetition is None else f"{repetition}-{pressure}"
             record: dict[str, object] = {}
             try:
-                with profile(executable) as (daemon, proxy):
+                with profile(executable, put_diagnostics=record if diagnose_puts else None) as (
+                    daemon,
+                    proxy,
+                ):
                     record["before_population"] = resources(daemon, proxy, population=True)
                     if daemon.log is None:
                         raise RuntimeError("missing startup log")
@@ -730,7 +744,13 @@ def capacity(evidence: Path) -> None:
                         "wrong effective pool budget",
                     )
                     if name == "multi-victim":
-                        multi_victim(daemon, proxy, campaign_deadline_at_seconds, record)
+                        multi_victim(
+                            daemon,
+                            proxy,
+                            campaign_deadline_at_seconds,
+                            record,
+                            diagnose_puts=diagnose_puts,
+                        )
                     else:
                         trial(
                             daemon,
@@ -741,6 +761,12 @@ def capacity(evidence: Path) -> None:
                             workloads[pressure],
                         )
                 record["retired"] = True
+                if diagnose_puts:
+                    require(
+                        record.get("proxy_capture_retired") is True
+                        and "proxy_capture_error" not in record,
+                        "incomplete nginx PUT diagnostics",
+                    )
                 if repetition is not None:
                     retired_windows.append((repetition, pressure))
             except BaseException as error:

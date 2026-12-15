@@ -2,15 +2,18 @@
 
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import BinaryIO
 from unittest.mock import Mock, patch
 
 import test_access_permissions as access
+from kuna_tooling import protected_access
 from kuna_tooling.cli import main
 from kuna_tooling.protected_access import VERIFIER_CONFIG, ProtectedNginx, render_config
 from kuna_tooling.protected_client import reject_retained_credentials
@@ -139,6 +142,54 @@ class ProtectedWorkspaceTests(unittest.TestCase):
         ):
             DecisionGate(stack, Path("/fixture"), proxy).start()
         pool.return_value.__enter__.return_value.submit.assert_not_called()
+
+    def test_custom_gateway_keeps_shared_log_private_even_if_verifier_startup_fails(self) -> None:
+        def launch(*_args: object, stdout: BinaryIO, **_kwargs: object) -> Mock:
+            stdout.write(b"private startup message\n")
+            child = Mock()
+            child.poll.return_value = None
+            child.wait.return_value = 0
+            return child
+
+        roles = ("CACHE_ACCOUNTS", "WRITER_ACCOUNTS", "OPERATOR_ACCOUNTS")
+        for ready in (False, True):
+            with (
+                self.subTest(ready=ready),
+                tempfile.TemporaryDirectory() as directory,
+                patch.dict(os.environ, KUNA_ACCESS_RESULTS=directory, HTPASSWD_BINARY="unused"),
+                patch.object(protected_access, "unused_port", return_value=9443),
+                patch.object(protected_access, "subprocess") as commands,
+                patch.object(ProtectedNginx, "_prepare_tls", return_value=("cert", "key")),
+                patch.object(
+                    ProtectedNginx, "_write_role_files", return_value={r: r for r in roles}
+                ),
+                patch.object(protected_access, "_wait_for_verifier") as challenge,
+                patch.object(ProtectedNginx, "connection") as connection,
+            ):
+                root = Path(directory)
+                proxy = ProtectedNginx(Path("nginx"), root / "data", workspace=root)
+                commands.run.return_value = Mock(
+                    stdout="", stderr=protected_access.VERSION, returncode=0
+                )
+                commands.Popen.side_effect = launch
+                connection.return_value.getresponse.return_value.status = 401
+                if not ready:
+                    challenge.side_effect = RuntimeError("verifier not ready")
+                try:
+                    with (
+                        nullcontext()
+                        if ready
+                        else self.assertRaisesRegex(RuntimeError, "verifier not ready")
+                    ):
+                        proxy.start(configure_gateway=lambda config: config + "# diagnostic")
+                finally:
+                    proxy.stop()
+                self.assertNotIn("# diagnostic", (root / "verifier/nginx.conf").read_text())
+                if ready:
+                    self.assertIn("# diagnostic", (root / "nginx.conf").read_text())
+                else:
+                    self.assertFalse((root / "nginx.conf").exists())
+                self.assertFalse((root / "proxy-logs").exists())
 
     def test_proxy_does_not_remove_its_callers_dependent_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

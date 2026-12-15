@@ -14,6 +14,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Protocol
 
+from kuna_tooling.benchmark.capacity.put_evidence import PutCapture
 from kuna_tooling.benchmark.capacity.records import Operation, Value, Work
 from kuna_tooling.benchmark.workload import ExpectedValue, response_outcome
 from kuna_tooling.evidence_json import object_record, require
@@ -233,7 +234,9 @@ class Window:
 
 
 @contextmanager
-def profile(executable: Path) -> Generator[tuple[Daemon, ProtectedNginx], None, None]:
+def profile(
+    executable: Path, *, put_diagnostics: dict[str, object] | None = None
+) -> Generator[tuple[Daemon, ProtectedNginx], None, None]:
     with FixtureResources() as resources:
         store = resources.directory(prefix="kuna-profile-", parent=Path(".build").resolve())
         sockets = resources.directory(prefix="kuna-profile-sockets-")
@@ -252,6 +255,27 @@ def profile(executable: Path) -> Generator[tuple[Daemon, ProtectedNginx], None, 
         proxy = ProtectedNginx(
             executable, sockets / "data", operator_socket=sockets / "operator", workspace=workspace
         )
-        resources.callback(proxy.stop)
-        proxy.start()
-        yield daemon, proxy
+        if put_diagnostics is None:
+            resources.callback(proxy.stop)
+            proxy.start()
+            yield daemon, proxy
+            return
+
+        capture = PutCapture(workspace, put_diagnostics)
+
+        def stop_and_collect() -> None:
+            # Separate callbacks would collect even when nginx could still be writing.
+            try:
+                proxy.stop()
+            except BaseException:
+                put_diagnostics["proxy_capture_error"] = "proxy retirement unconfirmed"
+                raise
+            capture.collect(proxy.sensitive_values())
+
+        resources.callback(stop_and_collect)
+        proxy.start(configure_gateway=capture.configure)
+        try:
+            yield daemon, proxy
+        except Exception:
+            capture.wait_for_failure_log()
+            raise

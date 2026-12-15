@@ -36,8 +36,8 @@ Budget 90 minutes for the capacity trial **after** preparation and the ordinary 
 the backing SSD and the guest's actual 2-GiB RAM limit. CPU affinity on a larger host isn't the same
 experiment.
 
-To diagnose a failing candidate without rerunning preparation, use a matching prepared executable
-and source manifest in the same guest:
+To repeat the trial without rerunning preparation, use a matching prepared executable and source
+manifest in the same guest:
 
 ```sh
 KUNA_BINARY=/absolute/prepared/kuna KUNA_SOURCE_MANIFEST=/absolute/prepared/source-sha256.txt \
@@ -68,6 +68,71 @@ Count Kuna, the gateway and the password verifier separately. Check distinct liv
 directories for the two nginx roles and stable PID/start-time pairs through each steady window. Sum
 all three lifetime RSS high-water marks against 256 MiB and their CPU deltas against 900 CPU seconds
 per ten-minute window. A replacement process or a regressing counter invalidates the delta.
+
+### Diagnose a PUT timeout
+
+Two PUTs can both return 504 after two seconds, even if nginx was still sending the first body and
+had already sent the second. The ordinary trial can't tell you which wait expired. To capture the
+phase on a new run, set `KUNA_BENCH_STANDALONE=capacity-diagnostic` in the prepared command above
+and choose a new results directory. A rerun can't recover the phase of an earlier failure.
+
+This changes only logging in the private nginx fixture, from the first multi-victim PUT through all
+six windows. Retries, buffering and deadlines stay the same. Use `capacity` for qualification. An
+instrumented run isn't a baseline, and neither command changes an installed service.
+
+On failure, open `capacity-multi-victim.json` or the failed window's file, such as
+`capacity-0-byte.json`. Find the PUT in `operations`, `auxiliary` or `offered[].result`. The
+multi-victim PUT that pauses after seven bytes records its HTTP response in `split_put`. Compare the
+key and status with `proxy_puts`. Keys can repeat. Don't assign a row to a client operation if more
+than one match is possible. Only the gateway's main request contributes byte counts. Exclude
+`/verify` subrequest errors from the timeout join. A failed authentication upstream is not evidence
+that Kuna received any PUT bytes.
+
+- `sending request to upstream` means nginx timed out sending to Kuna. `upstream_sent_bytes`
+  includes HTTP framing. It doesn't measure bytes Kuna read or wrote to disk.
+- `reading response header from upstream` means nginx timed out waiting for response headers. It
+  doesn't establish whether Kuna published the value. Both timeouts measure inactivity, not total
+  request duration.
+- `unknown` means a 504 lacked a unique recognized timeout action for that nginx process, connection
+  and key. A `null` byte count is unavailable, not zero.
+
+A client timeout without an HTTP status isn't a 504. Treat `proxy_capture_error` or missing
+`proxy_puts` as incomplete evidence. The fixture collects those rows only after both nginx processes
+exit. Raw logs stay private. If retirement fails,
+[keep the retained roots private](evidence.md#fixture-retirement). Neither the timeout phase nor
+proxy shutdown tells you which worker stalled or whether its disk operation finished.
+
+### How a storage stall produced two PUT 504s
+
+The experiment predates [PUT read-ahead](../DESIGN.md#http-continuations-and-passive-maintenance).
+While a setup or body write was pending, Kuna stopped reading that upload. Once the upstream socket
+filled, nginx couldn't forward more bytes. Delayed read-ahead can give nginx room to send during a
+short stall. Once that allowance runs out, the same backpressure can return.
+
+The experiment instrumented Kuna and nginx on a Debian 13 guest with two vCPUs, 2 GiB RAM, no swap
+and an ext4 store. It sent four 4,194,256-byte PUTs at a time. Every ten seconds another process
+started rewriting a separate 768 MiB file and called `fdatasync` after the last write. Diagnostic
+logs stayed on tmpfs. The worker and timer traces below aren't part of `capacity-diagnostic`.
+
+The verifier accepted all four requests in one batch. Two returned 201. For the other two, Kuna
+observed more input queued while these operations were still running:
+
+| Pending operation                      | Body bytes Kuna had read | Time in worker | Time from nginx expiry to worker completion |
+| -------------------------------------- | -----------------------: | -------------: | ------------------------------------------: |
+| Write an 8 KiB chunk                   |                2,179,072 |        6.642 s |                                     4.686 s |
+| Create and initialize the private file |                    8,037 |        6.484 s |                                     4.484 s |
+
+Repeated samples showed two Kuna workers waiting in the filesystem journal routine
+`do_get_write_access`. For each failed PUT, nginx returned from `epoll_wait` with no ready events,
+checked the still-active two-second send timer just past its deadline and returned 504. Kuna applied
+both results within 0.032 ms of worker completion. Neither upload reached publication. Measuring
+only until disconnect would miss most of the time the workers spent on these jobs.
+
+The inline-authentication run completed 256 PUTs. The separate-verifier run stopped after 74
+successes and two 504s. The write schedule matched, but the longest `fdatasync` took 1.889 s in the
+first run and 7.420 s in the second. The same four keys didn't encounter a burst in the first run.
+This explains the two observed failures. It doesn't rank the profiles, identify the cause of earlier
+504s without timer traces or qualify either profile.
 
 ### Sustained trial result
 
