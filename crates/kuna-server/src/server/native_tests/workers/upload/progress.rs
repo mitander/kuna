@@ -1,10 +1,9 @@
 //! A quiet PUT must resume on its own socket or worker, without another request driving it.
 
-use std::{os::unix::net::UnixStream, sync::mpsc};
+use std::sync::mpsc;
 
 use super::*;
 
-const CREATED: &[u8] = b"HTTP/1.1 201 Result\r\nContent-Length: 0\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n";
 const BODIES: [&[u8]; 4] = [b"abcdefgh", b"bravo", b"charlie", b"delta"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -16,13 +15,65 @@ enum Schedule {
 }
 
 fn unix_put(connection: &mut Connection, key: char, declared: usize) -> UnixStream {
-    let (socket, mut peer) = UnixStream::pair().unwrap();
-    socket.set_nonblocking(true).unwrap();
-    connection.request = Some(Request::new(socket, REQUEST_LIFETIME_MS));
-    peer.set_read_timeout(Some(WAIT)).unwrap();
+    let (request, mut peer) = unix_request();
+    connection.request = Some(request);
     let name = key.to_string().repeat(64);
     write!(peer, "PUT /rust-ci/v1/{key}/{key}/{key}/{name} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {declared}\r\n\r\n").unwrap();
     peer
+}
+
+#[test]
+#[ignore = "real Unix socket and held private write: cargo xtask native"]
+fn native_stalled_write_reads_one_bounded_suffix_then_restores_backpressure() {
+    let target = OperationTarget::default();
+    let gate = Arc::new(Gate::default());
+    let mut poller = PollFixture::start(
+        Fixture::new(512 * 1024),
+        Controls {
+            after_started: Some(target.hold(&gate)),
+            ..Controls::default()
+        },
+    );
+    let _release = Release(Arc::clone(&gate));
+    let mut body = b"abcd".to_vec();
+    body.extend((0_u8..251).cycle().take(256 * 1024));
+    body.extend_from_slice(b"tail");
+    let mut peer = unix_put(&mut poller.connections[0], 'a', body.len());
+    peer.write_all(b"abc").unwrap();
+    let private = wait_for_upload_prefix(&mut poller, b"abc");
+    let upload = upload_progress(&poller.connections[0]).unwrap();
+    target.select_write(&mut poller, upload.id, 3);
+    peer.write_all(b"d").unwrap();
+    poller.until(|_| gate.entered());
+
+    poller.fixture.server.started -= Duration::from_millis(1500);
+    fill_window(&mut poller, 0, &mut peer, &body[4..4 + 256 * 1024]);
+    peer.write_all(b"tail").unwrap();
+    let idle = assert_backpressure(&mut poller, 0, b't');
+    assert!(idle.timeout.tv_nsec > 0, "{idle:?}");
+
+    let server = &poller.fixture.server;
+    let connection = &poller.connections[0];
+    assert_eq!(connection.request.as_ref().unwrap().suffix, 0..256 * 1024);
+    assert_eq!(
+        server
+            .connection_view(0, connection)
+            .unwrap()
+            .transferred_bytes,
+        3
+    );
+    assert_eq!(&fs::read(private).unwrap()[48..], b"abc");
+    let ops = server.engine.operations();
+    assert_eq!((ops.available, ops.buffers_available), (7, 7));
+
+    gate.release();
+    poller.until(|p| p.connections[0].request.is_none());
+    assert_created(&mut peer);
+    let get = poller.request("GET", b'a', 0, b"");
+    let reply = poller.response(get);
+    assert!(reply.starts_with(b"HTTP/1.1 200 "));
+    assert!(reply.ends_with(&body));
+    poller.until(|p| p.settled(body.len() as u64 + 48).is_ok());
 }
 
 fn four_uploads(controls: Controls) -> (PollFixture, [UnixStream; 4]) {
@@ -44,12 +95,6 @@ fn four_uploads(controls: Controls) -> (PollFixture, [UnixStream; 4]) {
         )
     });
     (poller, peers)
-}
-
-fn assert_created(peer: &mut UnixStream) {
-    let mut reply = Vec::new();
-    peer.read_to_end(&mut reply).unwrap();
-    assert_eq!(reply, CREATED);
 }
 
 fn upload_progress(connection: &Connection) -> Option<UploadProgress> {
@@ -147,6 +192,9 @@ fn exercise(schedule: Schedule) {
     let upload = upload_progress(&poller.connections[0]).unwrap();
     let private = poller.fixture.private_path(upload.entry);
 
+    // This history needs a pending write younger than the read-ahead delay. Keep elapsed
+    // server time at zero through the gate's real-time wait, even if the peers retire slowly.
+    poller.fixture.server.started = Instant::now() + WAIT;
     target.select_write(&mut poller, upload.id, 3);
     peers[0].write_all(b"d").unwrap();
     poller.until(|_| gate.entered());
@@ -176,10 +224,7 @@ fn exercise(schedule: Schedule) {
     let completion_first = schedule == Schedule::CompletionFirst;
     if !completion_first {
         peer.write_all(b"efgh").unwrap();
-        let socket = &poller.connections[0].request.as_ref().unwrap().socket;
-        let mut byte = [0];
-        assert_eq!(socket.peek(&mut byte).unwrap(), 1);
-        assert_eq!(&byte, b"e");
+        assert_queued_byte(&poller, 0, b'e');
     }
     poller.fixture.server.poll_probe = Some(PollProbe {
         slot: 0,

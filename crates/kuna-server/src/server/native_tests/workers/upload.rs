@@ -1,9 +1,68 @@
 //! Upload setup under operation pressure and with delayed body input.
 
+mod deferred;
 mod progress;
+
+use std::os::unix::net::UnixStream;
 
 use super::*;
 use kuna_engine::inspection::OperationKind;
+
+const CREATED: &[u8] = b"HTTP/1.1 201 Result\r\nContent-Length: 0\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n";
+
+fn unix_request() -> (Request, UnixStream) {
+    let (socket, peer) = UnixStream::pair().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    peer.set_read_timeout(Some(WAIT)).unwrap();
+    peer.set_write_timeout(Some(WAIT)).unwrap();
+    (Request::new(socket, REQUEST_LIFETIME_MS), peer)
+}
+
+fn assert_created(peer: &mut UnixStream) {
+    let mut reply = Vec::new();
+    peer.read_to_end(&mut reply).unwrap();
+    assert_eq!(reply, CREATED);
+}
+
+fn fill_window(poller: &mut PollFixture, slot: usize, peer: &mut UnixStream, bytes: &[u8]) {
+    let mut filled = poller.connections[slot]
+        .request
+        .as_ref()
+        .unwrap()
+        .suffix
+        .end;
+
+    // Keep individual sends small enough for a local socket between poll turns.
+    for chunk in bytes.chunks(4096) {
+        peer.write_all(chunk).unwrap();
+        filled += chunk.len();
+        poller.until(|p| p.connections[slot].request.as_ref().unwrap().suffix.end == filled);
+    }
+}
+
+fn assert_queued_byte(poller: &PollFixture, slot: usize, expected: u8) {
+    let request = poller.connections[slot].request.as_ref().unwrap();
+    let mut next = [0];
+    assert_eq!(request.socket.peek(&mut next).unwrap(), 1);
+    assert_eq!(next, [expected]);
+}
+
+fn assert_backpressure(poller: &mut PollFixture, slot: usize, expected: u8) -> PollSample {
+    let server = &mut poller.fixture.server;
+    server.poll_probe = Some(PollProbe {
+        slot,
+        omit_read_interest: false,
+        before_first_wait: None,
+        requested: PollFlags::empty(),
+        last: None,
+    });
+    poller.turn();
+    let probe = poller.fixture.server.poll_probe.take().unwrap();
+    let sample = probe.last.unwrap();
+    assert!(sample.requested.is_empty(), "{sample:?}");
+    assert_queued_byte(poller, slot, expected);
+    sample
+}
 
 #[test]
 #[ignore = "real workers and descriptor closure: cargo xtask native"]
@@ -61,7 +120,16 @@ fn native_worker_waiting_close_claims_the_setup_credit_before_a_buffered_write()
         )
         .unwrap();
     poller.connections[0] = connection;
-    poller.until(|_| setup.entered());
+    poller.until(|p| setup.entered() && p.fixture.server.engine.operations().executing == 1);
+    poller.fixture.server.started -= Duration::from_secs(2);
+    let newcomer = poller.request("PUT", b'b', 1, b"y");
+    poller.until(|p| {
+        matches!(
+            p.connections[1].request.as_ref().map(|r| &r.phase),
+            Some(Phase::Admitting(_))
+        )
+    });
+    poller.fixture.assert_charges(53, 51);
     let server = &mut poller.fixture.server;
     let setup_op = server.engine.operations().operations[0].unwrap();
     assert_eq!(setup_op.kind, Some(OperationKind::Setup));
@@ -70,7 +138,14 @@ fn native_worker_waiting_close_claims_the_setup_credit_before_a_buffered_write()
     assert_eq!(server.engine.operations().available, 0);
     setup.release();
 
-    poller.until(|_| next.entered());
+    // Once close claims the only credit, the newcomer can reserve but cannot issue setup.
+    poller.until(|p| {
+        next.entered()
+            && matches!(
+                p.connections[1].request.as_ref().map(|r| &r.phase),
+                Some(Phase::CreatingUpload(_))
+            )
+    });
     let server = &poller.fixture.server;
     let op = server.engine.operations().operations[0].unwrap();
     assert_ne!(op.operation, setup_op.operation);
@@ -82,7 +157,7 @@ fn native_worker_waiting_close_claims_the_setup_credit_before_a_buffered_write()
     assert_eq!(op.reader, Some(reader));
     assert_eq!(server.engine.reader(reader).unwrap().entry(), old);
     descriptor.assert_open();
-    poller.fixture.assert_charges(53, 51);
+    poller.fixture.assert_charges(53 + 49, 51);
     assert_eq!(server.engine.operations().available, 0);
     assert_eq!(
         server
@@ -99,13 +174,110 @@ fn native_worker_waiting_close_claims_the_setup_credit_before_a_buffered_write()
 
     next.release();
     assert!(poller.response(peer).starts_with(b"HTTP/1.1 201 "));
+    assert!(poller.response(newcomer).starts_with(b"HTTP/1.1 201 "));
     descriptor.assert_closed();
     assert_eq!(&fs::read(&path).unwrap()[48..], b"newer");
     let peer = poller.request("GET", b'a', 0, b"");
     assert!(poller.response(peer).ends_with(b"\r\n\r\nnewer"));
     poller.until(|p| p.fixture.server.engine.operations().available == 1);
-    poller.fixture.assert_charges(0, 53);
+    poller.fixture.assert_charges(0, 53 + 49);
     assert_eq!(poller.fixture.server.engine.readers().count(), 0);
+}
+
+#[test]
+#[ignore = "real setup, EOF and private write failures: cargo xtask native"]
+fn native_stalled_setup_retains_prefix_and_suffix_until_application_or_cancellation() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Outcome {
+        Complete,
+        EarlyEof,
+        Deadline,
+        PartialWrite,
+    }
+    for outcome in [Outcome::Complete, Outcome::EarlyEof, Outcome::Deadline, Outcome::PartialWrite]
+    {
+        let target = OperationTarget::default();
+        let gate = Arc::new(Gate::default());
+        // Each job gets a fresh allowance. The prefix fits, the five-byte suffix does not.
+        let partial = Arc::new(Mutex::new(Faults {
+            private_write_bytes_before_failure: Some(3),
+            should_fail_private_unlink: true,
+            ..Faults::default()
+        }));
+        let mut poller = PollFixture::new(Controls {
+            after_started: Some(target.hold(&gate)),
+            faults: (outcome == Outcome::PartialWrite).then(|| Arc::clone(&partial)),
+            ..Controls::default()
+        });
+        let _release = Release(Arc::clone(&gate));
+        target.select_key(&mut poller, OperationKind::Setup, key());
+        let (mut connection, mut peer) = connected_pair();
+        peer.set_nonblocking(true).unwrap();
+        poller
+            .fixture
+            .server
+            .begin_upload(
+                connection.request.as_mut().unwrap(),
+                &mut connection.buffer,
+                key(),
+                8,
+                b"abc",
+            )
+            .unwrap();
+        poller.connections[0] = connection;
+        poller.until(|_| gate.entered());
+        let entry = poller
+            .fixture
+            .server
+            .engine
+            .uploads()
+            .next()
+            .unwrap()
+            .entry();
+        let deadline = poller.connections[0].request.as_ref().unwrap().deadline_ms;
+        let suffix = if outcome == Outcome::EarlyEof {
+            &b"defg"[..]
+        } else {
+            &b"defgh"[..]
+        };
+        peer.write_all(suffix).unwrap();
+        poller.fixture.server.started -= Duration::from_millis(1500);
+        poller.until(|p| p.connections[0].request.as_ref().unwrap().suffix.len() == suffix.len());
+        let request = poller.connections[0].request.as_ref().unwrap();
+        assert_eq!(request.deadline_ms, deadline);
+        assert_eq!(poller.fixture.server.engine.operations().available, 7);
+        poller.fixture.assert_charges(56, 0);
+        peer.shutdown(Shutdown::Write).unwrap();
+
+        if outcome == Outcome::Deadline {
+            poller.fixture.server.started -= Duration::from_secs(10);
+        }
+        if matches!(outcome, Outcome::Deadline | Outcome::EarlyEof) {
+            poller.until(|p| p.connections[0].request.is_none());
+            poller.fixture.assert_charges(0, 56);
+            assert_eq!(poller.fixture.server.engine.operations().available, 7);
+        } else {
+            poller.turn();
+            assert!(poller.connections[0].request.is_some());
+        }
+        gate.release();
+        let reply = poller.response(peer);
+        let visible = poller.fixture.directory.0.join("a".repeat(64));
+        if outcome == Outcome::Complete {
+            assert!(reply.starts_with(b"HTTP/1.1 201 "));
+            assert_eq!(&fs::read(visible).unwrap()[48..], b"abcdefgh");
+            poller.until(|p| p.settled(56).is_ok());
+        } else {
+            assert!(reply.is_empty());
+            if outcome == Outcome::PartialWrite {
+                let private = poller.fixture.private_path(entry);
+                assert_eq!(&fs::read(private).unwrap()[48..], b"abcdef");
+                *partial.lock().unwrap() = Faults::default();
+            }
+            poller.until(|p| p.settled(0).is_ok());
+            assert!(!visible.try_exists().unwrap());
+        }
+    }
 }
 
 fn wait_for_upload_prefix(poller: &mut PollFixture, expected: &[u8]) -> PathBuf {

@@ -122,7 +122,7 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
         let competitor = poller.request("PUT", b'0', 1, b"g");
         poller.until(|poller| poller.connections.iter().any(|connection| {
             matches!(connection.request.as_ref().map(|request| &request.phase),
-                Some(Phase::Admitting(admission)) if admission.key == object(b'0') && admission.pressure.is_none())
+                Some(Phase::Admitting(admission)) if admission.key == object(b'0') && admission.pressure().is_none())
         }));
         assert_eq!(
             poller.fixture.server.engine.admission_owner(),

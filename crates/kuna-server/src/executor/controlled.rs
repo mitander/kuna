@@ -79,6 +79,14 @@ impl DiskExecutor {
         }
     }
 
+    /// Controlled execution runs one job at a time. Native fixtures use their configured pool.
+    pub(crate) fn worker_count(&self) -> usize {
+        match &self.backend {
+            Backend::Native(executor) => executor.worker_count(),
+            Backend::Controlled(_) => 1,
+        }
+    }
+
     /// Offers a job without executing it inline. Rejection returns the exact unissued job.
     #[expect(
         clippy::result_large_err,

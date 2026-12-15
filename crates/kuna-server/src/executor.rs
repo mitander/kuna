@@ -223,6 +223,11 @@ impl Executor {
         Self::start_inner(engine, store, settings, controls)
     }
 
+    /// Number of workers started with this executor, until the final join drains the handles.
+    pub(super) fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
     /// Nonblocking offer, called only by Engine::submit for this Engine's concrete job. Acceptance
     /// reserves both return records before enqueue. Rejection performs no I/O and returns the job.
     #[expect(

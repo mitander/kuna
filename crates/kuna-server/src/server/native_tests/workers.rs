@@ -422,13 +422,16 @@ fn native_worker_late_setup_cannot_deliver_into_a_reused_connection_and_upload_s
     });
     target.select_key(&mut poller, OperationKind::Setup, key());
     let _release = Release(Arc::clone(&gate));
-    let a = poller.request("PUT", b'a', 100, b"part");
+    let mut a = poller.request("PUT", b'a', 100, b"part");
     poller.until(|_| gate.entered());
     let slot = poller
         .connections
         .iter()
         .position(|connection| connection.request.is_some())
         .unwrap();
+    poller.fixture.server.started -= Duration::from_millis(1500);
+    a.write_all(b"obsolete").unwrap();
+    poller.until(|p| p.connections[slot].request.as_ref().unwrap().suffix.len() >= 8);
     let old = poller
         .fixture
         .server

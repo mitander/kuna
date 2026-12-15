@@ -60,6 +60,14 @@ impl Engine {
         self.admission.map(|admission| admission.id)
     }
 
+    /// Checks whether a new upload can wait before trying reservation or reclamation. Excludes
+    /// namespace conflicts and failures eviction cannot fix. This neither claims capacity nor
+    /// bypasses another pressure owner. In either case use [`Self::begin_admission`] for the
+    /// actual decision, including rejection precedence and diagnostics.
+    pub fn can_defer_admission(&self, key: Key, body_bytes: u64) -> bool {
+        !self.has_namespace_conflict(key) && self.core.check_reclamation(key, body_bytes).is_ok()
+    }
+
     /// Tries full reservation or claims bounded reclamation if eviction can help. Waiting behind
     /// an existing pressure owner leaves diagnostics and resources untouched. Without such an
     /// owner, a same-key conflict is rejected, not deferred. No victim is selected here.

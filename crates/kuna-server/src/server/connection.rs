@@ -4,7 +4,7 @@
 //! those resources. When the connection closes, the server schedules descriptor closure on workers
 //! before applying pin release or allowing private cleanup. Diagnostic phase tags report state but do not drive the request.
 
-use std::{fs::File, mem};
+use std::{fs::File, mem, ops::Range};
 
 use kuna_core::{EntryId, Key, ReaderId, UploadId};
 use kuna_engine::{AdmissionId, OperationId, PinnedRead, PrivateFile};
@@ -16,7 +16,12 @@ use crate::{
     protocol::HEADER_BYTES_MAX,
 };
 
-/// One reusable socket slot with request-prefix and transfer buffers retained across requests.
+// Delay spending the request's one window until a wait lasts long enough. Draining immediately can
+// fill the window long before the upstream sender needs its next writable event.
+const READ_AHEAD_DELAY_MS: u64 = 1_500;
+const READ_AHEAD_BYTES: usize = 256 * 1024;
+
+/// One reusable socket slot with fixed buffers retained across requests.
 /// The prefix holds the head and any body bytes buffered with it.
 pub(super) struct Connection {
     /// Active request, or none when the reusable slot is available.
@@ -25,6 +30,8 @@ pub(super) struct Connection {
     pub(super) request_prefix: Box<[u8]>,
     /// Transfer storage reused by the active phase.
     pub(super) buffer: Box<[u8]>,
+    /// Storage for the active request's unissued PUT suffix. Jobs never borrow it.
+    pub(super) read_ahead: Box<[u8]>,
 }
 
 /// An accepted socket with phase-owned resources and an absolute deadline since server startup.
@@ -34,6 +41,10 @@ pub(super) struct Request {
     pub(super) socket: Socket,
     /// Absolute expiration in milliseconds since server startup.
     pub(super) deadline_ms: u64,
+    /// Unissued suffix in the slot's read-ahead buffer. Writes advance only the start.
+    pub(super) suffix: Range<usize>,
+    /// Exclusive end for delayed reads. Moving bytes to transfer storage doesn't refund them.
+    pub(super) suffix_limit: usize,
     /// Current phase and its request-owned resources.
     pub(super) phase: Phase,
 }
@@ -133,10 +144,35 @@ pub(super) struct Admission {
     pub(super) key: Key,
     /// Full declared body length, excluding the envelope.
     pub(super) body_bytes: u64,
-    /// Body bytes already held in the request prefix.
+    /// Body bytes held in transfer storage, including any moved from the suffix at resumption.
     pub(super) initial_bytes: usize,
-    /// Pressure claim to resume or cancel, if one has been acquired.
-    pub(super) pressure: Option<AdmissionId>,
+    /// Only reclamation has an Engine owner to resume or cancel.
+    pub(super) state: AdmissionState,
+}
+
+/// The worker wait precedes the first attempt. It never suspends an existing pressure claim.
+pub(super) enum AdmissionState {
+    /// Ordinary admission, possibly behind close debt or another pressure claim.
+    Waiting,
+    /// No reservation or claim. The timestamp identifies the stalled jobs and starts read-ahead.
+    Deferred { since_ms: u64 },
+    /// Exclusive reclamation claim to advance or cancel.
+    Reclaiming(AdmissionId),
+}
+
+impl Admission {
+    /// Identity of the pressure claim held by this request, not by a competing admission.
+    pub(super) fn pressure(&self) -> Option<AdmissionId> {
+        match self.state {
+            AdmissionState::Reclaiming(id) => Some(id),
+            AdmissionState::Waiting | AdmissionState::Deferred { .. } => None,
+        }
+    }
+
+    /// Bytes still needed before the body is complete, including during victim unlink.
+    pub(super) fn remaining_input(&self, suffix: &Range<usize>) -> u64 {
+        self.body_bytes - self.initial_bytes as u64 - suffix.len() as u64
+    }
 }
 
 /// Driver-side upload identity and progress, retained with the idle file or its continuation.
@@ -150,8 +186,31 @@ pub(super) struct UploadProgress {
     pub(super) body_bytes: u64,
     /// Body bytes already acknowledged by write application.
     pub(super) written_bytes: u64,
-    /// Received bytes awaiting preparation or write application. Not yet acknowledged.
+    /// Transfer prefix awaiting preparation or write application, excluding the unissued suffix.
     pub(super) buffered_bytes: usize,
+}
+
+impl UploadProgress {
+    /// EOF matters only for bytes not already in the transfer prefix or unissued suffix.
+    pub(super) fn remaining_input(&self, suffix: &Range<usize>) -> u64 {
+        self.body_bytes - self.written_bytes - self.buffered_bytes as u64 - suffix.len() as u64
+    }
+}
+
+/// Bounds one read by the missing input, socket turn and unused lifetime allowance.
+pub(super) fn read_ahead_range(
+    suffix_end: usize,
+    suffix_limit: usize,
+    remaining_bytes: u64,
+    pending_ms: u64,
+) -> Option<Range<usize>> {
+    if pending_ms < READ_AHEAD_DELAY_MS {
+        return None;
+    }
+    let limit = (suffix_limit - suffix_end).min(TRANSFER_BYTES);
+    let count = usize::try_from(remaining_bytes.min(limit as u64))
+        .expect("the read-ahead limit fits in the connection buffer");
+    (count > 0).then_some(suffix_end..suffix_end + count)
 }
 
 /// Private file, reservation identity and acknowledged write progress.
@@ -210,12 +269,13 @@ pub(super) struct Output {
 }
 
 impl Connection {
-    /// Allocates the slot's two fixed buffers once, without accepting a socket or admitting work.
+    /// Allocates the slot's fixed buffers once, without accepting a socket or admitting work.
     pub(super) fn new() -> Self {
         Self {
             request: None,
             request_prefix: vec![0; HEADER_BYTES_MAX].into_boxed_slice(),
             buffer: vec![0; TRANSFER_BYTES].into_boxed_slice(),
+            read_ahead: vec![0; READ_AHEAD_BYTES].into_boxed_slice(),
         }
     }
 }
@@ -227,6 +287,8 @@ impl Request {
         Self {
             socket: socket.into(),
             deadline_ms,
+            suffix: 0..0,
+            suffix_limit: READ_AHEAD_BYTES,
             phase: Phase::Headers { used_bytes: 0 },
         }
     }
@@ -363,7 +425,9 @@ impl Phase {
     pub(super) fn into_owner(self) -> Owner {
         match self {
             Self::Headers { .. } | Self::OpeningRead(_) => Owner::None,
-            Self::Admitting(admission) => admission.pressure.map_or(Owner::None, Owner::Admission),
+            Self::Admitting(admission) => {
+                admission.pressure().map_or(Owner::None, Owner::Admission)
+            }
             Self::CreatingUpload(upload) => Owner::Reservation(upload.id),
             Self::Upload(upload) => Owner::Upload(upload),
             Self::Pending { request, .. } => request.owner(),
@@ -420,6 +484,41 @@ mod tests {
     use kuna_engine::{AdmissionStart, Engine, Limits};
 
     use super::*;
+
+    #[test]
+    fn unit_read_ahead_waits_for_each_job_but_spends_one_allowance_per_request() {
+        let mut engine = Engine::new(Config::standard(524_288), Limits::default()).unwrap();
+        let id = engine.begin_upload(Key::Probe, 400_000).unwrap();
+        let mut upload = UploadProgress {
+            id,
+            entry: engine.upload(id).unwrap().entry(),
+            body_bytes: 400_000,
+            written_bytes: 0,
+            buffered_bytes: 7,
+        };
+        let range = |upload: UploadProgress, suffix: &Range<usize>, age| {
+            read_ahead_range(
+                suffix.end,
+                READ_AHEAD_BYTES,
+                upload.remaining_input(suffix),
+                age,
+            )
+        };
+        assert_eq!(range(upload, &(0..0), 1499), None);
+        assert_eq!(range(upload, &(0..0), 1500), Some(0..65_536));
+
+        // The first chunk has moved into a new write. Its space can't be spent twice.
+        upload.written_bytes = 7;
+        upload.buffered_bytes = 65_536;
+        let suffix = 65_536..260_000;
+        assert_eq!(range(upload, &suffix, 10), None);
+        assert_eq!(range(upload, &suffix, 1500), Some(260_000..262_144));
+        assert_eq!(range(upload, &(65_536..262_144), 2000), None);
+
+        upload.written_bytes = 400_000 - 260_000 - 3;
+        assert_eq!(range(upload, &suffix, 1500), Some(260_000..260_003));
+        assert_eq!(range(upload, &(65_536..260_003), 1500), None);
+    }
 
     #[test]
     fn unit_pending_request_mapping_retains_cancellation_and_progress() {

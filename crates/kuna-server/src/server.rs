@@ -212,8 +212,14 @@ impl Server {
                         PollFlags::OUT
                     }
                     Phase::Headers { .. } => PollFlags::IN,
+                    Phase::Pending { .. } | Phase::Admitting(_)
+                        if self.read_ahead_range(request).is_some() =>
+                    {
+                        PollFlags::IN
+                    }
                     Phase::Upload(Upload { progress, .. })
                         if progress.buffered_bytes == 0
+                            && request.suffix.is_empty()
                             && progress.written_bytes < progress.body_bytes =>
                     {
                         PollFlags::IN
@@ -229,14 +235,12 @@ impl Server {
                 has_ready_work |= has_operation_credit
                     && match &request.phase {
                         Phase::Verify(_) | Phase::CreatingUpload(_) => true,
-                        Phase::Upload(upload) => upload.progress.buffered_bytes > 0,
+                        Phase::Admitting(admission) => self.admission_ready(admission),
+                        Phase::Upload(upload) => {
+                            upload.progress.buffered_bytes > 0 || !request.suffix.is_empty()
+                        }
                         _ => false,
                     };
-                has_ready_work |= has_operation_credit
-                    && matches!(&request.phase, Phase::Admitting(admission)
-                        if self.engine.admission_owner().is_none()
-                            || admission.pressure == self.engine.admission_owner()
-                    );
             }
         }
         let timeout = Timespec {
@@ -467,7 +471,11 @@ impl Server {
 }
 
 fn receive(socket: &Socket, buffer: &mut [u8]) -> Result<Option<usize>, Error> {
-    match socket.read(buffer) {
+    nonblocking_read(socket.read(buffer))
+}
+
+fn nonblocking_read(result: io::Result<usize>) -> Result<Option<usize>, Error> {
+    match result {
         Ok(count) => Ok(Some(count)),
         Err(error)
             if matches!(

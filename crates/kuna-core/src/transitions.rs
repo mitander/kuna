@@ -64,9 +64,9 @@ impl Core {
         })
     }
 
-    /// Checks admission conditions eviction cannot fix. Call after [`Self::begin_upload`] rejects
-    /// for byte or entry pressure, before starting reclamation. This read-only check neither
-    /// reserves resources nor guarantees a retry will fit. The coordinator must exclude competing
+    /// Checks admission conditions eviction cannot fix. Use before deferring a reservation or
+    /// after [`Self::begin_upload`] rejects for byte or entry pressure, before reclamation. This
+    /// neither reserves resources nor guarantees admission. The coordinator must exclude competing
     /// admissions during reclamation until the full reservation is claimed or the attempt ends.
     pub fn check_reclamation(&self, key: Key, body_bytes: u64) -> Result<(), Failure> {
         self.check_upload_size_and_conflict(key, body_bytes)?;

@@ -3,14 +3,18 @@
 //! Request phases prepare Engine jobs and retain their resources under pressure. Completion routing
 //! stays in jobs, while polling supplies readiness, deadlines and opportunities to make progress.
 
+use std::{io, ops::Range};
+
 use kuna_core::{Failure, Key};
 use kuna_engine::{AdmissionProgress, AdmissionStart, OperationError};
 use rustix::event::PollFlags;
 
 use super::{
     Admission, Connection, ConnectionAction, DiskJob, Download, Error, Output, Phase, Request,
-    Server, Upload, UploadProgress, connection::PendingRequest, jobs::Continuation,
-    operation_error, read_rejection, receive, response, send, upload_rejection,
+    Server, Upload, UploadProgress,
+    connection::{AdmissionState, PendingRequest},
+    jobs::Continuation,
+    nonblocking_read, operation_error, read_rejection, receive, response, send, upload_rejection,
 };
 use crate::{
     files::TRANSFER_BYTES,
@@ -24,7 +28,7 @@ const COLLECTION_BODY_BYTES_MAX: u64 = 1024;
 
 impl Server {
     /// Advances one bounded request turn. Polling owns deadlines, disconnects and final closure.
-    /// Pending phases advance only when the job driver applies a result. An inspection action
+    /// Pending PUTs can buffer input but only the job driver advances their phase. Inspection
     /// leaves the request in Headers so the caller can capture all slots before responding.
     pub(super) fn step_connection(
         &mut self,
@@ -58,7 +62,22 @@ impl Server {
                     request.respond(buffer, response::HEAD_TOO_LARGE)?;
                 }
             }
-            Phase::Admitting(_) => self.continue_admission(request, buffer)?,
+            Phase::Admitting(admission) if self.admission_ready(admission) => {
+                if matches!(admission.state, AdmissionState::Deferred { .. }) {
+                    if admission.queued_input_ends_early(
+                        buffer,
+                        &mut connection.read_ahead,
+                        &mut request.suffix,
+                        &mut request.suffix_limit,
+                        |bytes| request.socket.read(bytes),
+                        || request.socket.peek(&mut [0]),
+                    )? {
+                        return Ok(ConnectionAction::Close);
+                    }
+                    admission.state = AdmissionState::Waiting;
+                }
+                self.continue_admission(request, buffer)?;
+            }
             Phase::OpeningRead(key) => {
                 let key = *key;
                 self.begin_read(request, buffer, key)?;
@@ -69,6 +88,13 @@ impl Server {
                     self.publish_upload(request)?;
                 } else if progress.buffered_bytes > 0 {
                     let count = progress.buffered_bytes;
+                    self.write_upload_chunk(request, buffer, count)?;
+                } else if !request.suffix.is_empty() {
+                    // Move a prefix into ordinary transfer storage. A rejected write keeps it there.
+                    let count = request.suffix.len().min(TRANSFER_BYTES);
+                    let start = request.suffix.start;
+                    buffer[..count].copy_from_slice(&connection.read_ahead[start..start + count]);
+                    request.suffix.start += count;
                     self.write_upload_chunk(request, buffer, count)?;
                 } else if events.contains(PollFlags::IN) {
                     let wanted = usize::try_from(
@@ -149,7 +175,18 @@ impl Server {
                 }
                 return send(&request.socket, buffer, &mut response.output);
             }
-            Phase::Pending { .. } => {}
+            Phase::Pending { .. } | Phase::Admitting(_) => {
+                if events.contains(PollFlags::IN)
+                    && let Some(range) = self.read_ahead_range(request)
+                    && let Some(count) =
+                        receive(&request.socket, &mut connection.read_ahead[range])?
+                {
+                    if count == 0 {
+                        return Ok(ConnectionAction::Close);
+                    }
+                    request.suffix.end += count;
+                }
+            }
         }
         Ok(ConnectionAction::KeepOpen)
     }
@@ -244,14 +281,31 @@ impl Server {
         body_bytes: u64,
         initial: &[u8],
     ) -> Result<(), Error> {
+        let now_ms = self.now_ms();
+        let defer =
+            self.uploads_stalled_at(now_ms) && self.engine.can_defer_admission(key, body_bytes);
         buffer[..initial.len()].copy_from_slice(initial);
         request.phase = Phase::Admitting(Admission {
             key,
             body_bytes,
             initial_bytes: initial.len(),
-            pressure: None,
+            state: if defer {
+                AdmissionState::Deferred { since_ms: now_ms }
+            } else {
+                AdmissionState::Waiting
+            },
         });
+        if defer {
+            return Ok(());
+        }
         self.continue_admission(request, buffer)
+    }
+
+    /// Poll and dispatch agree on when this request can advance without a socket event.
+    pub(super) fn admission_ready(&self, admission: &Admission) -> bool {
+        !self.has_close_debt()
+            && self.engine.admission_owner() == admission.pressure()
+            && self.worker_wait_since_ms(admission).is_none()
     }
 
     fn continue_admission(
@@ -265,9 +319,9 @@ impl Server {
         let Phase::Admitting(admission) = &mut request.phase else {
             return Err(Error::State);
         };
-        let reserved = if let Some(owner) = admission.pressure {
+        let id = if let Some(owner) = admission.pressure() {
             match self.engine.progress_admission(owner, ADMISSION_SCAN_MAX) {
-                Ok(AdmissionProgress::Reserved(upload)) => Some(upload),
+                Ok(AdmissionProgress::Reserved(upload)) => upload,
                 Ok(AdmissionProgress::Evict(job)) => {
                     let Phase::Admitting(admission) =
                         std::mem::replace(&mut request.phase, Phase::Headers { used_bytes: 0 })
@@ -281,7 +335,7 @@ impl Server {
                     return Ok(());
                 }
                 Err(OperationError::Core(failure)) => {
-                    admission.pressure = None;
+                    admission.state = AdmissionState::Waiting;
                     return request.respond(buffer, upload_rejection(failure.into())?);
                 }
                 Err(error) => return Err(operation_error(error)),
@@ -291,29 +345,24 @@ impl Server {
                 .engine
                 .begin_admission(admission.key, admission.body_bytes)
             {
-                Ok(AdmissionStart::Reserved(upload)) => Some(upload),
+                Ok(AdmissionStart::Reserved(upload)) => upload,
                 Ok(AdmissionStart::WaitForPressure) => return Ok(()),
                 Ok(AdmissionStart::Reclaim(owner)) => {
-                    admission.pressure = Some(owner);
-                    None
+                    admission.state = AdmissionState::Reclaiming(owner);
+                    return Ok(());
                 }
                 Err(failure) => return request.respond(buffer, upload_rejection(failure.into())?),
             }
         };
-        if let Some(id) = reserved {
-            let Phase::Admitting(admission) = &request.phase else {
-                return Err(Error::State);
-            };
-            request.phase = Phase::CreatingUpload(UploadProgress {
-                id,
-                entry: self.engine.upload(id).ok_or(Error::State)?.entry(),
-                body_bytes: admission.body_bytes,
-                written_bytes: 0,
-                buffered_bytes: admission.initial_bytes,
-            });
-            self.create_upload(request)?;
-        }
-        Ok(())
+
+        request.phase = Phase::CreatingUpload(UploadProgress {
+            id,
+            entry: self.engine.upload(id).ok_or(Error::State)?.entry(),
+            body_bytes: admission.body_bytes,
+            written_bytes: 0,
+            buffered_bytes: admission.initial_bytes,
+        });
+        self.create_upload(request)
     }
 
     fn create_upload(&mut self, request: &mut Request) -> Result<(), Error> {
@@ -418,9 +467,157 @@ impl Server {
     }
 }
 
+impl Admission {
+    // Only the first admission attempt after a worker wait can consume this extra socket turn.
+    // No writes have started, so the entire suffix still follows the initial transfer prefix.
+    fn queued_input_ends_early(
+        &mut self,
+        buffer: &mut [u8],
+        ahead: &mut [u8],
+        suffix: &mut Range<usize>,
+        suffix_limit: &mut usize,
+        mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
+        peek: impl FnOnce() -> io::Result<usize>,
+    ) -> Result<bool, Error> {
+        let missing = self.remaining_input(suffix);
+        if missing == 0 {
+            return Ok(false);
+        }
+        let wanted = usize::try_from(missing.min(TRANSFER_BYTES as u64))
+            .expect("one socket turn fits in the transfer buffer");
+
+        // Make room only for this turn. Compact once, without returning spent read-ahead.
+        let free = ahead.len() - suffix.end;
+        let moved = wanted
+            .saturating_sub(free)
+            .min(buffer.len() - self.initial_bytes);
+        if moved > 0 {
+            let end = self.initial_bytes + moved;
+            buffer[self.initial_bytes..end].copy_from_slice(&ahead[..moved]);
+            ahead.copy_within(moved..suffix.end, 0);
+            self.initial_bytes = end;
+            suffix.end -= moved;
+            *suffix_limit -= moved;
+        }
+
+        let stop = (suffix.end + wanted).min(ahead.len());
+        for _ in 0..4 {
+            if suffix.end == stop {
+                break;
+            }
+            match nonblocking_read(read(&mut ahead[suffix.end..stop]))? {
+                Some(0) => return Ok(true),
+                Some(count) => {
+                    suffix.end += count;
+                    *suffix_limit = (*suffix_limit).max(suffix.end);
+                }
+                None => break,
+            }
+        }
+
+        // EOF can sit exactly at the byte or syscall bound. Don't consume another byte to check.
+        Ok(self.remaining_input(suffix) > 0 && nonblocking_read(peek())? == Some(0))
+    }
+}
+
 fn pressure(error: OperationError) -> bool {
     matches!(
         error,
         OperationError::OperationsFull | OperationError::BuffersFull
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_deferred_read_stops_at_one_turn_or_the_spare_transfer_space() {
+        // Independent limits: prefix, suffix, newly readable bytes, remaining delayed allowance.
+        for (prefix, before, room, left) in
+            [(3, 0, 65_536, 196_608), (3, 200_000, 65_536, 0), (8037, 262_144, 57_499, 0)]
+        {
+            for extra in [0, 1] {
+                let mut connection = Connection::new();
+                let mut suffix = 0..before;
+                let mut limit = 262_144;
+                let mut admission = Admission {
+                    key: Key::Probe,
+                    body_bytes: (prefix + before + room + 1) as u64,
+                    initial_bytes: prefix,
+                    state: AdmissionState::Deferred { since_ms: 0 },
+                };
+                let body: Vec<_> = (0_u8..251)
+                    .cycle()
+                    .take(prefix + before + room + extra)
+                    .collect();
+                connection.buffer[..prefix].copy_from_slice(&body[..prefix]);
+                connection.read_ahead[..before].copy_from_slice(&body[prefix..prefix + before]);
+                let queued = &body[prefix + before..];
+                let eof = admission
+                    .queued_input_ends_early(
+                        &mut connection.buffer,
+                        &mut connection.read_ahead,
+                        &mut suffix,
+                        &mut limit,
+                        |bytes| {
+                            assert_eq!(bytes.len(), room);
+                            bytes.copy_from_slice(&queued[..room]);
+                            Ok(room)
+                        },
+                        || Ok(extra),
+                    )
+                    .unwrap();
+                assert_eq!(eof, extra == 0);
+                assert_eq!(admission.remaining_input(&suffix), 1);
+                assert_eq!(limit - suffix.end, left);
+                let received =
+                    [&connection.buffer[..admission.initial_bytes], &connection.read_ahead[suffix]]
+                        .concat();
+                assert_eq!(received, body[..prefix + before + room]);
+            }
+        }
+    }
+
+    #[test]
+    fn unit_deferred_read_bounds_short_reads_and_distinguishes_eof_from_an_open_sender() {
+        for end in [
+            Ok(0),
+            Ok(1),
+            Err(io::ErrorKind::WouldBlock),
+            Err(io::ErrorKind::Interrupted),
+            Err(io::ErrorKind::ConnectionReset),
+        ] {
+            let mut connection = Connection::new();
+            let mut suffix = 0..0;
+            let mut limit = 262_144;
+            let mut admission = Admission {
+                key: Key::Probe,
+                body_bytes: 5,
+                initial_bytes: 0,
+                state: AdmissionState::Deferred { since_ms: 0 },
+            };
+            let mut input = b"abcd".iter();
+            let result = admission.queued_input_ends_early(
+                &mut connection.buffer,
+                &mut connection.read_ahead,
+                &mut suffix,
+                &mut limit,
+                |bytes| {
+                    bytes[0] = *input.next().unwrap();
+                    Ok(1)
+                },
+                || end.map_err(Into::into),
+            );
+            assert_eq!(
+                result,
+                match end {
+                    Ok(0) => Ok(true),
+                    Err(io::ErrorKind::ConnectionReset) => Err(Error::Io),
+                    _ => Ok(false),
+                }
+            );
+            assert_eq!(&connection.read_ahead[suffix], b"abcd");
+        }
+    }
 }

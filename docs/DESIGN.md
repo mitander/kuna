@@ -149,11 +149,24 @@ on one key, or disk execution capacity. A quick rejection keeps the server bound
 it a useful cache. The [sustained trial](testing/measurements.md#sustained-trial-result) checks
 successful reads, replacements and new writes under churn.
 
-Lookup scans the entry array. If a new upload fits, Engine reserves it immediately. If the body plus
-envelope couldn't fit even in an empty store, Engine rejects it **without evicting anything**. Only
-entry or byte pressure can start reclamation. The key, object limit and available request/upload
-identities must still be valid. Callers that don't allow eviction can request a reservation
-directly.
+Before asking Engine to reserve space, the HTTP driver checks for a sustained worker stall. If
+**every** worker has been executing its current private setup or body write for at least 2,000 ms,
+an eligible new PUT waits in its data slot. The driver measures from applying `Started` until it
+receives that operation's result, even if the request has gone away. Queue time doesn't count. This
+is a scheduling heuristic, not a disk health check or a change to readiness.
+
+Each waiter keeps its deadline and input, but takes no upload identity, storage, operation credit,
+job buffer or reclamation claim. It still occupies a connection and reports `headers`. The wait ends
+when any of those operations returns, even on failure. A new job on that worker can't extend the
+wait. Engine checks the key and limits again at admission. For example, two waiters for the same key
+can both wait, but once one reserves it the other can get 409. An existing conflict, an oversized
+body or a charge that could never fit takes the ordinary admission path instead of this extra wait.
+
+Lookup scans the entry array. If an upload fits at admission, Engine reserves it immediately. If the
+body plus envelope couldn't fit even in an empty store, Engine rejects it **without evicting
+anything**. Only entry or byte pressure can start reclamation. The key, object limit and available
+request/upload identities must still be valid. Callers that don't allow eviction can request a
+reservation directly.
 
 One pending admission at a time gets to make room. Otherwise a series of small uploads could spend
 the capacity just reclaimed for a larger one. While it owns reclamation, other new uploads wait.
@@ -297,6 +310,30 @@ borrowed worker buffer. Completion routing matches that ID against fixed slots. 
 can't receive an old result. The driver still applies it and closes returned files. Progress in
 inspection and in the eventual response comes from the same pending record. A short socket write
 keeps the unsent output intact.
+
+A PUT can read ahead after 1,500 ms waiting for stalled workers before admission, or after a private
+setup or body write has been pending that long, including queue time. Each wait starts its own
+delay, but the whole request gets **one** 256 KiB allowance, at most 64 KiB per turn. Draining the
+socket immediately can fill that space too early to help a sender with an inactivity timeout.
+Delaying the read gives the sender another chance to make progress during a temporary stall. It
+doesn't guarantee a timer refresh, extend Kuna's deadline or improve sustained disk throughput.
+
+At the limit or the declared body length, the driver stops polling for input during the wait. It
+writes the initial prefix before the extra bytes and drains both before resuming ordinary reads. EOF
+accounts for all received bytes, but inspection and publication count only applied writes.
+
+A one-byte peek can see queued data even when the sender has already stopped one byte short. A
+truncated PUT could then evict a live value before the driver reaches EOF. Just before a deferred
+PUT first tries to reserve space or reclaim a victim, the driver takes one nonblocking input turn if
+the body is incomplete. It tries up to four reads totaling at most 64 KiB, then peeks once for EOF
+if bytes are still missing. Only actual EOF with missing input proves truncation. A short read or a
+full buffer doesn't. The driver never waits for more input before trying admission.
+
+The turn spends unused read-ahead first. To make room beyond that, the driver moves the oldest
+suffix bytes after the prefix in transfer storage and compacts the suffix once. With a full suffix
+and an 8,037-byte prefix, at most 57,499 more bytes fit. Neither moving nor writing those bytes
+refills the delayed allowance. EOF beyond the turn can still race admission. Disconnect discards
+unissued input but doesn't release the resources of an issued job.
 
 A queue refusal leaves an unissued job in its bounded continuation for another nonblocking offer. On
 disconnect, unissued publication rolls back and the ready upload is cancelled. Existing work can
@@ -481,6 +518,7 @@ listener binding. Lowering limits can discard retained files or exceed the recov
 | Entries                                   |            `--entries-max`, default 256 |
 | Head bytes / fields per connection        |                             8,192 / 128 |
 | Transfer buffer per connection            |                            65,536 bytes |
+| PUT read-ahead buffer per connection      |                           262,144 bytes |
 | Object / collection request body          |                67,108,864 / 1,024 bytes |
 | Absolute data request lifetime            |      10,000 ms, not renewed by progress |
 | Logical storage                           |       `--disk-bytes-max`, default 1 GiB |
@@ -508,15 +546,16 @@ the heap pool payloads are:
 
 ```text
 M_heap_pools = E * sizeof(Entry) + U * sizeof(Upload) + R * sizeof(Read)
-             + C * (header_bytes + transfer_bytes) + Q * sizeof(OperationRecord)
+             + C * (header_bytes + transfer_bytes + read_ahead_bytes) + Q * sizeof(OperationRecord)
              + T * (sizeof(BufferSlot) + transfer_bytes)
 ```
 
 `Config::pool_bytes` checks layouts and the Core ceiling before allocation. U and R stay at 16. The
-server and fixed connection records are stack-owned. Each connection retains a request-prefix and
-transfer buffer. The prefix may already contain body bytes, which pass to the connection transfer
-buffer and then to the job-owned buffer. No job borrows reusable connection storage. A socket turn
-transfers at most 64 KiB. Pending jobs return control to polling.
+server and fixed connection records are stack-owned. Each connection retains separate
+request-prefix, transfer and read-ahead buffers. One `usize` per request tracks the read-ahead limit
+across compaction. Body bytes from the prefix or read-ahead buffer pass through the transfer buffer
+into job-owned storage. No job borrows reusable connection storage. A socket turn transfers at most
+64 KiB. Pending jobs return control to polling.
 
 The driver has at most 16 inline pending continuations and 32 descriptor-retirement records (16
 connections plus up to 16 operation returns). Engine's pressure-admission intent is inline too. The
@@ -534,11 +573,12 @@ M_owned = M_heap_pools + inline driver/connection records
         + submission/return transport + operator buffers + W * configured_stack_bytes
 ```
 
-Count embedded fields once. Sixteen 64-KiB connection outputs cost 1 MiB, eight operation buffers
-another 512 KiB and the operator buffers 50 KiB. Four requested 2-MiB stacks, OS stack rounding,
-guard pages and runtime overhead are additional. Neither this equation nor the Rust allocation meter
-measures RSS. The meter totals calls and requested bytes, including startup and recovery. It doesn't
-measure live heap, allocator bookkeeping, libc, stacks, kernel buffers or page cache.
+Count embedded fields once. The 16 connections use 1 MiB for transfer buffers and 4 MiB for PUT
+read-ahead. Eight operation buffers cost another 512 KiB and the operator buffers 50 KiB. Four
+requested 2-MiB stacks, OS stack rounding, guard pages and runtime overhead are additional. Neither
+this equation nor the Rust allocation meter measures RSS. The meter totals calls and requested
+bytes, including startup and recovery. It doesn't measure live heap, allocator bookkeeping, libc,
+stacks, kernel buffers or page cache.
 
 The [standalone trial](testing/measurements.md#sustained-trial-result) measured Kuna **and** nginx
 on two x86-64 CPUs with 2 GiB RAM and local ext4 on SSD. Its

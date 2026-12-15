@@ -271,7 +271,7 @@ impl Fixture {
                 };
                 let owner = self.server.engine.admission_owner();
                 if self.server.engine.operations().available == 0
-                    || owner.is_some() && admission.pressure != owner
+                    || owner.is_some() && admission.pressure() != owner
                 {
                     break;
                 }

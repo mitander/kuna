@@ -3,21 +3,26 @@
 //! Operation identities route outcomes, never socket-slot positions. Disconnected requests leave
 //! their issued work here. Close debt retains descriptors until a shared Engine credit is available.
 
-use std::fs::File;
+use std::{fs::File, ops::Range};
 
 use kuna_engine::{Closing, OPERATIONS_MAX, OperationError, OperationId, WriteJob};
 
 use super::{
     Admission, CONNECTION_COUNT, Connection, ConnectionView, DiskJob, Download, EntryState, Error,
     Output, Phase, ReadFailure, Request, Response, Server, Upload, UploadProgress,
-    connection::PendingRequest, fatal_invariant, operation_error, read_error, response,
+    connection::{self, AdmissionState, PendingRequest},
+    fatal_invariant, operation_error, read_error, response,
 };
 use crate::executor::{Event, Returned, work::DiskCompletion};
+
+const UPLOAD_STALL_MS: u64 = 2_000;
 
 /// One operation retained independently of its socket. Before acceptance this also owns the job
 /// for retry or rollback. After acceptance only the continuation stays, until result application.
 pub(super) struct Pending {
     id: OperationId,
+    enqueued_ms: u64,
+    started_ms: Option<u64>,
     job: Option<DiskJob>,
     continuation: Continuation,
 }
@@ -77,6 +82,8 @@ impl Server {
     ) -> Result<(), Error> {
         let pending = Pending {
             id: job.id(),
+            enqueued_ms: self.now_ms(),
+            started_ms: None,
             job: Some(job),
             continuation,
         };
@@ -101,7 +108,17 @@ impl Server {
             let event = self.executor.try_next().map_err(|_| Error::State)?;
             match event {
                 None => break,
-                Some(Event::Started(id)) => self.engine.executing(id).map_err(operation_error)?,
+                Some(Event::Started(id)) => {
+                    self.engine.executing(id).map_err(operation_error)?;
+                    let now_ms = self.now_ms();
+                    let pending = self
+                        .pending
+                        .iter_mut()
+                        .flatten()
+                        .find(|pending| pending.id == id)
+                        .unwrap_or_else(|| fatal_invariant());
+                    pending.started_ms = Some(now_ms);
+                }
                 Some(Event::Unknown(_id)) => return Err(Error::State),
                 Some(Event::Completed(returned)) => {
                     let id = returned.id();
@@ -523,11 +540,68 @@ impl Server {
             .find(|pending| pending.id == id)
     }
 
+    /// Every worker must still have a setup or write that was already stalled at `at_ms`.
+    /// A waiter keeps its original observation time so a replacement job cannot prolong its wait.
+    /// Started and completion are applied in order even when the request has disconnected.
+    pub(super) fn uploads_stalled_at(&self, at_ms: u64) -> bool {
+        self.pending
+            .iter()
+            .flatten()
+            .filter(|pending| {
+                matches!(
+                    pending.continuation,
+                    Continuation::Setup(_) | Continuation::Write(_)
+                ) && pending
+                    .started_ms
+                    .is_some_and(|start| at_ms.saturating_sub(start) >= UPLOAD_STALL_MS)
+            })
+            .count()
+            == self.executor.worker_count()
+    }
+
+    /// A competing pressure owner or close debt can delay the final EOF check after recovery.
+    /// Keep the deferred marker for that check, but stop spending read-ahead on this wait.
+    pub(super) fn worker_wait_since_ms(&self, admission: &Admission) -> Option<u64> {
+        let AdmissionState::Deferred { since_ms } = admission.state else {
+            return None;
+        };
+        self.uploads_stalled_at(since_ms).then_some(since_ms)
+    }
+
+    /// Admission waits start their own delay. For jobs the delay includes queue time.
+    pub(super) fn read_ahead_range(&self, request: &Request) -> Option<Range<usize>> {
+        let suffix = &request.suffix;
+        let (remaining, since_ms) = match &request.phase {
+            Phase::Admitting(admission) => (
+                admission.remaining_input(suffix),
+                self.worker_wait_since_ms(admission)?,
+            ),
+            Phase::Pending { operation, .. } => {
+                let pending = self.pending_by_id(*operation)?;
+                let progress = match &pending.continuation {
+                    Continuation::Setup(progress) | Continuation::Write(progress) => progress,
+                    _ => return None,
+                };
+                (progress.remaining_input(suffix), pending.enqueued_ms)
+            }
+            _ => return None,
+        };
+        connection::read_ahead_range(
+            suffix.end,
+            request.suffix_limit,
+            remaining,
+            self.now_ms().saturating_sub(since_ms),
+        )
+    }
+
     /// Reports whether a deferred upload still needs bytes from its peer. Counts buffered input
     /// as received, even when the driver has not applied its write yet.
     pub(super) fn pending_incomplete_upload(&self, request: &Request) -> bool {
         if let Phase::Admitting(admission) = &request.phase {
-            return (admission.initial_bytes as u64) < admission.body_bytes;
+            return admission.remaining_input(&request.suffix) > 0;
+        }
+        if let Phase::CreatingUpload(progress) = &request.phase {
+            return progress.remaining_input(&request.suffix) > 0;
         }
         let Some(id) = request.pending_operation() else {
             return false;
@@ -535,10 +609,10 @@ impl Server {
         self.pending_by_id(id)
             .is_some_and(|pending| match &pending.continuation {
                 Continuation::Setup(progress) | Continuation::Write(progress) => {
-                    progress.written_bytes + (progress.buffered_bytes as u64) < progress.body_bytes
+                    progress.remaining_input(&request.suffix) > 0
                 }
                 Continuation::Admission(admission) => {
-                    (admission.initial_bytes as u64) < admission.body_bytes
+                    admission.remaining_input(&request.suffix) > 0
                 }
                 _ => false,
             })

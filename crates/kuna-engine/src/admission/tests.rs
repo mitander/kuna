@@ -51,6 +51,27 @@ fn victim(engine: &mut Engine, owner: AdmissionId, scan_max: usize) -> EvictionJ
 }
 
 #[test]
+fn unit_deferral_checks_eligibility_without_claiming_reclamation_or_recording_rejections() {
+    let mut engine = full();
+    let open = engine.prepare_read::<()>(key(0)).unwrap().unwrap();
+    let core = engine.inspect(0);
+    let operations = engine.operations();
+    assert!(!engine.can_defer_admission(key(0), 1));
+    assert!(!engine.can_defer_admission(key(6), 247));
+    assert!(engine.can_defer_admission(key(6), 246));
+    assert_eq!(engine.inspect(0), core);
+    assert_eq!(engine.operations(), operations);
+    engine.rollback_read(open).unwrap();
+
+    let mut engine = Engine::new(Config::standard(100_000_000), Limits::default()).unwrap();
+    assert!(!engine.can_defer_admission(key(0), 67_108_865));
+    assert!(engine.can_defer_admission(key(0), 67_108_864));
+    let upload = engine.begin_upload(key(0), 1).unwrap();
+    assert!(!engine.can_defer_admission(key(0), 0));
+    engine.cancel_upload(upload).unwrap();
+}
+
+#[test]
 fn unit_admission_reserves_immediately_and_rejects_a_same_key_conflict() {
     let mut engine = Engine::new(Config::standard(100), Limits::default()).unwrap();
     let AdmissionStart::Reserved(upload) = engine.begin_admission(key(0), 2).unwrap() else {
@@ -120,6 +141,7 @@ fn unit_admission_does_not_reclaim_when_the_upload_pool_is_full() {
     let operations_before = engine.operations();
 
     // A third 49-byte charge would fit after eviction, but eviction cannot free an upload slot.
+    assert!(!engine.can_defer_admission(key(2), 1));
     assert_eq!(engine.begin_admission(key(2), 1), Err(Failure::UploadsFull));
     let after = engine.inspect(0);
     assert_eq!(after.stored_bytes, 49);
