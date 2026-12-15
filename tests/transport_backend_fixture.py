@@ -127,9 +127,16 @@ class Upstream:
         observer.register(peer, flags)
         started = time.monotonic()
         self.started.set()
-        if any(event & flags for _, event in observer.poll(4000)):
-            self.close_seconds = time.monotonic() - started
-            self.cancelled.set()
+        # Darwin can miss the wakeup when a Unix peer closes with unread data. A fresh poll
+        # observes POLLHUP. Keep the same deadline and require the actual kernel flag.
+        while (remaining := 4 - (time.monotonic() - started)) > 0:
+            wait_ms = max(1, int(remaining * 1000))
+            if not hasattr(select, "POLLRDHUP"):
+                wait_ms = min(wait_ms, 50)
+            if any(event & flags for _, event in observer.poll(wait_ms)):
+                self.close_seconds = time.monotonic() - started
+                self.cancelled.set()
+                return
 
     def close(self) -> None:
         self.stop.set()

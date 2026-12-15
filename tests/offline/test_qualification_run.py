@@ -54,13 +54,14 @@ class QualificationRunTests(unittest.TestCase):
             (None, []),
             ("client", ["client-clone", "client-identity", "client-prepare", "client-journey"]),
             ("bench", ["benchmark"]),
+            ("transport", ["protected-transport"]),
             (
                 "protected",
                 [
+                    "protected-transport",
                     "client-clone",
                     "client-identity",
                     "client-prepare",
-                    "protected-transport",
                     "protected-client",
                 ],
             ),
@@ -115,21 +116,18 @@ class QualificationRunTests(unittest.TestCase):
                     summary["binary_sha256"], hashlib.sha256(b"tested executable").hexdigest()
                 )
                 self.assertEqual((artifacts / "kuna").read_bytes(), b"tested executable")
-                if suite == "client":
-                    call = commands.call_args_list[-1]
-                    self.assertEqual(call.args[0][1:], ["-m", "kuna_tooling.client"])
-                    self.assertEqual(call.kwargs["cwd"], self.root / ".build/client-fixture")
-                    self.assertEqual(
-                        call.kwargs["env"]["KUNA_ARTIFACT_DIR"], str(artifacts / "client")
-                    )
-                    self.assertEqual(call.kwargs["env"]["RUSTUP_TOOLCHAIN"], "1.98.0")
+
+                selected = commands.call_args_list[len(common_phase_names) :]
+                self.assertEqual(len(selected), len(suite_phase_names))
+                for call in selected:
                     self.assertEqual(call.kwargs["env"]["KUNA_BINARY"], str(artifacts / "kuna"))
                     self.assertEqual(
                         call.kwargs["env"]["KUNA_SOURCE_MANIFEST"],
                         str(artifacts / "source-sha256.txt"),
                     )
-                elif suite == "protected":
-                    transport, client = commands.call_args_list[-2:]
+
+                if suite in ("transport", "protected"):
+                    transport = selected[0]
                     self.assertEqual(
                         transport.args[0][1:],
                         [str(self.root / "tests/test_protected_access.py"), "-v"],
@@ -138,26 +136,33 @@ class QualificationRunTests(unittest.TestCase):
                         transport.kwargs["env"]["KUNA_ACCESS_RESULTS"],
                         str(artifacts / "protected/transport"),
                     )
-                    self.assertEqual(
-                        client.args[0][1:],
-                        [
-                            "-m",
-                            "kuna_tooling.protected_client",
-                            "--output",
-                            str(artifacts / "protected/client"),
-                        ],
-                    )
-                    self.assertEqual(client.kwargs["cwd"], self.root / ".build/client-fixture")
-                    self.assertIn("SCCACHE_BINARY", client.kwargs["env"])
                     self.assertNotIn("SCCACHE_BINARY", transport.kwargs["env"])
-                    for call in (transport, client):
-                        self.assertEqual(call.kwargs["env"]["KUNA_BINARY"], str(artifacts / "kuna"))
+
+                if suite == "transport":
+                    self.assertFalse((artifacts / "protected/client").exists())
+                elif suite in ("client", "protected"):
+                    client = selected[-1]
+                    self.assertEqual(client.kwargs["cwd"], self.root / ".build/client-fixture")
+                    self.assertEqual(client.kwargs["env"]["RUSTUP_TOOLCHAIN"], "1.98.0")
+                    self.assertIn("SCCACHE_BINARY", client.kwargs["env"])
+
+                    if suite == "client":
+                        self.assertEqual(client.args[0][1:], ["-m", "kuna_tooling.client"])
                         self.assertEqual(
-                            call.kwargs["env"]["KUNA_SOURCE_MANIFEST"],
-                            str(artifacts / "source-sha256.txt"),
+                            client.kwargs["env"]["KUNA_ARTIFACT_DIR"], str(artifacts / "client")
+                        )
+                    else:
+                        self.assertEqual(
+                            client.args[0][1:],
+                            [
+                                "-m",
+                                "kuna_tooling.protected_client",
+                                "--output",
+                                str(artifacts / "protected/client"),
+                            ],
                         )
                 elif suite == "bench":
-                    call = commands.call_args
+                    call = selected[-1]
                     self.assertEqual(call.args[0][1:], ["-m", "kuna_tooling.benchmark"])
                     self.assertEqual(
                         call.kwargs["env"]["KUNA_ARTIFACT_DIR"], str(artifacts / "bench")
@@ -165,18 +170,22 @@ class QualificationRunTests(unittest.TestCase):
                     self.assertNotIn("SCCACHE_BINARY", call.kwargs["env"])
 
     def test_failure_cannot_complete_and_retains_command_observations(self) -> None:
-        for failure_case in (
-            "ci",
-            "client-identity",
-            "client-prepare",
-            "client-journey",
-            "verify",
-            "verify-interrupted",
-        ):
+        failures: tuple[tuple[Suite, str], ...] = (
+            ("client", "ci"),
+            ("client", "client-identity"),
+            ("client", "client-prepare"),
+            ("client", "client-journey"),
+            ("client", "verify"),
+            ("client", "verify-interrupted"),
+            ("transport", "protected-transport"),
+            ("protected", "client-clone"),
+            ("protected", "protected-client"),
+        )
+        for suite, failure_case in failures:
             with self.subTest(failure_case=failure_case):
                 artifacts = self.artifacts / failure_case
                 artifacts.mkdir()
-                run = QualificationRun(self.root, artifacts, "client")
+                run = QualificationRun(self.root, artifacts, suite)
 
                 def command(
                     arguments: list[str],
@@ -207,7 +216,7 @@ class QualificationRunTests(unittest.TestCase):
                     ) as verify,
                     redirect_stderr(io.StringIO()),
                 ):
-                    self.assertEqual(main(["qualify", "client", "--output", str(artifacts)]), 1)
+                    self.assertEqual(main(["qualify", suite, "--output", str(artifacts)]), 1)
 
                 summary = object_record(json.loads((artifacts / "summary.json").read_text()))
                 self.assertEqual(summary["status"], "failed")
@@ -245,6 +254,7 @@ class QualificationRunTests(unittest.TestCase):
         for arguments, expected in (
             (["qualify", "--output", "out"], None),
             (["qualify", "client", "--output", "out"], "client"),
+            (["qualify", "transport", "--output", "out"], "transport"),
             (["qualify", "protected", "--output", "out"], "protected"),
             (["experiment", "bench", "--output", "out"], "bench"),
         ):
@@ -308,6 +318,12 @@ class QualificationRunTests(unittest.TestCase):
             ]
         )
         return object_record(json.loads(raw))
+
+    def test_required_jobs_still_select_both_compiler_journeys(self) -> None:
+        for suite in ("client", "protected"):
+            job = self.workflow_job("check.yml", suite)
+            self.assertEqual(job["uses"], "./.github/workflows/qualify.yml")
+            self.assertEqual(object_record(job["with"])["suite"], suite)
 
     def test_hosted_suite_requires_its_report_before_upload(self) -> None:
         job = self.workflow_job("qualify.yml", "qualify")

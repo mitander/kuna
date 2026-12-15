@@ -4,6 +4,7 @@ import shutil
 import unittest
 from copy import deepcopy
 
+import test_protected_access
 from kuna_tooling.evidence_json import array, object_record
 from kuna_tooling.verify_evidence import verify_assembled_data
 
@@ -19,8 +20,22 @@ class AssembledEvidenceTests(EvidenceFixture):
                 shutil.rmtree(suite_artifacts)
 
         phase_names = ["setup", "ci", "native", "replay", "replay-again", "versions"]
-        if suite is not None:
-            (self.artifacts / suite).mkdir()
+        if suite in ("transport", "protected"):
+            phase_names.append("protected-transport")
+            cases = test_protected_access.ProtectedAccessTests
+            for case in unittest.defaultTestLoader.getTestCaseNames(cases):
+                name = f"ProtectedAccessTests.{case}"
+                self.write_json(
+                    f"protected/transport/{name}.json",
+                    {
+                        "test": f"__main__.{name}",
+                        "kuna_sha256": self.binary_sha256,
+                        "config_sha256": sha256(self.inputs["config/protected.nginx.conf"]),
+                        "verifier_config_sha256": sha256(self.inputs["config/verifier.conf"]),
+                        "proxy_sha256": sha256(b"nginx"),
+                    },
+                )
+        if suite not in (None, "transport"):
             if suite == "client":
                 phase_names += [
                     "client-clone",
@@ -36,11 +51,16 @@ class AssembledEvidenceTests(EvidenceFixture):
                     "client-clone",
                     "client-identity",
                     "client-prepare",
-                    "protected-transport",
                     "protected-client",
                 ]
                 self.write_identity(
-                    "protected/client/identity.json", {"transport": "nginx-tls-unix"}
+                    "protected/client/identity.json",
+                    {
+                        "transport": "nginx-tls-unix",
+                        "nginx_sha256": sha256(b"nginx"),
+                        "config_sha256": sha256(self.inputs["config/protected.nginx.conf"]),
+                        "verifier_config_sha256": sha256(self.inputs["config/verifier.conf"]),
+                    },
                 )
                 self.write_json("protected/client/completed.json", {"completed": True})
             elif suite == "bench":
@@ -83,11 +103,12 @@ class AssembledEvidenceTests(EvidenceFixture):
                 "kuna_tooling.benchmark.evidence",
                 "kuna_tooling.benchmark.capacity.evidence",
                 "kuna_tooling.run",
+                "test_protected_access",
             },
         )
 
     def test_selected_work_accepts_complete_identity_and_post_retirement_completion(self) -> None:
-        for suite in (None, "client", "bench", "protected"):
+        for suite in (None, "client", "bench", "transport", "protected"):
             with self.subTest(suite=suite):
                 self.assembled(suite)
                 self.verify()
@@ -108,6 +129,52 @@ class AssembledEvidenceTests(EvidenceFixture):
                 (self.artifacts / suite / completion_path).unlink()
                 with self.assertRaises(OSError):
                     self.verify()
+
+    def test_transport_alone_cannot_certify_other_work(self) -> None:
+        self.assembled("transport")
+        self.verify()
+        for suite in (None, "client", "protected", "bench", "installed", "permissions", "capacity"):
+            self.summary["suite"] = suite
+            with self.subTest(suite=suite), self.assertRaisesRegex(ValueError, "inventory|unknown"):
+                self.verify()
+
+    def test_both_protected_runs_require_each_transport_case_on_the_same_inputs(self) -> None:
+        case = "test_verifier_loss_fails_closed_before_backend_access"
+        path = f"protected/transport/ProtectedAccessTests.{case}.json"
+        for suite in ("transport", "protected"):
+            self.assembled(suite)
+            original = self.read_record(path)
+            for field in (
+                "test",
+                "kuna_sha256",
+                "config_sha256",
+                "verifier_config_sha256",
+                "proxy_sha256",
+            ):
+                self.write_json(path, {**original, field: "0" * 64})
+                with (
+                    self.subTest(suite=suite, field=field),
+                    self.assertRaisesRegex(ValueError, "transport"),
+                ):
+                    self.verify()
+            (self.artifacts / path).unlink()
+            with self.assertRaises(FileNotFoundError):
+                self.verify()
+
+    def test_protected_client_must_use_the_verified_transport_profile(self) -> None:
+        self.assembled("protected")
+        path = "protected/client/identity.json"
+        profile = object_record(self.read_record(path)["configuration"])
+        for field in ("transport", "nginx_sha256", "config_sha256", "verifier_config_sha256"):
+            # Rehash the changed configuration so its own digest still passes.
+            changed = {**profile, field: "plain" if field == "transport" else sha256(b"other")}
+            missing = profile.copy()
+            del missing[field]
+            for configuration in (changed, missing):
+                with self.subTest(field=field, present=field in configuration):
+                    self.write_identity(path, configuration)
+                    with self.assertRaisesRegex(ValueError, "transport profile"):
+                        self.verify()
 
     def test_protected_entrypoint_binds_its_own_identity_without_client_cli_files(self) -> None:
         self.assembled("protected")

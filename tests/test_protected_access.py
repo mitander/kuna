@@ -8,21 +8,26 @@ import hashlib
 import http.client
 import json
 import os
+import signal
 import socket
 import ssl
 import subprocess
 import threading
 import time
 import unittest
+from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 
-from kuna_tooling.evidence_json import array, count, object_record
-from kuna_tooling.http_wire import request_with_deadline
-from kuna_tooling.protected_access import BCRYPT_COST, CONFIG, ProtectedNginx
+from kuna_tooling.evidence_json import array, count, object_record, require
+from kuna_tooling.http_wire import bounded_connection, request_with_deadline
+from kuna_tooling.protected_access import BCRYPT_COST, CONFIG, VERIFIER_CONFIG, ProtectedNginx
 from kuna_tooling.resources import FixtureResources, retire_thread
 from kuna_tooling.server import Daemon, binary_path, object_path
 from kuna_tooling.trace_proxy import InterruptPut, TraceProxy
+from kuna_tooling.verify_evidence import TRANSPORT_CASES
 from transport_backend_fixture import Mode, Upstream
+from verification_fixture import DecisionGate, listener, readable
 
 
 def _inspection_record(body: bytes, sensitive_values: list[str]) -> dict[str, object]:
@@ -38,6 +43,79 @@ def _inspection_record(body: bytes, sensitive_values: list[str]) -> dict[str, ob
     return object_record(json.loads(body))
 
 
+def observe_saturated_operator(
+    inspect: Callable[[str | None, bool], tuple[int, bytes]],
+    store: Path,
+    sensitive_values: list[str],
+    baseline_seconds: float,
+) -> dict[str, object]:
+    deadline = time.monotonic() + 2
+    while True:
+        started = time.monotonic()
+        status, body = inspect("operator", True)
+        saturated_seconds = time.monotonic() - started
+        require(status == 200, "protected inspection failed")
+        capture = _inspection_record(body, sensitive_values)
+        credits = count(object_record(capture["engine"])["available"])
+        if credits == 8:
+            break
+        require(time.monotonic() < deadline, "upload credits did not settle")
+
+    require(saturated_seconds < 2, "protected observation exceeded qualification bound")
+    require(capture["readiness"] == "saturated", "expected saturated operator view")
+    core = object_record(capture["core"])
+    reserved_bytes = count(core["reserved_bytes"])
+    data_slots = sum(item is not None for item in array(capture["connections"]))
+    operator_slots = count(object_record(capture["operator"])["connections_max"])
+    require((reserved_bytes, data_slots, operator_slots) == (800, 16, 2), "wrong saturation state")
+
+    def uploads() -> dict[str, bytes]:
+        return {path.name: path.read_bytes() for path in store.glob(".upload-*")}
+
+    physical_before = uploads()
+    require(len(physical_before) == 16, "missing private uploads")
+    for role in (None, "reader", "writer"):
+        require(inspect(role, True)[0] == 401, "operator listener did not challenge")
+    require(inspect("writer", False)[0] == 404, "inspection exposed on data listener")
+    status, body = inspect("operator", True)
+    require(status == 200, "second protected inspection failed")
+
+    # Compare full snapshots in memory. Keep private bytes and arbitrary fields out of errors.
+    require(_inspection_record(body, sensitive_values)["core"] == core, "operator changed core")
+    require(uploads() == physical_before, "operator changed private uploads")
+    return {
+        "case": "saturated_operator",
+        "data_slots": data_slots,
+        "credits_available": credits,
+        "reserved_bytes": reserved_bytes,
+        "operator_connections_max": operator_slots,
+        "baseline_seconds": baseline_seconds,
+        "saturated_seconds": saturated_seconds,
+        "response_bound_seconds": 2,
+        "pressure_source": "owned direct Unix data peers",
+        "authoritative_state_unchanged": True,
+    }
+
+
+def save_observations(test_id: str, observations: list[dict[str, object]]) -> None:
+    if output := os.environ.get("KUNA_ACCESS_RESULTS"):
+        directory = Path(output)
+        directory.mkdir(parents=True, exist_ok=True)
+        record = {
+            "test": test_id,
+            "config_sha256": hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
+            "verifier_config_sha256": hashlib.sha256(VERIFIER_CONFIG.read_bytes()).hexdigest(),
+            "proxy_sha256": hashlib.sha256(
+                Path(os.environ["NGINX_BINARY"]).read_bytes()
+            ).hexdigest(),
+            "kuna_sha256": hashlib.sha256(binary_path().read_bytes()).hexdigest(),
+            "observations": observations,
+        }
+        # Keep Class.method.json leaf names within portable tar's 100-byte name field.
+        leaf = ".".join(test_id.split(".")[-2:])
+        (directory / f"{leaf}.json").write_text(json.dumps(record, indent=2) + "\n")
+
+
 @unittest.skipUnless(os.environ.get("NGINX_BINARY"), "explicit NGINX_BINARY required")
 class ProtectedAccessTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -45,26 +123,7 @@ class ProtectedAccessTests(unittest.TestCase):
         self.addCleanup(self.resources.close)
         self.root = self.resources.directory(prefix="kuna-transport-", parent=Path("/tmp"))
         self.observations: list[dict[str, object]] = []
-        self.addCleanup(self.save_observations)
-
-    def save_observations(self) -> None:
-        if output := os.environ.get("KUNA_ACCESS_RESULTS"):
-            directory = Path(output)
-            directory.mkdir(parents=True, exist_ok=True)
-            record = {
-                "test": self.id(),
-                "config_sha256": hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
-                "proxy_sha256": hashlib.sha256(
-                    Path(os.environ["NGINX_BINARY"]).read_bytes()
-                ).hexdigest(),
-                "kuna_sha256": hashlib.sha256(binary_path().read_bytes()).hexdigest(),
-                "observations": self.observations,
-            }
-            # Keep Class.method.json leaf names within portable tar's 100-byte name field.
-            # Longer diagnostic names can pass locally but prevent retrieval of the whole run.
-            (directory / (type(self).__name__ + "." + self._testMethodName + ".json")).write_text(
-                json.dumps(record, indent=2) + "\n"
-            )
+        self.addCleanup(save_observations, self.id(), self.observations)
 
     def daemon(self) -> Daemon:
         store = self.root / "store"
@@ -138,6 +197,8 @@ class ProtectedAccessTests(unittest.TestCase):
         role_cases = [
             ("GET", path, None, False, 401),
             ("PUT", path, "reader", False, 401),
+            ("GET", path, "operator", False, 401),
+            ("PUT", path, "operator", False, 401),
             ("MKCOL", "/rust-ci/v1/", "reader", False, 401),
             ("MKCOL", "/rust-ci/v1/", "writer", False, 405),
             ("PROPFIND", "/rust-ci/v1/", "reader", False, 207),
@@ -149,7 +210,12 @@ class ProtectedAccessTests(unittest.TestCase):
         for method, route, role, operator_listener, expected_status in role_cases:
             with self.subTest(method=method, target=route, role=role, operator=operator_listener):
                 status, _ = self.request(
-                    proxy, method, route, role=role, operator=operator_listener
+                    proxy,
+                    method,
+                    route,
+                    b"refused" if method == "PUT" else None,
+                    role=role,
+                    operator=operator_listener,
                 )
                 self.assertEqual(status, expected_status)
                 self.observations.append(
@@ -201,6 +267,203 @@ class ProtectedAccessTests(unittest.TestCase):
         self.assertNotEqual(
             self.request(proxy, "GET", path, headers={"X-Large": "x" * 20000})[0], 200
         )
+
+    def gated_proxy(
+        self, stack: ExitStack, endpoint: Path, operator: Path | None = None
+    ) -> DecisionGate:
+        proxy = ProtectedNginx(Path(os.environ["NGINX_BINARY"]), endpoint, operator_socket=operator)
+        self.resources.callback(proxy.stop)
+        gate = DecisionGate(stack, self.root, proxy)
+        gate.start()
+        return gate
+
+    def test_upload_completes_while_another_decision_is_held(self) -> None:
+        with ExitStack() as stack:
+            endpoint = self.root / "backend.sock"
+            backend = listener(stack, endpoint)
+            gate = self.gated_proxy(stack, endpoint)
+            proxy = gate.proxy
+            if proxy.process is None or proxy.verifier is None:
+                self.fail("missing nginx process")
+            self.assertNotEqual(proxy.process.pid, proxy.verifier.pid)
+            first = stack.enter_context(bounded_connection(proxy.connection(), 5))
+            prefix, suffix = b"initial bytes", b"the remaining bytes" * 1024
+            first.putrequest("PUT", object_path("a" * 64))
+            first.putheader("Authorization", proxy.authorization("writer"))
+            first.putheader("Content-Length", str(len(prefix) + len(suffix)))
+            first.endheaders(prefix)
+            gate.release(gate.hold("PUT", "writer"))
+
+            upstream = stack.enter_context(backend.accept()[0])
+            upstream.settimeout(2)
+            body = stack.enter_context(upstream.makefile("rb"))
+            self.assertTrue(
+                body.readline().startswith(b"PUT " + object_path("a" * 64).encode() + b" ")
+            )
+            headers = http.client.parse_headers(body)
+            self.assertNotIn("Authorization", headers)
+            self.assertEqual(headers.get("Content-Length"), str(len(prefix) + len(suffix)))
+            self.assertEqual(body.read(len(prefix)), prefix)
+
+            second = stack.enter_context(bounded_connection(proxy.connection(), 5))
+            second.request(
+                "PUT",
+                object_path("b" * 64),
+                b"second",
+                {
+                    "Authorization": proxy.authorization("writer"),
+                    "X-Kuna-Method": "GET",
+                    "X-Unrelated": "not-for-verification",
+                },
+            )
+            held = gate.hold("PUT", "writer")
+            # Negative control: stopping the forwarding owner must suppress the same progress
+            # observation. Resume it without releasing the second authentication.
+            gateway = proxy.process
+            gateway.send_signal(signal.SIGSTOP)
+            try:
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline:
+                    pid, state = os.waitpid(gateway.pid, os.WUNTRACED | os.WNOHANG)
+                    if pid:
+                        self.assertTrue(os.WIFSTOPPED(state))
+                        break
+                else:
+                    self.fail("gateway did not stop for the control")
+                first.send(suffix)
+                self.assertFalse(readable(upstream, 0.05))
+            finally:
+                gateway.send_signal(signal.SIGCONT)
+
+            self.assertTrue(readable(upstream, 1), "forwarding waited for another decision")
+            self.assertEqual(body.read(len(suffix)), suffix)
+            reply = b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            upstream.sendall(reply)
+            with first.getresponse() as response:
+                self.assertEqual((response.status, response.read()), (201, b""))
+            self.assertFalse(
+                readable(backend), "second request reached the backend before approval"
+            )
+            self.assertFalse(readable(held), "second decision timed out, closed or received a body")
+            self.assertFalse(readable(gate.server), "unexpected verifier retry")
+
+            gate.release(held)
+            peer = stack.enter_context(backend.accept()[0])
+            peer.settimeout(2)
+            stream = stack.enter_context(peer.makefile("rb"))
+            self.assertTrue(
+                stream.readline().startswith(b"PUT " + object_path("b" * 64).encode() + b" ")
+            )
+            self.assertNotIn("Authorization", http.client.parse_headers(stream))
+            self.assertEqual(stream.read(6), b"second")
+            peer.sendall(reply)
+            with second.getresponse() as response:
+                self.assertEqual((response.status, response.read()), (201, b""))
+            self.observations.append(
+                {"completed_before_release": True, "body_bytes": len(prefix) + len(suffix)}
+            )
+
+    def test_auth_capacity_disconnect_timeout_and_operator_reservation(self) -> None:
+        daemon = self.daemon()
+        if daemon.unix_socket is None:
+            self.fail("missing data endpoint")
+        with ExitStack() as stack:
+            gate = self.gated_proxy(stack, daemon.unix_socket, daemon.operator_socket)
+            proxy = gate.proxy
+            path = object_path("c" * 64)
+            requests: list[http.client.HTTPConnection] = []
+            checks: list[socket.socket] = []
+            for _ in range(4):
+                client = stack.enter_context(bounded_connection(proxy.connection(), 5))
+                client.request(
+                    "GET", path, headers={"Authorization": proxy.authorization("reader")}
+                )
+                requests.append(client)
+                checks.append(gate.hold("GET", "reader"))
+            # bounded_connection also holds a duplicate for its watchdog. Close alone would
+            # leave the transport alive and never exercise a disconnect.
+            dropped = requests[0].sock
+            if dropped is None:
+                self.fail("missing client transport")
+            dropped.shutdown(socket.SHUT_RDWR)
+            requests[0].close()
+            self.assertEqual(self.request(proxy, "GET", path)[0], 500)
+            self.assertFalse(readable(gate.server), "overload issued another cache decision")
+            self.assertFalse(readable(checks[0]), "client abort released an outstanding decision")
+
+            started = time.monotonic()
+            with bounded_connection(proxy.connection(operator=True), 2) as operator:
+                operator.request(
+                    "GET", "/_inspect", headers={"Authorization": proxy.authorization("operator")}
+                )
+                check = gate.hold("GET", "operator", operator=True)
+                self.assertEqual(
+                    self.request(proxy, "GET", "/_inspect", role="operator", operator=True)[0], 500
+                )
+                self.assertFalse(readable(gate.server), "overload issued another operator decision")
+                gate.release(check)
+                with operator.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(
+                        _inspection_record(response.read(), proxy.sensitive_values())["readiness"],
+                        "ready",
+                    )
+            elapsed = time.monotonic() - started
+            self.assertLessEqual(elapsed, 2)
+
+            # A completed decision releases its slot even while other checks remain outstanding.
+            gate.release(checks[1])
+            self.assertEqual(requests[1].getresponse().status, 404)
+            replacement = stack.enter_context(bounded_connection(proxy.connection(), 5))
+            replacement.request(
+                "GET", path, headers={"Authorization": proxy.authorization("reader")}
+            )
+            denial = gate.hold("GET", "reader")
+            denial.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            self.assertEqual(replacement.getresponse().status, 403)
+            for client in requests[2:]:
+                self.assertEqual(client.getresponse().status, 500)
+            for pending in (checks[0], checks[2], checks[3]):
+                self.assertEqual(pending.recv(1), b"")
+            self.assertFalse(readable(gate.server))
+            self.observations.append(
+                {"operator_seconds": elapsed, "cache_slots": 4, "operator_slots": 1}
+            )
+
+    def test_verifier_loss_fails_closed_before_backend_access(self) -> None:
+        with ExitStack() as stack:
+            endpoint = self.root / "backend.sock"
+            backend = listener(stack, endpoint)
+            proxy = self.proxy(endpoint)
+            if proxy.verifier is None:
+                self.fail("missing verifier")
+            for operator, path, realm in ((False, "/", "cache"), (True, "/_inspect", "operator")):
+                with bounded_connection(proxy.connection(operator=operator), 5) as client:
+                    client.request("GET", path)
+                    with client.getresponse() as response:
+                        self.assertEqual(response.status, 401)
+                        self.assertEqual(
+                            response.getheader("WWW-Authenticate"), f'Basic realm="Kuna {realm}"'
+                        )
+            self.assertEqual(
+                self.request(
+                    proxy,
+                    "PUT",
+                    object_path("a" * 64),
+                    b"denied",
+                    role="reader",
+                    headers={"X-Kuna-Method": "GET"},
+                )[0],
+                401,
+            )
+            proxy.verifier.terminate()
+            self.assertEqual(proxy.verifier.wait(timeout=5), 0)
+            self.assertEqual(self.request(proxy, "GET", "/verify")[0], 404)
+            self.assertEqual(self.request(proxy, "GET", "/")[0], 500)
+            self.assertEqual(
+                self.request(proxy, "GET", "/_inspect", operator=True, role="operator")[0], 500
+            )
+            self.assertFalse(readable(backend))
 
     def test_proxy_body_limit_with_independent_upstream_byte_count(self) -> None:
         body_bytes_max = 67108864
@@ -491,64 +754,6 @@ class ProtectedAccessTests(unittest.TestCase):
         self.assertFalse(upstream.has_authorization)
         self.assertFalse(upstream.has_accept_encoding)
 
-    def observe_saturated_operator(
-        self, proxy: ProtectedNginx, store: Path, baseline_seconds: float
-    ) -> None:
-        sensitive_values = proxy.sensitive_values()
-        deadline = time.monotonic() + 2
-        while True:
-            started = time.monotonic()
-            status, body = self.request(proxy, "GET", "/_inspect", role="operator", operator=True)
-            saturated_seconds = time.monotonic() - started
-            self.assertEqual(status, 200)
-            capture = _inspection_record(body, sensitive_values)
-            credits = count(object_record(capture["engine"])["available"])
-            if credits == 8:
-                break
-            self.assertLess(time.monotonic(), deadline)
-
-        self.assertLess(saturated_seconds, 2, "protected observation exceeded qualification bound")
-        self.assertTrue(capture["readiness"] == "saturated", "expected saturated operator view")
-        core = object_record(capture["core"])
-        reserved_bytes = count(core["reserved_bytes"])
-        data_slots = sum(item is not None for item in array(capture["connections"]))
-        operator_slots = count(object_record(capture["operator"])["connections_max"])
-        self.assertEqual((reserved_bytes, data_slots, operator_slots), (800, 16, 2))
-
-        physical_before = {path.name: path.read_bytes() for path in store.glob(".upload-*")}
-        self.assertEqual(len(physical_before), 16)
-        for role in (None, "reader", "writer"):
-            self.assertEqual(
-                self.request(proxy, "GET", "/_inspect", role=role, operator=True)[0], 401
-            )
-        self.assertEqual(self.request(proxy, "GET", "/_inspect")[0], 404)
-        status, body = self.request(proxy, "GET", "/_inspect", role="operator", operator=True)
-        self.assertEqual(status, 200)
-
-        # Compare the full state in memory. Neither a unittest diff nor the retained result
-        # should serialize arbitrary inspection fields or private file contents.
-        self.assertTrue(
-            _inspection_record(body, sensitive_values)["core"] == core, "operator changed core"
-        )
-        self.assertTrue(
-            {path.name: path.read_bytes() for path in store.glob(".upload-*")} == physical_before,
-            "operator changed private uploads",
-        )
-        self.observations.append(
-            {
-                "case": "saturated_operator",
-                "data_slots": data_slots,
-                "credits_available": credits,
-                "reserved_bytes": reserved_bytes,
-                "operator_connections_max": operator_slots,
-                "baseline_seconds": baseline_seconds,
-                "saturated_seconds": saturated_seconds,
-                "response_bound_seconds": 2,
-                "pressure_source": "owned direct Unix data peers",
-                "authoritative_state_unchanged": True,
-            }
-        )
-
     def test_saturated_operator_authentication_and_healthy_reuse(self) -> None:
         daemon = self.daemon()
         proxy = self.proxy(daemon.unix_socket, daemon.operator_socket)
@@ -584,7 +789,14 @@ class ProtectedAccessTests(unittest.TestCase):
                     self.assertLess(time.monotonic(), deadline, "uploads did not reach owned files")
                     time.sleep(0.002)
 
-            self.observe_saturated_operator(proxy, daemon.root, baseline_seconds)
+            def inspect(role: str | None, operator: bool) -> tuple[int, bytes]:
+                return self.request(proxy, "GET", "/_inspect", role=role, operator=operator)
+
+            self.observations.append(
+                observe_saturated_operator(
+                    inspect, daemon.root, proxy.sensitive_values(), baseline_seconds
+                )
+            )
         finally:
             for peer in data_peers:
                 peer.close()
@@ -739,22 +951,8 @@ def main() -> int:
     ).stdout
     if not version.startswith("OpenSSL 3."):
         raise RuntimeError("protected qualification requires OpenSSL 3")
-    # Keep the qualifying inventory independent of unittest discovery.
-    required = {
-        "test_complete_bytes_roles_routes_framing_and_replacement",
-        "test_proxy_body_limit_with_independent_upstream_byte_count",
-        "test_upstream_headers_keepalive_and_lost_reply_are_not_retried",
-        "test_absent_stalled_and_incomplete_upstream_have_distinct_outcomes",
-        "test_partial_downstream_upload_streams_and_cleans_up_without_traffic",
-        "test_downstream_closure_and_stalled_response_body",
-        "test_downstream_disconnect_closes_upstream",
-        "test_interrupted_upload_and_lost_publication_reply_preserve_physical_truth",
-        "test_tls_trust_operator_paging_and_credential_stripping",
-        "test_saturated_operator_authentication_and_healthy_reuse",
-        "test_explicit_response_closure_on_both_listeners",
-        "test_stalled_upstream_writes_close_without_consuming_the_full_body",
-        "test_rotation_rejects_previous_credentials_at_the_same_endpoints",
-    }
+
+    # unittest reports success only after the case's registered cleanups have returned.
     completed: list[str] = []
 
     class Result(unittest.TextTestResult):
@@ -768,7 +966,7 @@ def main() -> int:
 
     runner = Runner(verbosity=2)
     result = unittest.main(exit=False, testRunner=runner).result
-    expected = {f"{__name__}.ProtectedAccessTests.{case}" for case in required}
+    expected = {f"{__name__}.ProtectedAccessTests.{case}" for case in TRANSPORT_CASES}
     if set(completed) != expected or len(completed) != len(expected):
         print(
             "protected inventory mismatch:",

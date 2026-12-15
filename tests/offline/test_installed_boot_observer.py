@@ -56,12 +56,12 @@ class BootObserverTests(unittest.TestCase):
             patch.object(
                 trial,
                 "request",
-                side_effect=[(code, b"") for code in (401, 401, 401, 401, 200, 404, 404)],
+                side_effect=[(code, b"") for code in (401, 401, 401, 401, 401, 200, 404, 404)],
             ) as request,
             patch.object(trial, "start") as start,
         ):
             trial.check_routes(read_only=True)
-        self.assertEqual([call.args[0] for call in request.call_args_list], ["GET"] * 7)
+        self.assertEqual([call.args[0] for call in request.call_args_list], ["GET"] * 8)
         start.assert_not_called()
 
     def test_missing_main_pid_does_not_hide_populated_descendants(self) -> None:

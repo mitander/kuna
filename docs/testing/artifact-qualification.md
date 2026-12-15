@@ -28,11 +28,13 @@ independently and tests byte and entry pressure separately. Keep the pass criter
 the profile is untenable, report the failure and change the profile explicitly.
 
 Use Debian 13 x86-64, two CPUs and a demonstrated 2-GiB service memory envelope without swap, local
-ext4 SSD storage and the unchanged nginx 1.26.3/cost-12 profile. The configured limits remain 256
-entries, 1 GiB logical storage and 64 MiB Core pools. The qualified consumer body range is 0 through
-8 MiB. The protocol's existing 64-MiB acceptance ceiling is not a qualified latency promise for
-larger bodies. Use the existing native/executable boundary cases for empty and maximum framing. Four
-simultaneous data operations are the claimed workload, not an arbitrary-client saturation guarantee.
+ext4 SSD storage and the
+[protected nginx 1.26.3/cost-12 profile](../DESIGN.md#protected-cache-and-operator-access). The
+configured limits remain 256 entries, 1 GiB logical storage and 64 MiB Core pools. The qualified
+consumer body range is 0 through 8 MiB. The protocol's existing 64-MiB acceptance ceiling is not a
+qualified latency promise for larger bodies. Use the existing native/executable boundary cases for
+empty and maximum framing. Four simultaneous data operations are the claimed workload, not an
+arbitrary-client saturation guarantee.
 
 Run three fresh-store repetitions, with two distinct ten-minute steady windows per repetition:
 

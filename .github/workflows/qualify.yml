@@ -27,7 +27,7 @@ jobs:
         with:
           node-version: '22'
       - name: Provision verified unprivileged transport tools
-        if: inputs.suite == 'protected'
+        if: inputs.suite == 'transport' || inputs.suite == 'protected'
         run: |
           bash tests/setup-protected.sh "$RUNNER_TEMP/protected-tools"
           cat "$RUNNER_TEMP/protected-tools/tools.env" >> "$GITHUB_ENV"

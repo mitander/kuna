@@ -116,6 +116,7 @@ class ProtectedEntrypointTests(unittest.TestCase):
             ("substituted", 1),
             ("skipped", 1),
             ("failed", 1),
+            ("retirement-failed", 1),
         ):
             suite = unittest.TestSuite()
             for name in test_names:
@@ -130,6 +131,8 @@ class ProtectedEntrypointTests(unittest.TestCase):
                         method.side_effect = unittest.SkipTest("control")
                     elif state == "failed":
                         method.side_effect = AssertionError("control")
+                    elif state == "retirement-failed":
+                        case.addCleanup(self.fail, "fixture did not retire")
                     elif state == "substituted":
                         identity = patch.object(case, "id", return_value="unrelated.case")
                         identity.start()

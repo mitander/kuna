@@ -37,6 +37,8 @@ class EvidenceFixture(unittest.TestCase):
                 ".cargo/mutants.toml",
                 ".coveragerc",
                 "config/kuna.service",
+                "config/protected.nginx.conf",
+                "config/verifier.conf",
                 "xtask/Cargo.toml",
                 "xtask/src/main.rs",
                 "crates/kuna-server/Cargo.toml",

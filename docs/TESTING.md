@@ -24,11 +24,15 @@ Run checkout commands from the repository root after [setup](DEVELOPMENT.md#setu
 | An existing binary or installed package                         | [Test that binary](testing/service-qualification.md#test-an-existing-binary) without rebuilding. Run applicable Linux checks. Installation needs an authorized disposable environment. |
 
 Use [focused commands](DEVELOPMENT.md#edit-and-check) while editing. Check that a filter actually
-ran the test. A focused transport case can diagnose a failure, but only the full protected suite
-qualifies the transport. Changes to `tests/kuna_tooling/http_wire.py` require the benchmark and
-protected runs because both use its request path. For focused local checks, a benchmark workload
-change alone does not require a protected run. Finish with the required checks and review against
-the source or binary you intend to merge.
+ran the test. A focused case can diagnose a failure. `qualify transport` runs the full same-user
+TLS/Unix inventory without a compiler fixture. It can't replace `qualify protected` or the separate
+identity check for an access-boundary change. For changes to transport selection or acceptance, run
+both `transport` and `protected`. Also run `client` when changing shared compiler dispatch or
+acceptance.
+
+Changes to `tests/kuna_tooling/http_wire.py` require both benchmark and protected runs because they
+share that request path. A benchmark workload change alone doesn't require a protected run. Finish
+with the required checks and review on the source or binary you intend to merge.
 
 ## Test boundaries
 
@@ -101,18 +105,29 @@ Events here are ordered by the simulator, not by sleeping and hoping for the rac
 ## Run Linux qualification
 
 Use a fresh owned Linux x86-64 checkout with rustup, a C linker, Python 3.10+, Node.js 22+, Git,
-curl, tar, unzip and SHA-256 tools. Choose a new or empty output directory:
+curl, tar, unzip and SHA-256 tools. Choose a new or empty output directory. Select one suite:
+
+| `cargo xtask qualify` argument                                                         | Work after common checks and replay                                                             |
+| -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Omitted                                                                                | None                                                                                            |
+| [`transport`](testing/service-qualification.md#transport-and-roles)                    | Complete protected TLS/Unix and role checks. No ripgrep checkout, sccache or compiler workload. |
+| [`client`](testing/client-qualification.md#run-the-client-journey)                     | Pinned compiler journey without nginx.                                                          |
+| [`protected`](testing/service-qualification.md#exercise-protected-tls-and-unix-access) | Transport first, then pinned writer and reader builds through nginx. Both must pass.            |
+
+Both compiler suites create `.build/client-fixture`. Give each its own checkout. For a diagnostic
+rerun with an existing fixture,
+[run just the client phase](testing/client-qualification.md#rerun-in-a-prepared-checkout). For
+example, to run the plain compiler suite from scratch:
 
 ```sh
 cargo fetch --locked
 cargo xtask qualify client --output .build/linux-results
 ```
 
-The run summary starts with tool setup, after the initial Cargo fetch. The runner runs `ci` and
-`native`, saves and replays that executable, then prepares the pinned fixture and runs the
-[sccache builds](testing/client-qualification.md#run-the-client-journey). The suite checks its
-observations before it reports completion. Omitting the suite runs common checks and replay only.
-There is no implicit `all`. [Benchmarks](testing/measurements.md#run-an-experiment) are separate.
+The run summary starts with tool setup, after the initial Cargo fetch. Every run includes `ci`,
+`native` and two replays of the retained executable. The runner checks the selected observations
+before reporting completion. There is no implicit `all`.
+[Benchmarks](testing/measurements.md#run-an-experiment) are separate.
 
 Open `summary.json` for the selected phases, source and executable identities, timings and logs.
 Check the actual command result as well as the summary. A saved pass marker can't establish that the
@@ -143,11 +158,12 @@ pull requests do not run it. Each job uses the event checkout (the merge commit 
 records the event SHA, builds its own executable, checks its live observations and includes workflow
 inputs in its source manifest.
 
-The protected job tests TLS/Unix transport and writer/reader builds under one OS user, not local
-bypass protection between separate users. It provisions checksum-pinned nginx and
-distribution-verified htpasswd in an owned directory without sudo, service installation or changes
-to system trust. Missing tools, empty suites and skipped transport tests fail the job. No job
-borrows another job's pass or recertifies a saved report.
+The required protected job runs `qualify protected`, not `qualify transport`. A failed client clone
+or build fails the job even when every transport case passed. Both phases run under one OS user and
+can't establish local bypass protection between separate users. The job provisions checksum-pinned
+nginx and distribution-verified htpasswd in an owned directory without sudo, service installation or
+changes to system trust. Missing tools, empty suites and skipped transport tests fail the job. No
+job borrows another job's pass or recertifies a saved report.
 
 ### Required checks and artifacts
 

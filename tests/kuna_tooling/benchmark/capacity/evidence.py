@@ -14,14 +14,30 @@ def check_windows(retired_windows: list[tuple[int, Pressure]]) -> None:
     )
 
 
-def check_resources(row: dict[str, object], *, population: bool = False) -> float:
+def check_resources(
+    row: dict[str, object], *, population: bool = False, previous: dict[str, object] | None = None
+) -> float:
     processes = object_record(row.get("processes"))
-    require(set(processes) == {"kuna", "nginx"}, "missing service process")
+    roles = ("kuna", "nginx", "verifier")
+    require(set(processes) == set(roles), "missing service process")
+    prior = object_record(previous.get("processes")) if previous is not None else None
+    pids: set[int] = set()
     total_cpu_seconds = 0.0
     total_rss_high_water_bytes = 0
-    for raw in processes.values():
-        process = object_record(raw)
+    for name in roles:
+        process = object_record(processes[name])
+        pid = count(process.get("pid"))
+        start_ticks = count(process.get("start_ticks"))
+        require(pid > 1 and pid not in pids, "invalid or duplicate service PID")
+        pids.add(pid)
         cpu_seconds = number(process.get("cpu_seconds"))
+        if prior is not None:
+            old = object_record(prior.get(name))
+            require(
+                (pid, start_ticks) == (count(old.get("pid")), count(old.get("start_ticks")))
+                and cpu_seconds >= number(old.get("cpu_seconds")),
+                "service identity changed or CPU counter regressed",
+            )
         rss_high_water_bytes = count(process.get("VmHWM_bytes"))
         require(cpu_seconds >= 0 and rss_high_water_bytes > 0, "invalid process sample")
         total_cpu_seconds += cpu_seconds
@@ -42,7 +58,7 @@ def check_resources(row: dict[str, object], *, population: bool = False) -> floa
 
 
 def check_steady_cpu(cpu_seconds: float, *, baseline_seconds: float) -> None:
-    # The ten-minute steady window permits 1.5 cores across the two service processes.
+    # The ten-minute steady window permits 1.5 cores across all three service processes.
     require(0 <= cpu_seconds - baseline_seconds <= 900, "steady CPU breach")
 
 
@@ -53,8 +69,14 @@ def check_occupancy(pressure: Pressure, live_entry_count: int, live_charge_bytes
     )
 
 
-def check_round(row: dict[str, object], pressure: Pressure, initial_cpu_seconds: float) -> None:
-    check_steady_cpu(check_resources(row), baseline_seconds=initial_cpu_seconds)
+def check_round(
+    row: dict[str, object],
+    pressure: Pressure,
+    initial_cpu_seconds: float,
+    *,
+    previous: dict[str, object] | None = None,
+) -> None:
+    check_steady_cpu(check_resources(row, previous=previous), baseline_seconds=initial_cpu_seconds)
     check_occupancy(pressure, count(row.get("live_entries")), count(row.get("live_bytes")))
     require(0 <= number(row.get("operator_seconds")) <= 2, "late protected inspection")
 

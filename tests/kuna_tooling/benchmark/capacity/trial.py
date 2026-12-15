@@ -34,8 +34,8 @@ from kuna_tooling.benchmark.capacity.records import Operation, Pressure, Value, 
 from kuna_tooling.benchmark.capacity.steady import OFFER_INTERVAL_SECONDS, steady
 from kuna_tooling.evidence_json import array, count, number, object_record, require
 from kuna_tooling.http_wire import bounded_connection
-from kuna_tooling.measurement import ProcessUsage, measurement_identity, process_usage, write_json
-from kuna_tooling.protected_access import CONFIG, ProtectedNginx
+from kuna_tooling.measurement import measurement_identity, process_usage, write_json
+from kuna_tooling.protected_access import CONFIG, VERIFIER_CONFIG, ProtectedNginx
 from kuna_tooling.server import Daemon, object_path
 
 MIB = 1024**2
@@ -171,8 +171,15 @@ def quiet(daemon: Daemon, deadline_at_seconds: float | None = None) -> None:
 def resources(
     daemon: Daemon, proxy: ProtectedNginx, *, population: bool = False
 ) -> dict[str, object]:
-    processes: dict[str, ProcessUsage] = {}
-    for name, process in (("kuna", daemon.process), ("nginx", proxy.process)):
+    if proxy.directory is None:
+        raise RuntimeError("missing protected instance")
+    processes: dict[str, dict[str, object]] = {}
+    total_cpu_seconds = 0.0
+    for name, process, prefix in (
+        ("kuna", daemon.process, None),
+        ("nginx", proxy.process, proxy.directory),
+        ("verifier", proxy.verifier, proxy.directory / "verifier"),
+    ):
         if process is None or process.poll() is not None:
             raise RuntimeError(f"lost owned {name} process")
         pid = process.pid
@@ -180,14 +187,23 @@ def resources(
             not Path(f"/proc/{pid}/task/{pid}/children").read_text().split(),
             "unmeasured child process",
         )
-        processes[name] = process_usage(pid)
+        proc = Path(f"/proc/{pid}")
+        # Both nginx instances run the same binary. Match their distinct working directories
+        # before assigning a role, and bracket /proc reads with the owned child or pidfd.
+        if prefix is not None:
+            require((proc / "cwd").samefile(prefix), "wrong nginx process role")
+        start_ticks = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[19])
+        usage = process_usage(pid)
+        require(process.poll() is None, "service exited during resource sample")
+        processes[name] = {"pid": pid, "start_ticks": start_ticks, **usage}
+        total_cpu_seconds += usage["cpu_seconds"]
 
     filesystem = os.statvfs(daemon.root)
     free_bytes = filesystem.f_bavail * filesystem.f_frsize
     row: dict[str, object] = {
         "time": time.monotonic(),
         "processes": processes,
-        "cpu": sum(usage["cpu_seconds"] for usage in processes.values()),
+        "cpu": total_cpu_seconds,
         "free_bytes": free_bytes,
         "free_inodes": filesystem.f_favail,
     }
@@ -507,7 +523,9 @@ def multi_victim(
         and after["metadata_records"] == 254,
         "wrong physical victim count",
     )
-    record["final"] = resources(daemon, proxy)
+    final = resources(daemon, proxy)
+    record["final"] = final
+    check_resources(final, previous=object_record(record["before_population"]))
 
 
 def exercise_recovered_store(
@@ -678,6 +696,7 @@ def capacity(evidence: Path) -> None:
             "filesystem": filesystem_type,
             "nginx_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
             "template_sha256": hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
+            "verifier_template_sha256": hashlib.sha256(VERIFIER_CONFIG.read_bytes()).hexdigest(),
         },
     )
 

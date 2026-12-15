@@ -1,9 +1,10 @@
 # Configure protected access
 
-For remote access, nginx terminates TLS and authenticates requests. It forwards them to Kuna over
-two private Unix sockets: one for data, one for inspection. The backend has no TCP listener. A
-reader can't publish, an operator can't read artifacts, and a writer can replace anything in the
-cache.
+For remote access, an nginx gateway terminates TLS and asks a separate nginx verifier to check each
+request. The verifier listens only on a private Unix socket. The gateway forwards approved requests
+to Kuna over two other Unix sockets: one for data, one for inspection. The backend has no TCP
+listener. A reader can't publish, an operator can't read artifacts, and a writer can replace
+anything in the cache.
 
 For a foreground instance, start with [storage and sockets](#prepare-storage-and-sockets). For a
 systemd trial outside a checkout, start with the [prepared archive](#use-a-prepared-linux-archive).
@@ -42,18 +43,21 @@ endpoint. Never delete storage behind a live owner.
 
 ## Configure nginx
 
-Provision a certificate/key valid for the selected hostname. Copy
-[`config/protected.nginx.conf`](../config/protected.nginx.conf) into the private nginx instance
-directory as `nginx.conf`. Replace the literal `@@PLACEHOLDER@@` values, not nginx's `$request_uri`
-or other runtime variables:
+Use a verified nginx build with TLS, `auth_request`, Basic authentication, proxy and `empty_gif`
+support. Provision a certificate/key valid for the selected hostname. Inside the private instance
+create a new `verifier/` directory, also owned by the proxy identity, mode 0700. Copy
+[`config/protected.nginx.conf`](../config/protected.nginx.conf) to `nginx.conf` and
+[`config/verifier.conf`](../config/verifier.conf) to `verifier/nginx.conf`. Replace the literal
+`@@PLACEHOLDER@@` values, not nginx's `$request_uri` or other runtime variables:
 
-| Placeholder                                              | Value                                                                      |
-| -------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `CERTIFICATE`, `PRIVATE_KEY`                             | Absolute PEM certificate chain and private-key paths                       |
-| `CACHE_BIND`, `CACHE_PORT`                               | Explicit cache listener address and port                                   |
-| `OPERATOR_BIND`, `OPERATOR_PORT`                         | Separate operator listener, normally loopback or private management access |
-| `UPSTREAM_SOCKET`, `OPERATOR_SOCKET`                     | Kuna's distinct absolute data and operator socket paths                    |
-| `CACHE_ACCOUNTS`, `WRITER_ACCOUNTS`, `OPERATOR_ACCOUNTS` | Absolute paths to private hashed password files                            |
+| Placeholder                                              | Value                                                                                                     |
+| -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `CERTIFICATE`, `PRIVATE_KEY`                             | Absolute PEM certificate chain and private-key paths                                                      |
+| `CACHE_BIND`, `CACHE_PORT`                               | Explicit cache listener address and port                                                                  |
+| `OPERATOR_BIND`, `OPERATOR_PORT`                         | Separate operator listener, normally loopback or private management access                                |
+| `UPSTREAM_SOCKET`, `OPERATOR_SOCKET`                     | Kuna's distinct absolute data and operator socket paths                                                   |
+| `CHECK_SOCKET`                                           | Same absolute path to `verifier/check.sock` in both configurations, outside the backend runtime directory |
+| `CACHE_ACCOUNTS`, `WRITER_ACCOUNTS`, `OPERATOR_ACCOUNTS` | Absolute paths to private hashed password files                                                           |
 
 Inside that private instance directory, use Apache `htpasswd` to create the account files. These
 commands prompt, keeping passwords out of argv. Use unique high-entropy passwords within bcrypt's
@@ -71,14 +75,42 @@ The proxy identity owns these files and its TLS key. Every writer must appear in
 cache account files. **Trust every writer:** it can replace any cache entry, including another
 writer's artifact. A correct stored-byte checksum cannot establish artifact applicability.
 
-Validate with `nginx -p /absolute/instance/ -c nginx.conf -t`, then run the same command without
-`-t`. The profile stays in the foreground without a master/worker supervisor or hot reload. Both TLS
-listeners share its process and CPU. Separate credentials do not reserve proxy capacity.
+**Keep the verifier directory private.** nginx sets the socket mode to 0666 after binding. Check
+trusted ancestors and ACLs, exclude competing launchers and unset `NGINX` to prevent inherited
+listeners. Before even testing the config, require `verifier/check.sock` to be absent, including any
+dangling symlink. `nginx -t` can succeed with an occupied name. Never remove an unknown entry.
 
-For credential rotation, stop and reap the owned proxy, regenerate the affected files while
-preserving writers in both cache files, validate and restart. This interrupts clients. It does not
-roll back issued writes or make a lost PUT reply safe to retry. Keep credentials out of source,
-URLs, command arguments, logs and captures.
+For foreground use, run each process as the proxy identity, with `umask 077`. Start the verifier
+first, using the same executable for validation and service:
+
+```sh
+unset NGINX
+nginx -e stderr -p /absolute/instance/verifier/ -c nginx.conf -t &&
+  nginx -e stderr -p /absolute/instance/verifier/ -c nginx.conf
+```
+
+Leave it running. In another terminal under the same identity, require the new listener to challenge
+an anonymous request with HTTP 401 and `WWW-Authenticate: Basic realm="Kuna cache"` before starting
+the gateway:
+
+```sh
+unset NGINX
+curl --disable --no-netrc --max-time 2 --unix-socket /absolute/instance/verifier/check.sock \
+  -sS -D - -o /dev/null http://localhost/cache
+# Only after checking the response:
+nginx -e stderr -p /absolute/instance/ -c nginx.conf -t &&
+  nginx -e stderr -p /absolute/instance/ -c nginx.conf
+```
+
+Keep both processes in the foreground without a supervisor inside nginx or hot reload. The
+[gateway limits](DESIGN.md#protected-cache-and-operator-access) reserve one operator check, not CPU.
+If a process fails, stop its counterpart. An unavailable verifier can produce HTTP 500 or a closed
+connection, never anonymous fallback.
+
+For credential rotation, stop and reap the gateway then the verifier. Confirm the socket is gone,
+regenerate the affected files while preserving writers in both cache files, validate and restart.
+This interrupts clients. It does not roll back issued writes or make a lost PUT reply safe to retry.
+Keep credentials out of source, URLs, command arguments, logs and captures.
 
 ## Connect clients and operators
 
@@ -121,11 +153,11 @@ that probe. That alone doesn't diagnose a disk failure or justify a restart or f
 ## Use a prepared Linux archive
 
 The archive is for a [disposable installation trial](#start-inspect-and-stop). It contains
-`bin/kuna`, the nginx template, backend and gateway units, optional boot files, a capacity file with
-no preset values, and the source snapshot and dependency notices. `build.json` identifies the inputs
-and executable by SHA-256, along with the package version, Git revision and delta, compiler, target
-and flags. A release build requires a clean revision. `runtime.txt` lists the ELF interpreter,
-shared libraries and required symbol versions.
+`bin/kuna`, both nginx templates, backend, verifier and gateway units, optional boot files, a
+capacity file with no preset values, and the source snapshot and dependency notices. `build.json`
+identifies the inputs and executable by SHA-256, along with the package version, Git revision and
+delta, compiler, target and flags. A release build requires a clean revision. `runtime.txt` lists
+the ELF interpreter, shared libraries and required symbol versions.
 
 Configuration paths below are relative to `source/` in the archive. The docs remain in
 `source/docs/`. Supply nginx, certificates, passwords and any client separately. The
@@ -163,16 +195,17 @@ writable by clients. Refuse a pre-existing path, identity or unit unless its own
 installation has been established. Do not fix a conflict with recursive chown, deletion or a
 permissive mode. Do not point this trial at valuable data.
 
-| Path                                                     | Owner and mode                                  | Purpose                                                                                               |
-| -------------------------------------------------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `/opt/kuna/releases/ARCHIVE_SHA256/`                     | root, directories 0755, nonwritable by services | Verified archive contents. `bin/kuna` is 0755.                                                        |
-| `/opt/kuna/current`                                      | root-owned symlink                              | Selects one immutable release directory.                                                              |
-| `/etc/kuna/`                                             | root, 0755                                      | Administrator-owned configuration parent.                                                             |
-| `/etc/kuna/capacity.env`                                 | root, 0644                                      | Explicit numerical settings, no secrets.                                                              |
-| `/etc/kuna/proxy/`                                       | `kunaproxy:kuna-edge`, 0700                     | Rendered nginx configuration, private key, account files, PID and temp files. Private files are 0600. |
-| `/var/lib/kuna/`                                         | `kuna`, 0700                                    | Persistent cache, separate from releases and configuration.                                           |
-| `/run/kuna/`                                             | `kuna:kuna-edge`, 2750                          | Only `data.sock` and `operator.sock`, each 0660. Recreate explicitly after reboot.                    |
-| `/etc/systemd/system/kuna.service`, `kuna-proxy.service` | root, 0644                                      | Administrator-installed copies of the templates.                                                      |
+| Path                                                                              | Owner and mode                                  | Purpose                                                                                               |
+| --------------------------------------------------------------------------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `/opt/kuna/releases/ARCHIVE_SHA256/`                                              | root, directories 0755, nonwritable by services | Verified archive contents. `bin/kuna` is 0755.                                                        |
+| `/opt/kuna/current`                                                               | root-owned symlink                              | Selects one immutable release directory.                                                              |
+| `/etc/kuna/`                                                                      | root, 0755                                      | Administrator-owned configuration parent.                                                             |
+| `/etc/kuna/capacity.env`                                                          | root, 0644                                      | Explicit numerical settings, no secrets.                                                              |
+| `/etc/kuna/proxy/`                                                                | `kunaproxy:kuna-edge`, 0700                     | Rendered nginx configuration, private key, account files, PID and temp files. Private files are 0600. |
+| `/var/lib/kuna/`                                                                  | `kuna`, 0700                                    | Persistent cache, separate from releases and configuration.                                           |
+| `/run/kuna/`                                                                      | `kuna:kuna-edge`, 2750                          | Only `data.sock` and `operator.sock`, each 0660. Recreate explicitly after reboot.                    |
+| `/etc/kuna/proxy/verifier/`                                                       | `kunaproxy:kuna-edge`, 0700                     | Separate `nginx.conf`, PID and temporary paths. Contains the private `check.sock` during service.     |
+| `/etc/systemd/system/kuna.service`, `kuna-verifier.service`, `kuna-proxy.service` | root, 0644                                      | Administrator-installed copies of the templates.                                                      |
 
 Provision distinct non-root service identities `kuna` and `kunaproxy`, without interactive logins.
 Only the proxy joins `kuna-edge`, apart from Kuna's service process using that socket group. End
@@ -198,7 +231,7 @@ sudo usermod -a -G kuna-edge kunaproxy
 sudo install -d -o kuna -g kuna -m 0700 /var/lib/kuna
 sudo install -d -o kuna -g kuna-edge -m 2750 /run/kuna
 sudo install -d -o root -g root -m 0755 /etc/kuna /opt/kuna /opt/kuna/releases
-sudo install -d -o kunaproxy -g kuna-edge -m 0700 /etc/kuna/proxy
+sudo install -d -o kunaproxy -g kuna-edge -m 0700 /etc/kuna/proxy /etc/kuna/proxy/verifier
 )
 ```
 
@@ -230,29 +263,31 @@ headroom. Core pool bytes are not process RAM. Record the effective settings. Us
 [trial settings](#start-inspect-and-stop) to reproduce the installed workload. An unchanged template
 or an absent file must fail before recovery.
 
-Render `config/protected.nginx.conf` into `/etc/kuna/proxy/nginx.conf` using the
-[placeholder table](#configure-nginx). Use `/run/kuna/data.sock` and `/run/kuna/operator.sock` for
-the upstreams. Keep both TLS binds explicitly on loopback for the initial trial. Provision the
-certificate/key and account files using the existing procedure. Preserve the profile's framing,
-connection closure, streaming and no-retry settings. Its existing numerical proxy limits are
-component inputs, not measured package capacity.
+Render both templates under `/etc/kuna/proxy/` using the [placeholder table](#configure-nginx). Use
+`/etc/kuna/proxy/verifier/check.sock` in both, and `/run/kuna/data.sock` and
+`/run/kuna/operator.sock` for the upstreams. Keep both TLS binds explicitly on loopback for the
+initial trial. Provision the certificate/key and account files using the existing procedure.
+Preserve the profile's framing, connection closure, streaming and no-retry settings. Its existing
+numerical proxy limits are component inputs, not measured package capacity.
 
-The proxy unit expects the separately verified executable at `/usr/sbin/nginx`. Adjust that single
-absolute path in both commands if needed, recording the changed unit's digest. The units assume
-systemd with `Type=exec` support. Their contracts follow systemd's
-[service](https://www.freedesktop.org/software/systemd/man/systemd.service.html) and
-[execution](https://www.freedesktop.org/software/systemd/man/systemd.exec.html) documentation.
+Both nginx units expect the separately verified executable at `/usr/sbin/nginx`. Adjust validation
+and startup in both units together if needed, recording the changed digests. The verifier unit also
+requires Debian's `/usr/bin/python3` and the selected release's read-only
+`config/check_verifier.py`. The units assume systemd with `Type=exec` support. Their contracts
+follow systemd's [service](https://www.freedesktop.org/software/systemd/man/systemd.service.html)
+and [execution](https://www.freedesktop.org/software/systemd/man/systemd.exec.html) documentation.
 Install the local copies only with explicit administrative permission, then validate them:
 
 ```sh
-sudo install -o root -g root -m 0644 config/kuna.service config/kuna-proxy.service \
-  /etc/systemd/system/
+sudo install -o root -g root -m 0644 config/kuna.service config/kuna-verifier.service \
+  config/kuna-proxy.service /etc/systemd/system/
 sudo systemd-analyze verify /etc/systemd/system/kuna.service \
-  /etc/systemd/system/kuna-proxy.service
+  /etc/systemd/system/kuna-verifier.service /etc/systemd/system/kuna-proxy.service
 ```
 
 Keep service enablement at boot off for this trial. The runtime directory is provisioned manually.
-Neither manual unit requires the optional boot files.
+None of the manual units requires the optional boot files. Start the gateway, not the static
+verifier unit. The gateway pulls it in and waits for the private challenge check.
 
 ### Start, inspect and stop
 
@@ -308,11 +343,12 @@ curl --silent --show-error --fail --connect-timeout 1 --max-time 3 \
 
 Expect `cmp` to succeed and inspection to report `readiness: "ready"` and
 `data_admission_open: true`. Also try the **operator** URL three ways: anonymously, as a reader and
-as a writer. All three must return HTTP 401. Omit `--fail` for these expected refusals and use
+as a writer. Then repeat the GET and PUT on the **data** URL with the operator credentials. All five
+attempts must return HTTP 401. Omit `--fail` for these expected refusals and use
 `--output /dev/null --write-out '%{http_code}'`. For anonymous access, put `--disable` first after
 `curl` and use `--no-netrc` instead of a netrc file so curl cannot load ambient credentials. Writer
 access to `/_inspect` on the **data** listener and operator access to a cache target on the operator
-listener must return 404. Those route checks are not substitutes for the three credential refusals.
+listener must return 404. Those route checks are not substitutes for the five credential refusals.
 
 To replace the value, write different known bytes to `expected.bin` (for example,
 `printf 'second version\n' > expected.bin`). Repeat the PUT, GET and `cmp` above, stopping on any
@@ -320,23 +356,26 @@ error. Keep this second expected file. After the restart and same-artifact repla
 **only** GET and `cmp`. A PUT after restart would repopulate the very value you're checking for
 retention. These steps check stored bytes, not application reuse.
 
-For a controlled stop, stop the proxy before Kuna:
+For a controlled stop, stop the gateway before the verifier and Kuna:
 
 ```sh
 sudo systemctl stop kuna-proxy.service
+sudo systemctl stop kuna-verifier.service
 sudo systemctl stop kuna.service
 ```
 
 **A service stop interrupts the backend.** Signals don't initiate the drain used for recoverable
 driver errors. The next start verifies the store, and stopping doesn't tell a client whether its
-last PUT succeeded. Neither unit restarts automatically. Forced timeout escalation is disabled, so a
+last PUT succeeded. No unit restarts automatically. Forced timeout escalation is disabled, so a
 permanently blocked syscall can leave a stop pending indefinitely. Until the processes are gone,
 don't switch the release symlink, clear sockets or touch storage.
 
-Before restarting the backend, exclude other launches. Verify that both units are inactive or failed
-with no main PID, their old control groups and descendants are empty or gone, and no independent
-process owns the store or either endpoint. A stop request, timeout or failed connection doesn't
-prove retirement. Inspect the whole runtime directory before unlinking anything. Match each
+Before restarting, exclude other launches. Verify that all three units are inactive or failed with
+no main PID, their old control groups and descendants are empty or gone, and no independent process
+owns the store or either endpoint. A stop request, timeout or failed connection doesn't prove
+retirement. nginx normally removes its own socket on clean shutdown. A crash can leave `check.sock`
+on disk even across reboot. If it remains, apply the same ownership checks below to that name in its
+private directory. Inspect the whole runtime directory before unlinking anything. Match each
 remaining name to the socket this invocation created, for example by its device and inode recorded
 while the listener owned it, under exclusive control of the directory. A familiar name, socket type
 and owner alone aren't proof. If either identity is uncertain or there's an unexpected entry, leave
@@ -366,30 +405,31 @@ sudo mkdir -m 0755 /etc/systemd/system/kuna.service.d
 sudo install -o root -g root -m 0644 config/kuna.service.d/boot.conf /etc/systemd/system/kuna.service.d/
 sudo install -o root -g root -m 0644 config/kuna-prepare.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemd-analyze verify kuna-prepare.service kuna.service kuna-proxy.service
+sudo systemd-analyze verify kuna-prepare.service kuna.service kuna-verifier.service kuna-proxy.service
 sudo systemctl enable kuna-prepare.service kuna-proxy.service
 )
 ```
 
 This selects the **next boot**. Do not start the preparer against the current `/run/kuna`. After a
 separately authorized normal reboot, check protected readiness and repeat only the reader GET and
-byte comparison. If preparation or startup failed, inspect all three units and the remaining names.
+byte comparison. If preparation or startup failed, inspect all four units and the remaining names.
 Don't clear a conflict or start a fallback. For same-boot restarts leave the preparer active and
 follow the retirement procedure above. The backend requires an empty directory on every opted-in
 start.
 
-To return to manual operation, first stop the gateway and backend and prove retirement as above.
-Disable `kuna-proxy.service` and `kuna-prepare.service`, then stop the preparer. It has no removal
-hook. Remove only the two verified optional files you installed, `rmdir` the drop-in directory if
-empty, and run `systemctl daemon-reload`. This neither clears socket names nor removes the store.
+To return to manual operation, first stop the gateway, verifier and backend and prove retirement as
+above. Disable `kuna-proxy.service` and `kuna-prepare.service`, then stop the preparer. It has no
+removal hook. Remove only the two verified optional files you installed, `rmdir` the drop-in
+directory if empty, and run `systemctl daemon-reload`. This neither clears socket names nor removes
+the store.
 
 ### Replace, recover and remove
 
 Verify and stage a replacement in a new immutable release directory before stopping anything. Retain
 the previous archive, effective configuration and hashes. Stop and prove retirement as above. With
-both processes gone, select the new release using a temporary root-owned symlink in `/opt/kuna` and
-an atomic same-directory rename over `current`. Never overwrite a running executable in place. Keep
-`/var/lib/kuna`, identities, credentials and capacity settings unchanged. Clear only the proven
+all three processes gone, select the new release using a temporary root-owned symlink in `/opt/kuna`
+and an atomic same-directory rename over `current`. Never overwrite a running executable in place.
+Keep `/var/lib/kuna`, identities, credentials and capacity settings unchanged. Clear only the proven
 retired endpoints, start and check protected readiness, then run the selected client's checks.
 
 If verification or staging fails, leave `current` alone. If startup fails, inspect configuration,
@@ -408,11 +448,12 @@ is not promised.
 **Removal keeps `/var/lib/kuna` and its owner by default.** Deleting retained data requires a
 separate explicit request naming that directory.
 
-1. If opted in, first return to manual operation as described above. Stop both units and confirm
-   retirement. Disable these units if previously enabled, remove their administrator-installed unit
-   files and reload systemd.
+1. If opted in, first return to manual operation as described above. Stop the three service units
+   and confirm retirement. Disable these units if previously enabled, remove their
+   administrator-installed unit files and reload systemd.
 2. Check that `current` and each release directory belong to this installation before removing them.
-   Remove the two known socket entries. Use `rmdir /run/kuna` only if empty.
+   Account for both backend sockets and the verifier socket as above. Use `rmdir /run/kuna` only if
+   empty.
 3. Remove this instance's rendered configuration, account files, keys and capacity file, then the
    empty configuration directories. Don't recursively delete a parent with unknown contents. If
    keeping configuration for a reinstall, protect the credentials.

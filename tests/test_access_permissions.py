@@ -20,6 +20,7 @@ import shutil
 import socket
 import ssl
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -119,16 +120,18 @@ def effective_uid(pid: int) -> int:
     return int(next(line for line in status.splitlines() if line.startswith("Uid:")).split()[2])
 
 
-def retire(process: subprocess.Popen[bytes] | None) -> None:
+def retire(process: subprocess.Popen[bytes] | None, *, nginx: bool = False) -> None:
     if process is None:
         return
     if process.poll() is None:
         process.terminate()
     try:
-        process.wait(timeout=5)
+        status = process.wait(timeout=5)
     except subprocess.TimeoutExpired:
         process.kill()
-        process.wait(timeout=5)
+        status = process.wait(timeout=5)
+    if nginx:
+        require(status == 0, f"nginx exited with status {status}")
 
 
 @contextmanager
@@ -159,6 +162,7 @@ def permission_workspace(processes: list[subprocess.Popen[bytes]]) -> Generator[
 
 def issue_certificate(
     *,
+    openssl: str = "openssl",
     certificate: Path,
     key: Path,
     subject: str,
@@ -166,7 +170,7 @@ def issue_certificate(
     issuer: tuple[Path, Path] | None = None,
 ) -> None:
     arguments = [
-        "openssl",
+        openssl,
         "req",
         "-x509",
         "-newkey",
@@ -267,6 +271,7 @@ def render_proxy_profile(
         "PRIVATE_KEY": str(key),
         "UPSTREAM_SOCKET": str(endpoint),
         "OPERATOR_SOCKET": str(operator_endpoint),
+        "CHECK_SOCKET": str(certificate.parent / "verifier/check.sock"),
         "CACHE_BIND": "127.0.0.1",
         "CACHE_PORT": str(cache_port),
         "OPERATOR_BIND": "127.0.0.1",
@@ -277,6 +282,59 @@ def render_proxy_profile(
         config = config.replace(f"@@{name}@@", value)
     require("@@" not in config, "unresolved proxy placeholder")
     return config
+
+
+def write_profiles(
+    profile: Path,
+    *,
+    certificate: Path,
+    key: Path,
+    endpoint: Path,
+    operator_endpoint: Path,
+    cache_port: int,
+    operator_port: int,
+    account_paths: dict[str, Path],
+    group: int,
+) -> None:
+    root = certificate.parent
+    verifier = root / "verifier"
+    verifier.mkdir(mode=0o700)
+    owner = pwd.getpwnam("kunaproxy").pw_uid
+    for prefix, template in ((root, profile), (verifier, profile.with_name("verifier.conf"))):
+        config = render_proxy_profile(
+            template,
+            certificate=certificate,
+            key=key,
+            endpoint=endpoint,
+            operator_endpoint=operator_endpoint,
+            cache_port=cache_port,
+            operator_port=operator_port,
+            account_paths=account_paths,
+        )
+        (prefix / "nginx.conf").write_text(config)
+    for path in (*root.iterdir(), verifier / "nginx.conf"):
+        os.chown(path, owner, group)
+        path.chmod(0o700 if path == verifier else 0o600)
+
+
+def check_verifier(endpoint: Path, pid: int) -> None:
+    meta = endpoint.parent.lstat()
+    require(
+        stat.S_ISDIR(meta.st_mode)
+        and stat.S_IMODE(meta.st_mode) == 0o700
+        and meta.st_uid == pwd.getpwnam("kunaproxy").pw_uid,
+        "verifier parent is not private",
+    )
+    require(not tcp_listeners(pid), "verifier exposed TCP")
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.settimeout(2)
+        peer.connect(str(endpoint))
+        credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        require(struct.unpack("3i", credentials)[0] == pid, "wrong verifier socket owner")
+        peer.sendall(b"GET /cache HTTP/1.0\r\n\r\n")
+        with http.client.HTTPResponse(peer) as response:
+            response.begin()
+            require(response.status == 401, "verifier did not challenge")
 
 
 def _reject_and_redact_logs(output: Path, secret_values: list[bytes]) -> None:
@@ -334,6 +392,7 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
     os.chmod(output, 0o700)
     backend_process: subprocess.Popen[bytes] | None = None
     proxy_process: subprocess.Popen[bytes] | None = None
+    verifier_process: subprocess.Popen[bytes] | None = None
     secret_values: list[bytes] = []
     observations: dict[str, object] = {}
     processes: list[subprocess.Popen[bytes]] = []
@@ -387,8 +446,11 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
         require(ports[0] != ports[1], "distinct listener ports required")
         cache_port, operator_port = ports
 
-        config = render_proxy_profile(
+        verifier = proxy_workspace / "verifier"
+        check_socket = verifier / "check.sock"
+        write_profiles(
             profile,
+            group=proxy_account.pw_gid,
             certificate=certificate,
             key=key,
             endpoint=data_socket,
@@ -397,10 +459,6 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
             operator_port=operator_port,
             account_paths=account_paths,
         )
-        (proxy_workspace / "nginx.conf").write_text(config)
-        for path in proxy_workspace.iterdir():
-            os.chown(path, proxy_account.pw_uid, proxy_account.pw_gid)
-            path.chmod(0o600)
 
         environment = {"PATH": os.defpath, "HOME": str(root), "XDG_DATA_HOME": str(root / "data")}
         try:
@@ -445,17 +503,32 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                         "socket ownership or mode differs",
                     )
 
-                proxy_process = subprocess.Popen(
-                    [str(nginx), "-p", str(proxy_workspace) + "/", "-c", "nginx.conf"],
-                    cwd=proxy_workspace,
-                    user=proxy_account.pw_uid,
-                    group=proxy_account.pw_gid,
-                    extra_groups=os.getgrouplist("kunaproxy", proxy_account.pw_gid),
-                    env=environment,
-                    stdout=proxy_log,
-                    stderr=subprocess.STDOUT,
-                )
-                processes.append(proxy_process)
+                def launch(prefix: Path) -> subprocess.Popen[bytes]:
+                    args = [str(nginx), "-e", "stderr", "-p", str(prefix) + "/", "-c", "nginx.conf"]
+                    child = subprocess.Popen(
+                        args,
+                        cwd=prefix,
+                        user=proxy_account.pw_uid,
+                        group=proxy_account.pw_gid,
+                        extra_groups=os.getgrouplist("kunaproxy", proxy_account.pw_gid),
+                        env=environment,
+                        stdout=proxy_log,
+                        stderr=subprocess.STDOUT,
+                    )
+                    processes.append(child)
+                    return child
+
+                verifier_process = launch(verifier)
+                deadline = time.monotonic() + 5
+                while True:
+                    require(verifier_process.poll() is None, "verifier exited during startup")
+                    try:
+                        check_verifier(check_socket, verifier_process.pid)
+                        break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        require(time.monotonic() < deadline, "verifier did not listen")
+                        time.sleep(0.01)
+                proxy_process = launch(proxy_workspace)
                 context = ssl.create_default_context(cafile=str(ca_certificate))
 
                 def request(
@@ -506,6 +579,8 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                 role_cases = [
                     ("GET", object_route, None, False, 401),
                     ("PUT", object_route, "reader", False, 401),
+                    ("GET", object_route, "operator", False, 401),
+                    ("PUT", object_route, "operator", False, 401),
                     ("MKCOL", "/rust-ci/v1/", "reader", False, 401),
                     ("MKCOL", "/rust-ci/v1/", "writer", False, 405),
                     ("PROPFIND", "/rust-ci/v1/", "reader", False, 207),
@@ -518,7 +593,13 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                 ]
                 observed_roles: list[dict[str, object]] = []
                 for method, route, role, operator_listener, expected_status in role_cases:
-                    status, body = request(method, route, role=role, operator=operator_listener)
+                    status, body = request(
+                        method,
+                        route,
+                        role=role,
+                        operator=operator_listener,
+                        body=b"refused" if method == "PUT" else None,
+                    )
                     require(status == expected_status, "role/route result differs")
                     if operator_listener and status == 200:
                         capture: object = json.loads(body)
@@ -561,6 +642,7 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                     for target, kind, path in (
                         ("data_socket", "socket", data_socket),
                         ("operator_socket", "socket", operator_socket),
+                        ("verifier_socket", "socket", check_socket),
                         ("store", "store", store),
                         ("object", "object", store / ("a" * 64)),
                     )
@@ -584,6 +666,9 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                     "proxy cannot connect to operator socket",
                 )
 
+                check_verifier(check_socket, verifier_process.pid)
+                verifier_uid = effective_uid(verifier_process.pid)
+                require(verifier_uid == proxy_account.pw_uid, "wrong verifier identity")
                 backend_listeners = tcp_listeners(backend_process.pid)
                 proxy_listeners = tcp_listeners(proxy_process.pid)
                 backend_uid, proxy_uid = (
@@ -615,6 +700,13 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                     "expected_socket_gid": socket_gid,
                     "backend_uid": backend_uid,
                     "proxy_uid": proxy_uid,
+                    "verifier_uid": verifier_uid,
+                    "verifier_tcp_listeners": tcp_listeners(verifier_process.pid),
+                    "process_ids": {
+                        "kuna": backend_process.pid,
+                        "nginx": proxy_process.pid,
+                        "verifier": verifier_process.pid,
+                    },
                     "outsider_uid": outsider_account.pw_uid,
                     "runtime_tls": ssl.OPENSSL_VERSION,
                     "store_filesystem": filesystem,
@@ -623,12 +715,14 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
                 }
         finally:
             try:
-                retire(proxy_process)
+                try:
+                    retire(proxy_process, nginx=True)
+                finally:
+                    retire(verifier_process, nginx=True)
             finally:
                 try:
                     retire(backend_process)
                 finally:
-                    # Check captured output even if either retirement attempt raises.
                     _reject_and_redact_logs(output, secret_values)
 
     observations.update(
@@ -637,7 +731,14 @@ def run(kuna: Path, nginx: Path, htpasswd: Path, profile: Path, output: Path) ->
             "processes_retired": True,
             "inputs": {
                 path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-                for path in (kuna, nginx, htpasswd, profile, Path(__file__).resolve())
+                for path in (
+                    kuna,
+                    nginx,
+                    htpasswd,
+                    profile,
+                    profile.with_name("verifier.conf"),
+                    Path(__file__).resolve(),
+                )
             },
         }
     )

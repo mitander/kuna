@@ -29,7 +29,7 @@ from pathlib import Path, PurePosixPath
 import test_access_permissions as access
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
-UNITS = ("kuna-proxy.service", "kuna.service")
+UNITS = ("kuna-proxy.service", "kuna-verifier.service", "kuna.service")
 STORE = Path("/var/lib/kuna")
 RUNTIME = Path("/run/kuna")
 INSTANCE = Path("/etc/kuna/proxy")
@@ -69,6 +69,38 @@ def unit_state(name: str) -> dict[str, str]:
         ]
     ).decode()
     return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+
+
+def require_start_refusal(
+    name: str, state: dict[str, str], *, previous: str, uid: int, expected_message: str
+) -> str:
+    """An unrelated failure or an old journal entry cannot prove the pre-start check ran."""
+    invocation = state["InvocationID"]
+    access.require(
+        state["ActiveState"] == "failed"
+        and len(invocation) == 32
+        and invocation != previous
+        and int(invocation, 16) != 0,
+        f"refusal did not reach a new {name} invocation",
+    )
+    command(["journalctl", "--sync"])
+    messages = command(
+        [
+            "journalctl",
+            "-b",
+            "--no-pager",
+            "-o",
+            "cat",
+            f"_SYSTEMD_INVOCATION_ID={invocation}",
+            f"_SYSTEMD_UNIT={name}",
+            f"_UID={uid}",
+        ]
+    )
+    access.require(
+        expected_message.encode() in messages.splitlines(),
+        f"{name} did not report the expected pre-start refusal",
+    )
+    return invocation
 
 
 def retired(name: str, *, evidence: dict[str, object] | None = None) -> dict[str, str]:
@@ -323,8 +355,9 @@ class InstalledTrial:
 
     def start(self) -> None:
         command(["systemctl", "reset-failed", *UNITS], check=False)
-        for name in reversed(UNITS):
-            command(["systemctl", "start", name])
+        # Only the gateway pulls in the static verifier. Starting it separately could hide a
+        # broken dependency and would race StopWhenUnneeded.
+        command(["systemctl", "start", "kuna-proxy.service"])
         self.ready()
 
     def provision(self) -> None:
@@ -415,6 +448,8 @@ class InstalledTrial:
                     for path in (
                         CAPACITY,
                         INSTANCE / "nginx.conf",
+                        INSTANCE / "verifier/nginx.conf",
+                        CURRENT / "source/config/check_verifier.py",
                         *(UNIT_DIRECTORY / name for name in UNITS),
                     )
                 },
@@ -466,8 +501,9 @@ class InstalledTrial:
             "OPERATOR_ACCOUNTS": INSTANCE / "operators.htpasswd",
         }
         access.write_account_files(account_paths, accounts)
-        profile = access.render_proxy_profile(
+        access.write_profiles(
             self.release / "source/config/protected.nginx.conf",
+            group=grp.getgrnam("kuna-edge").gr_gid,
             certificate=certificate,
             key=key,
             endpoint=RUNTIME / "data.sock",
@@ -476,18 +512,44 @@ class InstalledTrial:
             operator_port=OPERATOR_PORT,
             account_paths=account_paths,
         )
-        (INSTANCE / "nginx.conf").write_text(profile)
-
-        proxy_account = pwd.getpwnam("kunaproxy")
-        for path in INSTANCE.iterdir():
-            os.chown(path, proxy_account.pw_uid, grp.getgrnam("kuna-edge").gr_gid)
-            path.chmod(0o600)
         self.context = ssl.create_default_context(cafile=str(ca_certificate))
 
     def new_password(self, role: str) -> str:
         return access.generate_account_line(
             Path("htpasswd"), role, self.credentials, self.secret_values, timeout=30
         )
+
+    def check_verifier_restart(self) -> None:
+        # BindsTo must close the gateway on verifier loss. Keep Kuna up for the occupied-name
+        # check so an unrelated backend startup failure can't satisfy it.
+        previous = unit_state("kuna-verifier.service")["InvocationID"]
+        command(["systemctl", "stop", "kuna-verifier.service"])
+        for name in UNITS[:2]:
+            retired(name)
+        endpoint = INSTANCE / "verifier/check.sock"
+        endpoint.symlink_to("missing")
+        identity = endpoint.lstat()
+        result = subprocess.run(
+            ["systemctl", "start", "kuna-proxy.service"], capture_output=True, timeout=30
+        )
+        access.require(result.returncode != 0, "gateway started with occupied verifier endpoint")
+        retired("kuna-proxy.service")
+        invocation = require_start_refusal(
+            "kuna-verifier.service",
+            retired("kuna-verifier.service"),
+            previous=previous,
+            uid=pwd.getpwnam("kunaproxy").pw_uid,
+            expected_message="verifier endpoint occupied",
+        )
+        access.require(
+            unit_state("kuna.service")["ActiveState"] == "active"
+            and endpoint.is_symlink()
+            and os.path.samestat(identity, endpoint.lstat()),
+            "verifier did not refuse the existing entry untouched",
+        )
+        endpoint.unlink()
+        self.observations["occupied_verifier_refused"] = True
+        self.observations["verifier_refusal_invocation"] = invocation
 
     def check_empty_restart(self) -> None:
         self.start()
@@ -507,8 +569,10 @@ class InstalledTrial:
 
     def rotate_operator(self) -> None:
         old_credential = self.credentials["operator"]
-        command(["systemctl", "stop", "kuna-proxy.service"])
-        retired("kuna-proxy.service")
+        stop(UNITS[:2])
+        access.require(
+            not os.path.lexists(INSTANCE / "verifier/check.sock"), "verifier socket retained"
+        )
         (INSTANCE / "operators.htpasswd").write_text(self.new_password("operator"))
         new_credential = self.credentials["operator"]
         self.start()  # nginx pre-start validates the exact configuration.
@@ -528,6 +592,8 @@ class InstalledTrial:
         for method, path, role, operator, expected_status in (
             ("GET", TARGET, None, False, 401),
             ("PUT", TARGET, "reader", False, 401),
+            ("GET", TARGET, "operator", False, 401),
+            ("PUT", TARGET, "operator", False, 401),
             ("GET", "/_inspect", None, True, 401),
             ("GET", "/_inspect", "reader", True, 401),
             ("GET", "/_inspect", "writer", True, 401),
@@ -597,12 +663,25 @@ class InstalledTrial:
                 "socket metadata differs",
             )
 
-        backend_pid, proxy_pid = (int(unit_state(name)["MainPID"]) for name in reversed(UNITS))
+        proxy_pid, verifier_pid, backend_pid = (int(unit_state(name)["MainPID"]) for name in UNITS)
         access.require(
-            access.effective_uid(backend_pid) == pwd.getpwnam("kuna").pw_uid
-            and access.effective_uid(proxy_pid) == pwd.getpwnam("kunaproxy").pw_uid,
+            len({backend_pid, proxy_pid, verifier_pid}) == 3
+            and access.effective_uid(backend_pid) == pwd.getpwnam("kuna").pw_uid
+            and access.effective_uid(proxy_pid)
+            == access.effective_uid(verifier_pid)
+            == pwd.getpwnam("kunaproxy").pw_uid
+            and all(Path(f"/proc/{pid}/exe").samefile(NGINX) for pid in (proxy_pid, verifier_pid)),
             "service identities differ",
         )
+        endpoint = INSTANCE / "verifier/check.sock"
+        access.check_verifier(endpoint, verifier_pid)
+        for user in ("kunaoutside", "kuna"):
+            observed = access.permissions(user, "socket", endpoint)
+            access.require(
+                not observed["allowed"] and observed["errno"] == errno.EACCES,
+                "verifier socket accessible",
+            )
+            permission_checks.append({**observed, "target": "check.sock"})
         arguments = self.check_running_binary(backend_pid, self.release)
         access.require(not access.tcp_listeners(backend_pid), "backend exposed TCP")
         proxy_listeners = access.tcp_listeners(proxy_pid)
@@ -611,7 +690,8 @@ class InstalledTrial:
 
         self.observations.update(
             {
-                "process_ids": {"kuna": backend_pid, "nginx": proxy_pid},
+                "process_ids": {"kuna": backend_pid, "nginx": proxy_pid, "verifier": verifier_pid},
+                "verifier_listeners": access.tcp_listeners(verifier_pid),
                 "effective_capacity_arguments": arguments[-6:],
                 "permissions": permission_checks,
                 "proxy_listeners": proxy_listeners,
@@ -872,11 +952,17 @@ class InstalledTrial:
                     path.is_file() and not path.is_symlink(), "unexpected proxy entry retained"
                 )
                 path.unlink()
-        for name in ("client_body", "proxy_temp", "fastcgi_temp", "uwsgi_temp", "scgi_temp"):
-            path = INSTANCE / name
-            if path.exists():
-                path.rmdir()
-        INSTANCE.rmdir()
+        verifier = INSTANCE / "verifier"
+        access.require(
+            verifier.is_dir() and not verifier.is_symlink(), "unexpected verifier prefix"
+        )
+        (verifier / "nginx.conf").unlink()
+        for prefix in (verifier, INSTANCE):
+            for name in ("client_body", "proxy_temp", "fastcgi_temp", "uwsgi_temp", "scgi_temp"):
+                path = prefix / name
+                if path.exists():
+                    path.rmdir()
+            prefix.rmdir()
         CAPACITY.unlink()
         RUNTIME.rmdir()
 
@@ -895,6 +981,7 @@ class InstalledTrial:
         try:
             self.provision()
             self.check_empty_restart()
+            self.check_verifier_restart()
             self.check_access()
             self.check_saturation()
             self.rotate_operator()
@@ -965,7 +1052,7 @@ class InstalledTrial:
         )
 
     def save_journal(self) -> None:
-        logs = command(["journalctl", "--no-pager", "-u", UNITS[0], "-u", UNITS[1]])
+        logs = command(["journalctl", "--no-pager", *(f"--unit={name}" for name in UNITS)])
         redacted = logs
         for value in self.secret_values:
             redacted = redacted.replace(value, b"[REDACTED FIXTURE SECRET]")

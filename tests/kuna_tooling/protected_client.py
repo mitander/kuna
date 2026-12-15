@@ -17,7 +17,7 @@ from kuna_tooling.client.fixture import ClientFixture
 from kuna_tooling.client.journey import ClientSuite
 from kuna_tooling.client.ripgrep import RipgrepWorkload
 from kuna_tooling.measurement import measurement_identity, store_snapshot, write_json
-from kuna_tooling.protected_access import BCRYPT_COST, CONFIG, ProtectedNginx
+from kuna_tooling.protected_access import BCRYPT_COST, CONFIG, VERIFIER_CONFIG, ProtectedNginx
 from kuna_tooling.resources import FixtureResources
 
 
@@ -66,6 +66,9 @@ def run(evidence: Path) -> None:
                     "transport": "nginx-tls-unix",
                     "nginx_sha256": hashlib.sha256(proxy.executable.read_bytes()).hexdigest(),
                     "config_sha256": hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
+                    "verifier_config_sha256": hashlib.sha256(
+                        VERIFIER_CONFIG.read_bytes()
+                    ).hexdigest(),
                     "bcrypt_cost": BCRYPT_COST,
                     "hash_generation_seconds": proxy.hash_seconds,
                     "sccache_sha256": hashlib.sha256(

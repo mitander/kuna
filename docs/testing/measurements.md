@@ -58,12 +58,20 @@ offered rate would change the question. `capacity-*.json` records partial attemp
 successful exit and benchmark completion after the fixtures retire.
 
 Run the [protected transport suite](service-qualification.md#transport-and-roles) with the same Kuna
-binary, nginx binary and template for absent upstream, incomplete delivery and lost replies. Match
-its `kuna_sha256`, `proxy_sha256` and `config_sha256` to the executable, nginx and template hashes
-in `capacity-identity.json`. The benchmark marker does not cover that separate suite. The small
-retention regression alone does not qualify sustained capacity.
+binary, nginx binary and both templates for absent upstream, incomplete delivery and lost replies.
+Match its `kuna_sha256`, `proxy_sha256`, `config_sha256` and `verifier_config_sha256` to the
+executable, nginx, gateway and verifier template hashes in `capacity-identity.json`. The benchmark
+marker does not cover that separate suite. The small retention regression alone does not qualify
+sustained capacity.
+
+Count Kuna, the gateway and the password verifier separately. Check distinct live PIDs, working
+directories for the two nginx roles and stable PID/start-time pairs through each steady window. Sum
+all three lifetime RSS high-water marks against 256 MiB and their CPU deltas against 900 CPU seconds
+per ten-minute window. A replacement process or a regressing counter invalidates the delta.
 
 ### Sustained trial result
+
+This result predates the separate verifier. It does not qualify the two-process nginx profile.
 
 With publication-order eviction, the tested standalone profile passed on a Debian 13 x86-64 guest
 with two vCPUs, 2 GiB RAM, no swap and SSD-backed ext4. All 7,200 steady operations and all 96 final

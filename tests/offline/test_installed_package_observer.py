@@ -10,8 +10,9 @@ import tempfile
 import unittest
 from contextlib import nullcontext, redirect_stderr
 from pathlib import Path
+from types import SimpleNamespace
 from typing import BinaryIO
-from unittest.mock import create_autospec, patch
+from unittest.mock import call, create_autospec, patch
 
 from test_installed_package import (
     TARGET,
@@ -246,6 +247,71 @@ class InstalledPackageTests(unittest.TestCase):
                     stop_service.assert_called_once()
                     clear_endpoints.assert_called_once()
 
+    def test_occupied_verifier_requires_its_own_fresh_pre_start_refusal(self) -> None:
+        previous, current = "a" * 32, "b" * 32
+        refusal = b"verifier endpoint occupied\n"
+        query = [
+            "journalctl",
+            "-b",
+            "--no-pager",
+            "-o",
+            "cat",
+            f"_SYSTEMD_INVOCATION_ID={current}",
+            "_SYSTEMD_UNIT=kuna-verifier.service",
+            "_UID=123",
+        ]
+
+        def check(root: Path, invocation: str, journal: bytes, error: str | None) -> None:
+            (root / "verifier").mkdir()
+            endpoint = root / "verifier/check.sock"
+            trial = InstalledTrial(root / "archive", "0" * 64, root / "results")
+
+            def retired(name: str) -> dict[str, str]:
+                if name == "kuna-verifier.service" and endpoint.is_symlink():
+                    return {"ActiveState": "failed", "InvocationID": invocation}
+                return {"ActiveState": "inactive"}
+
+            def command(arguments: list[str]) -> bytes:
+                return journal if arguments == query else b""
+
+            active = {"ActiveState": "active", "InvocationID": previous}
+            with (
+                patch("test_installed_package.INSTANCE", root),
+                patch(
+                    "test_installed_package.pwd.getpwnam", return_value=SimpleNamespace(pw_uid=123)
+                ),
+                patch("test_installed_package.unit_state", return_value=active),
+                patch("test_installed_package.retired", retired),
+                patch("test_installed_package.command", side_effect=command) as commands,
+                patch(
+                    "test_installed_package.subprocess.run",
+                    return_value=subprocess.CompletedProcess([], 1),
+                ),
+                self.assertRaisesRegex(RuntimeError, error) if error else nullcontext(),
+            ):
+                trial.check_verifier_restart()
+
+            if error:
+                self.assertNotIn("occupied_verifier_refused", trial.observations)
+                self.assertTrue(endpoint.is_symlink())
+            else:
+                self.assertIs(trial.observations["occupied_verifier_refused"], True)
+                self.assertEqual(trial.observations.get("verifier_refusal_invocation"), current)
+                self.assertFalse(endpoint.is_symlink())
+                commands.assert_any_call(["systemctl", "stop", "kuna-verifier.service"])
+                commands.assert_has_calls([call(["journalctl", "--sync"]), call(query)])
+
+        for invocation, journal, error in (
+            (previous, refusal, "new kuna-verifier.service invocation"),
+            (current, b"nginx: bind failed\n", "expected pre-start refusal"),
+            (current, refusal, None),
+        ):
+            with (
+                self.subTest(invocation=invocation, journal=journal),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                check(Path(directory), invocation, journal, error)
+
     def test_recovered_store_rejects_an_extra_non_upload_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = Path(directory)
@@ -393,9 +459,12 @@ class InstalledPackageTests(unittest.TestCase):
         with (
             patch(
                 "test_installed_package.command",
-                side_effect=[subprocess.TimeoutExpired("stop", 1), b""],
+                side_effect=[subprocess.TimeoutExpired("stop", 1), b"", b""],
             ) as command,
-            patch("test_installed_package.unit_state", side_effect=[proxy_state, kuna_state]),
+            patch(
+                "test_installed_package.unit_state",
+                side_effect=[proxy_state, kuna_state, kuna_state],
+            ),
             patch("test_installed_package.clear_endpoints") as clear_endpoints,
             self.assertRaisesRegex(RuntimeError, "retirement unresolved"),
         ):
@@ -403,7 +472,11 @@ class InstalledPackageTests(unittest.TestCase):
 
         self.assertEqual(
             [call.args[0] for call in command.call_args_list],
-            [["systemctl", "stop", "kuna-proxy.service"], ["systemctl", "stop", "kuna.service"]],
+            [
+                ["systemctl", "stop", "kuna-proxy.service"],
+                ["systemctl", "stop", "kuna-verifier.service"],
+                ["systemctl", "stop", "kuna.service"],
+            ],
         )
         clear_endpoints.assert_not_called()
         first_attempt = {
@@ -412,6 +485,7 @@ class InstalledPackageTests(unittest.TestCase):
                 "stop_error": "TimeoutExpired",
                 "retirement_error": "RuntimeError",
             },
+            "kuna-verifier.service": {"state": kuna_state},
             "kuna.service": {"state": kuna_state},
         }
         self.assertEqual(evidence, first_attempt)
@@ -505,8 +579,14 @@ class InstalledPackageTests(unittest.TestCase):
                 )
 
     def test_operator_credential_negatives_cannot_pass_as_route_checks(self) -> None:
-        for incorrect_role in (None, "reader", "writer"):
-            with self.subTest(role=incorrect_role):
+        for incorrect_method, incorrect_role in (
+            ("GET", None),
+            ("GET", "reader"),
+            ("GET", "writer"),
+            ("GET", "operator"),
+            ("PUT", "operator"),
+        ):
+            with self.subTest(role=incorrect_role, method=incorrect_method):
                 trial = InstalledTrial(Path("/unused/archive"), "0" * 64, Path("/unused/results"))
 
                 def request(
@@ -517,13 +597,17 @@ class InstalledPackageTests(unittest.TestCase):
                     operator: bool = False,
                     body: bytes | None = None,
                     incorrectly_allowed_role: str | None = incorrect_role,
+                    incorrectly_allowed_method: str = incorrect_method,
                 ) -> tuple[int, bytes]:
+                    allowed = (method, role) == (
+                        incorrectly_allowed_method,
+                        incorrectly_allowed_role,
+                    )
                     if operator and path == "/_inspect":
-                        status = 200 if role in ("operator", incorrectly_allowed_role) else 401
-                        return status, b"{}"
-                    if (method, path) == ("PUT", TARGET):
-                        return (401 if role == "reader" else 201), b""
-                    if path == TARGET and not operator and role is None:
+                        return (200 if role == "operator" or allowed else 401), b"{}"
+                    if path == TARGET and not operator:
+                        if role == "writer" or (allowed and role == "operator"):
+                            return (201 if method == "PUT" else 200), b""
                         return 401, b""
                     return 404, b""
 
@@ -535,7 +619,10 @@ class InstalledPackageTests(unittest.TestCase):
                         "test_installed_package.access.permissions",
                         side_effect=AssertionError("missed operator refusal"),
                     ),
-                    self.assertRaisesRegex(RuntimeError, "role/route differs"),
+                    self.assertRaisesRegex(
+                        RuntimeError,
+                        f"role/route differs: {incorrect_method} .* {incorrect_role} operator={incorrect_role != 'operator'}",
+                    ),
                 ):
                     trial.check_access()
 

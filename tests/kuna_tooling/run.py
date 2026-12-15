@@ -20,7 +20,7 @@ from kuna_tooling.client.ripgrep_profile import prepare as prepare_ripgrep
 from kuna_tooling.evidence_files import RETAINED_BINARY_BYTES_MAX, EvidenceFiles
 from kuna_tooling.source import source_manifest
 
-Suite = Literal["client", "protected", "bench"]
+Suite = Literal["client", "transport", "protected", "bench"]
 
 
 class ObservationStatus(TypedDict):
@@ -199,13 +199,14 @@ class QualificationRun:
         self.prepare()
 
         suite = self.summary["suite"]
-        if suite == "bench":
+        if suite in ("transport", "protected"):
             self.phase(
-                "benchmark",
-                [sys.executable, "-m", "kuna_tooling.benchmark"],
-                evidence=self.artifacts / "bench",
+                "protected-transport",
+                [sys.executable, str(self.root / "tests/test_protected_access.py"), "-v"],
+                environment={"KUNA_ACCESS_RESULTS": str(self.artifacts / "protected/transport")},
             )
-        elif suite is not None:
+
+        if suite in ("client", "protected"):
             profile = prepare_ripgrep(self.root, self.artifacts, self.phase)
             if suite == "client":
                 self.phase(
@@ -216,12 +217,6 @@ class QualificationRun:
                     environment=profile.environment,
                 )
             else:
-                protected_artifacts = self.artifacts / "protected"
-                self.phase(
-                    "protected-transport",
-                    [sys.executable, str(self.root / "tests/test_protected_access.py"), "-v"],
-                    environment={"KUNA_ACCESS_RESULTS": str(protected_artifacts / "transport")},
-                )
                 self.phase(
                     "protected-client",
                     [
@@ -229,11 +224,17 @@ class QualificationRun:
                         "-m",
                         "kuna_tooling.protected_client",
                         "--output",
-                        str(protected_artifacts / "client"),
+                        str(self.artifacts / "protected/client"),
                     ],
                     cwd=profile.source_root,
                     environment=profile.environment,
                 )
+        elif suite == "bench":
+            self.phase(
+                "benchmark",
+                [sys.executable, "-m", "kuna_tooling.benchmark"],
+                evidence=self.artifacts / "bench",
+            )
 
         self.verify()
         self.summary["status"] = "passed"

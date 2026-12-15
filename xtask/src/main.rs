@@ -127,7 +127,7 @@ fn execute() -> Result<(), String> {
                 Setup:    setup [coverage|mutants]\n\
                 Check:    fmt, fmt-check, python-check, docs-check, unit, sim, ci, native\n\
                 Inspect:  explore [OPTIONS], mutants [--list], coverage [--output DIR]\n\
-                Qualify:  qualify [client|protected] --output DIR\n\
+                Qualify:  qualify [client|transport|protected] --output DIR\n\
                 Measure:  experiment bench --output DIR\n\
                 Package:  package [--release-tag TAG] --output NEW_DIR"
             );

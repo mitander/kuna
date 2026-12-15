@@ -50,7 +50,7 @@ cd nginx-1.26.3
 # The hosted Ubuntu image supplies the compiler and OpenSSL 3 development inputs.
 # PCRE2/zlib headers and libraries come from the authenticated packages above.
 # Missing inputs are failures, never skipped qualification or implicit OS installation.
-./configure --prefix="$tools/nginx" --with-http_ssl_module \
+./configure --prefix="$tools/nginx" --with-http_ssl_module --with-http_auth_request_module \
   --with-cc-opt="-I$tools/root/usr/include" \
   --with-ld-opt="-L$tools/root/usr/lib/x86_64-linux-gnu -Wl,-rpath,$tools/root/usr/lib/x86_64-linux-gnu"
 make -j2

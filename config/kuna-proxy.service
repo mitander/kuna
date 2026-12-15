@@ -2,7 +2,8 @@
 [Unit]
 Description=Kuna protected nginx gateway
 Requires=kuna.service
-After=kuna.service
+BindsTo=kuna-verifier.service
+After=kuna.service kuna-verifier.service
 
 [Service]
 Type=exec
@@ -10,8 +11,9 @@ User=kunaproxy
 Group=kuna-edge
 UMask=0077
 WorkingDirectory=/etc/kuna/proxy
-ExecStartPre=/usr/sbin/nginx -p /etc/kuna/proxy/ -c nginx.conf -t
-ExecStart=/usr/sbin/nginx -p /etc/kuna/proxy/ -c nginx.conf
+UnsetEnvironment=NGINX
+ExecStartPre=/usr/sbin/nginx -e stderr -p /etc/kuna/proxy/ -c nginx.conf -t
+ExecStart=/usr/sbin/nginx -e stderr -p /etc/kuna/proxy/ -c nginx.conf
 Restart=no
 KillMode=control-group
 TimeoutStopSec=infinity

@@ -640,12 +640,17 @@ HTTP exposes no fault injection, mutation or rollback controls.
 ## Protected cache and operator access
 
 The [operator guide](protected-access.md) covers setup and rotation. The target is Debian 13 x86-64
-on local ext4 SSD. An unprivileged nginx process terminates TLS and Basic authentication. Kuna opens
+on local ext4 SSD. One unprivileged nginx gateway terminates TLS and streams bodies. A second
+foreground nginx process checks Basic credentials on a private Unix socket. A synchronous bcrypt
+check on the forwarding loop would stop unrelated uploads while their inactivity timers run. Adding
+more mixed workers would still let a check stall every upload on the same worker. The two processes
+share a service identity, not an event loop. This separates scheduling, not privileges. Kuna opens
 two private Unix sockets and no backend TCP port:
 
 ```text
-cache TLS listener    → nginx → data socket      → GET / PUT / PROPFIND / MKCOL
-operator TLS listener → nginx → operator socket  → GET /_inspect[?slot=N]
+                       gateway → auth socket → verifier (decision only)
+cache TLS listener    → gateway → data socket      → GET / PUT / PROPFIND / MKCOL
+operator TLS listener → gateway → operator socket  → GET /_inspect[?slot=N]
 ```
 
 Both sockets share one metadata owner. Separate admission matters _before parsing_: clients with
@@ -653,6 +658,24 @@ incomplete headers can occupy all data slots before the server knows which route
 Operator slots have their own input and response storage and can't hold upload reservations, pins or
 disk jobs. Omit the operator socket and there's no independent operator capacity. nginx still shares
 CPU between the two TLS listeners.
+
+The gateway asks for a decision on each accepted target, without sending the client body or its
+framing. Separate upstream groups allow four outstanding cache decisions and one operator decision.
+A decision occupies a slot from nginx peer selection through upstream finalization, not for the
+subsequent transfer. The gateway ignores client aborts on this leg so an ordinary disconnect doesn't
+free a slot mid-check. It allows one second to connect and two between writes or reads. Completion,
+timeout or teardown releases the gateway's connection, not proof that the verifier stopped work. The
+verifier has one synchronous executor, 16 nginx connection slots including its listener and a
+requested Unix listen backlog of five. The kernel queue is separate and OS-dependent. A queued
+request or running hash can outlive a gateway timeout or exit. Stop and retire both processes before
+rotation or replacement. The operator slot reserves neither CPU nor a place in a full kernel queue.
+
+Only a 2xx [auth subrequest](https://nginx.org/en/docs/http/ngx_http_auth_request_module.html)
+permits forwarding. A 401 carries the challenge and a 403 stays forbidden. Exhausted upstream slots,
+a failed verifier connection or timeout and unexpected decision statuses fail closed with 500 if the
+gateway can still reply. A service stop can instead break the connection. Backend errors keep their
+own status. The transport waits don't guarantee the two-second protected inspection or five-second
+client budgets. Measure those end to end.
 
 Readers can GET and PROPFIND. Other methods require the writer password file, so a reader's PUT
 gets 401. An authorized MKCOL still gets Kuna's 405. The public proxy rejects malformed or encoded
@@ -679,7 +702,7 @@ still belong to a live listener. The optional
 removal on restart. Boot stays disabled in the manual installation.
 
 Opting in selects two units for the next boot: a root `Type=oneshot` preparer and the gateway, which
-already requires and starts after Kuna. The preparer creates one leaf under the trusted, root-owned
+pulls in Kuna and the static verifier. The preparer creates one leaf under the trusted, root-owned
 `/run` with an exclusive `mkdir` (mode `0700`, no `-p`). Only after success may it set
 `kuna:kuna-edge` and mode `2750` on that new directory. Any existing entry, even a correctly owned
 directory, fails preparation untouched. The preparer has no stop hook and never touches the store or
@@ -708,7 +731,15 @@ lock and no-replace binds. The check assumes trusted ancestors and no competing 
 service identity between check and bind. If that exclusion or the previous owner's retirement is
 unknown, don't start. A store lock doesn't identify a socket's owner.
 
-Kuna still creates the two `0660` sockets, with no backend TCP listener. Neither service restarts
+The [verifier unit](../config/kuna-verifier.service) runs after Kuna. Before nginx validation it
+[checks](../config/check_verifier.py) the separate private prefix and refuses any existing socket
+name. Its `ExecStartPost` verifies the Unix peer's PID and identity and requires an anonymous 401.
+`After=` includes that check in the gateway's startup ordering. `BindsTo=` stops the gateway on
+verifier loss and `StopWhenUnneeded=yes` retires the verifier when the gateway no longer needs it.
+nginx normally removes its own socket on exit. The persistent prefix means an unclean exit can
+require operator intervention even after reboot. No service adopts a previous listener.
+
+Kuna still creates the two `0660` sockets, with no backend TCP listener. No service restarts
 automatically or clears backend endpoints on failure. To restart the backend, the operator must
 prove retirement and account for both names before clearing either. The
 [installed boot trial](testing/service-qualification.md#check-installed-boot) distinguishes a

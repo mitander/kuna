@@ -6,15 +6,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import test_access_permissions as access
 from kuna_tooling.cli import main
-from kuna_tooling.protected_access import ProtectedNginx, render_config
+from kuna_tooling.protected_access import VERIFIER_CONFIG, ProtectedNginx, render_config
 from kuna_tooling.protected_client import reject_retained_credentials
 from kuna_tooling.run import QualificationRun
+from verification_fixture import DecisionGate
 
 
 class ProfileRenderingTests(unittest.TestCase):
@@ -28,6 +29,7 @@ class ProfileRenderingTests(unittest.TestCase):
             "CACHE_PORT": "8443",
             "OPERATOR_BIND": "127.0.0.1",
             "OPERATOR_PORT": "9443",
+            "CHECK_SOCKET": "/private/verifier/check.sock",
             "CACHE_ACCOUNTS": "/private/cache.htpasswd",
             "WRITER_ACCOUNTS": "/private/writers.htpasswd",
             "OPERATOR_ACCOUNTS": "/private/operators.htpasswd",
@@ -42,7 +44,14 @@ class ProfileRenderingTests(unittest.TestCase):
         self.assertIn('server "unix:/run/kuna/operator.sock";', rendered)
         self.assertIn("proxy_pass http://kuna_operator;", rendered)
         self.assertIn("map $request_uri $cache_route", rendered)
-        self.assertIn("auth_basic_user_file $cache_accounts;", rendered)
+        self.assertNotIn("auth_basic", rendered)
+        self.assertEqual(rendered.count("auth_request /verify;"), 2)
+        self.assertIn('server "unix:/private/verifier/check.sock" max_conns=4;', rendered)
+        self.assertIn('server "unix:/private/verifier/check.sock" max_conns=1;', rendered)
+        verifier = render_config(self.values, VERIFIER_CONFIG)
+        self.assertIn("auth_basic_user_file $cache_accounts;", verifier)
+        self.assertIn('listen "unix:/private/verifier/check.sock" backlog=5;', verifier)
+        self.assertNotIn("proxy_pass", verifier)
 
     def test_profile_explicitly_closes_downstream_and_upstream_connections(self) -> None:
         rendered = render_config(self.values)
@@ -119,6 +128,18 @@ class GuestProxyRecipeTests(unittest.TestCase):
 
 
 class ProtectedWorkspaceTests(unittest.TestCase):
+    def test_decision_relay_does_not_wait_for_a_gateway_before_verifier_readiness(self) -> None:
+        proxy = Mock(spec=ProtectedNginx)
+        proxy.start.side_effect = RuntimeError("verifier not ready")
+        with (
+            ExitStack() as stack,
+            patch("verification_fixture.listener"),
+            patch("verification_fixture.ThreadPoolExecutor") as pool,
+            self.assertRaisesRegex(RuntimeError, "verifier not ready"),
+        ):
+            DecisionGate(stack, Path("/fixture"), proxy).start()
+        pool.return_value.__enter__.return_value.submit.assert_not_called()
+
     def test_proxy_does_not_remove_its_callers_dependent_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -148,9 +169,61 @@ class ProtectedWorkspaceTests(unittest.TestCase):
             self.assertIs(proxy.process, process)
 
             process.wait.side_effect = None
+            process.wait.return_value = 0
             proxy.stop()
             self.assertFalse(root.exists())
             self.assertIsNone(proxy.process)
+
+    def test_either_unconfirmed_child_retains_only_its_handle_and_the_shared_log(self) -> None:
+        for stuck in ("process", "verifier"):
+            with self.subTest(stuck=stuck), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                with patch("kuna_tooling.protected_access.unused_port", return_value=12345):
+                    proxy = ProtectedNginx(
+                        Path("/fixture/nginx"), root / "http.sock", workspace=root
+                    )
+                log = proxy.log = tempfile.TemporaryFile()
+                gateway = proxy.process = Mock()
+                verifier = proxy.verifier = Mock()
+                gateway.wait.return_value = verifier.wait.return_value = 0
+                getattr(proxy, stuck).wait.side_effect = [OSError("wait"), 0]
+                with self.assertRaises(OSError):
+                    proxy.stop()
+                self.assertFalse(log.closed)
+                self.assertEqual(proxy.process is gateway, stuck == "process")
+                self.assertEqual(proxy.verifier is verifier, stuck == "verifier")
+                proxy.stop()
+                self.assertTrue(log.closed)
+
+    def test_unconfirmed_wait_preserves_the_other_childs_exit_status(self) -> None:
+        with patch("kuna_tooling.protected_access.unused_port", return_value=12345):
+            proxy = ProtectedNginx(Path("/fixture/nginx"), Path("/data"))
+        gateway = proxy.process = Mock()
+        verifier = proxy.verifier = Mock()
+        gateway.wait.return_value = 2
+        verifier.wait.side_effect = [OSError("wait"), 0]
+
+        with self.assertRaisesRegex(OSError, "wait") as failure:
+            proxy.stop()
+        self.assertIn("gateway exited with status 2", str(failure.exception.__cause__))
+        self.assertIsNone(proxy.process)
+        self.assertIs(proxy.verifier, verifier)
+
+        proxy.stop()
+        gateway.wait.assert_called_once()
+        self.assertIsNone(proxy.verifier)
+
+    def test_nonzero_exits_are_reported_after_both_children_are_reaped(self) -> None:
+        with patch("kuna_tooling.protected_access.unused_port", return_value=12345):
+            proxy = ProtectedNginx(Path("/fixture/nginx"), Path("/data"))
+        gateway = proxy.process = Mock()
+        verifier = proxy.verifier = Mock()
+        gateway.wait.return_value = 2
+        verifier.wait.return_value = 3
+        with self.assertRaisesRegex(RuntimeError, "gateway.*2.*verifier.*3"):
+            proxy.stop()
+        self.assertIsNone(proxy.process)
+        self.assertIsNone(proxy.verifier)
 
     def test_existing_proxy_workspace_is_not_overwritten(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -181,6 +254,7 @@ class CredentialEvidenceTests(unittest.TestCase):
             ("escaped-value", "protected inspection contained sensitive data"),
             ("escaped-key", "protected inspection contained sensitive data"),
             ("changed-core", "operator changed core"),
+            ("changed-upload", "operator changed private uploads"),
         ):
             with self.subTest(control=control), tempfile.TemporaryDirectory() as directory:
                 artifacts = Path(directory)

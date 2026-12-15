@@ -64,9 +64,9 @@ def main(arguments: list[str] | None = None) -> int:
     qualify.add_argument(
         "suite",
         nargs="?",
-        choices=("client", "protected"),
+        choices=("client", "transport", "protected"),
         metavar="SUITE",
-        help="client or protected (omit for common checks only)",
+        help="client, transport or protected (transport plus compiler). Omit for common checks only.",
     )
     qualify.add_argument("--output", required=True, type=Path)
     experiment = commands.add_parser("experiment", help="common checks and one complete experiment")

@@ -12,7 +12,7 @@ from kuna_tooling.benchmark.capacity.evidence import (
 )
 from kuna_tooling.benchmark.capacity.fixture import capacity_interrupt_checkpoints
 from kuna_tooling.benchmark.capacity.records import Operation, Pressure, Work
-from kuna_tooling.evidence_json import require
+from kuna_tooling.evidence_json import object_record, require
 
 OFFER_INTERVAL_SECONDS = 0.5
 
@@ -46,7 +46,8 @@ def steady(
     data_workers_max = 4
     require(len(plan) == scheduled_operation_count, "missing required work")
     initial = observer.resources()
-    initial_cpu_seconds = check_resources(initial)
+    before = object_record(record["before_population"]) if "before_population" in record else None
+    initial_cpu_seconds = check_resources(initial, previous=before)
     window_started_at_seconds = time.monotonic()
 
     offers: list[dict[str, object]] = []
@@ -56,14 +57,16 @@ def steady(
     completed_operations: dict[int, Operation] = {}
     record.update(initial=initial, offered=offers, samples=samples)
 
-    def sample_round(sequence: int, scheduled_at_seconds: float) -> dict[str, object]:
+    def sample_round(
+        sequence: int, scheduled_at_seconds: float, previous: dict[str, object]
+    ) -> dict[str, object]:
         row = observer.sample(pressure, scheduled_at_seconds, initial_cpu_seconds)
         received_at_seconds = time.monotonic()
         require(
             scheduled_at_seconds <= received_at_seconds < scheduled_at_seconds + 3,
             "late round observation",
         )
-        check_round(row, pressure, initial_cpu_seconds)
+        check_round(row, pressure, initial_cpu_seconds, previous=previous)
         return {
             **row,
             "round": sequence // 6,
@@ -112,7 +115,10 @@ def steady(
                     if sequence and sequence % 6 == 0:
                         require(round_sample is None, "previous round observation unfinished")
                         round_sample = observation_worker.submit(
-                            sample_round, sequence, scheduled_at_seconds
+                            sample_round,
+                            sequence,
+                            scheduled_at_seconds,
+                            samples[-1] if samples else initial,
                         )
                         check_interrupt()
                     if sequence == scheduled_operation_count:
@@ -177,7 +183,9 @@ def steady(
     require(
         [row.get("round") for row in samples] == list(range(1, 201)), "missing round observations"
     )
-    check_steady_cpu(check_resources(final), baseline_seconds=initial_cpu_seconds)
+    check_steady_cpu(
+        check_resources(final, previous=samples[-1]), baseline_seconds=initial_cpu_seconds
+    )
 
     results = [completed_operations[sequence] for sequence in sorted(completed_operations)]
     check_service(plan, results)

@@ -84,6 +84,8 @@ def identities(trial: installed.InstalledTrial) -> dict[str, str]:
         trial.release / "source/config/check_runtime.py",
         installed.CAPACITY,
         installed.INSTANCE / "nginx.conf",
+        installed.INSTANCE / "verifier/nginx.conf",
+        trial.release / "source/config/check_verifier.py",
         installed.INSTANCE / "ca.pem",
         *(installed.UNIT_DIRECTORY / name for name in (*installed.UNITS, PREPARER, DROP_IN)),
         Path(__file__).resolve(),
@@ -134,7 +136,7 @@ def prepare(archive: Path, expected: str) -> None:
     for name in installed.UNITS:
         access.require(
             installed.command(["systemctl", "is-enabled", name], check=False).strip()
-            == b"disabled",
+            == (b"static" if name == "kuna-verifier.service" else b"disabled"),
             "manual units already enabled",
         )
     trial.check_access()
@@ -265,35 +267,15 @@ def check_refusals() -> None:
         before = snapshot(runtime)
         previous = installed.unit_state("kuna.service")["InvocationID"]
         gateway_refused()
-        state = installed.unit_state("kuna.service")
-        invocation = state["InvocationID"]
         access.require(
-            installed.unit_state(PREPARER)["ActiveState"] == "active"
-            and state["ActiveState"] == "failed"
-            and len(invocation) == 32
-            and invocation != previous
-            and int(invocation, 16) != 0,
-            "refusal did not reach a new prepared backend invocation",
+            installed.unit_state(PREPARER)["ActiveState"] == "active", "preparer not active"
         )
-        installed.command(["journalctl", "--sync"])
-        messages = (
-            installed.command(
-                [
-                    "journalctl",
-                    "-b",
-                    "--no-pager",
-                    "-o",
-                    "cat",
-                    f"_SYSTEMD_INVOCATION_ID={invocation}",
-                    "_SYSTEMD_UNIT=kuna.service",
-                    f"_UID={uid}",
-                ]
-            )
-            .decode()
-            .splitlines()
-        )
-        access.require(
-            expected_message in messages, "backend verifier did not report the expected refusal"
+        invocation = installed.require_start_refusal(
+            "kuna.service",
+            installed.unit_state("kuna.service"),
+            previous=previous,
+            uid=uid,
+            expected_message=expected_message,
         )
         access.require(
             snapshot(runtime) == before and snapshot(installed.STORE) == stored,

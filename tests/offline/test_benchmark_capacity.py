@@ -17,6 +17,7 @@ from kuna_tooling.benchmark.capacity.evidence import (
     check_body_digests,
     check_operations,
     check_plan,
+    check_resources,
     check_round,
     check_service,
     check_steady_cpu,
@@ -114,6 +115,28 @@ class ConsumerFixture:
         return timing_observation(item)
 
 
+def resource_sample(now: float) -> dict[str, object]:
+    return {
+        "cpu": 42,
+        "time": now,
+        "processes": {
+            name: {"pid": pid, "start_ticks": 100, "cpu_seconds": 14, "VmHWM_bytes": 65536}
+            for pid, name in enumerate(("kuna", "nginx", "verifier"), 101)
+        },
+        "free_bytes": 2**31,
+        "free_inodes": 5000,
+    }
+
+
+def round_sample(now: float) -> dict[str, object]:
+    return {
+        **resource_sample(now),
+        "live_bytes": 2**30,
+        "live_entries": 250,
+        "operator_seconds": 0.1,
+    }
+
+
 class ObserverFixture:
     def __init__(self, clock: ManualClock, replacement_delay_seconds: float = 0) -> None:
         self.clock = clock
@@ -123,26 +146,13 @@ class ObserverFixture:
         self.quiet_deadline_at_seconds: float | None = None
 
     def resources(self) -> dict[str, object]:
-        return {
-            "cpu": 42,
-            "time": self.clock.monotonic(),
-            "processes": {
-                name: {"cpu_seconds": 21, "VmHWM_bytes": 65536} for name in ("kuna", "nginx")
-            },
-            "free_bytes": 2**31,
-            "free_inodes": 5000,
-        }
+        return resource_sample(self.clock.monotonic())
 
     def sample(
         self, pressure: Pressure, scheduled_at_seconds: float, initial_cpu_seconds: float
     ) -> dict[str, object]:
         self.rounds.append((pressure, scheduled_at_seconds, initial_cpu_seconds))
-        return {
-            **self.resources(),
-            "live_bytes": 2**30,
-            "live_entries": 250,
-            "operator_seconds": 0.1,
-        }
+        return round_sample(self.clock.monotonic())
 
     def observe_replacement_offer(self, key: str, deadline_at_seconds: float) -> None:
         self.replacements.append((key, deadline_at_seconds))
@@ -173,7 +183,7 @@ class CapacityPlanTests(unittest.TestCase):
             with self.subTest(pressure=pressure):
                 check_plan(pressure, workload(pressure))
 
-    def test_invalid_entry_plan_stops_before_any_consumer_call(self) -> None:
+    def test_entry_plan_requires_the_declared_keys_versions_sizes_and_lengths(self) -> None:
         seed, plan, retained = workload("entry")
         method, first = plan[0]
         mutations: dict[str, tuple[Workload, str]] = {
@@ -197,18 +207,22 @@ class CapacityPlanTests(unittest.TestCase):
             "retained object": ((seed, plan, [retained[1], *retained[1:]]), "entry retention"),
         }
         for mutation, (invalid, message) in mutations.items():
-            with (
-                self.subTest(mutation=mutation),
-                tempfile.TemporaryDirectory() as root,
-                patch(
-                    "kuna_tooling.benchmark.capacity.trial.workload",
-                    side_effect=[workload("byte"), invalid],
-                ),
-                patch("kuna_tooling.benchmark.capacity.trial.Window.operation") as operation,
-            ):
-                with self.assertRaisesRegex(ValueError, message):
-                    capacity(Path(root))
-                operation.assert_not_called()
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, message):
+                check_plan("entry", invalid)
+
+    def test_invalid_second_plan_stops_before_any_consumer_call(self) -> None:
+        seed, plan, retained = workload("entry")
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch(
+                "kuna_tooling.benchmark.capacity.trial.workload",
+                side_effect=[workload("byte"), (seed, plan[:-1], retained)],
+            ),
+            patch("kuna_tooling.benchmark.capacity.trial.Window.operation") as operation,
+            self.assertRaisesRegex(ValueError, "wrong workload lengths"),
+        ):
+            capacity(Path(root))
+        operation.assert_not_called()
 
     def test_plan_is_saved_before_offers_and_includes_both_windows(self) -> None:
         pressures: tuple[Pressure, ...] = ("byte", "entry")
@@ -271,7 +285,7 @@ class CapacityPlanTests(unittest.TestCase):
         _, plan, _ = workload("entry")
         clock = ManualClock()
         observer = ObserverFixture(clock)
-        for row in ({"time": 13}, {**observer.sample("entry", 13, 42), "live_entries": 243}):
+        for row in ({"time": 13}, {**round_sample(13), "live_entries": 243}):
             consumer = ConsumerFixture(clock)
             with (
                 patch("kuna_tooling.benchmark.capacity.steady.time", clock),
@@ -303,22 +317,18 @@ class CapacityPlanTests(unittest.TestCase):
     def test_final_cpu_sample_can_fail_after_all_rounds_pass(self) -> None:
         clock = ManualClock()
         consumer, observer = ConsumerFixture(clock), ObserverFixture(clock)
-        initial = observer.resources()
-        good_round = observer.sample("entry", 13, 42)
-        final = {
-            **initial,
-            "cpu": 943,
-            "processes": {
-                "kuna": {"cpu_seconds": 600, "VmHWM_bytes": 65536},
-                "nginx": {"cpu_seconds": 343, "VmHWM_bytes": 65536},
-            },
-        }
+        initial = resource_sample(10)
+        final = resource_sample(610)
+        final["cpu"] = 943
+        processes = object_record(final["processes"])
+        for role, seconds in (("kuna", 600), ("nginx", 300), ("verifier", 43)):
+            object_record(processes[role])["cpu_seconds"] = seconds
+
         _, plan, _ = workload("entry")
         record: dict[str, object] = {}
         with (
             patch("kuna_tooling.benchmark.capacity.steady.time", clock),
             patch("kuna_tooling.benchmark.capacity.steady.ThreadPoolExecutor", ImmediateWorkers),
-            patch.object(observer, "sample", return_value=good_round),
             patch.object(observer, "resources", side_effect=[initial, final]),
             self.assertRaisesRegex(ValueError, "steady CPU breach"),
         ):
@@ -326,14 +336,58 @@ class CapacityPlanTests(unittest.TestCase):
         self.assertEqual(len(array(record["samples"])), 200)
         self.assertIsNone(observer.quiet_deadline_at_seconds)
 
+    def test_service_identity_and_combined_limits_include_the_verifier(self) -> None:
+        row = resource_sample(10)
+        processes = object_record(row["processes"])
+        verifier = object_record(processes["verifier"])
+        for change, reason in (
+            ({"pid": 102}, "duplicate service PID"),
+            ({"pid": 104}, "identity changed"),
+            ({"start_ticks": 101}, "identity changed"),
+            ({"VmHWM_bytes": 256 * 2**20}, "RSS breach"),
+        ):
+            modified = {**processes, "verifier": {**verifier, **change}}
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, reason):
+                check_resources({**row, "processes": modified}, previous=row)
+        swapped = {**processes, "verifier": processes["nginx"], "nginx": verifier}
+        with self.assertRaisesRegex(ValueError, "identity changed"):
+            check_resources({**row, "processes": swapped}, previous=row)
+        with self.assertRaisesRegex(ValueError, "missing service process"):
+            check_resources({**row, "processes": {k: processes[k] for k in ("kuna", "nginx")}})
+        with self.assertRaisesRegex(ValueError, "CPU total"):
+            check_resources({**row, "cpu": 28})
+
+    def test_rising_total_cpu_cannot_hide_a_verifier_regression_between_rounds(self) -> None:
+        clock = ManualClock()
+        observer = ObserverFixture(clock)
+        first = round_sample(13)
+        second = round_sample(16)
+
+        # All counters start at 14. Only comparison with the previous round catches 15 → 14.
+        first_processes = object_record(first["processes"])
+        second_processes = object_record(second["processes"])
+        object_record(first_processes["verifier"])["cpu_seconds"] = 15
+        object_record(second_processes["kuna"])["cpu_seconds"] = 16
+        first["cpu"] = 43
+        second["cpu"] = 44
+
+        _, plan, _ = workload("entry")
+        with (
+            patch("kuna_tooling.benchmark.capacity.steady.time", clock),
+            patch("kuna_tooling.benchmark.capacity.steady.ThreadPoolExecutor", ImmediateWorkers),
+            patch.object(observer, "sample", side_effect=[first, second]),
+            self.assertRaisesRegex(ValueError, "CPU counter regressed"),
+        ):
+            steady(ConsumerFixture(clock), observer, "entry", plan, {})
+
     def test_entry_round_floor_of_256(self) -> None:
-        row = ObserverFixture(ManualClock()).sample("entry", 13, 42)
+        row = round_sample(13)
         with self.assertRaisesRegex(ValueError, "insufficient steady occupancy"):
             check_round({**row, "live_entries": 243}, "entry", 42)
         check_round({**row, "live_entries": 244}, "entry", 42)
 
     def test_round_requires_process_occupancy_headroom_and_inspection(self) -> None:
-        row = ObserverFixture(ManualClock()).sample("entry", 13, 42)
+        row = round_sample(13)
         for field in (
             "processes",
             "live_entries",

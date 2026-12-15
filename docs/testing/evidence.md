@@ -10,13 +10,14 @@ The driver schedules builds or requests. A separate checker specifies what must 
 bug that silently skips the second build could also remove the second build from the expected
 results.
 
-| Check                                                                 | Who checks it                                                                                                                 |
-| --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| Required builds, worker-local outputs, cache hits and startup traffic | [Client observer](../../tests/kuna_tooling/client/evidence.py)                                                                |
-| Required repetitions and requests, outcome counts and useful progress | [Benchmark observer](../../tests/kuna_tooling/benchmark/evidence.py)                                                          |
-| Sustained offers, response digests and resource limits                | [Capacity observer](../../tests/kuna_tooling/benchmark/capacity/evidence.py)                                                  |
-| File contents, descriptor lifetime and fault ordering                 | Live scenarios and native observers. Saved counters can't reconstruct an unobserved interval.                                 |
-| Source, executable, selected phases and completion after retirement   | [Outer checker](../../tests/kuna_tooling/verify_evidence.py). It doesn't reinterpret the individual suites' diagnostic files. |
+| Check                                                                 | Who checks it                                                                                                                                              |
+| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Required builds, worker-local outputs, cache hits and startup traffic | [Client observer](../../tests/kuna_tooling/client/evidence.py)                                                                                             |
+| Required repetitions and requests, outcome counts and useful progress | [Benchmark observer](../../tests/kuna_tooling/benchmark/evidence.py)                                                                                       |
+| Sustained offers, response digests and resource limits                | [Capacity observer](../../tests/kuna_tooling/benchmark/capacity/evidence.py)                                                                               |
+| File contents, descriptor lifetime and fault ordering                 | Live scenarios and native observers. Saved counters can't reconstruct an unobserved interval.                                                              |
+| Successful transport cases and cleanup                                | [Live transport tests](../../tests/test_protected_access.py) report success only after fixture retirement.                                                 |
+| Source, executable, selected phases and completion after retirement   | [Outer checker](../../tests/kuna_tooling/verify_evidence.py). It checks each transport record's identity, not the meaning of individual HTTP observations. |
 
 Give the checker plausible bad results: same-length wrong bytes, two matching empty inventories,
 missing traffic, unsafe file input. A control that never reaches its target hasn't tested it.
@@ -44,7 +45,11 @@ results. See the [shared resource owner](../../tests/kuna_tooling/resources.py).
 
 Keep the command outcome, source manifest, executable, logs and raw observations together. A killed
 runner may leave `running` in the summary. Every selected phase must pass and every owned process
-must retire. A common-only run qualifies no client or benchmark.
+must retire. A common-only run qualifies no transport, client or benchmark. A `transport` run ends
+with `protected-transport`. A `protected` run must also complete client preparation and
+`protected-client` against the same retained Kuna executable. The client and transport records must
+agree on the nginx executable and both the gateway and verifier templates. The rendered paths, ports
+and fixture credentials can differ.
 
 Completion files are diagnostics, not independently verifiable certificates. Internally consistent
 records can't establish an honest producer or reconstruct missing work. There's no public

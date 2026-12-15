@@ -73,8 +73,9 @@ exact-archive run against the
 [fixed criteria](artifact-qualification.md#standalone-final-qualification-criteria). Keep its recipe
 and results with the tested archive. An earlier archive's result does not qualify a new one.
 
-The check reads the stored bytes independently of the authenticated PUT/GET. It tests all three
-operator credential refusals, requests on the wrong listener, attempts to bypass the proxy via the
+The check reads the stored bytes independently of the authenticated PUT/GET. It tests that the
+operator can't read or write artifacts and that cache and anonymous requests can't inspect the
+service. It also checks requests on the wrong listener, attempts to bypass the proxy via the
 filesystem or sockets, and the actual process IDs and listeners.
 
 It then drives systemd: restart an empty store, inspect under full data slots, rotate the operator
@@ -83,10 +84,13 @@ foreign endpoint, unavailable storage and a replacement that fails to exec must 
 Replacing the service with the same artifact and removing it must leave the store intact. A clean
 `systemd-analyze verify` can't establish any of this.
 
-Require both services to have exited before reporting success. On failure, keep the installation for
-diagnosis. Don't repair unknown files, remove storage or rerun a fresh-install test on a failed
-layout. A stop timeout does not mean the process exited. The guest supervisor must independently
-confirm VM retirement and keep its state and evidence.
+Stopping the verifier must also stop the gateway. A foreign entry at `verifier/check.sock` must
+survive an attempted start untouched. Check that the verifier's new invocation logged
+`verifier endpoint occupied` under the proxy identity. An nginx bind failure alone doesn't prove the
+pre-start check ran. Require all three services to have exited before reporting success. On failure,
+keep the installation for diagnosis. Don't repair unknown files, remove storage or rerun a
+fresh-install test on a failed layout. A stop timeout does not mean the process exited. The guest
+supervisor must independently confirm VM retirement and keep its state and evidence.
 
 Signals interrupt Kuna rather than draining it. These checks don't cover older-version upgrades or
 downgrades, boot enablement, compiler reuse, power loss or cancellation of a stuck syscall.
@@ -143,9 +147,9 @@ sequence after reboot would hide a broken boot dependency.
    `GET /_inspect` as the operator for `readiness: "ready"` and `data_admission_open: true`. GET the
    value as a reader and compare it with the original bytes. Independently check the on-disk
    envelope, digest and body. Verify the running executable, directory and socket metadata, both
-   loopback proxy listeners and no backend TCP listener. Repeat the read-only checks: anonymous,
-   reader and writer inspection on the operator listener gets 401, wrong-listener requests get 404,
-   and the outsider still can't use either socket or the store.
+   loopback proxy listeners and no backend or verifier TCP listener. Repeat the read-only checks:
+   anonymous, reader and writer inspection on the operator listener gets 401, wrong-listener
+   requests get 404, and the outsider still can't use any of the three sockets or the store.
 
 Test refusal at both boundaries. Pre-create `/run/kuna` before the preparer runs in the **new**
 boot, including a wrong-owner directory with a sentinel child. Preparation must fail, not fix it.
@@ -242,21 +246,24 @@ trying to measure.
 
 ## Exercise protected TLS and Unix access
 
-For an access-boundary change, run `ci`, `native` and all three checks: transport/roles,
-released-client builds and separate local identities. Get independent read-only review. Operator
-diagnosis is optional.
+To check TLS, roles and interrupted transfers without a compiler fixture, select `transport`. For an
+access-boundary change, run `protected` (transport **and** released-client builds) and the
+[separate local identity check](#check-separate-local-identities). Get independent read-only review.
+Both checkout commands include `ci` and `native`. Operator diagnosis is optional.
 
 The [transport rationale](../DESIGN.md#proxy-transport-choices) explains the nginx selection and
 connection policy.
 
-Use explicitly provisioned and verified nginx 1.26.3, `htpasswd` and OpenSSL 3, with bcrypt cost 12.
-The separate-identity Linux reference uses Debian's signed `nginx 1.26.3-3+deb13u10` package. The
-unprivileged hosted lane builds checksum-pinned upstream nginx and extracts authenticated Ubuntu
-packages for htpasswd without installing them. `ci` checks rendering and redaction offline. Neither
-ordinary gate installs a proxy or treats skipped tests as qualification.
+Use explicitly provisioned and verified nginx 1.26.3 with `--with-http_auth_request_module` and TLS
+support, `htpasswd` and OpenSSL 3, with bcrypt cost 12. Validate both rendered profiles against the
+executable under test. The separate-identity Linux reference uses Debian's signed
+`nginx 1.26.3-3+deb13u10` package. The unprivileged hosted lane builds checksum-pinned upstream
+nginx and extracts authenticated Ubuntu packages for htpasswd without installing them. `ci` checks
+rendering and redaction offline. Neither ordinary gate installs a proxy or treats skipped tests as
+qualification.
 
-On a fresh Ubuntu 24.04 checkout with its compiler, OpenSSL 3 and development libraries, choose a
-new tool directory and run the same-user transport and client tests:
+On a fresh Ubuntu 24.04 checkout with its compiler, OpenSSL 3 and development libraries, prepare the
+same-user tools once in a new directory:
 
 ```sh
 mkdir -p .build
@@ -265,13 +272,34 @@ set -a
 . .build/protected-tools/tools.env
 set +a
 cargo fetch --locked
+```
+
+For the combined check, run:
+
+```sh
 cargo xtask qualify protected --output .build/protected-results
 ```
 
-This checks source and binary identity, client outputs and transport behavior. It runs under one OS
-user. Use the guest check below to test whether a different user can bypass the proxy.
+This runs the full transport inventory before cloning ripgrep or preparing sccache. If client setup
+or a compiler check fails, the transport log can still help you diagnose the run. The combined run
+has failed. Don't relabel it as a transport-only pass.
 
 ### Transport and roles
+
+With the [same tools](#exercise-protected-tls-and-unix-access) on Linux x86-64, run:
+
+```sh
+cargo xtask qualify transport --output .build/transport-results
+```
+
+Check the exit status, `summary.json` and `protected-transport.log`. The runner checks source,
+executable and replay identity and requires a record in `protected/transport/` for every case. A
+case can save observations before its processes retire. A cleanup failure still fails the suite.
+This command doesn't prepare `.build/client-fixture` or run any sccache builds. It doesn't qualify
+separate OS identities, installation, sustained capacity or whole-build fallback.
+
+To run just the live tests against a previously built Kuna without the outer checks, set the
+verified tool paths explicitly:
 
 ```sh
 export NGINX_BINARY=/absolute/path/to/verified/nginx
@@ -286,14 +314,25 @@ To diagnose one case with the same provisioned tools, run, for example:
 PYTHONPATH=tests python3 -m unittest test_protected_access.ProtectedAccessTests.test_downstream_disconnect_closes_upstream
 ```
 
-Only a successful run of the full inventory qualifies the transport.
+Only a successful run of the full inventory qualifies the transport. A private relay holds a second
+authentication after the upstream has received a first upload's prefix. The upstream must receive
+the exact suffix and the first client must get 201 before that decision is released. Stopping the
+gateway must suppress progress in the same interval. The relay checks the metadata sent for
+verification and observes the four cache slots and one operator slot independently, including a
+disconnected client and timed-out decisions. This controls the decision boundary, not bcrypt timing.
+Separate real-verifier requests check challenges, roles, rotation and failure.
 
 Independent upstream and file observers check TLS trust, roles/routes, credential stripping,
 framing, incomplete transfers, inactivity, disconnects, no retries, explicit downstream closure and
 rotation. Backend saturation uses direct Unix partial uploads so proxy timeouts cannot remove the
-pressure before protected inspection. It requires inspection within two seconds including TLS and
-bcrypt, unchanged physical private bytes and healthy protected PUT/GET after pressure clears. This
-is not authentication-flood or installed-service qualification.
+pressure before protected inspection. Inspection must finish within two seconds including TLS and
+bcrypt. Compare the full Core record and every private upload's bytes across the role checks. After
+pressure clears, require a healthy protected PUT and GET.
+
+The [offline controls](../../tests/offline/test_access_config.py) feed the same observer synthetic
+replies and change one upload without changing its size. Check the phase log and saved results for
+leaks even when inspection fails. These controls don't exercise TLS or measure response time. The
+live suite doesn't qualify authentication floods or an installed service.
 
 ### Released-client journey
 
@@ -328,8 +367,9 @@ forward an agent or share writable host directories.
 
 Provision distinct non-root `kuna`, `kunaproxy` and `kunaoutside` identities. Only `kunaproxy` joins
 `kuna-edge`. The guest administrator creates the root-owned `/etc/kuna-access-qualification` marker.
-It records purpose, not permission to test a live host. Transfer only the executables, profile and
-standalone observer. Inside the guest:
+It records purpose, not permission to test a live host. Transfer only the executables, both
+templates (`protected.nginx.conf` and `verifier.conf` side by side) and the standalone observer.
+Inside the guest:
 
 ```sh
 sudo env KUNA_ISOLATED_ACCESS_TEST=1 python3 /opt/kuna-access/test_access_permissions.py \
@@ -342,9 +382,9 @@ sudo env KUNA_ISOLATED_ACCESS_TEST=1 python3 /opt/kuna-access/test_access_permis
 
 The observer creates no users or services. It runs real authenticated TLS/Unix publication under
 separate identities and reads the complete stored envelope/body independently. Outsider connections
-to both sockets and storage reads must fail with `EACCES`. Proxy storage reads must fail while both
-proxy socket connections succeed. Kernel descriptor observations must show no backend TCP listener
-and only the two loopback proxy listeners.
+to all three sockets and storage reads must fail with `EACCES`. Proxy storage reads must fail while
+both backend socket connections succeed. Kernel observations must identify the verifier socket's
+peer, no backend or verifier TCP listener and only the two loopback proxy listeners.
 
 For every check, retain command success, full logs and raw observations. Completion follows owned
 process retirement. Keep credentials and private keys out of retained artifacts. These checks do not

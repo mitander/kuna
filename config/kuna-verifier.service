@@ -1,0 +1,27 @@
+# Static dependency of kuna-proxy.service. Do not enable a separate verifier start.
+[Unit]
+Description=Kuna private nginx password verifier
+Requires=kuna.service
+After=kuna.service
+StopWhenUnneeded=yes
+
+[Service]
+Type=exec
+User=kunaproxy
+Group=kuna-edge
+UMask=0077
+WorkingDirectory=/etc/kuna/proxy/verifier
+UnsetEnvironment=NGINX
+ExecStartPre=/usr/bin/python3 -ISB /opt/kuna/current/source/config/check_verifier.py prepare
+ExecStartPre=/usr/sbin/nginx -e stderr -p /etc/kuna/proxy/verifier/ -c nginx.conf -t
+ExecStart=/usr/sbin/nginx -e stderr -p /etc/kuna/proxy/verifier/ -c nginx.conf
+ExecStartPost=/usr/bin/python3 -ISB /opt/kuna/current/source/config/check_verifier.py ready ${MAINPID}
+Restart=no
+KillMode=control-group
+TimeoutStopSec=infinity
+SendSIGKILL=no
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/kuna/proxy/verifier

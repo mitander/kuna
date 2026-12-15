@@ -15,19 +15,23 @@ import ssl
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import BinaryIO
+
+from test_access_permissions import issue_certificate
 
 from kuna_tooling.server import unused_port
 
 CONFIG = Path(__file__).resolve().parents[2] / "config/protected.nginx.conf"
+VERIFIER_CONFIG = CONFIG.with_name("verifier.conf")
 VERSION = "nginx version: nginx/1.26.3"
 BCRYPT_COST = 12
 
 
-def render_config(values: dict[str, str]) -> str:
+def render_config(values: dict[str, str], template: Path = CONFIG) -> str:
     """Render literal paths, addresses and ports. Values must use ASCII without spaces or syntax."""
-    config = CONFIG.read_text()
+    config = template.read_text()
     for name, value in values.items():
         if not value or any(
             not character.isascii() or not (character.isalnum() or character in "/._:-[]")
@@ -40,39 +44,25 @@ def render_config(values: dict[str, str]) -> str:
     return config
 
 
-def _issue_certificate(
-    openssl: str,
-    *,
-    certificate: Path,
-    key: Path,
-    subject: str,
-    extensions: tuple[str, ...],
-    issuer: tuple[Path, Path] | None = None,
-) -> None:
-    arguments = [
-        openssl,
-        "req",
-        "-x509",
-        "-newkey",
-        "rsa:2048",
-        "-nodes",
-        "-keyout",
-        str(key),
-        "-out",
-        str(certificate),
-        "-days",
-        "1",
-        "-subj",
-        subject,
-    ]
-    if issuer is not None:
-        arguments.extend(["-CA", str(issuer[0]), "-CAkey", str(issuer[1])])
-    for extension in extensions:
-        arguments.extend(["-addext", extension])
-    generated = subprocess.run(arguments, capture_output=True, timeout=30, check=False)
-    if generated.returncode:
-        raise RuntimeError("fixture certificate generation failed")
-    key.chmod(0o600)
+def _wait_for_verifier(process: subprocess.Popen[bytes], endpoint: Path) -> None:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError("verifier exited during startup")
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.settimeout(1)
+            try:
+                peer.connect(str(endpoint))
+            except (FileNotFoundError, ConnectionRefusedError):
+                time.sleep(0.01)
+                continue
+            peer.sendall(b"GET /cache HTTP/1.0\r\n\r\n")
+            with http.client.HTTPResponse(peer) as response:
+                response.begin()
+                if response.status != 401:
+                    raise RuntimeError("missing verifier challenge")
+                return
+    raise RuntimeError("verifier startup exceeded the fixture allowance")
 
 
 class ProtectedNginx:
@@ -102,7 +92,9 @@ class ProtectedNginx:
         self.context: ssl.SSLContext | None = None
         self.ca_certificate: Path | None = None
         self.process: subprocess.Popen[bytes] | None = None
+        self.verifier: subprocess.Popen[bytes] | None = None
         self.log: BinaryIO | None = None
+        self._private_logging = False
         self.directory = workspace
 
     def authorization(self, role: str) -> str:
@@ -141,8 +133,8 @@ class ProtectedNginx:
         openssl = os.environ.get("OPENSSL_BINARY", "openssl")
         ca_certificate, ca_key = root / "ca.pem", root / "ca-key.pem"
         certificate, key = root / "certificate.pem", root / "key.pem"
-        _issue_certificate(
-            openssl,
+        issue_certificate(
+            openssl=openssl,
             certificate=ca_certificate,
             key=ca_key,
             subject="/CN=Kuna fixture CA",
@@ -155,8 +147,8 @@ class ProtectedNginx:
 
         # Rustls rejects a CA used as the server's end entity, even when Python/OpenSSL accepts it.
         # Issue a distinct CA:FALSE leaf and keep certificate verification enabled for both clients.
-        _issue_certificate(
-            openssl,
+        issue_certificate(
+            openssl=openssl,
             certificate=certificate,
             key=key,
             subject="/CN=127.0.0.1",
@@ -206,7 +198,31 @@ class ProtectedNginx:
             role_files[name] = path
         return role_files
 
-    def start(self) -> None:
+    def _launch(self, prefix: Path, config: str) -> subprocess.Popen[bytes]:
+        if self.log is None:
+            raise RuntimeError("missing nginx log")
+        (prefix / "nginx.conf").write_text(config)
+        arguments = [
+            str(self.executable),
+            "-e",
+            "stderr",
+            "-p",
+            str(prefix) + "/",
+            "-c",
+            "nginx.conf",
+        ]
+        checked = subprocess.run(
+            [*arguments, "-t"], cwd=prefix, stdout=self.log, stderr=subprocess.STDOUT, timeout=5
+        )
+        if checked.returncode:
+            raise RuntimeError("protected nginx configuration validation failed")
+        return subprocess.Popen(arguments, cwd=prefix, stdout=self.log, stderr=subprocess.STDOUT)
+
+    def start(self, *, configure_gateway: Callable[[str], str] | None = None) -> None:
+        if self.process is not None or self.verifier is not None or self.log is not None:
+            raise RuntimeError("protected instance already owned")
+        if "NGINX" in os.environ:
+            raise RuntimeError("refusing inherited nginx listeners")
         version = subprocess.run(
             [str(self.executable), "-v"], capture_output=True, text=True, timeout=5, check=True
         )
@@ -221,38 +237,38 @@ class ProtectedNginx:
         root = self.directory
         if root is None:
             raise RuntimeError("protected fixture has no private workspace")
+        # The verifier can write to the shared log before we configure the gateway.
+        self._private_logging = configure_gateway is not None
         self.log = tempfile.TemporaryFile()
 
         certificate, key = self._prepare_tls(root)
         role_files = self._write_role_files(root, htpasswd)
-        config = render_config(
-            {
-                "CERTIFICATE": str(certificate),
-                "PRIVATE_KEY": str(key),
-                "UPSTREAM_SOCKET": str(self.upstream_socket),
-                "OPERATOR_SOCKET": str(self.operator_socket),
-                "CACHE_BIND": "127.0.0.1",
-                "CACHE_PORT": str(self.port),
-                "OPERATOR_BIND": "127.0.0.1",
-                "OPERATOR_PORT": str(self.operator_port),
-                **{name: str(path) for name, path in role_files.items()},
-            }
-        )
-        (root / "nginx.conf").write_text(config)
+        verifier = root / "verifier"
+        verifier.mkdir(mode=0o700)
+        endpoint = verifier / "check.sock"
+        values = {
+            "CHECK_SOCKET": str(endpoint),
+            "CERTIFICATE": str(certificate),
+            "PRIVATE_KEY": str(key),
+            "UPSTREAM_SOCKET": str(self.upstream_socket),
+            "OPERATOR_SOCKET": str(self.operator_socket),
+            "CACHE_BIND": "127.0.0.1",
+            "CACHE_PORT": str(self.port),
+            "OPERATOR_BIND": "127.0.0.1",
+            "OPERATOR_PORT": str(self.operator_port),
+            **{name: str(path) for name, path in role_files.items()},
+        }
+        self.verifier = self._launch(verifier, render_config(values, VERIFIER_CONFIG))
+        _wait_for_verifier(self.verifier, endpoint)
 
-        arguments = [str(self.executable), "-p", str(root) + "/", "-c", "nginx.conf"]
-        checked = subprocess.run([*arguments, "-t"], capture_output=True, timeout=5, check=False)
-        self.log.write(checked.stdout + checked.stderr)
-        self.log.flush()
-        if checked.returncode:
-            raise RuntimeError("protected nginx configuration validation failed")
-        self.process = subprocess.Popen(
-            arguments, cwd=root, stdout=self.log, stderr=subprocess.STDOUT
-        )
+        config = render_config(values)
+        if configure_gateway is not None:
+            config = configure_gateway(config)
+        self.process = self._launch(root, config)
 
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            if self.process.poll() is not None:
+            if self.process.poll() is not None or self.verifier.poll() is not None:
                 raise RuntimeError("protected nginx exited during startup")
             connection = self.connection()
             try:
@@ -266,22 +282,42 @@ class ProtectedNginx:
         raise RuntimeError("protected nginx startup exceeded the fixture allowance")
 
     def stop(self) -> None:
-        if self.process is not None:
-            self.process.terminate()
+        failures: list[str] = []
+        unresolved: BaseException | None = None
+        for name, process in (("gateway", self.process), ("verifier", self.verifier)):
+            if process is None:
+                continue
             try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=5)
-            self.process = None
+                process.terminate()
+                try:
+                    status = process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    status = process.wait(timeout=5)
+            except BaseException as error:
+                unresolved = error
+                continue
+            if status != 0:
+                failures.append(f"{name} exited with status {status}")
+            if name == "gateway":
+                self.process = None
+            else:
+                self.verifier = None
 
-        leaked = False
+        if unresolved is not None:
+            # Keep the shared log and workspace until both writers have verifiably retired.
+            if failures:
+                raise unresolved from RuntimeError(", ".join(failures))
+            raise unresolved
         if self.log is not None:
-            self.log.seek(0)
-            content = self.log.read()
+            with self.log as log:
+                self.log = None
+                log.seek(0)
+                content = log.read()
             leaked = any(secret.encode() in content for secret in self.sensitive_values())
             if (
                 not leaked
+                and not self._private_logging
                 and (output := os.environ.get("KUNA_ACCESS_RESULTS"))
                 and self.directory is not None
             ):
@@ -290,11 +326,11 @@ class ProtectedNginx:
                 path = destination / (self.directory.name + ".log")
                 path.write_bytes(content)
                 path.chmod(0o600)
-            self.log.close()
-            self.log = None
+            if leaked:
+                failures.append("nginx diagnostics leaked a fixture credential or key")
 
         if self._owns_directory and self.directory is not None:
             shutil.rmtree(self.directory)
             self.directory = None
-        if leaked:
-            raise RuntimeError("nginx diagnostics leaked a fixture credential or key")
+        if failures:
+            raise RuntimeError(", ".join(failures))

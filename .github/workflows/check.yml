@@ -66,6 +66,7 @@ jobs:
     with:
       suite: client
 
+  # Require both transport and protected compiler builds. Transport alone is not a substitute.
   protected:
     uses: ./.github/workflows/qualify.yml
     with:
