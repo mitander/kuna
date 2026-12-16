@@ -1,14 +1,19 @@
 # Use Kuna with sccache
 
-Point sccache's WebDAV backend at Kuna and run the same compilation twice with the same compiler,
-checkout path and flags. Look for a **compiler cache hit after removing the target directory**.
+Build twice with the same compiler, checkout path and flags. A compiler cache hit after
+`cargo clean` shows sccache restored work that Cargo couldn't reuse locally.
+
+> [!WARNING]
+> This integration is experimental. An unavailable backend can prevent sccache startup. Repeated
+> lookup timeouts can exceed the
+> [five-second whole-build outage allowance](DESIGN.md#whole-build-outage-allowance).
 
 ## Connect sccache
 
-Start the [loopback server](../README.md#start-kuna). In the Kuna checkout, use
-[sccache 0.18.0](https://github.com/mozilla/sccache/releases/tag/v0.18.0) built with
-[WebDAV support](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Webdav.md). Stop your existing
-local sccache daemon with `sccache --stop-server` before changing settings.
+Start the [loopback server](../README.md#start-kuna) with a fresh store. In another terminal at the
+repository root, use [sccache 0.18.0](https://github.com/mozilla/sccache/releases/tag/v0.18.0) with
+[WebDAV support](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Webdav.md). If you already run
+a local daemon, stop it with `sccache --stop-server` before changing settings.
 
 ```sh
 export SCCACHE_WEBDAV_ENDPOINT=http://127.0.0.1:8080
@@ -39,9 +44,10 @@ cargo build --locked --release --package kuna-server --bin kuna
 sccache --show-stats
 ```
 
-The first build populates a fresh cache. The second has no Cargo output to reuse, but sccache can
-restore eligible compilations from Kuna. Linking still runs. Binaries and procedural macros are
-among [sccache's Rust exceptions](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Rust.md).
+Check `Cache hits` for the second build. The first build populated the cache, and `cargo clean`
+removed the local outputs. Linking still runs. Binaries and procedural macros are among
+[sccache's Rust exceptions](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Rust.md). Stop the
+daemon when you're done:
 
 ```sh
 sccache --stop-server
@@ -51,11 +57,7 @@ To share results across workers, keep compiler-visible paths and settings consis
 includes them in its keys. The [client tests](testing/client-qualification.md) compare the writer's
 restored compiler outputs and executable against an uncached build at the same path.
 
-An unavailable backend can prevent sccache startup. During a build, each stalled lookup can delay
-local compilation. Those waits can exceed the
-[five-second whole-build outage allowance](DESIGN.md#whole-build-outage-allowance).
-
-### Use the protected gateway
+## Use the protected gateway
 
 For multiple machines, [configure nginx](protected-access.md) and use the **cache** HTTPS endpoint,
 not the operator listener. Supply `SCCACHE_WEBDAV_USERNAME` and `SCCACHE_WEBDAV_PASSWORD` privately

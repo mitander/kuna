@@ -57,12 +57,12 @@ half-second slot. A late offer, wrong body or missing round sample fails the tri
 offered rate would change the question. `capacity-*.json` records partial attempts too: require a
 successful exit and benchmark completion after the fixtures retire.
 
-Run the [protected transport suite](service-qualification.md#transport-and-roles) with the same Kuna
-binary, nginx binary and both templates for absent upstream, incomplete delivery and lost replies.
-Match its `kuna_sha256`, `proxy_sha256`, `config_sha256` and `verifier_config_sha256` to the
-executable, nginx, gateway and verifier template hashes in `capacity-identity.json`. The benchmark
-marker does not cover that separate suite. The small retention regression alone does not qualify
-sustained capacity.
+Run the [protected transport suite](service-qualification.md#check-transport-and-roles) with the
+same Kuna binary, nginx binary and both templates for absent upstream, incomplete delivery and lost
+replies. Match its `kuna_sha256`, `proxy_sha256`, `config_sha256` and `verifier_config_sha256` to
+the executable, nginx, gateway and verifier template hashes in `capacity-identity.json`. The
+benchmark marker does not cover that separate suite. The small retention regression alone does not
+qualify sustained capacity.
 
 Count Kuna, the gateway and the password verifier separately. Check distinct live PIDs, working
 directories for the two nginx roles and stable PID/start-time pairs through each steady window. Sum
@@ -85,14 +85,14 @@ On failure, open `capacity-multi-victim.json` or the failed window's file, such 
 multi-victim PUT that pauses after seven bytes records its HTTP response in `split_put`. Compare the
 key and status with `proxy_puts`. Keys can repeat. Don't assign a row to a client operation if more
 than one match is possible. Only the gateway's main request contributes byte counts. Exclude
-`/verify` subrequest errors from the timeout join. A failed authentication upstream is not evidence
-that Kuna received any PUT bytes.
+`/verify` subrequest errors from the timeout join. A failed authentication check doesn't tell you
+whether the backend received any PUT bytes.
 
-- `sending request to upstream` means nginx timed out sending to Kuna. `upstream_sent_bytes`
-  includes HTTP framing. It doesn't measure bytes Kuna read or wrote to disk.
-- `reading response header from upstream` means nginx timed out waiting for response headers. It
-  doesn't establish whether Kuna published the value. Both timeouts measure inactivity, not total
-  request duration.
+- `sending request to upstream` means nginx timed out forwarding the request. `upstream_sent_bytes`
+  includes HTTP framing. It doesn't measure how many bytes the server read or wrote to disk.
+- `reading response header from upstream` means nginx timed out waiting for response headers. The
+  value may already have been published. Both timeouts measure inactivity, not total request
+  duration.
 - `unknown` means a 504 lacked a unique recognized timeout action for that nginx process, connection
   and key. A `null` byte count is unavailable, not zero.
 
@@ -105,28 +105,29 @@ proxy shutdown tells you which worker stalled or whether its disk operation fini
 ### How a storage stall produced two PUT 504s
 
 The experiment predates [PUT read-ahead](../DESIGN.md#http-continuations-and-passive-maintenance).
-While a setup or body write was pending, Kuna stopped reading that upload. Once the upstream socket
-filled, nginx couldn't forward more bytes. Delayed read-ahead can give nginx room to send during a
-short stall. Once that allowance runs out, the same backpressure can return.
+While a setup or body write was pending, the HTTP driver stopped reading that upload. Once the
+upstream socket filled, nginx couldn't forward more bytes. Delayed read-ahead can give nginx room to
+send during a short stall. Once that allowance runs out, the same backpressure can return.
 
 The experiment instrumented Kuna and nginx on a Debian 13 guest with two vCPUs, 2 GiB RAM, no swap
 and an ext4 store. It sent four 4,194,256-byte PUTs at a time. Every ten seconds another process
 started rewriting a separate 768 MiB file and called `fdatasync` after the last write. Diagnostic
 logs stayed on tmpfs. The worker and timer traces below aren't part of `capacity-diagnostic`.
 
-The verifier accepted all four requests in one batch. Two returned 201. For the other two, Kuna
-observed more input queued while these operations were still running:
+The verifier accepted all four requests in one batch. Two returned 201. For the other two, the HTTP
+driver observed queued input while these disk operations were still running:
 
 | Pending operation                      | Body bytes Kuna had read | Time in worker | Time from nginx expiry to worker completion |
 | -------------------------------------- | -----------------------: | -------------: | ------------------------------------------: |
 | Write an 8 KiB chunk                   |                2,179,072 |        6.642 s |                                     4.686 s |
 | Create and initialize the private file |                    8,037 |        6.484 s |                                     4.484 s |
 
-Repeated samples showed two Kuna workers waiting in the filesystem journal routine
+Repeated samples showed two disk workers waiting in the filesystem journal routine
 `do_get_write_access`. For each failed PUT, nginx returned from `epoll_wait` with no ready events,
-checked the still-active two-second send timer just past its deadline and returned 504. Kuna applied
-both results within 0.032 ms of worker completion. Neither upload reached publication. Measuring
-only until disconnect would miss most of the time the workers spent on these jobs.
+checked the still-active two-second send timer just past its deadline and returned 504. The
+coordinator applied both results within 0.032 ms of worker completion. Neither upload reached
+publication. Measuring only until disconnect would miss most of the time the workers spent on these
+jobs.
 
 The inline-authentication run completed 256 PUTs. The separate-verifier run stopped after 74
 successes and two 504s. The write schedule matched, but the longest `fdatasync` took 1.889 s in the
@@ -198,7 +199,7 @@ bodies, swapped keys, streaming, hashing and outcome accounting as part of `ci`.
 
 ## Compare releases
 
-Use the [0.1.0 installed results](../releases/0.1.0.md#what-the-archive-served) as the first
+Use the [0.1.0 installed results](../releases/0.1.0.md#performance-measurements) as the first
 reference for the standalone profile. They describe what that archive served at two offered
 operations per second, not its maximum throughput. Compare loopback with loopback and the two-host
 route with the same network path. Don't compare the closed-loop HTTP benchmark with either one.
@@ -252,7 +253,7 @@ selected experiment with matched inputs and explicit observation costs.
 
 Rust allocation deltas omit libc, stacks, kernel buffers and page cache. Each fresh benchmark daemon
 retains its initial and final captures, including on allocation-check failure. The check uses
-[DESIGN's runtime allowance](../DESIGN.md#current-memory-accounting): at most four cached worker
+[DESIGN's runtime allowance](../DESIGN.md#memory-accounting): at most four cached worker
 channel-wait allocations and 256 requested bytes across the daemon's entire workload, not per
 operation or window. Growth beyond either bound fails the run.
 

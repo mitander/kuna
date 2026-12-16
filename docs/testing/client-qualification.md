@@ -19,7 +19,9 @@ Kuna's Cargo files nor installs a service. A failed command aborts the trial. Do
 compiler against its previous outputs. [Fixture retirement](evidence.md#fixture-retirement) must
 finish before dependent roots are removed or the run reports completion.
 
-## Run the client journey
+<a id="run-the-client-journey"></a>
+
+## Test compiler caching with sccache
 
 From the root of a [prepared Linux x86-64 checkout](../TESTING.md#run-linux-qualification), with a
 new or empty output directory:
@@ -31,6 +33,10 @@ cargo xtask qualify client --output .build/client-results
 The writer builds ripgrep on cold and warm stores, then restarts with retained data and with an
 empty cache. A second client joins from its own checkout for the simultaneous startup check. Only
 the writer runs the interrupted upload and outage trials.
+
+Keep command results, the run summary, worker logs, HTTP traces and uncached references together.
+The runner writes `client/client-completed.json` after the checks pass and its processes exit. See
+[reading results](evidence.md#read-completed-results) to interpret the saved records.
 
 ### Compare outputs and observe startup
 
@@ -80,15 +86,13 @@ PYTHONPATH=/path/to/kuna/tests python3 -m kuna_tooling.client
 This runs the whole suite, including its observers, with fresh worker roots. Don't interpret the
 timings as uninstrumented build performance.
 
-## Worker-root reuse
+<a id="worker-root-reuse"></a>
+
+## How checkout paths affect cache hits
 
 The writer rebuilds ripgrep at the same path. The second checkout exercises simultaneous daemon
 startup only. sccache 0.18.0 hashes the compilation working directory and relevant Cargo paths, so
 moving identical source to another directory can change its keys.
-
-Keep command results, the run summary, worker logs, HTTP traces and uncached references together.
-The runner writes `client/client-completed.json` after the checks pass and its processes exit. See
-[reading results](evidence.md#read-completed-results) to interpret the saved records.
 
 ## Whole-build outage qualification
 

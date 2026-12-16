@@ -7,13 +7,13 @@ direct tests before editing. [Contributing](CONTRIBUTING.md) covers changes and 
 
 ## Technical constraints
 
-- [Clients](docs/DESIGN.md#artifact-and-client-contract) choose keys, validate artifacts and handle
-  fallback. Kuna publishes whole values and accounts for files until their physical owners retire.
-  Keep source, recipe, graph and annotation semantics in the client.
+- [Clients](docs/DESIGN.md#client-and-server-responsibilities) choose keys, validate artifacts and
+  handle fallback. Kuna publishes whole values and accounts for files until their physical owners
+  retire. Keep source, recipe, graph and annotation semantics in the client.
 - Core transitions are deterministic. They don't allocate, call the OS, read clocks or draw random
   numbers.
-- [Engine](docs/DESIGN.md#production-coordination-and-simulation) privately owns Core. The server
-  and simulator use the same jobs, completions and metadata transitions.
+- [Engine](docs/DESIGN.md#one-coordinator-for-the-server-and-simulator) privately owns Core. The
+  server and simulator use the same jobs, completions and metadata transitions.
 - Disconnect ends a request, not its issued I/O. If the physical outcome is unknown, retain the
   credit, fence, pins and storage charges until recovery or proven settlement.
 - Tests need independent expected values and resource observations. Don't widen an internal API for

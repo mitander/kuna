@@ -30,23 +30,48 @@ cargo xtask fmt
 cargo xtask ci
 ```
 
-`ci` checks formatting, Python lints and types, all-target Clippy and rustdoc. It runs unit tests,
-offline Python tests, bounded simulation and a release build. No socket, client or benchmark runs in
-this gate. [Testing](TESTING.md#required-checks-for-a-change) lists the additional checks by change
-type.
+`ci` checks formatting, Python lints and types, all-target Clippy and documentation. It runs unit
+tests, offline Python tests, bounded simulation and a release build. For sockets, clients or
+benchmarks, see [required checks by change](TESTING.md#required-checks-for-a-change).
 
 After setup, `fmt` and `fmt-check` don't need Node or Pyright. `python-check` needs Ruff and Pyright
 with Node.js 22+, but not rustfmt, dprint or its plugins.
 
-| Focused command                    | What it checks                                                                                         |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `cargo xtask fmt-check`            | Formatting, Python lints and shell syntax                                                              |
-| `cargo xtask python-check`         | Selected Ruff rules and strict Pyright across maintained Python                                        |
-| `cargo xtask docs-check`           | Shared declaration coverage (including restricted visibility) and warning-denying private-item rustdoc |
-| `cargo xtask unit`                 | Workspace `unit_` tests                                                                                |
-| `cargo xtask sim`                  | Server `sim_` tests                                                                                    |
-| `cargo test --locked -p kuna-core` | Core without compiling the server                                                                      |
-| `cargo tree --locked -p kuna-core` | Core dependencies                                                                                      |
+| Focused command                    | What it checks                                                                     |
+| ---------------------------------- | ---------------------------------------------------------------------------------- |
+| `cargo xtask fmt-check`            | Formatting, Python lints and shell syntax                                          |
+| `cargo xtask python-check`         | Selected Ruff rules and strict Pyright across maintained Python                    |
+| `cargo xtask docs-check`           | Local Markdown links, shared Rust declarations and rustdoc including private items |
+| `cargo xtask unit`                 | Workspace `unit_` tests                                                            |
+| `cargo xtask sim`                  | Server `sim_` tests                                                                |
+| `cargo test --locked -p kuna-core` | Core without compiling the server                                                  |
+| `cargo tree --locked -p kuna-core` | Core dependencies                                                                  |
+
+### Check documentation
+
+`cargo xtask docs-check` checks [caller-facing rustdoc](../STYLE.md#caller-facing-documentation) and
+local Markdown links offline with Python 3.10+ and the pinned Rust toolchain. The
+[link checker](../tests/kuna_tooling/markdown.py) reads root guides, `docs/` and the
+[archive README](../xtask/src/package/README.md.in). Use single-line inline links such as
+`[Capacity](configuration.md#capacity)`. The checker rejects `[text][label]` links and `[label]:`
+definitions rather than skipping their targets. It checks case-sensitive paths and GitHub-style
+heading IDs. Bundled guides can't link to `AGENTS.md`, which releases omit. The checker doesn't
+render Markdown, run examples or fetch external URLs. Use `cargo xtask fmt-check` for formatting.
+
+`cargo xtask native` checks the [quick start](../README.md#quick-start) URLs, values and output
+against a disposable store. It compares the capacity tables in the README and
+[configuration reference](configuration.md#capacity) with a server started without overrides. Keep
+the option and default in the first two columns. To run just those checks against the executable
+from `cargo xtask ci`:
+
+```sh
+python3 -B tests/test_server.py ReadmeTests
+```
+
+The tests send HTTP requests directly. They don't execute shell snippets from Markdown. Try changed
+commands as written too, including the terminal and directory instructions.
+
+### Run focused tests
 
 `cargo test --workspace` runs units, simulation and tooling. Run only the offline Python suite with
 `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/offline -t tests`, or one module
@@ -118,8 +143,9 @@ Keep the final archive and checksum file from that run unchanged. Check that the
 the manifest's exact source revision and that the tag and assets haven't been published already. The
 push and tag checks run tests, not release uploads. After publication, download both files through
 the public consumer route without maintainer credentials. Verify the archive and executable against
-the qualified digests and run the [operator journey](protected-access.md#start-inspect-and-stop) on
-that download. Testing a file from the build directory doesn't test the download.
+the qualified digests and
+[start and verify the service](protected-access.md#start-and-verify-the-service) from the downloaded
+archive. Testing a file from the build directory doesn't test the download.
 
 ## Formatting
 
@@ -130,11 +156,8 @@ formatter is needed. See [Style](../STYLE.md#formatting-and-lints) for lint poli
 
 ## Contributor tooling
 
-Start with [Linux qualification](TESTING.md#run-linux-qualification) to run the released client or
-[measurements](testing/measurements.md) to run a benchmark. [Hosted CI](TESTING.md#hosted-ci) runs
-the client and protected checks on pull requests and on pushes to `master` or tags. Manual dispatch
-also runs the HTTP benchmark. There's no separate SDK or installed suite for a second artifact
-client. Each application needs its own
+Start with [Linux qualification](TESTING.md#run-linux-qualification) for the released client or
+[measurements](testing/measurements.md) for a benchmark. Each new application needs its own
 [reference workload](testing/artifact-qualification.md#qualify-a-selected-artifact-client).
 
 The checkout tooling lives under `tests/kuna_tooling/`. Start with the

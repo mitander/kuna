@@ -62,6 +62,16 @@ class DaemonLifecycleTests(unittest.TestCase):
         self.assertIsNone(self.daemon.process)
         self.assertIsNone(self.daemon.log)
 
+    def test_server_defaults_omit_the_positional_byte_limit(self) -> None:
+        daemon = Daemon(Path("unused"), disk_bytes_max=None)
+        self.addCleanup(daemon.stop)
+        self.spawn.side_effect = OSError("stop at spawn")
+        with self.assertRaisesRegex(OSError, "stop at spawn"):
+            daemon.start()
+        self.spawn.assert_called_once_with(
+            ["/fixture/kuna", "unused", "12345"], stdout=self.log, stderr=subprocess.STDOUT
+        )
+
     def test_startup_requires_valid_owned_inspection_without_retrying_invalid_responses(
         self,
     ) -> None:

@@ -1,49 +1,48 @@
 # Design
 
-When a PUT replaces a cached file, the worker renames it, the coordinator records the new version,
-then the server replies with HTTP 201. Those events can't happen atomically. After rename but before
-the index update, a new reader could open the right filename with the wrong checksum. After the
-update but before the reply, the client could lose its connection without learning that the write
-succeeded. The coordinator prevents the first race by delaying opens for that key. It can't tell a
-disconnected client whether its PUT succeeded.
+A PUT replaces a file in three steps. A worker renames the file, the coordinator records the new
+version, then the server replies with HTTP 201. What happens between those steps?
 
-Kuna uses ordinary files on local disk, one process to manage them and one thread to decide what's
-visible. The rest of this page follows the [client contract](#artifact-and-client-contract),
-[publication](#upload-publication), [reads and eviction](#reads-replacement-and-eviction) and
-[disk execution](#coordination-and-resource-ownership). For reference, jump to the
-[store format](#storage-ownership-and-recovery),
-[wire protocol and limits](#http-protocol-and-resource-limits),
-[inspection schema](#inspection-and-replay) or
-[protected access](#protected-cache-and-operator-access).
+- **After rename, before the index update:** a reader could open the new file with the old checksum.
+  The coordinator delays opens for that key until it applies the result.
+- **After the update, before the reply:** the client can lose its connection without learning that
+  the write succeeded. The server can't resolve that uncertainty for a disconnected client.
 
-## Artifact and client contract
+One thread decides what's visible. Follow [a PUT](#how-a-put-becomes-visible),
+[reads and eviction](#reads-replacement-and-eviction) and
+[disk jobs](#coordination-and-resource-ownership) to see how it coordinates the workers.
+
+**Reference:** [store format](#storage-ownership-and-recovery) · [HTTP protocol](#http-protocol) ·
+[resource accounting](#resource-accounting) · [configuration and limits](configuration.md) ·
+[inspection](#inspection-and-replay) · [protected access](#protected-cache-and-operator-access) ·
+[readiness](#readiness)
+
+<a id="artifact-and-client-contract"></a>
+
+## Client and server responsibilities
 
 A client chooses a key of exactly 64 lowercase hex digits. It can PUT different bytes at the same
 key. A GET returns the complete stored value or fails. The key needn't be the hash of the body. The
 server computes a separate SHA-256 digest to detect storage corruption. A valid checksum can protect
 the wrong compiler result just as well as the right one.
 
-Compiler caching with sccache is experimental. The client hashes compiler inputs, requests an
-archive over WebDAV and restores the output on a usable hit. On a miss it can compile and upload the
-result. To the server, the archive is opaque. The [client tests](testing/client-qualification.md)
-compare outputs restored by sccache 0.18.0 with outputs from an uncached build.
+The [client](client.md) owns derivation, refresh and fallback. Encode the source identity, recipe
+version, settings and scope in an unambiguous, domain-separated key. Validate the payload and the
+caller's current permission to use it. Versioned keys reduce collisions but don't isolate tenants.
+All clients share capacity and eviction.
 
-For another application, start with the same object route and a dedicated loopback instance and
-store. Include the source identity, recipe version, settings and scope in an unambiguous,
-domain-separated key. Put any application version and provenance you need in the payload. On a hit,
-validate that payload and the caller's _current_ permission to use it. Versioned keys reduce
-accidental collisions. They don't isolate tenants: clients sharing a cache also share its eviction
-and capacity limits.
+Keep authoritative inputs, records and instructions outside the cache. Bound total time spent on
+lookups, retries and publication. Keep the local result if publication fails or the reply is lost.
+Kuna offers no conditional write, immutability or exactly-once guarantee.
 
-The client owns refresh, derivation and fallback. Keep authoritative inputs, records and
-instructions outside the cache. Bound the total time spent on optional lookups, retries and
-publication. If a PUT reply disappears after an expensive derivation, the client already has its
-result. It shouldn't have to redo the work just to find out whether the write landed. A later GET
-can hit a complete value or miss. There is no conditional write, immutable-object or exactly-once
-guarantee. See the
-[application trial requirements](testing/artifact-qualification.md#qualify-a-selected-artifact-client).
+The experimental [sccache integration](sccache.md) uses the same object route as other applications.
+The [client tests](testing/client-qualification.md) compare restored compiler outputs with an
+uncached build. Each new application needs its own
+[reuse test](testing/artifact-qualification.md#qualify-a-selected-artifact-client).
 
-### Observable results and failure domains
+<a id="observable-results-and-failure-domains"></a>
+
+### What failures mean for clients and the server
 
 | Observation             | Meaning                                                                                                                                                                                                |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -55,14 +54,15 @@ guarantee. See the
 | PUT interrupted         | Before publication is accepted, an interrupted replacement leaves the old complete value or a miss. After acceptance, the server must settle publication even if nobody is waiting for the response.   |
 | PUT reply lost          | The client doesn't know whether publication succeeded. Another PUT is a new replacement, not a harmless acknowledgment retry.                                                                          |
 
-An **unknown filesystem outcome** is a different problem from a lost HTTP reply. The server itself
-can't tell what happened. It must keep the operation credit, key fence, pins and charges that depend
-on that outcome. A timeout can't release them. The executable aborts on a reported unknown outcome
-or contradictory metadata and goes through store recovery at the next start. It doesn't turn
-uncertainty into an ordinary I/O error. For returning I/O and a recoverable driver failure, there's
-a separate [drain path](#worker-shutdown).
+A lost HTTP reply leaves the **client** uncertain. An unknown filesystem outcome leaves the
+**server** uncertain. It must retain the operation credit, key fence, pins and charges that depend
+on the outcome. A timeout can't release them. The executable aborts on a reported unknown outcome or
+contradictory metadata and recovers the store at the next start. A recoverable driver failure with
+returning I/O takes a separate [drain path](#worker-shutdown).
 
-## Upload publication
+<a id="upload-publication"></a>
+
+## How a PUT becomes visible
 
 An early experiment interrupted a 4,550-byte sccache upload to
 [rclone 1.75.2](https://github.com/rclone/rclone/releases/tag/v1.75.2) after forwarding 2,275 bytes.
@@ -70,7 +70,7 @@ The next GET returned those 2,275 bytes with HTTP 200.
 [sccache 0.18.0](https://github.com/mozilla/sccache/tree/v0.18.0) rejected the archive, recompiled
 and repaired it. The build recovered because the _client_ caught the error.
 
-Kuna writes under a private name. GET can't open that file, regardless of how far the upload got.
+Each upload starts in a private file. No GET can open it before publication.
 
 ```text
 reserve body + envelope → create private file → write body → seal → rename → apply → 201
@@ -142,12 +142,14 @@ external writers. Verification can't prevent a hardware or transmission error on
 
 ### Admission and eviction
 
-Useful work still needs a turn when the cache is full. Eligible reads, reserved uploads, result
-application and cleanup must get bounded turns while new requests compete for space. The operator
-needs to see _which_ limit is binding: bytes, slots or identities, reader pins, cleanup, a conflict
-on one key, or disk execution capacity. A quick rejection keeps the server bounded but doesn't make
-it a useful cache. The [sustained trial](testing/measurements.md#sustained-trial-result) checks
-successful reads, replacements and new writes under churn.
+A full cache can reject every PUT quickly and still be useless. Eligible reads, reserved uploads,
+result application and cleanup must get bounded turns while new requests compete for space.
+[Inspection](protected-access.md#diagnose-storage-and-resource-pressure) distinguishes byte and slot
+pressure, pins, cleanup, key conflicts and exhausted credits. The
+[sustained trial](testing/measurements.md#run-the-sustained-capacity-trial) measures successful
+reads, replacements and new writes under churn.
+
+#### When all upload workers stall
 
 Before asking Engine to reserve space, the HTTP driver checks for a sustained worker stall. If
 **every** worker has been executing its current private setup or body write for at least 2,000 ms,
@@ -161,6 +163,8 @@ when any of those operations returns, even on failure. A new job on that worker 
 wait. Engine checks the key and limits again at admission. For example, two waiters for the same key
 can both wait, but once one reserves it the other can get 409. An existing conflict, an oversized
 body or a charge that could never fit takes the ordinary admission path instead of this extra wait.
+
+#### Making room for a PUT
 
 Lookup scans the entry array. If an upload fits at admission, Engine reserves it immediately. If the
 body plus envelope couldn't fit even in an empty store, Engine rejects it **without evicting
@@ -198,7 +202,9 @@ value can be evicted before a newer one that nobody has read.
 
 ## Coordination and resource ownership
 
-### Production coordination and simulation
+<a id="production-coordination-and-simulation"></a>
+
+### One coordinator for the server and simulator
 
 ```text
 HTTP driver or simulator → kuna-engine → kuna-core
@@ -403,7 +409,9 @@ contradiction rather than unwinding file-bearing locals on the metadata thread. 
 run on abort. Store leases last until their owners retire or the process terminates. A kill request
 is not proof of retirement.
 
-### Confidence disciplines in Rust
+<a id="confidence-disciplines-in-rust"></a>
+
+### What Rust can and can't guarantee
 
 Kuna borrows the emphasis on bounded work and independent fault histories from
 [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/0450c32b2c3c3ab6114f3402cc601341cc8192aa/docs/TIGER_STYLE.md)
@@ -417,8 +425,8 @@ transferring charges. `end_read` checks the reader still names the same entry in
 claims only a Free, nonexhausted operation slot. Release checks the exact generation and Preparing
 or AwaitingApplication phase. Buffer return requires an empty destination. These guards catch an
 overwrite. They can't detect a semantically premature release from an otherwise valid phase.
-[Independent tests](TESTING.md#test-boundaries) check values, charges and owners across those
-intervals. Whole-pool audits belong there, not in every serving turn.
+[Independent tests](TESTING.md#what-the-tests-establish) check values, charges and owners across
+those intervals. Whole-pool audits belong there, not in every serving turn.
 
 Resource arithmetic and conversions are checked, including layout sizes and conversions from
 fixed-width external IDs to `usize`. Release overflow checks stay on. Steady-state allocations,
@@ -467,14 +475,16 @@ Process-crash recovery is not power-loss durability.
 file across replacement. There is no [fsync](https://man7.org/linux/man-pages/man2/fsync.2.html)
 policy promising that acknowledged bytes survive a power cut. Clients must tolerate losing the whole
 cache. The format isn't a public interchange standard. A change needs a compatibility or cache-loss
-policy. Earlier prototype caches have no migration path. Kuna doesn't replicate data or require
-direct I/O.
+policy. Earlier prototype caches have no migration path. The store is local, with no replication or
+direct I/O requirement.
 
-## HTTP protocol and resource limits
+<a id="http-protocol-and-resource-limits"></a>
 
-Kuna implements the WebDAV subset used by sccache 0.18.0, not a general WebDAV server. The same
-route works for non-compiler artifacts. Adding a neutral URL or an SDK wouldn't change the storage
-contract.
+## HTTP protocol
+
+The HTTP API implements the WebDAV subset used by sccache 0.18.0. [Other clients](client.md) use the
+same object route. `KEY` is the full 64-digit lowercase hex key, including the three digits in the
+path.
 
 | Request                                   | Behavior                                                                                                                    |
 | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
@@ -497,36 +507,14 @@ CRLF for buffered and streamed responses. Indentation in the
 Content-Length. Collection and inspection bodies are borrowed until encoded into a connection
 buffer. Overflow is an error, never a successful partial response.
 
-### Startup options
+## Resource accounting
 
-```text
-kuna STORAGE_DIRECTORY (PORT | --unix-socket DATA_PATH) [DISK_BYTES_MAX | --disk-bytes-max N]
-     [--entries-max N] [--core-pool-bytes-max N] [--operator-socket OPERATOR_PATH]
-```
+<a id="startup-options"></a>
 
-`kuna --help` lists the serving and replay modes. `kuna --version` prints the package version.
-Neither opens a store or listener. Named startup options follow the directory and data endpoint in
-any order. `--operator-socket` requires Unix data mode and a distinct absolute path. Repeated
-options and combining named and positional byte limits are errors. Pool counts must be nonzero, fit
-u32 and have representable allocation layouts. The byte budget must fit at least a 48-byte envelope
-and the Core-pool ceiling must be positive. Validation precedes pool allocation, store recovery and
-listener binding. Lowering limits can discard retained files or exceed the recovery-record bound.
-
-| Resource                                  |                                   Limit |
-| ----------------------------------------- | --------------------------------------: |
-| Data connections / uploads / reads        |                            16 / 16 / 16 |
-| Entries                                   |            `--entries-max`, default 256 |
-| Head bytes / fields per connection        |                             8,192 / 128 |
-| Transfer buffer per connection            |                            65,536 bytes |
-| PUT read-ahead buffer per connection      |                           262,144 bytes |
-| Object / collection request body          |                67,108,864 / 1,024 bytes |
-| Absolute data request lifetime            |      10,000 ms, not renewed by progress |
-| Logical storage                           |       `--disk-bytes-max`, default 1 GiB |
-| Core pool payloads                        | `--core-pool-bytes-max`, default 64 MiB |
-| Disk workers / queue capacity / credits   |                4 / 8 / 8 (not additive) |
-| Inspection entries / transfers per page   |                 At most 16 of each kind |
-| Protected operator connections / lifetime |                            2 / 1,000 ms |
-| Operator input / output per connection    |                    8,192 / 17,408 bytes |
+[Startup options](configuration.md#startup-options) set the endpoint and capacity. The
+[fixed limits](configuration.md#fixed-limits) on requests, workers and buffers hold independently of
+the storage budget. Raising the budget lets Kuna retain more bytes without raising the per-object
+limit.
 
 ### Logical storage accounting
 
@@ -539,7 +527,9 @@ reserved_bytes + stored_bytes <= disk_bytes_max
 A byte budget isn't a device quota. Account for block rounding, directories, inodes and journals
 separately. The page cache also sits outside these accounts.
 
-### Current memory accounting
+<a id="current-memory-accounting"></a>
+
+### Memory accounting
 
 For E entries, U uploads, R readers, C data connections, Q operation slots and T operation buffers,
 the heap pool payloads are:
@@ -566,7 +556,9 @@ still abort on OOM. The pinned standard library can lazily allocate one cached w
 worker. The executable check allows four such allocation calls and 256 requested bytes **in total**,
 not per job.
 
-### Worker memory qualification model
+<a id="worker-memory-qualification-model"></a>
+
+#### Estimating memory with workers and buffers
 
 ```text
 M_owned = M_heap_pools + inline driver/connection records
@@ -580,11 +572,11 @@ this equation nor the Rust allocation meter measures RSS. The meter totals calls
 bytes, including startup and recovery. It doesn't measure live heap, allocator bookkeeping, libc,
 stacks, kernel buffers or page cache.
 
-The [standalone trial](testing/measurements.md#sustained-trial-result) measured Kuna **and** nginx
-on two x86-64 CPUs with 2 GiB RAM and local ext4 on SSD. Its
-[workload and headroom requirements](testing/artifact-qualification.md#standalone-final-qualification-criteria)
-are a tested configuration, not a minimum host size. The [release notes](releases/0.1.0.md) report
-the separate measurements on the installed archive.
+The [standalone trial](testing/measurements.md#sustained-trial-result) measured Kuna and nginx on
+two x86-64 CPUs with 2 GiB RAM and local ext4 on SSD, before the separate verifier. That's not a
+minimum host size. The
+[current trial](testing/artifact-qualification.md#standalone-final-qualification-criteria) counts
+both nginx processes. [0.1.0 results](releases/0.1.0.md) describe the installed release only.
 
 When changing these limits, measure successful mixed work against a full cache. Separate GET and PUT
 tail latency, retention, CPU and RSS. Include proxy and cleanup costs. The metadata thread can
@@ -644,8 +636,8 @@ on local ext4 SSD. One unprivileged nginx gateway terminates TLS and streams bod
 foreground nginx process checks Basic credentials on a private Unix socket. A synchronous bcrypt
 check on the forwarding loop would stop unrelated uploads while their inactivity timers run. Adding
 more mixed workers would still let a check stall every upload on the same worker. The two processes
-share a service identity, not an event loop. This separates scheduling, not privileges. Kuna opens
-two private Unix sockets and no backend TCP port:
+share a service identity, not an event loop. This separates scheduling, not privileges. The backend
+opens two private Unix sockets and no TCP port:
 
 ```text
                        gateway → auth socket → verifier (decision only)
@@ -678,8 +670,8 @@ own status. The transport waits don't guarantee the two-second protected inspect
 client budgets. Measure those end to end.
 
 Readers can GET and PROPFIND. Other methods require the writer password file, so a reader's PUT
-gets 401. An authorized MKCOL still gets Kuna's 405. The public proxy rejects malformed or encoded
-targets, inspection and readiness routes before authentication. It strips Authorization,
+gets 401. The backend returns 405 even for an authorized MKCOL. The public proxy rejects malformed
+or encoded targets, inspection and readiness routes before authentication. It strips Authorization,
 Proxy-Authorization and Accept-Encoding before forwarding. There's no anonymous fallback. Keep
 credentials out of argv, source, logs, diagnostics and captures. With
 [`SCCACHE_WEBDAV_RW_MODE=READ_ONLY`](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Webdav.md),
@@ -698,7 +690,7 @@ modes and checks.
 
 A normal Debian reboot gives the host a fresh `/run`. A service restart doesn't: a socket name can
 still belong to a live listener. The optional
-[boot setup](protected-access.md#opt-in-for-the-next-boot) automates creation on fresh boot, not
+[boot setup](protected-access.md#enable-startup-at-boot) automates creation on fresh boot, not
 removal on restart. Boot stays disabled in the manual installation.
 
 Opting in selects two units for the next boot: a root `Type=oneshot` preparer and the gateway, which
@@ -711,7 +703,7 @@ proxy configuration.
 An opt-in drop-in for `kuna.service` uses
 [`Requisite=` and `After=`](https://manpages.debian.org/trixie/systemd/systemd.unit.5.en.html) for
 the preparer. Its success must precede sandbox setup, which needs `/run/kuna` to exist.
-`RemainAfterExit=yes` keeps the preparer active across stops of Kuna. Unlike `Requires=`,
+`RemainAfterExit=yes` keeps the preparer active when the backend stops. Unlike `Requires=`,
 `Requisite=` won't start an inactive preparer: an ordinary start cannot recreate a missing directory
 or turn a failed boot check into a repair.
 
@@ -731,17 +723,17 @@ lock and no-replace binds. The check assumes trusted ancestors and no competing 
 service identity between check and bind. If that exclusion or the previous owner's retirement is
 unknown, don't start. A store lock doesn't identify a socket's owner.
 
-The [verifier unit](../config/kuna-verifier.service) runs after Kuna. Before nginx validation it
-[checks](../config/check_verifier.py) the separate private prefix and refuses any existing socket
-name. Its `ExecStartPost` verifies the Unix peer's PID and identity and requires an anonymous 401.
-`After=` includes that check in the gateway's startup ordering. `BindsTo=` stops the gateway on
-verifier loss and `StopWhenUnneeded=yes` retires the verifier when the gateway no longer needs it.
-nginx normally removes its own socket on exit. The persistent prefix means an unclean exit can
-require operator intervention even after reboot. No service adopts a previous listener.
+The [verifier unit](../config/kuna-verifier.service) runs after `kuna.service`. Before nginx
+validation it [checks](../config/check_verifier.py) the separate private prefix and refuses any
+existing socket name. Its `ExecStartPost` verifies the Unix peer's PID and identity and requires an
+anonymous 401. `After=` includes that check in the gateway's startup ordering. `BindsTo=` stops the
+gateway on verifier loss and `StopWhenUnneeded=yes` retires the verifier when the gateway no longer
+needs it. nginx normally removes its own socket on exit. The persistent prefix means an unclean exit
+can require operator intervention even after reboot. No service adopts a previous listener.
 
-Kuna still creates the two `0660` sockets, with no backend TCP listener. No service restarts
-automatically or clears backend endpoints on failure. To restart the backend, the operator must
-prove retirement and account for both names before clearing either. The
+The backend creates both `0660` sockets and no TCP listener. No service restarts automatically or
+clears backend endpoints on failure. To restart the backend, the operator must prove retirement and
+account for both names before clearing either. The
 [installed boot trial](testing/service-qualification.md#check-installed-boot) distinguishes a
 successful reboot from a test that repaired the installation itself.
 
@@ -783,7 +775,8 @@ complete. Read `readiness` for admission state, in this order:
 A key can still be fenced and a syscall can still fail when the server reports `ready`.
 `io_failure_count` and `last_io_failure` are historical, not a health probe. Use
 `data_admission_open`, `close_debt`, `operator` and the ownership records to
-[diagnose pressure](protected-access.md#diagnose-pressure). There is no `/_ready` endpoint.
+[diagnose resource pressure](protected-access.md#diagnose-storage-and-resource-pressure). There is
+no `/_ready` endpoint.
 
 Each poll turn allows one operator accept and one nonblocking operation per occupied operator slot
 before ordinary data work. The [operator driver](../crates/kuna-server/src/server/operator.rs) has
@@ -798,7 +791,9 @@ releases no data resource. Progress requires a runnable owner and proxy: starvat
 logging, process failure or expensive proxy authentication can make inspection unavailable. Use a
 whole-request deadline on the external probe. It can report a wedged owner, not repair one.
 
-## Client reuse and outage limits
+<a id="client-reuse-and-outage-limits"></a>
+
+## Compiler reuse and outage limits
 
 ### Whole-build outage allowance
 
@@ -808,7 +803,9 @@ matched uncached build and take at most five additional seconds during a cache o
 compilation. A per-lookup timeout starts over at each step in a dependency chain. Direct sccache
 hasn't met the allowance. Changing the allowance requires requalifying the affected client behavior.
 
-### Workflow feasibility decision
+<a id="workflow-feasibility-decision"></a>
+
+### Why sccache remains experimental
 
 A Linux/ext4 build trial with Rust 1.96.1 and sccache 0.18.0 got 108 of 108 eligible hits per
 variant at matching worker paths, but no full-CI speedup at 256 entries and 1 GiB. Outputs matched
@@ -821,7 +818,7 @@ trials depend on bounding those waits while preserving healthy hits, reuse after
 build's local output when a PUT reply is lost. Standalone artifact-cache qualification proceeds
 independently.
 
-### Installed-service qualification
+## Installed-service qualification
 
 The [standalone API trial](testing/artifact-qualification.md) uses a small consumer with
 independently specified bytes, not a compiler or a sibling product. Each optional GET or PUT gets
@@ -830,8 +827,8 @@ return control to the consumer. An uncertain PUT mustn't invalidate an already a
 
 Test the installed archive when evaluating publication, capacity, protected access, worker failure,
 readiness, restart, same-artifact replacement and storage-preserving removal. The
-[installed trial](testing/service-qualification.md#installed-artifact-trial) and the
-[0.1.0 release](releases/0.1.0.md) have distinct archive hashes. Neither result transfers to a
-rebuild. Public distribution also needs a verified download. No cross-version upgrade has been
-tested. To support a particular application, check correct reuse, avoided work and bounded fallback
-on its workload.
+[loopback and two-host trials](testing/service-qualification.md#loopback-and-two-host-trial-results)
+used the same unpublished archive. Its hash differs from that of the
+[0.1.0 release](releases/0.1.0.md). Results for either archive don't transfer to a rebuild. Public
+distribution also needs a verified download. No cross-version upgrade has been tested. To support a
+particular application, check correct reuse, avoided work and bounded fallback on its workload.

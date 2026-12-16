@@ -1,0 +1,6 @@
+# Prepared Kuna Linux archive
+
+Read [the operator guide](source/docs/protected-access.md#use-a-prepared-linux-archive) before installation.
+The executable is `bin/kuna`. Configuration templates are in `source/config/`.
+Kuna's [license](source/LICENSE) and [third-party notices](licenses/) accompany the executable.
+This archive does not qualify an installed service, client or capacity profile.

@@ -9,7 +9,8 @@ artifacts, not a checkout.
 - [Check an installed archive](#check-an-installed-archive) in a separately authorized fresh guest.
 - [Exercise protected access](#exercise-protected-tls-and-unix-access), including transport, client
   and separate-identity observations.
-- Use the [operator diagnosis exercise](#operator-diagnosis-exercise) only when explicitly selected.
+- Use the [operator diagnosis exercise](#practice-diagnosing-resource-pressure) only when explicitly
+  selected.
 
 ## Test an existing binary
 
@@ -97,6 +98,11 @@ downgrades, boot enablement, compiler reuse, power loss or cancellation of a stu
 
 ### Check installed boot
 
+> [!NOTE]
+> The boot and [loopback and two-host](#loopback-and-two-host-trial-results) results below predate
+> the separate nginx verifier. They describe two different unpublished archives, not the current
+> configuration or [0.1.0](../releases/0.1.0.md).
+
 The unpublished archive with SHA-256
 `9fc4f770bdb5159611ed946a220a6194eda5aa2a88d4d5dd1180cace8f168dd1` passed the two-reboot trial on
 Debian 13 x86-64 KVM with nginx 1.26.3. After the first reboot, the operator observed ready
@@ -107,11 +113,12 @@ pre-existing directory. Its sentinel and the store were unchanged. Neither the b
 gateway had a running process when the observer checked. The supervisor confirmed the guest stopped.
 This result applies to that archive and the smoke settings, not to power loss or a future release.
 
-Use a **different fresh guest** from the removal trial, with the same archive, private marker,
-accounts, trusted observer directory and package prerequisites. Also provision `acl` (`getfacl` and
-`setfacl`), cgroup v2 and the root-owned `tests/test_installed_boot.py` beside the two installed
-observers. Restrict access to `/var/lib/kuna-boot-trial`: it contains reusable credentials in
-`credentials.private`. Never export the directory as an evidence bundle.
+For a new trial, use a **different fresh guest** from the removal trial, with the same candidate
+archive, private marker, accounts, trusted observer directory and package prerequisites. Also
+provision `acl` (`getfacl` and `setfacl`), cgroup v2 and the root-owned
+`tests/test_installed_boot.py` beside the two installed observers. Restrict access to
+`/var/lib/kuna-boot-trial`: it contains reusable credentials in `credentials.private`. Never export
+the directory as an evidence bundle.
 
 Run the following phases as guest root with `KUNA_ISOLATED_PACKAGE_TEST=1` in the environment. From
 `/opt/kuna-package-check/`:
@@ -168,7 +175,9 @@ Keep the evidence and fixtures until retirement is independently established. Th
 `clear_endpoints()` checks unit state and socket type in a guest it owns. It is not a general
 socket-ownership test or a service cleanup hook.
 
-### Installed artifact trial
+<a id="installed-artifact-trial"></a>
+
+### Loopback and two-host trial results
 
 The unpublished archive with SHA-256
 `506f12757662cdb13b06e405166999cc165bbc2e8de0f6f6da7a1a4f864931de` passed the installed loopback
@@ -236,7 +245,9 @@ leave `campaign-reconciliation.json` for the selected archive and all six window
 or failure, retain the directory and inspect guest and relay ownership before any new run. Do not
 publish the raw directory: it contains private host state. Neither command publishes a release.
 
-### First verified compiler reuse
+<a id="first-verified-compiler-reuse"></a>
+
+### Five-minute target for the first verified compiler hit
 
 The target on a prepared machine is five minutes from downloading the package to a verified compiler
 hit. Include configuration, connecting sccache, populating the cache and rebuilding clean. Compare
@@ -284,7 +295,9 @@ This runs the full transport inventory before cloning ripgrep or preparing sccac
 or a compiler check fails, the transport log can still help you diagnose the run. The combined run
 has failed. Don't relabel it as a transport-only pass.
 
-### Transport and roles
+<a id="transport-and-roles"></a>
+
+### Check transport and roles
 
 With the [same tools](#exercise-protected-tls-and-unix-access) on Linux x86-64, run:
 
@@ -334,7 +347,9 @@ replies and change one upload without changing its size. Check the phase log and
 leaks even when inspection fails. These controls don't exercise TLS or measure response time. The
 live suite doesn't qualify authentication floods or an installed service.
 
-### Released-client journey
+<a id="released-client-journey"></a>
+
+### Check sccache through the protected gateway
 
 First prepare the pinned fixture through
 [Linux `qualify client`](../TESTING.md#run-linux-qualification). Then run from the repository root:
@@ -390,7 +405,9 @@ For every check, retain command success, full logs and raw observations. Complet
 process retirement. Keep credentials and private keys out of retained artifacts. These checks do not
 install a service or resolve the whole-build outage requirement.
 
-### Operator diagnosis exercise
+<a id="operator-diagnosis-exercise"></a>
+
+### Practice diagnosing resource pressure
 
 With the same explicit nginx and htpasswd tools:
 
@@ -403,7 +420,7 @@ KUNA_OPERATOR_DIAGNOSIS_RESULTS=.build/operator-diagnosis \
 `native` explicitly excludes this opt-in case, which fails if nginx is missing. The fixture holds
 known pin, cleanup and execution-capacity causes and independently checks files, charges and healthy
 settlement. Diagnose saved captures A/B/C with the
-[operator procedure](../protected-access.md#diagnose-pressure) before reading the injected causes.
-Record which resource is held and what you'd do next. If a page isn't enough to tell, say which
-observation is missing. Distinguish a diagnosis made blind from an explanation by the person who
-injected the fault. The captures can't change production state.
+[operator procedure](../protected-access.md#diagnose-storage-and-resource-pressure) before reading
+the injected causes. Record which resource is held and what you'd do next. If a page isn't enough to
+tell, say which observation is missing. Distinguish a diagnosis made blind from an explanation by
+the person who injected the fault. The captures can't change production state.

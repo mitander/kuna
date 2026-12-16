@@ -98,7 +98,10 @@ pub(super) fn prepare(arguments: &[String]) -> Result<(), String> {
     copy_sources(&root, &package.join("source"), &source)?;
     put(&package.join("source.patch"), &delta)?;
     notices::copy(&package.join("licenses"), packages, &compiler)?;
-    put(&package.join("README.md"), b"# Prepared Kuna Linux archive\n\nRead [the operator guide](source/docs/protected-access.md#use-a-prepared-linux-archive) before installation.\nThe executable is `bin/kuna`. Configuration templates are in `source/config/`.\nKuna's [license](source/LICENSE) and [third-party notices](licenses/) accompany the executable.\nThis archive does not qualify an installed service, client or capacity profile.\n")?;
+    put(
+        &package.join("README.md"),
+        include_bytes!("package/README.md.in"),
+    )?;
 
     let command = build_command(&toolchain, &compiler);
     let command_identity = format!("{command:?}");

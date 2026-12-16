@@ -2,26 +2,26 @@
 
 A successful GET tells you which bytes arrived. It doesn't tell you whether Kuna leaked the
 descriptor, released the wrong reader's pin or counted the old version as free space too soon. Those
-are different tests. Use the [check table](#required-checks-for-a-change) for the commands and the
-[test boundaries](#test-boundaries) to decide where a regression belongs.
+are different tests. Use the [check table](#required-checks-for-a-change) for the commands. To
+decide where a regression belongs, see [what the tests establish](#what-the-tests-establish).
 
 Run checkout commands from the repository root after [setup](DEVELOPMENT.md#setup).
 
 ## Required checks for a change
 
-| Change                                                          | Required checks                                                                                                                                                                        |
-| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Ordinary code or documentation                                  | `cargo xtask ci`                                                                                                                                                                       |
-| Mutation selection or command                                   | `ci` and `cargo xtask mutants`                                                                                                                                                         |
-| File/socket work or cross-cutting runtime behavior              | `ci` and `cargo xtask native`                                                                                                                                                          |
-| Client recipe, journey, output collection or acceptance         | `ci`, `native` and the complete Linux client journey                                                                                                                                   |
-| Benchmark workload, measurement or acceptance                   | `ci`, `native` and the applicable complete Linux benchmark                                                                                                                             |
-| Protected proxy, transport or roles                             | `ci`, `native`, independent review and the [protected checks](testing/service-qualification.md#exercise-protected-tls-and-unix-access)                                                 |
-| Shared fixture execution or cleanup                             | `ci`, `native` and affected client, benchmark or protected runs                                                                                                                        |
-| Exact-artifact behavior                                         | `ci`, `native` and applicable Linux runs on the finished artifact                                                                                                                      |
-| Qualification acceptance                                        | `ci`, `native`, applicable Linux runs on the finished source and [independent read-only review of the oracle, evidence and input boundaries](testing/evidence.md#change-acceptance)    |
-| Recovery, publication, access control or hostile-input handling | Applicable checks above, plus independent read-only review                                                                                                                             |
-| An existing binary or installed package                         | [Test that binary](testing/service-qualification.md#test-an-existing-binary) without rebuilding. Run applicable Linux checks. Installation needs an authorized disposable environment. |
+| Change                                                          | Required checks                                                                                                                                                                                  |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Ordinary code or documentation                                  | `cargo xtask ci`                                                                                                                                                                                 |
+| Mutation selection or command                                   | `ci` and `cargo xtask mutants`                                                                                                                                                                   |
+| File/socket work or cross-cutting runtime behavior              | `ci` and `cargo xtask native`                                                                                                                                                                    |
+| Client recipe, journey, output collection or acceptance         | `ci`, `native` and the complete Linux client journey                                                                                                                                             |
+| Benchmark workload, measurement or acceptance                   | `ci`, `native` and the applicable complete Linux benchmark                                                                                                                                       |
+| Protected proxy, transport or roles                             | `ci`, `native`, independent review and the [protected checks](testing/service-qualification.md#exercise-protected-tls-and-unix-access)                                                           |
+| Shared fixture execution or cleanup                             | `ci`, `native` and affected client, benchmark or protected runs                                                                                                                                  |
+| Exact-artifact behavior                                         | `ci`, `native` and applicable Linux runs on the finished artifact                                                                                                                                |
+| Qualification acceptance                                        | `ci`, `native`, applicable Linux runs on the finished source and [independent read-only review of the oracle, evidence and input boundaries](testing/evidence.md#change-the-acceptance-criteria) |
+| Recovery, publication, access control or hostile-input handling | Applicable checks above, plus independent read-only review                                                                                                                                       |
+| An existing binary or installed package                         | [Test that binary](testing/service-qualification.md#test-an-existing-binary) without rebuilding. Run applicable Linux checks. Installation needs an authorized disposable environment.           |
 
 Use [focused commands](DEVELOPMENT.md#edit-and-check) while editing. Check that a filter actually
 ran the test. A focused case can diagnose a failure. `qualify transport` runs the full same-user
@@ -34,7 +34,16 @@ Changes to `tests/kuna_tooling/http_wire.py` require both benchmark and protecte
 share that request path. A benchmark workload change alone doesn't require a protected run. Finish
 with the required checks and review on the source or binary you intend to merge.
 
-## Test boundaries
+For documentation, [check links and rustdoc](DEVELOPMENT.md#check-documentation), then verify any
+changed examples against their expected output. For quick-start or capacity changes, also run the
+[README tests](DEVELOPMENT.md#check-documentation). They check the startup defaults, example URLs,
+values and the replacement's byte charge against the actual file. The executable suite checks
+recovery after restart separately. Before release, follow the operator links in the unpacked
+archive. A valid link can still lead to instructions for the wrong version.
+
+<a id="test-boundaries"></a>
+
+## What the tests establish
 
 | Question                                                             | Where to test                                                                                                                                     | What to observe                                                                                 |
 | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
@@ -48,8 +57,7 @@ with the required checks and review on the source or binary you intend to merge.
 
 `ci` runs units, simulation and offline tests of the Python fixtures and their observers. `native`
 runs ignored Rust adapter tests and executable/socket checks. The simulator shares Engine with the
-server. It doesn't reproduce the kernel or worker scheduler. A larger model can't tell you whether a
-real descriptor closed.
+server, not the kernel or worker scheduler. It can't tell you whether a real descriptor closed.
 
 Engine's doctests also check the Rust interface. Use
 `cargo test --locked --offline -p kuna-engine --doc -- --show-output` to inspect compile-fail
@@ -73,11 +81,10 @@ requirements separately on the target host.
 
 ## Independent expectations
 
-Don't ask the code that picked a victim which value the test should expect to survive. Derive the
-expected inventory from the workload, not the operations that happened to complete. Two matching but
-empty output directories don't establish compiler correctness. Share config and transport where
-useful, not production answers. Keep detailed schedules and expected counts in the tests. Update the
-guides when the procedure or the interpretation actually changes.
+Don't ask the code that picked a victim which value should survive. Derive the expected inventory
+from the workload, not the operations that happened to complete. Two matching but empty output
+directories don't establish compiler correctness. Share configuration and transport, not production
+answers.
 
 Challenge the checker with a plausible wrong answer: same-length wrong bytes, swapped versions or a
 credit released while another job still owns it. A balanced byte total can hide the wrong owner.
@@ -110,8 +117,8 @@ curl, tar, unzip and SHA-256 tools. Choose a new or empty output directory. Sele
 | `cargo xtask qualify` argument                                                         | Work after common checks and replay                                                             |
 | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | Omitted                                                                                | None                                                                                            |
-| [`transport`](testing/service-qualification.md#transport-and-roles)                    | Complete protected TLS/Unix and role checks. No ripgrep checkout, sccache or compiler workload. |
-| [`client`](testing/client-qualification.md#run-the-client-journey)                     | Pinned compiler journey without nginx.                                                          |
+| [`transport`](testing/service-qualification.md#check-transport-and-roles)              | Complete protected TLS/Unix and role checks. No ripgrep checkout, sccache or compiler workload. |
+| [`client`](testing/client-qualification.md#test-compiler-caching-with-sccache)         | Pinned compiler journey without nginx.                                                          |
 | [`protected`](testing/service-qualification.md#exercise-protected-tls-and-unix-access) | Transport first, then pinned writer and reader builds through nginx. Both must pass.            |
 
 Both compiler suites create `.build/client-fixture`. Give each its own checkout. For a diagnostic
@@ -200,8 +207,8 @@ sustained trial, use its
 [fixed acceptance criteria](testing/artifact-qualification.md#standalone-final-qualification-criteria).
 
 [Coverage and mutation](testing/diagnostics.md) and the
-[operator diagnosis exercise](testing/service-qualification.md#operator-diagnosis-exercise) are
-opt-in. The manual [Linux coverage workflow](../.github/workflows/coverage.yml) retains
+[operator diagnosis exercise](testing/service-qualification.md#practice-diagnosing-resource-pressure)
+are opt-in. The manual [Linux coverage workflow](../.github/workflows/coverage.yml) retains
 `coverage-linux-ATTEMPT` for seven days, including `rust/html/index.html`, `python/html/index.html`
 and failure logs. It doesn't request qualification or depend on an external coverage service.
 

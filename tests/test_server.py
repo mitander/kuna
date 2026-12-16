@@ -187,6 +187,62 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(list(Path(work).iterdir()), [])
 
 
+class ReadmeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        resources = FixtureResources()
+        self.addCleanup(resources.close)
+        self.daemon = Daemon(resources.directory(prefix="kuna-readme-"), disk_bytes_max=None)
+        resources.callback(self.daemon.stop)
+        self.daemon.start()
+
+    def test_documented_capacity_defaults_match_startup(self) -> None:
+        if self.daemon.log is None:
+            self.fail("missing startup log")
+        self.daemon.log.seek(0)
+        startup = self.daemon.log.readline().decode().split()
+        self.assertEqual(startup[:2], ["listening", f"127.0.0.1:{self.daemon.port}"])
+
+        # Keep the byte values independent of the server and the human-readable units in the guides.
+        defaults = [
+            ("`--entries-max`", "256", "entries_max=256"),
+            ("`--disk-bytes-max`", "1 GiB", "disk_bytes_max=1073741824"),
+            ("`--core-pool-bytes-max`", "64 MiB", "core_pool_bytes_max=67108864"),
+        ]
+        for _, _, setting in defaults:
+            self.assertIn(setting, startup)
+
+        root = Path(__file__).resolve().parents[1]
+        for guide in (root / "README.md", root / "docs/configuration.md"):
+            with self.subTest(guide=guide.name):
+                rows = [
+                    [cell.strip() for cell in line.split("|")[1:3]]
+                    for line in guide.read_text(encoding="utf-8").splitlines()
+                    if line.startswith("|")
+                ]
+                for option, value, _ in defaults:
+                    self.assertEqual([row for row in rows if row[0] == option], [[option, value]])
+
+    def test_quick_start_route_output_and_stored_bytes(self) -> None:
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        key = "0" * 64
+        route = "/rust-ci/v1/0/0/0/"
+        self.assertIn("key=$(printf '%064d' 0)", readme)
+        self.assertIn(f'url="http://127.0.0.1:8080{route}$key"', readme)
+        self.assertIn("http://127.0.0.1:8080/_inspect", readme)
+
+        values = ("first version", "second version")
+        self.assertIn("```text\n" + "\n".join(values) + "\n```", readme)
+        for value in values:
+            self.assertIn(f"--data-binary '{value}' \"$url\"", readme)
+            self.assertEqual(self.daemon.request("PUT", route + key, value.encode()), (201, b""))
+            self.assertEqual(self.daemon.request("GET", route + key), (200, value.encode()))
+
+        core = json.loads(self.daemon.settled_inspection())["core"]
+        self.assertIn("**62 bytes**", readme)
+        self.assertEqual(core["stored_bytes"], 62)
+        self.assertEqual((self.daemon.root / key).stat().st_size, 62)
+
+
 class ReplayEvidenceTests(unittest.TestCase):
     def test_reproduction_binds_a_stationary_artifact_file_and_requested_history(self) -> None:
         directory = tempfile.TemporaryDirectory(prefix="kuna-replay-artifact-")

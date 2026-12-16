@@ -6,6 +6,7 @@ from copy import deepcopy
 
 import test_protected_access
 from kuna_tooling.evidence_json import array, object_record
+from kuna_tooling.source import source_manifest
 from kuna_tooling.verify_evidence import verify_assembled_data
 
 from offline.evidence_fixture import EvidenceFixture, sha256
@@ -276,15 +277,23 @@ class AssembledEvidenceTests(EvidenceFixture):
         with self.assertRaisesRegex(ValueError, "missing package source directory"):
             self.verify()
 
-    def test_rehashing_an_incomplete_manifest_does_not_hide_omitted_source(self) -> None:
+    def test_changed_guide_invalidates_the_run_but_not_the_replay(self) -> None:
         self.assembled(None)
-        manifest = b"".join(
-            (self.artifacts / "source-sha256.txt").read_bytes().splitlines(keepends=True)[1:]
-        )
+        (self.source_root / "docs/configuration.md").write_text("Changed default\n")
+        with self.assertRaisesRegex(ValueError, r"source contents differ: docs/configuration\.md"):
+            self.verify()
+
+        manifest = source_manifest(self.source_root).encode()
         self.write_bytes("source-sha256.txt", manifest)
         self.summary["source_manifest_sha256"] = sha256(manifest)
-        with self.assertRaisesRegex(ValueError, "inventory differs"):
-            self.verify()
+        self.verify()
+
+    def test_identifying_guides_does_not_follow_links_before_docs_check(self) -> None:
+        guide = self.source_root / "README.md"
+        guide.unlink()
+        guide.symlink_to(self.artifacts / "kuna")
+        with self.assertRaises(OSError):
+            source_manifest(self.source_root)
 
     def test_clippy_policy_changes_invalidate_source_and_replay_identity(self) -> None:
         self.assembled(None)
@@ -304,19 +313,26 @@ class AssembledEvidenceTests(EvidenceFixture):
         with self.assertRaisesRegex(ValueError, "replay source identity differs"):
             self.verify()
 
-    def test_rehashing_manifest_cannot_hide_omitted_clippy_policy(self) -> None:
+    def test_rehashing_an_incomplete_manifest_does_not_hide_omitted_source(self) -> None:
         self.assembled(None)
-        manifest = b"".join(
-            line
-            for line in (self.artifacts / "source-sha256.txt")
-            .read_bytes()
-            .splitlines(keepends=True)
-            if not line.endswith(b"  clippy.toml\n")
-        )
-        self.write_bytes("source-sha256.txt", manifest)
-        self.summary["source_manifest_sha256"] = sha256(manifest)
-        with self.assertRaisesRegex(ValueError, "inventory differs"):
-            self.verify()
+        lines = (self.artifacts / "source-sha256.txt").read_bytes().splitlines(keepends=True)
+        for path in (
+            ".cargo/config.toml",
+            "clippy.toml",
+            "README.md",
+            "STYLE.md",
+            "docs/configuration.md",
+            "docs/testing/evidence.md",
+            "xtask/src/package/README.md.in",
+        ):
+            with self.subTest(path=path):
+                manifest = b"".join(
+                    line for line in lines if not line.endswith(f"  {path}\n".encode())
+                )
+                self.write_bytes("source-sha256.txt", manifest)
+                self.summary["source_manifest_sha256"] = sha256(manifest)
+                with self.assertRaisesRegex(ValueError, "inventory differs"):
+                    self.verify()
 
     def test_replay_semantics_remain_rust_owned_but_all_diagnostic_bytes_must_match(self) -> None:
         self.assembled(None)

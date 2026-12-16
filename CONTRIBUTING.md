@@ -1,13 +1,13 @@
 # Contributing
 
-Start with the operation you're changing. If it's replacement, for example, the interesting question
-isn't just whether the PUT returns 201. Can a reader that opened the old version finish reading it?
-[Design](docs/DESIGN.md) describes the ordering. [Testing](docs/TESTING.md#test-boundaries) points
-to the tests that can observe it.
+Start with the operation you're changing. For a replacement, a 201 tells you the PUT succeeded. Can
+the reader that opened the old file still finish? Follow the
+[replacement example](docs/DESIGN.md#replacement-with-an-active-reader), then choose a
+[test that can observe the old descriptor](docs/TESTING.md#what-the-tests-establish).
 
 ## Build and check
 
-From the repository root:
+From the repository root with the [prerequisites](docs/DEVELOPMENT.md#setup) installed:
 
 ```sh
 cargo fetch --locked
@@ -16,34 +16,33 @@ cargo xtask fmt
 cargo xtask ci
 ```
 
-[Development](docs/DEVELOPMENT.md#setup) lists the prerequisites and focused checks. Setup fetches
-the tools explicitly. With the pinned tools and toolchains installed, the checks run offline. For
-file, socket or cross-cutting runtime changes, also run `cargo xtask native`. For client, package,
-benchmark or access changes, use the
-[change-to-check table](docs/TESTING.md#required-checks-for-a-change).
+Setup fetches the tools. Checks run offline once the pinned tools and toolchains are installed. Use
+[focused commands](docs/DEVELOPMENT.md#edit-and-check) while editing. For file, socket or
+cross-cutting runtime changes, also run `cargo xtask native`. Use only disposable stores and
+loopback listeners.
 
-## What belongs where
+<a id="what-belongs-where"></a>
 
-Clients choose the key, decide whether a hit applies and handle fallback. New artifact formats
-shouldn't require new server-side recipes. Inside Kuna,
-[Engine](docs/DESIGN.md#production-coordination-and-simulation) owns metadata changes for both the
-real server and the simulator. Exercise its production transitions rather than widening a test API
-or implementing another coordinator.
+## Where changes belong
 
-Keep expected values independent of the code under test. If unlink fails, check the file and its
-charge, not just the return code. When the design changes, explain the tradeoff and update the
-checks that would catch a regression. [Style](STYLE.md) covers code conventions and
-[caller-facing rustdoc](STYLE.md#caller-facing-documentation). `cargo xtask docs-check` checks
-shared declarations and members, including restricted visibility, and rustdoc links. It can't check
-that the contract you wrote is true.
+- **Clients** choose keys, validate hits and handle fallback. A new
+  [artifact format](docs/client.md) shouldn't require a server-side recipe.
+- **[Engine](docs/DESIGN.md#one-coordinator-for-the-server-and-simulator)** owns metadata changes
+  for the server and simulator. Exercise its production transitions. Don't widen a test API or build
+  another coordinator.
+- **Tests** need independent expectations. If unlink fails, check the file and its charge, not just
+  the return code.
+- **Documentation** changes with the promise, limit or procedure. Update the
+  [owning guide](docs/README.md), its summaries and the check that would catch a regression.
+  [Style](STYLE.md#documentation-responsibilities) explains where each fact belongs. Run
+  [documentation checks](docs/DEVELOPMENT.md#check-documentation) and try changed examples.
 
 ## Before review
 
-Changes to recovery, publication, access control or hostile-input handling need independent
-read-only review. Include the checks you ran and what you observed. For an installed-package change,
-test the actual archive, not a local rebuild. Use only disposable stores and loopback listeners for
-native tests. Run privileged and installed-service tests only in a separately authorized disposable
-guest.
+Run the [checks for your change](docs/TESTING.md#required-checks-for-a-change) and report what you
+observed. Recovery, publication, access control, hostile-input handling and qualification acceptance
+need independent read-only review. Test installed-package changes against the actual archive, not a
+rebuild. Privileged and installed-service tests require a separately authorized disposable guest.
 
-[Hosted CI](docs/TESTING.md#hosted-ci) runs macOS checks and the Linux client and protected-access
-jobs on pull requests. The required checks must pass on the source to merge.
+[Hosted CI](docs/TESTING.md#hosted-ci) runs macOS checks and Linux client and protected-access jobs
+on pull requests. Required checks must pass on the source to merge.

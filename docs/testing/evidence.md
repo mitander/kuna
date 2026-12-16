@@ -59,10 +59,12 @@ rather than rewriting them for the current checker.
 ## Bind results to their inputs
 
 The run checks paths and digests against the source manifest, including preparation inputs outside
-the selected suite's imports. It records the executable and effective configuration.
-Workspace-relative paths make identity independent of checkout and Cargo target locations.
-`KUNA_RUN_ID` and `KUNA_SOURCE_ID` are caller labels, not verified identities. A dirty checkout can
-change the tested source without changing the commit ID.
+the selected suite's imports. That includes the root Markdown files, guides under `docs/` and the
+archive README template. Changing a guide can change a link or startup-default check without
+changing the simulator's replay identity. The run also records the executable and effective
+configuration. Workspace-relative paths make identity independent of checkout and Cargo target
+locations. `KUNA_RUN_ID` and `KUNA_SOURCE_ID` are caller labels, not verified identities. A dirty
+checkout can change the tested source without changing the commit ID.
 
 ## Read retained files safely
 
@@ -76,7 +78,9 @@ The [file reader](../../tests/kuna_tooling/evidence_files.py) and
 cumulative reads. Filesystem calls themselves have no hard deadline. Ordinary CI must exercise
 malformed, oversized and incomplete inputs, not only healthy reports.
 
-## Change acceptance
+<a id="change-acceptance"></a>
+
+## Change the acceptance criteria
 
 If the rules for accepting a run change, run `cargo xtask ci`, `cargo xtask native` and the
 applicable Linux suites on the finished source. Get independent read-only review of the oracle,

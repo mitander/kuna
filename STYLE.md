@@ -61,8 +61,8 @@ a measured access pattern. Consider repeated scans and external calls as the wor
 
 When work can outlive its caller, move the buffer, file or job to the next owner. Copying an ID
 doesn't retain anything. A destructor can close a file. It can't prove unlink succeeded or release
-the corresponding charge. [Engine](docs/DESIGN.md#production-coordination-and-simulation) applies
-the physical result. Don't build another state machine in a caller to predict it.
+the corresponding charge. [Engine](docs/DESIGN.md#one-coordinator-for-the-server-and-simulator)
+applies the physical result. Don't build another state machine in a caller to predict it.
 
 Invalid input, capacity exhaustion, disconnects and known I/O errors happen in normal operation.
 Return the appropriate result or follow the documented cache-loss policy. Reserve assertions for
@@ -74,7 +74,8 @@ release builds. Generations never wrap. Use fixed-width external identities and 
 then check the conversion to `usize` where an index is needed. Cheap guards that protect ownership
 must remain active in release. Run expensive whole-state audits in simulation or explicit
 verification, not on every request. Any steady-state allocation exception needs an owner, maximum
-and purpose. See [the resource invariants](docs/DESIGN.md#confidence-disciplines-in-rust).
+and purpose. See
+[what Rust can and can't guarantee](docs/DESIGN.md#what-rust-can-and-cant-guarantee).
 
 ### Unsafe code
 
@@ -82,15 +83,15 @@ Application code denies unsafe Rust. The sole exception is
 [`allocation.rs`](crates/kuna-server/src/allocation.rs), which forwards unchanged operations to the
 System allocator for measurement. Preserve the allocator contract. Correctness mustn't depend on the
 meter. Use maintained dependencies for OS calls, HTTP syntax, hashing and serialization.
-[Hot-path memory accounting](docs/DESIGN.md#current-memory-accounting) is more precise than a
-blanket allocation ban.
+[Hot-path memory accounting](docs/DESIGN.md#memory-accounting) is more precise than a blanket
+allocation ban.
 
 ## Tests and review
 
-Name a test for the behavior it checks. Choose a [test boundary](docs/TESTING.md#test-boundaries)
-where the failure is visible. Separate setup, action, observation and cleanup. Fixtures should
-remove incidental setup, not the sequence that makes the bug possible. If the order matters, keep
-the events together.
+Name a test for the behavior it checks. Choose a
+[test boundary](docs/TESTING.md#what-the-tests-establish) where the failure is visible. Separate
+setup, action, observation and cleanup. Fixtures should remove incidental setup, not the sequence
+that makes the bug possible. If the order matters, keep the events together.
 
 Production facts should have one definition. Expected results sometimes need their own: the storage
 encoder uses `kuna_core::ENVELOPE_BYTES`, but the model calculates its expected charge with a
@@ -145,11 +146,10 @@ small variation per case, see
 ## Formatting and lints
 
 Run `cargo xtask fmt`. It uses the pinned rustfmt for Rust, Ruff for Python imports and formatting,
-and dprint for Markdown, JSON and TOML. Use sentence-case Markdown headings. Let dprint wrap prose
-to 100 columns. Wrap edited comments and rustdoc to roughly the same width (links, tables and exact
-literals can exceed it). To apply other Ruff fixes, run `.dev-tools/bin/ruff check --fix tests`
-separately and inspect the diff. `ruff.toml` and `pyrightconfig.json` cover every maintained Python
-file.
+and dprint for Markdown, JSON and TOML. Wrap comments and rustdoc to roughly 100 columns. Keep
+links, tables and exact literals intact. To apply other Ruff fixes, run
+`.dev-tools/bin/ruff check --fix tests` separately and inspect the diff. `ruff.toml` and
+`pyrightconfig.json` cover every maintained Python file.
 
 [rustfmt.toml](rustfmt.toml) configures the same stable rustfmt used in editors and CI. The width is
 100 with `Default` small-item heuristics, `struct_lit_width = 40` and `array_width = 100`. This
@@ -232,15 +232,54 @@ rendered. Review still has to check the meaning.
 
 ## Documentation responsibilities
 
-[README](README.md) introduces Kuna and gets a server running. [Contributing](CONTRIBUTING.md) is
-the change entry point. [Development](docs/DEVELOPMENT.md) has the commands,
-[Testing](docs/TESTING.md) the checks and [Design](docs/DESIGN.md) the architecture, limits and
-rationale. The testing references hold the detailed procedures and acceptance criteria. Keep local
-mechanics in code and rustdoc.
+Assume readers know their tools, not this cache. Give instructions directly. Name the component
+responsible instead of speaking for a team or repeating the project name. The client chooses the
+key, the worker renames the file and the coordinator updates the index.
 
-Write for engineers who know their tools but haven't worked on this cache. Name the component or
-actor rather than implying a development team. Explain _why_ the old descriptor still counts, not
-what an HTTP request is. Keep a warning next to the operation it changes. Update the existing
-explanation when a promise, limit, procedure or design changes. A helper rename or a new regression
-doesn't need a change report in the guide. Label unimplemented designs, resolve disagreements with
-the code and fix inbound links when a section moves.
+Start with the consequence, then explain the mechanism. A smaller replacement can still return 507
+because a reader can keep the old file charged while the writer reserves the new one. Use the
+[accounting table](docs/DESIGN.md#replacement-with-an-active-reader) when the numbers explain more
+than another paragraph.
+
+[README](README.md) helps someone decide whether Kuna fits, try it and understand the result. Show
+the defaults that affect the first run and one example of a tradeoff. The
+[documentation index](docs/README.md) routes client authors, operators and contributors to their
+next task. [Contributing](CONTRIBUTING.md) starts a change. Keep core filenames uppercase and use
+lowercase kebab-case for supporting guides.
+
+- **Guides** put prerequisites before commands and observable results after them. Show what to do
+  when the operation fails.
+- **[Configuration](docs/configuration.md)** owns startup syntax, defaults and fixed limits. Keep
+  the reasons behind the accounting rules in Design.
+- **[Design](docs/DESIGN.md)** owns behavior, invariants and tradeoffs. Label unimplemented designs.
+  Keep local mechanics and caller obligations in code and rustdoc.
+- **[Development](docs/DEVELOPMENT.md)** owns contributor commands. **[Testing](docs/TESTING.md)**
+  selects checks and explains what they establish. Keep detailed schedules in tests.
+- **Release notes** identify the tested archive and link to its own instructions. Don't apply an
+  older measurement to a new binary or configuration.
+
+Give each fact one authoritative reference. Repeat the facts readers need to make a decision where
+that decision comes up. For example, show the object limit beside the storage options so readers
+know that a larger store won't accept a larger upload. Link to the full reference.
+
+When a promise, limit, procedure or design changes, update the reference and its summaries together.
+A helper rename or another regression case doesn't need a change report. Repair inbound links when
+moving a section.
+
+### Markdown
+
+Write sentence-case `#` headings that make sense in an outline and match the section below. Start
+procedures with an imperative verb, name the subject of a reference with a concrete noun and
+describe the mechanism or consequence in an explanation. Keep sibling headings parallel when they
+serve the same purpose.
+
+Use language-tagged fences and relative links to the relevant section. Let dprint wrap prose to 100
+columns. Use tables for comparisons and `text` diagrams for short traces. Reserve `<details>` for
+optional material, never prerequisites or warnings.
+
+Use
+[GitHub alerts](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#alerts)
+sparingly, just before the decision they affect. Use `[!NOTE]` for context, `[!TIP]` for a useful
+shortcut and `[!IMPORTANT]` for a prerequisite easy to miss. Use `[!WARNING]` for a likely failure
+and `[!CAUTION]` for an action that can lose data or cause an unintended replacement. Name the risk
+and the safer action. Keep the text useful without color or icons.

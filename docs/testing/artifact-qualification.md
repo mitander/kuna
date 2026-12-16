@@ -13,10 +13,13 @@ GETs and PUTs separately from misses and failures.
 
 Give the consumer five seconds per request, end to end, with no retries. Test backend absence, a
 stalled response and incomplete delivery. When an optional PUT times out, the consumer must keep its
-already available result. Only the server can settle the disk operation. The
-[sustained trial](measurements.md#sustained-trial-result) passed on the tested guest. An
-[installed archive](service-qualification.md#check-an-installed-archive) still needs its own access
-and lifecycle checks.
+already available result. Only the server can settle the disk operation.
+
+> [!NOTE]
+> The [earlier capacity result](measurements.md#sustained-trial-result) predates the separate nginx
+> verifier. Test the current configuration against the criteria below. An
+> [installed archive](service-qualification.md#check-an-installed-archive) also needs its own access
+> and lifecycle checks.
 
 ### Standalone final qualification criteria
 
@@ -24,8 +27,8 @@ The
 [earlier closed-loop trial](https://github.com/mitander/kuna/blob/v0.1.0/docs/testing/measurements.md#baseline-observations-and-decision)
 waited for each batch to finish, so a slow server received less work. This trial schedules arrivals
 independently and tests byte and entry pressure separately. Keep the pass criteria for the
-[standalone service profile](../DESIGN.md#worker-memory-qualification-model) fixed during a run. If
-the profile is untenable, report the failure and change the profile explicitly.
+[standalone service profile](../DESIGN.md#estimating-memory-with-workers-and-buffers) fixed during a
+run. If the profile is untenable, report the failure and change the profile explicitly.
 
 Use Debian 13 x86-64, two CPUs and a demonstrated 2-GiB service memory envelope without swap, local
 ext4 SSD storage and the

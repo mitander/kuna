@@ -80,12 +80,15 @@ class UnixHTTPConnection(http.client.HTTPConnection):
 
 
 class Daemon:
-    """Caller-owned process fixture. Call stop even when start raises."""
+    """Caller-owned process fixture. Call stop even when start raises.
+
+    Pass disk_bytes_max=None to exercise the binary's default instead of the fixture's byte limit.
+    """
 
     def __init__(
         self,
         root: Path,
-        disk_bytes_max: int = 1024 * 1024 * 1024,
+        disk_bytes_max: int | None = 1024 * 1024 * 1024,
         *,
         entries_max: int | None = None,
         startup_attempts: int = 100,
@@ -116,12 +119,9 @@ class Daemon:
             if self.unix_socket is not None
             else [str(self.port)]
         )
-        arguments = [
-            str(binary_path()),
-            str(self.root),
-            *listen_arguments,
-            str(self.disk_bytes_max),
-        ]
+        arguments = [str(binary_path()), str(self.root), *listen_arguments]
+        if self.disk_bytes_max is not None:
+            arguments.append(str(self.disk_bytes_max))
         if self.operator_socket is not None:
             arguments.extend(("--operator-socket", str(self.operator_socket)))
         if self.entries_max is not None:

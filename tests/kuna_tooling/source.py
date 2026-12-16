@@ -1,7 +1,8 @@
 """Inventory and hash qualification inputs relative to the workspace, independent of Git HEAD."""
 
-import hashlib
 from pathlib import Path
+
+from kuna_tooling.evidence_files import EvidenceFiles
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -22,6 +23,13 @@ def source_paths(root: Path) -> list[str]:
         ".coveragerc",
         "xtask/Cargo.toml",
     ]
+
+    # docs-check reads every root and nested guide. The archive template is under xtask/src.
+    docs = root / "docs"
+    if docs.is_symlink():
+        raise ValueError("expected a local documentation directory")
+    input_paths.extend(path.name for path in root.glob("*.md"))
+    input_paths.extend(str(path.relative_to(root)) for path in docs.rglob("*.md"))
 
     input_directories: list[Path] = []
     for package_root in (root / "crates").iterdir():
@@ -56,7 +64,5 @@ def source_paths(root: Path) -> list[str]:
 
 def source_manifest(root: Path) -> str:
     """Hash the maintained input inventory in its workspace-relative manifest format."""
-    return "".join(
-        f"{hashlib.sha256((root / path).read_bytes()).hexdigest()}  {path}\n"
-        for path in source_paths(root)
-    )
+    source = EvidenceFiles(root)
+    return "".join(f"{source.sha256(path)}  {path}\n" for path in source_paths(root))
