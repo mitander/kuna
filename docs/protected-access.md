@@ -5,9 +5,9 @@
 > [guide at the release tag](https://github.com/mitander/kuna/blob/v0.1.0/docs/protected-access.md#use-a-prepared-linux-archive).
 > That archive has neither the separate nginx verifier nor the optional boot units described here.
 
-The nginx gateway terminates TLS. A separate nginx process checks credentials over a private Unix
-socket. The gateway forwards approved requests over two more Unix sockets, one for data and one for
-inspection. The backend has no TCP listener in this configuration.
+Give clients the cache URL and operators a separate inspection URL. Only the nginx gateway listens
+on TCP. It terminates TLS, asks a [second nginx process](gateway.md) to check credentials and
+forwards approved requests to Kuna over private Unix sockets.
 
 - **Foreground:** [prepare storage and sockets](#prepare-storage-and-sockets), then
   [configure nginx](#configure-nginx).
@@ -23,8 +23,7 @@ no proxy.
 The reference system uses Debian 13 x86-64, local ext4 on SSD and nginx 1.26.3. Record package and
 executable digests and
 [recheck affected behavior](testing/service-qualification.md#exercise-protected-tls-and-unix-access)
-after updates. [Design](DESIGN.md#protected-cache-and-operator-access) explains the transport
-choices.
+after updates.
 
 ## Prepare storage and sockets
 
@@ -33,21 +32,24 @@ and a private 0700 nginx instance directory owned by the proxy identity. Only th
 socket group, not end users. Trusted ancestors and ACLs must prevent outsiders from replacing these
 directories or bypassing their permissions. Mode bits alone do not establish cross-identity refusal.
 
-Start the backend with separate data and operator sockets:
+Choose distinct absolute paths for the data and operator sockets. Check that both names are absent
+**before starting Kuna**. A failed bind can come after store recovery. If a name already exists,
+stop and establish who owns it.
 
 ```text
 kuna STORAGE_DIRECTORY --unix-socket DATA_PATH --operator-socket OPERATOR_PATH
 ```
 
-Use distinct absolute socket paths. Before writing the marker, the server checks the _opened_ store
-directory: it must belong to the effective user and deny all group/other access. Each socket parent
-must be a real service-owned directory with the provisioned group, no group write and no access for
-others. At bind time, the server creates each socket without replacing an existing entry, checks its
-group and sets mode 0660 before serving. Omit the operator socket and inspection competes for the
-same connection slots as cache traffic.
+Before writing the marker, the server checks the _opened_ store directory: it must belong to the
+effective user and deny all group/other access. Each socket parent must be a real service-owned
+directory with the provisioned group, no group write and no access for others. At bind time, the
+server creates each socket without replacing an existing entry, checks its group and sets mode 0660
+before serving. Omit the operator socket and inspection competes for the same connection slots as
+cache traffic.
 
-Stale endpoints require manual removal. Prove the old process has retired before removing only its
-endpoint. Never delete storage behind a live owner.
+While the listeners are running, record each socket's device and inode under exclusive control of
+its directory. You'll need that evidence to identify stale names after shutdown. Remove only
+endpoints that you can prove belong to a retired process. Never delete storage behind a live owner.
 
 ## Configure nginx
 
@@ -118,16 +120,16 @@ nginx -e stderr -p /absolute/instance/ -c nginx.conf -t &&
 ```
 
 Keep both processes in the foreground without a supervisor inside nginx or hot reload. The
-[gateway limits](DESIGN.md#protected-cache-and-operator-access) reserve one operator check, not CPU.
-If a process fails, stop its counterpart. An unavailable verifier can produce HTTP 500 or a closed
+[gateway limits](gateway.md#what-the-gateway-waits-for) reserve one operator check, not CPU. If a
+process fails, stop its counterpart. An unavailable verifier can produce HTTP 500 or a closed
 connection, never anonymous fallback.
 
 ### Rotate credentials
 
-Stop and reap the gateway, then the verifier. Confirm the socket is gone, regenerate the affected
-files while preserving writers in both cache files, validate and restart. This interrupts clients.
-It does not roll back issued writes or make a lost PUT reply safe to retry. Keep credentials out of
-source, URLs, command arguments, logs and captures.
+Stop and reap the gateway, then the verifier. Confirm the verifier socket is gone, regenerate the
+affected files while preserving writers in both cache files, validate and restart. This interrupts
+clients. It does not roll back issued writes or make a lost PUT reply safe to retry. Keep
+credentials out of source, URLs, command arguments, logs and captures.
 
 ## Connect clients and operators
 
@@ -151,11 +153,13 @@ curl --silent --show-error --fail --connect-timeout 1 --max-time 3 \
 
 Replace the address and paths for the provisioned instance. The netrc file contains the operator
 principal and password and must deny group/other access. A nonzero exit means unavailable or
-refused, not a healthy empty capture. HTTP 200 means complete inspection, not necessarily readiness.
+refused, not a healthy empty capture. Require a complete response. HTTP 200 alone doesn't tell you
+whether Kuna can accept more work.
 
 Read `readiness`, `data_admission_open`, `close_debt` and `operator`. The
-[readiness reference](DESIGN.md#readiness) defines their limits. Check schema version, process and
-event positions before combining pages. Each `?slot=N` request is a separate observation.
+[readiness reference](DESIGN.md#readiness) defines their limits. Each `?slot=N` request is a new
+observation. Follow the [schema and event counter rules](DESIGN.md#inspection-schema) before
+combining pages.
 
 <a id="diagnose-pressure"></a>
 
@@ -181,6 +185,11 @@ doesn't diagnose disk failure or justify a restart. For a gateway timeout, see
 Use the guide in your archive's `source/docs/`. A development build can report the same version as
 [the published release](releases/0.1.0.md) but require different units. This procedure assumes both
 nginx templates and the backend, verifier and gateway units. Boot files are optional.
+
+[Verify the archive](#verify-and-unpack) →
+[prepare the layout](#prepare-directories-accounts-and-systemd-units) →
+[start and check](#start-and-verify-the-service) → [restart](#stop-and-restart). Only then consider
+[automatic startup](#enable-startup-at-boot) or [replacement](#replace-recover-and-remove).
 
 Use a disposable host. Supply nginx, certificates, passwords and clients separately. The
 [installed-package test](testing/service-qualification.md#check-an-installed-archive) uses Debian
@@ -233,9 +242,9 @@ permissive mode. Do not point this trial at valuable data.
 | `/etc/systemd/system/kuna.service`, `kuna-verifier.service`, `kuna-proxy.service` | root, 0644                                      | Administrator-installed copies of the templates.                                                      |
 
 Provision distinct non-root service identities `kuna` and `kunaproxy`, without interactive logins.
-Only the proxy joins `kuna-edge`, apart from Kuna's service process using that socket group. End
-users never join it. Provision storage and runtime paths as real directories with the table's
-ownership and modes. Inspect ACLs and ancestors too. The units intentionally do not use
+The backend unit runs with `kuna-edge` as its group. Only `kunaproxy` needs supplementary
+membership. End users never join it. Provision storage and runtime paths as real directories with
+the table's ownership and modes. Inspect ACLs and ancestors too. The units intentionally do not use
 `StateDirectory=`, `RuntimeDirectory=` or cleanup hooks: those can change existing ownership or
 remove endpoints. A missing runtime directory or stale socket fails startup instead of silently
 repairing an unproven owner.
@@ -291,10 +300,10 @@ unchanged template or an absent file must fail before recovery.
 
 Render both templates under `/etc/kuna/proxy/` using the [placeholder table](#configure-nginx). Use
 `/etc/kuna/proxy/verifier/check.sock` in both, and `/run/kuna/data.sock` and
-`/run/kuna/operator.sock` for the upstreams. Keep both TLS binds explicitly on loopback for the
-initial trial. Provision the certificate/key and account files using the existing procedure.
-Preserve the profile's framing, connection closure, streaming and no-retry settings. Its existing
-numerical proxy limits are component inputs, not measured package capacity.
+`/run/kuna/operator.sock` for the upstreams. For this trial bind the cache to `127.0.0.1:18443` and
+the operator listener to `127.0.0.1:19443`. Provision the certificate/key and account files using
+the existing procedure. Preserve the profile's framing, connection closure, streaming and no-retry
+settings. Its existing numerical proxy limits are component inputs, not measured package capacity.
 
 Both nginx units expect the separately verified executable at `/usr/sbin/nginx`. Adjust validation
 and startup in both units together if needed, recording the changed digests. The verifier unit also
@@ -312,17 +321,16 @@ sudo systemd-analyze verify /etc/systemd/system/kuna.service \
 ```
 
 Keep service enablement at boot off for this trial. The runtime directory is provisioned manually.
-None of the manual units requires the optional boot files. Start the gateway, not the static
-verifier unit. The gateway pulls it in and waits for the private challenge check.
+None of the manual units requires the optional boot files.
 
 <a id="start-inspect-and-stop"></a>
 
 ### Start and verify the service
 
-This checkout-free trial stores known bytes. It does not demonstrate useful application reuse. After
-the layout, certificate and account provisioning above, write the settings from the
-[installed capacity trial](testing/service-qualification.md#loopback-and-two-host-trial-results) to
-`/etc/kuna/capacity.env` as root, mode 0644:
+After provisioning the layout, certificate and accounts, write these settings to
+`/etc/kuna/capacity.env` as root, mode 0644. They match the
+[standalone capacity profile](testing/artifact-qualification.md#standalone-final-qualification-criteria).
+This short byte comparison doesn't measure capacity or application reuse.
 
 ```text
 KUNA_ENTRIES_MAX=256
@@ -331,20 +339,32 @@ KUNA_CORE_POOL_BYTES_MAX=67108864
 ```
 
 Keep at least 1 GiB of physical space and 1,000 free inodes **in addition to** what the trial
-consumes. The 1 GiB logical limit does not reserve this headroom. Render the proxy's data and
-operator listeners on `127.0.0.1:18443` and `127.0.0.1:19443`, respectively. From the archive's
-`source/` directory, use the earlier configuration procedure to prepare its private files. Run nginx
-validation as `kunaproxy`, with its provisioned socket group. Then start the installed units:
+consumes. The 1 GiB logical limit does not reserve this headroom. Run nginx validation as
+`kunaproxy`, with its provisioned socket group.
+
+> [!WARNING]
+> Before each backend start, exclude competing launches and verify that `/run/kuna` is a real, empty
+> `kuna:kuna-edge` directory, mode 2750, without unexpected access or default ACLs. Stop on any
+> conflict or uncertainty. The manual unit has no
+> [boot preflight](gateway.md#why-a-bind-failure-comes-too-late). Recovery can change the store
+> before a socket bind fails.
+
+Start only the gateway. It pulls in Kuna and the verifier and waits for the verifier's private
+challenge check. If startup fails, inspect all three units and the remaining socket names before
+attempting another start.
 
 ```sh
-sudo systemctl daemon-reload
-sudo systemctl start kuna.service
-sudo systemctl start kuna-proxy.service
+sudo systemctl daemon-reload && sudo systemctl start kuna-proxy.service
 ```
 
 `Type=exec` confirms launch, not recovery. Use the
 [inspection command](#connect-clients-and-operators) on port **19443**. Check `readiness` and
 `data_admission_open`, not just `systemctl is-active` or a 200.
+
+After **each** successful start, record the device and inode of `data.sock`, `operator.sock` and
+`verifier/check.sock` while their listeners own them and you have exclusive control of the
+directories. Keep that evidence with the service invocation. After stopping, the names alone can't
+tell you which sockets are safe to remove.
 
 In a private administrator-owned trial directory, prepare `ca.pem` and three mode-0600 netrc files:
 `writer.netrc`, `reader.netrc` and `operator.netrc`. Each contains
@@ -387,8 +407,9 @@ retention. These steps check stored bytes, not application reuse.
 ### Stop and restart
 
 > [!CAUTION]
-> A stop request doesn't prove the processes exited. Until you verify retirement, don't switch the
-> release symlink, clear sockets or touch storage.
+> Before stopping, make sure you have [identified the live sockets](#start-and-verify-the-service)
+> for this invocation. A stop request doesn't prove the processes exited. Until you verify
+> retirement, don't switch the release symlink, clear sockets or touch storage.
 
 Stop the gateway before the verifier and Kuna:
 
@@ -407,10 +428,9 @@ but stopping doesn't tell a client whether its last PUT succeeded.
    the store or any endpoint.
 2. Inspect the entire runtime directory and the verifier's private socket path. nginx normally
    removes `check.sock`, but a crash can leave it on disk even across reboot.
-3. Match each remaining socket to this invocation, for example by device and inode recorded while
-   the listener owned it under exclusive control of the directory. Name, type and owner alone aren't
-   proof. If any identity is uncertain or an entry is unexpected, leave everything in place and
-   investigate. Otherwise remove only the proven retired sockets.
+3. Match each remaining socket to this invocation using the evidence recorded while it was running.
+   Name, type and owner alone aren't proof. If any identity is uncertain or an entry is unexpected,
+   leave everything in place and investigate. Otherwise remove only the proven retired sockets.
 4. After a manual installation's reboot, recreate the absent runtime directory with the
    [specified ownership and mode](#prepare-directories-accounts-and-systemd-units). Repeat the
    [start and readiness checks](#start-and-verify-the-service). Check retention with GET, not PUT.
@@ -421,11 +441,11 @@ but stopping doesn't tell a client whether its last PUT succeeded.
 
 Use only an archive with the optional boot units and verifier. Start with a working manual
 installation, trusted `/run` and exclusive control of the service identities. The
-[installed boot trial](testing/service-qualification.md#check-installed-boot) identifies the tested
-archive. Record a successful protected PUT and GET and keep the expected bytes and trusted CA
-outside `/run`. The drop-in runs the selected release's read-only
-[`check_runtime.py`](../config/check_runtime.py) with Debian's `/usr/bin/python3`. Don't copy the
-script into the service-owned runtime directory.
+[earlier boot trial](testing/earlier-results.md#installed-boot-before-the-separate-verifier) used an
+unpublished archive without the separate verifier. Check this installation independently. Record a
+successful protected PUT and GET and keep the expected bytes and trusted CA outside `/run`. The
+drop-in runs the selected release's read-only [`check_runtime.py`](../config/check_runtime.py) with
+Debian's `/usr/bin/python3`. Don't copy the script into the service-owned runtime directory.
 
 From the verified archive's `source/`, install the optional units as root. First check that no
 existing preparer, drop-in or enablement belongs to another installation. The following commands
@@ -459,12 +479,25 @@ the store.
 
 ### Replace, recover and remove
 
-Verify and stage a replacement in a new immutable release directory before stopping anything. Retain
-the previous archive, effective configuration and hashes. Stop and prove retirement as above. With
-all three processes gone, select the new release using a temporary root-owned symlink in `/opt/kuna`
-and an atomic same-directory rename over `current`. Never overwrite a running executable in place.
-Keep `/var/lib/kuna`, identities, credentials and capacity settings unchanged. Clear only the proven
-retired endpoints, start and check protected readiness, then run the selected client's checks.
+Verify and stage the replacement in a new immutable release directory before stopping anything. For
+the **same-archive trial**, use a fresh `/opt/kuna/releases/ARCHIVE_SHA256-replacement-trial/` with
+the actual digest in the name. Follow the
+[staging steps](#prepare-directories-accounts-and-systemd-units) with that destination, **without**
+creating or changing `current`. Verify the staged checksums, executable and ownership before
+switching. Never reuse an existing destination.
+
+Retain the previous archive, effective configuration and hashes. Stop and prove retirement as above.
+With all three processes gone, select the new release using a temporary root-owned symlink in
+`/opt/kuna` and an atomic same-directory rename over `current`. Never overwrite a running executable
+in place. Keep `/var/lib/kuna`, identities, credentials and capacity settings unchanged. Clear only
+the proven retired endpoints. Follow [startup](#start-and-verify-the-service) through readiness and
+socket identification. **Stop before the first PUT.**
+
+Get the live `MainPID` of `kuna.service`. Check that `/proc/<MainPID>/exe` and `bin/kuna` in the
+**new release directory** refer to the same device and inode. Don't compare through `current` or
+rely on matching hashes. Both copies in the same-archive trial have identical bytes. Once you've
+verified the running executable, repeat the reader GET and byte comparison without another PUT. Then
+run the selected client's checks.
 
 If verification or staging fails, leave `current` alone. If startup fails, inspect configuration,
 ownership, storage and the retained logs. Don't delete the store, create a marker by hand,

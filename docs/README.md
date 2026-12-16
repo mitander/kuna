@@ -1,39 +1,56 @@
 # Kuna documentation
 
-[Try Kuna locally](../README.md#quick-start) to store, replace and inspect an artifact. These guides
-describe this checkout. For a downloaded archive, use its bundled operator guide or the
-[0.1.0 release notes](releases/0.1.0.md).
+[Try Kuna locally](../README.md#quick-start) to store two versions of an artifact, inspect what they
+cost and fetch the second version after restart. These guides describe **this checkout**. For the
+published Linux archive, use the [0.1.0 guide and results](releases/0.1.0.md). It uses a different
+nginx setup.
 
-## Write a client
+<a id="write-a-client"></a>
 
-- [Cache a generated artifact](client.md): choose the key before doing the work, validate a hit and
-  handle a lost PUT reply.
-- [Check the HTTP protocol](DESIGN.md#http-protocol): routes, methods and framing. See
-  [request limits](configuration.md#fixed-limits) and
-  [what failures mean](DESIGN.md#what-failures-mean-for-clients-and-the-server) for rejected or
-  interrupted requests.
-- [Try sccache](sccache.md): check for compiler hits after a clean rebuild.
+## Use the cache
+
+- **I generate an artifact.** [Write a client](client.md). Start with a key you can compute before
+  doing the work. Check the [HTTP protocol](DESIGN.md#http-protocol) and
+  [failure cases](DESIGN.md#what-failures-mean-for-clients-and-the-server) when handling replies.
+- **I compile Rust.** [Try a clean rebuild with sccache](sccache.md). A compiler hit and a faster
+  build are [different results](DESIGN.md#why-sccache-remains-experimental).
+- **I need to know if caching helps.**
+  [Compare with an uncached run](testing/artifact-qualification.md#qualify-a-selected-artifact-client).
+  Include the cost of a failed lookup, not just a warm hit.
 
 ## Run a cache
 
-| I want to…                              | Start here                                                                                                                                            |
-| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Choose a directory and listener         | [Startup options](configuration.md#startup-options)                                                                                                   |
-| Set capacity                            | [Defaults and bounds](configuration.md#capacity) · [Size a store](configuration.md#size-a-store)                                                      |
-| Share a cache across machines           | [Protected access](protected-access.md)                                                                                                               |
-| Check availability                      | [Inspect the service](protected-access.md#connect-clients-and-operators) · [Readiness](DESIGN.md#readiness)                                           |
-| Investigate a 507                       | [Diagnose resource pressure](protected-access.md#diagnose-storage-and-resource-pressure) · [Storage accounting](DESIGN.md#logical-storage-accounting) |
-| Restart or replace an installed service | [Stop and restart](protected-access.md#stop-and-restart) · [Replace or remove](protected-access.md#replace-recover-and-remove)                        |
+| Task                                        | Start here                                                                                                                                                      |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Choose a directory, endpoint and capacity   | [Startup options](configuration.md#startup-options) · [Size a store](configuration.md#size-a-store) · [Fixed limits](configuration.md#fixed-limits)             |
+| Share a cache across machines               | [Protected access](protected-access.md) · [Client and operator roles](protected-access.md#connect-clients-and-operators)                                        |
+| Check whether the service is accepting work | [Inspect the service](protected-access.md#connect-clients-and-operators) · [Readiness states](DESIGN.md#readiness)                                              |
+| Investigate a 507 with free disk space      | [Diagnose resource pressure](protected-access.md#diagnose-storage-and-resource-pressure) · [What counts against capacity](DESIGN.md#logical-storage-accounting) |
+| Restart or replace an installed service     | [Stop and restart](protected-access.md#stop-and-restart) · [Replace or remove](protected-access.md#replace-recover-and-remove)                                  |
 
-## Change Kuna
+## Read the code
 
-Start with [Contributing](../CONTRIBUTING.md) to prepare a change for review.
+Start with [one PUT](DESIGN.md#follow-a-put-in-the-source). The same operation crosses three Rust
+crates. Pick the question you're trying to answer:
 
-- [Design](DESIGN.md) explains publication, resource ownership and recovery.
-- [Development](DEVELOPMENT.md) covers setup, focused commands and packaging.
-- [Testing](TESTING.md#required-checks-for-a-change) lists the checks and review each change needs.
-- [Style](../STYLE.md) covers code, rustdoc and Markdown.
+| Question                               | Design                                                                           | Implementation and tests                                                                                                                         |
+| -------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Which version can a reader see?        | [Replacement with an active reader](DESIGN.md#replacement-with-an-active-reader) | [Core transitions](../crates/kuna-core/src/transitions.rs) · [Reader histories](../crates/kuna-server/src/simulation/reads.rs)                   |
+| Can another request use this key yet?  | [Namespace fences](DESIGN.md#namespace-fences)                                   | [Engine operations](../crates/kuna-engine/src/operation.rs) · [Conflicting jobs](../crates/kuna-server/src/simulation/namespace.rs)              |
+| Who finishes a write after disconnect? | [Disk jobs and the HTTP driver](disk-jobs.md)                                    | [Completion routing](../crates/kuna-server/src/server/jobs.rs) · [Worker tests](../crates/kuna-server/src/server/native_tests/workers.rs)        |
+| What survives a crash?                 | [Storage and recovery](DESIGN.md#storage-ownership-and-recovery)                 | [Files](../crates/kuna-server/src/files.rs) · [Restart during replacement](../crates/kuna-server/src/server/native_tests/workers/replacement.rs) |
+
+<a id="change-kuna"></a>
+
+## Change and test Kuna
+
+[Contributing](../CONTRIBUTING.md) covers a change from setup to review. Use
+[Development](DEVELOPMENT.md) for commands, [Testing](TESTING.md#required-checks-for-a-change) to
+choose checks and [Style](../STYLE.md) for code and documentation.
 
 To investigate a failure, [replay a simulation](testing/simulation.md#replay-a-failure),
 [diagnose a PUT timeout](testing/measurements.md#diagnose-a-put-timeout) or
-[read qualification results](testing/evidence.md#read-completed-results).
+[read a run's evidence](testing/evidence.md#read-completed-results). For a performance claim,
+[choose a workload](testing/measurements.md) before comparing numbers. The
+[earlier results](testing/earlier-results.md) identify which experiments used a different client,
+binary or proxy configuration.

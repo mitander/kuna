@@ -1,7 +1,9 @@
 # Development
 
-The server is Rust. The executable, sccache and benchmark harnesses use standard-library Python.
-Node runs Pyright. Neither Python nor Node ships with the server.
+To [run Kuna from source](../README.md#start-kuna), you only need the Rust build tools. To change
+it, you'll also need Python for the executable tests, client builds and benchmarks, and Node for
+Pyright. The server doesn't need either runtime. The optional
+[installed service checks](gateway.md#installed-boot-and-restart) use the host's Python.
 
 ## Setup
 
@@ -24,6 +26,9 @@ still install a missing toolchain _before_ xtask starts. Set `RUSTUP_AUTO_INSTAL
 fail instead. [Coverage and mutation testing](testing/diagnostics.md) have separate setup commands.
 
 ## Edit and check
+
+Working on one crate? Use the [source map](README.md#read-the-code) to find its tests and the
+focused commands below while editing. For the ordinary offline check, run:
 
 ```sh
 cargo xtask fmt
@@ -160,8 +165,9 @@ Start with [Linux qualification](TESTING.md#run-linux-qualification) for the rel
 [measurements](testing/measurements.md) for a benchmark. Each new application needs its own
 [reference workload](testing/artifact-qualification.md#qualify-a-selected-artifact-client).
 
-The checkout tooling lives under `tests/kuna_tooling/`. Start with the
-[client journey](../tests/kuna_tooling/client/journey.py) or
-[HTTP campaign](../tests/kuna_tooling/benchmark/campaign.py) for execution order, and with
-[the evidence checkers](testing/evidence.md#keep-acceptance-independent-of-the-workload) for what
-counts as a pass. The sustained capacity trial is an opt-in part of the benchmark.
+To trace a run, start at [`QualificationRun.execute`](../tests/kuna_tooling/run.py). It saves the
+executable and selects the phases. The [client journey](../tests/kuna_tooling/client/journey.py) or
+[HTTP campaign](../tests/kuna_tooling/benchmark/campaign.py) decides what to run next. If a result
+looks too good, check
+[who decides it counts](testing/evidence.md#keep-acceptance-independent-of-the-workload). The
+workload doesn't get to grade itself.

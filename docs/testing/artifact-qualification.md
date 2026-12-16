@@ -1,8 +1,11 @@
 # Artifact qualification
 
-A byte-for-byte match proves the cache returned the stored artifact. It doesn't prove the client
-should use that artifact instead of recomputing it. Use a GET/PUT consumer with known bytes for the
-storage test. Use the application and its own uncached reference for the reuse test.
+Suppose a worker downloads exactly the API index another worker uploaded. The storage test passes.
+Now change the generator and offer the old index again. If the build uses it, the client test fails.
+
+Use a [consumer with known bytes](#qualify-the-standalone-artifact-api) to check storage. Use the
+[real application and an uncached reference](#qualify-a-selected-artifact-client) to check reuse.
+Passing the first test can't tell you whether the second saves any work.
 
 ## Qualify the standalone artifact API
 
@@ -15,29 +18,26 @@ Give the consumer five seconds per request, end to end, with no retries. Test ba
 stalled response and incomplete delivery. When an optional PUT times out, the consumer must keep its
 already available result. Only the server can settle the disk operation.
 
-> [!NOTE]
-> The [earlier capacity result](measurements.md#sustained-trial-result) predates the separate nginx
-> verifier. Test the current configuration against the criteria below. An
-> [installed archive](service-qualification.md#check-an-installed-archive) also needs its own access
-> and lifecycle checks.
+The [earlier capacity result](earlier-results.md#standalone-capacity-before-the-separate-verifier)
+predates the separate nginx verifier. The criteria below are targets for the current configuration,
+not measured performance. An
+[installed archive](service-qualification.md#check-an-installed-archive) also needs its own access
+and lifecycle checks.
 
 ### Standalone final qualification criteria
 
-The
-[earlier closed-loop trial](https://github.com/mitander/kuna/blob/v0.1.0/docs/testing/measurements.md#baseline-observations-and-decision)
-waited for each batch to finish, so a slow server received less work. This trial schedules arrivals
-independently and tests byte and entry pressure separately. Keep the pass criteria for the
-[standalone service profile](../DESIGN.md#estimating-memory-with-workers-and-buffers) fixed during a
+[Schedule arrivals independently](measurements.md#run-the-sustained-capacity-trial) so a slow server
+doesn't get less work. Test byte and entry pressure separately. Keep the criteria fixed during a
 run. If the profile is untenable, report the failure and change the profile explicitly.
 
 Use Debian 13 x86-64, two CPUs and a demonstrated 2-GiB service memory envelope without swap, local
 ext4 SSD storage and the
-[protected nginx 1.26.3/cost-12 profile](../DESIGN.md#protected-cache-and-operator-access). The
-configured limits remain 256 entries, 1 GiB logical storage and 64 MiB Core pools. The qualified
-consumer body range is 0 through 8 MiB. The protocol's existing 64-MiB acceptance ceiling is not a
-qualified latency promise for larger bodies. Use the existing native/executable boundary cases for
-empty and maximum framing. Four simultaneous data operations are the claimed workload, not an
-arbitrary-client saturation guarantee.
+[protected nginx 1.26.3/cost-12 profile](../protected-access.md#configure-nginx). The configured
+limits remain 256 entries, 1 GiB logical storage and 64 MiB Core pools. The qualified consumer body
+range is 0 through 8 MiB. The protocol's existing 64-MiB acceptance ceiling is not a qualified
+latency promise for larger bodies. Use the existing native/executable boundary cases for empty and
+maximum framing. Four simultaneous data operations are the claimed workload, not an arbitrary-client
+saturation guarantee.
 
 Run three fresh-store repetitions, with two distinct ten-minute steady windows per repetition:
 
@@ -87,8 +87,9 @@ none of these runs tests application reuse.
 
 ## Qualify a selected artifact client
 
-There isn't a second application suite yet. To qualify one, supply its workload, its reference
-outputs and the following checks:
+The [sccache suite](client-qualification.md) exercises a real compiler. The
+[API index](../client.md) is a worked example, not a second tested application. To qualify a new
+client, supply its workload, its reference outputs and these checks:
 
 1. Declare canonical source/recipe identity, envelope schema, trust/scope and refresh rules, plus an
    absolute whole-operation time budget and cost allowance. Use the existing object route and a

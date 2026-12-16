@@ -1,9 +1,15 @@
 # Measurements and experiments
 
-Two runs are useful for different reasons. The ordinary HTTP benchmark measures transfer, eviction
-pressure and inspection overhead. The sustained trial asks whether a full cache can keep serving the
-_scheduled_ reads and writes without losing recent results. A fast 507 looks good in a latency
-histogram unless you count the failures separately.
+A fast 507 looks good in a latency histogram unless you count the failures separately. Even a run
+with no errors can flatter a slow server if the client politely waits for it to catch up.
+
+| Question                                                | Run                                                  | How requests arrive                                     |
+| ------------------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------- |
+| What does a transfer, eviction or inspection cost?      | [HTTP benchmark](#run-an-experiment)                 | The next batch waits for the slowest request.           |
+| Can a full cache keep up without losing recent results? | [Sustained trial](#run-the-sustained-capacity-trial) | A new operation is due every half second, ready or not. |
+
+For published numbers, [compare releases](#compare-releases). For a stuck upload,
+[diagnose a PUT timeout](#diagnose-a-put-timeout). Neither benchmark runs a compiler.
 
 ## Run an experiment
 
@@ -104,56 +110,20 @@ proxy shutdown tells you which worker stalled or whether its disk operation fini
 
 ### How a storage stall produced two PUT 504s
 
-The experiment predates [PUT read-ahead](../DESIGN.md#http-continuations-and-passive-maintenance).
-While a setup or body write was pending, the HTTP driver stopped reading that upload. Once the
-upstream socket filled, nginx couldn't forward more bytes. Delayed read-ahead can give nginx room to
-send during a short stall. Once that allowance runs out, the same backpressure can return.
+In an [instrumented run](earlier-results.md#two-puts-outlived-their-504s), the driver stopped
+reading each socket during a private setup or write. Once the socket filled, nginx couldn't forward
+more bytes. The workers finished **more than four seconds after** the 504s. Neither upload reached
+publication.
 
-The experiment instrumented Kuna and nginx on a Debian 13 guest with two vCPUs, 2 GiB RAM, no swap
-and an ext4 store. It sent four 4,194,256-byte PUTs at a time. Every ten seconds another process
-started rewriting a separate 768 MiB file and called `fdatasync` after the last write. Diagnostic
-logs stayed on tmpfs. The worker and timer traces below aren't part of `capacity-diagnostic`.
-
-The verifier accepted all four requests in one batch. Two returned 201. For the other two, the HTTP
-driver observed queued input while these disk operations were still running:
-
-| Pending operation                      | Body bytes Kuna had read | Time in worker | Time from nginx expiry to worker completion |
-| -------------------------------------- | -----------------------: | -------------: | ------------------------------------------: |
-| Write an 8 KiB chunk                   |                2,179,072 |        6.642 s |                                     4.686 s |
-| Create and initialize the private file |                    8,037 |        6.484 s |                                     4.484 s |
-
-Repeated samples showed two disk workers waiting in the filesystem journal routine
-`do_get_write_access`. For each failed PUT, nginx returned from `epoll_wait` with no ready events,
-checked the still-active two-second send timer just past its deadline and returned 504. The
-coordinator applied both results within 0.032 ms of worker completion. Neither upload reached
-publication. Measuring only until disconnect would miss most of the time the workers spent on these
-jobs.
-
-The inline-authentication run completed 256 PUTs. The separate-verifier run stopped after 74
-successes and two 504s. The write schedule matched, but the longest `fdatasync` took 1.889 s in the
-first run and 7.420 s in the second. The same four keys didn't encounter a burst in the first run.
-This explains the two observed failures. It doesn't rank the profiles, identify the cause of earlier
-504s without timer traces or qualify either profile.
+[Delayed read-ahead](../disk-jobs.md#why-wait-before-reading-ahead) now buys room during a short
+stall. Once the allowance runs out, the same backpressure can return. A 504 without a trace doesn't
+identify the cause.
 
 ### Sustained trial result
 
-This result predates the separate verifier. It does not qualify the two-process nginx profile.
-
-With publication-order eviction, the tested standalone profile passed on a Debian 13 x86-64 guest
-with two vCPUs, 2 GiB RAM, no swap and SSD-backed ext4. All 7,200 steady operations and all 96 final
-retention reads returned the expected outcomes and bytes. Nine process-crash restarts preserved the
-settled files and index. Before any fresh write, all 1,752 reads of recovered values returned their
-expected bytes. The protected transport suite also passed all 13 cases on matching inputs.
-
-Across the six windows, the highest successful GET p99 was 1.049 s and PUT p99 was 0.456 s. The
-slowest successful steady operation took 1.303 s. Peak window-average CPU was 0.745 cores and summed
-RSS high-water stayed below 15 MiB. The slowest protected inspection took 0.503 s. This result
-covers this workload on this guest, not a host minimum, installed service or application
-integration.
-
-Qualification source manifest SHA-256:
-`e00c6acee130dacd3164b20ff04162903a84f3c884e297478da704e7681e81f6`. Tested executable SHA-256:
-`ecff7c8ccb4d3a1dfafad14051b9fbeb688024a689e420de91f28bdfd01907b5`.
+The [earlier standalone run](earlier-results.md#standalone-capacity-before-the-separate-verifier)
+met the offered load under byte and entry pressure. It predates the separate verifier and doesn't
+qualify the current profile or an installed archive.
 
 ## HTTP workloads
 
@@ -218,11 +188,10 @@ conditions. For 1.0, use the
 the exact distribution. Passing that gate and getting faster than a previous release are two
 different results.
 
-## Backend comparisons
+<a id="backend-comparisons"></a>
 
-To recommend Kuna over another backend, run both on matched workloads with the same budgets and
-decide in advance what difference would matter. This HTTP benchmark has no competing backend or
-compiler in it.
+To compare backends, run both on matched workloads with the same budgets. Decide in advance what
+difference would matter. The HTTP benchmark doesn't run a competing backend.
 
 ## Measurement interpretation
 
@@ -230,9 +199,6 @@ compiler in it.
 
 Each timing group covers different work:
 
-- **Client build time** includes Cargo/compiler work after sccache starts. It excludes target
-  removal, output checks, stats settlement and shutdown. That timer cannot establish the whole-build
-  outage allowance, which also counts startup and the other costs described above.
 - **Transfer time** includes connection setup, HTTP, streaming, client hashing/validation and Python
   threads.
 - **Preparation** happens before transfer timing: payloads, expected digests and GET population.
@@ -245,9 +211,10 @@ The HTTP benchmark retains process CPU, RSS and lifetime high-water observations
 clock ticks that distort short windows. These measurements and worker occupancy can help explain
 load, but do not identify a server bottleneck on their own.
 
-Client qualification reports command elapsed times and HTTP traces, not process-tree CPU/RSS. These
-are diagnostic observations, not a client-performance comparison. A client-performance claim needs a
-selected experiment with matched inputs and explicit observation costs.
+[Client qualification](client-qualification.md) reports command times and HTTP traces, not
+process-tree CPU/RSS. Its build timer covers Cargo/compiler work after sccache starts. It excludes
+target removal, output checks, stats settlement and shutdown. It can't establish the
+[whole-build allowance](../DESIGN.md#whole-build-outage-allowance).
 
 ### Allocation counts and page-cache state
 

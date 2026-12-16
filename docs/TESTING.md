@@ -5,7 +5,9 @@ descriptor, released the wrong reader's pin or counted the old version as free s
 are different tests. Use the [check table](#required-checks-for-a-change) for the commands. To
 decide where a regression belongs, see [what the tests establish](#what-the-tests-establish).
 
-Run checkout commands from the repository root after [setup](DEVELOPMENT.md#setup).
+Run checkout commands from the repository root after [setup](DEVELOPMENT.md#setup). If you're
+reading someone else's result, [check what they ran](testing/evidence.md#read-completed-results)
+before drawing conclusions.
 
 ## Required checks for a change
 
@@ -82,16 +84,15 @@ requirements separately on the target host.
 ## Independent expectations
 
 Don't ask the code that picked a victim which value should survive. Derive the expected inventory
-from the workload, not the operations that happened to complete. Two matching but empty output
-directories don't establish compiler correctness. Share configuration and transport, not production
-answers.
+from the workload, not the operations that happened to complete. Share configuration and transport,
+not production answers.
 
-Challenge the checker with a plausible wrong answer: same-length wrong bytes, swapped versions or a
-credit released while another job still owns it. A balanced byte total can hide the wrong owner.
-Make the test reach the interval it claims to check. Feeding the oracle a forged observation tests
-the oracle. Mutating the implementation can separately show the mistake is reachable. A production
-assertion firing isn't independent detection. See
-[checking the checkers](testing/evidence.md#keep-acceptance-independent-of-the-workload).
+Try a plausible wrong answer. Swap two versions of equal length. The byte total still balances. Does
+your test notice?
+[Feeding the checker a forged observation](testing/evidence.md#keep-acceptance-independent-of-the-workload)
+tests the checker.
+[Mutating the implementation](testing/diagnostics.md#challenge-accounting-and-ownership-tests) can
+separately show the mistake is reachable.
 
 ## Inspect an upload after cancellation
 
@@ -193,18 +194,14 @@ source changes, run it again. Linux jobs retain results and failure logs for sev
 
 ## Maintained qualification scope
 
-The [artifact API](testing/artifact-qualification.md) qualifies with a reproducible byte-storage
-consumer. For compiler caching, the [sccache client journey](testing/client-qualification.md) checks
-reuse and compares restored outputs with uncached builds. The
-[whole-build outage allowance](DESIGN.md#whole-build-outage-allowance) applies separately to
-fallback. [Installed service checks](testing/service-qualification.md) must use the exact supplied
-artifact. Access-boundary changes need transport/roles, the protected released-client journey and
-separate local identities. The last needs a separately authorized environment.
+The [artifact API trial](testing/artifact-qualification.md) checks known bytes at a fixed offered
+load. The [ordinary HTTP benchmark](testing/measurements.md#http-workloads) measures costs without a
+numerical speed threshold. Neither tells you whether a build got faster.
 
-HTTP benchmarks measure transfer, pressure and inspection costs. There's no numerical speed gate on
-the ordinary benchmark. Use matched comparisons to make performance recommendations. For the
-sustained trial, use its
-[fixed acceptance criteria](testing/artifact-qualification.md#standalone-final-qualification-criteria).
+The [sccache journey](testing/client-qualification.md) checks restored outputs against uncached
+builds. Its fault probes don't establish the
+[whole-build outage allowance](DESIGN.md#whole-build-outage-allowance). For an installation claim,
+[test the exact archive](testing/service-qualification.md#check-an-installed-archive).
 
 [Coverage and mutation](testing/diagnostics.md) and the
 [operator diagnosis exercise](testing/service-qualification.md#practice-diagnosing-resource-pressure)

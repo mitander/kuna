@@ -60,10 +60,12 @@ and stacks.
 
 ### Size a store
 
-Budget for the number of files **and** their combined lengths. Each object needs a slot and its body
-length plus 48 bytes. With the defaults, 256 small files can fill every slot while leaving most of
-the byte budget free. Conversely, sixteen 64 MiB bodies won't fit in 1 GiB once you include their
-envelopes.
+Sixteen 64 MiB objects in a 1 GiB cache? You're **768 bytes short**. Every body needs a 48-byte
+envelope, even an empty one. And each file takes an entry slot, so 256 tiny files can fill the
+default store with almost all its byte budget left.
+
+Size for both limits. Count the largest set of files you need at once, then add 48 bytes per file to
+their combined body lengths.
 
 Allow space for uploads and [overlapping versions](DESIGN.md#replacement-with-an-active-reader).
 Kuna can evict older publications to make room, but an open reader can keep an old file charged. The

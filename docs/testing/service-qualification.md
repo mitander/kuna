@@ -5,12 +5,16 @@ library in an archive, a misinstalled unit or a socket an outsider can open. Run
 from the repository root after [setup](../DEVELOPMENT.md#setup). Guest checks use transferred
 artifacts, not a checkout.
 
-- [Test a supplied executable](#test-an-existing-binary) without rebuilding it.
-- [Check an installed archive](#check-an-installed-archive) in a separately authorized fresh guest.
-- [Exercise protected access](#exercise-protected-tls-and-unix-access), including transport, client
-  and separate-identity observations.
-- Use the [operator diagnosis exercise](#practice-diagnosing-resource-pressure) only when explicitly
-  selected.
+| Question                                                                 | Check                                                                                  | What you still don't know                          |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| Does this executable serve the expected bytes?                           | [Test the binary](#test-an-existing-binary)                                            | Whether the units and permissions work             |
+| Can I install, restart and remove this archive without losing the store? | [Installation trial](#check-an-installed-archive)                                      | Whether startup works after a reboot               |
+| Can it come up without the installer repairing it?                       | [Boot trial](#check-installed-boot)                                                    | Whether it will keep up under load                 |
+| Does the protected route work for each role?                             | [Transport, client and separate identities](#exercise-protected-tls-and-unix-access)   | How much traffic the installed service can sustain |
+| Can a full cache keep up?                                                | [Capacity criteria](artifact-qualification.md#standalone-final-qualification-criteria) | Whether an application saves time                  |
+
+Use the [operator diagnosis exercise](#practice-diagnosing-resource-pressure) only when explicitly
+selected. For published measurements see [0.1.0](../releases/0.1.0.md#performance-measurements).
 
 ## Test an existing binary
 
@@ -98,27 +102,15 @@ downgrades, boot enablement, compiler reuse, power loss or cancellation of a stu
 
 ### Check installed boot
 
-> [!NOTE]
-> The boot and [loopback and two-host](#loopback-and-two-host-trial-results) results below predate
-> the separate nginx verifier. They describe two different unpublished archives, not the current
-> configuration or [0.1.0](../releases/0.1.0.md).
+The [installation trial](#check-an-installed-archive) creates `/run/kuna`, clears endpoints during
+restart and starts the units. Repeat those steps after reboot and you can hide the very boot failure
+you're looking for. After boot, observe first. Don't start a service or repopulate the cache.
 
-The unpublished archive with SHA-256
-`9fc4f770bdb5159611ed946a220a6194eda5aa2a88d4d5dd1180cace8f168dd1` passed the two-reboot trial on
-Debian 13 x86-64 KVM with nginx 1.26.3. After the first reboot, the operator observed ready
-admission and the reader retrieved the pre-reboot bytes without another PUT or service start. The
-stored envelope and body matched. Neither credential nor local socket checks found a bypass. Eight
-same-boot conflicts failed before store recovery. On the second reboot the preparer refused a
-pre-existing directory. Its sentinel and the store were unchanged. Neither the backend nor the
-gateway had a running process when the observer checked. The supervisor confirmed the guest stopped.
-This result applies to that archive and the smoke settings, not to power loss or a future release.
-
-For a new trial, use a **different fresh guest** from the removal trial, with the same candidate
-archive, private marker, accounts, trusted observer directory and package prerequisites. Also
-provision `acl` (`getfacl` and `setfacl`), cgroup v2 and the root-owned
-`tests/test_installed_boot.py` beside the two installed observers. Restrict access to
-`/var/lib/kuna-boot-trial`: it contains reusable credentials in `credentials.private`. Never export
-the directory as an evidence bundle.
+Use a **different fresh guest** from the removal trial, with the same candidate archive, private
+marker, accounts, trusted observer directory and package prerequisites. Also provision `acl`
+(`getfacl` and `setfacl`), cgroup v2 and the root-owned `tests/test_installed_boot.py` beside the
+two installed observers. Restrict access to `/var/lib/kuna-boot-trial`: it contains reusable
+credentials in `credentials.private`. Never export the directory as an evidence bundle.
 
 Run the following phases as guest root with `KUNA_ISOLATED_PACKAGE_TEST=1` in the environment. From
 `/opt/kuna-package-check/`:
@@ -140,10 +132,8 @@ real preparer runs. Keep the successful command statuses, archive and JSON recei
 private credentials. On failure retain the guest for diagnosis. The supervisor must prove guest
 retirement separately.
 
-The [boot design](../DESIGN.md#installed-boot-and-restart) needs these checks on the **same**
-disposable installation. The [installed observer](../../tests/test_installed_package.py) provisions
-`/run/kuna`, clears endpoints during restart and explicitly starts the units. Repeating that
-sequence after reboot would hide a broken boot dependency.
+Check the [boot dependencies](../gateway.md#installed-boot-and-restart) on the **same** disposable
+installation across both reboots:
 
 1. Install the exact archive once, with boot disabled. PUT known bytes as a writer through verified
    loopback TLS and GET and compare them as a reader. Opt in for the next boot. Keep the expected
@@ -175,45 +165,18 @@ Keep the evidence and fixtures until retirement is independently established. Th
 `clear_endpoints()` checks unit state and socket type in a guest it owns. It is not a general
 socket-ownership test or a service cleanup hook.
 
+The [previous boot result](earlier-results.md#installed-boot-before-the-separate-verifier) used an
+unpublished archive without the separate verifier. Repeat the test on the candidate archive.
+
 <a id="installed-artifact-trial"></a>
 
 ### Loopback and two-host trial results
 
-The unpublished archive with SHA-256
-`506f12757662cdb13b06e405166999cc165bbc2e8de0f6f6da7a1a4f864931de` passed the installed loopback
-trial and a matched private two-host trial. Its executable SHA-256 was
-`e13bee7ce22d535c5fb93495634291b4f0d8f2ea518b6affecd804ac64c24513`. It was built with Rust 1.100.0
-at `d5b6630b3cc2813fb02588cc460ae09a166ce59d` **with local changes**. The build manifest SHA-256 was
-`5619e46f053758cb3daea8696767403dfb5dd48bd61edeae62563c60f6946d26`. Neither the base revision alone
-nor the version number identifies those bytes.
-
-The server ran in a Debian 13 x86-64 guest with two vCPUs, 2 GiB RAM, no swap and SSD-backed local
-ext4. nginx 1.26.3 used bcrypt cost 12. The second host reached the guest's TLS endpoint over a
-private LAN relay and virtio-vsock, with a matching OpenSSL 3.5.9 loopback control. The
-[fixed workload](artifact-qualification.md#standalone-final-qualification-criteria) kept at most
-four requests in flight, at two offers/s and 0–8 MiB per body. The workload SHA-256 was
-`51949c7a2b72c0f8f40087698f0573f89b79a1ba3bd4b3ecfa30e00a1c1cc954`.
-
-| Observation                                    | Installed loopback | Private two-host route |
-| ---------------------------------------------- | -----------------: | ---------------------: |
-| Steady operations with correct results         |        7,200/7,200 |            7,200/7,200 |
-| Final reads of recently inserted values        |              96/96 |                  96/96 |
-| Worst window p99, successful GET / PUT         |  1.063 s / 0.470 s |      1.056 s / 0.545 s |
-| Slowest protected inspection under steady load |            0.451 s |                0.526 s |
-
-On loopback, the highest sampled summed lifetime RSS of Kuna and nginx was 16.72 MiB. The highest
-window average was 0.744 CPU cores. After replacement an open reader still held 8,392,704 allocated
-bytes on the old inode. All nine settled-store crash restarts retained the expected inventory. The
-slowest took 4.976 s. Collecting a pressure capture distinguished a retired pin, failed cleanup and
-exhausted execution credits in separate blinded cases. These are measurements, not disk quotas or
-worst-case latency guarantees.
-
-On the second host the consumer discarded a partial GET, kept its local result when a private PUT
-was interrupted, and didn't retry a published PUT whose reply it lost. The prepared-host quick start
-on loopback took 1.26 s for the authenticated PUT, GET, byte comparison and readiness probe, or 2.54
-s from archive verification with the archive already delivered. It excluded transfer and host
-provisioning. Neither that time nor the capacity results measure a new user's public download.
-Repeat affected checks on the final release artifact.
+The
+[earlier installed measurements](earlier-results.md#installed-capacity-before-the-separate-verifier)
+predate the separate nginx verifier and cover a different unpublished archive from the boot trial.
+For the published archive, use the [0.1.0 results](../releases/0.1.0.md#performance-measurements).
+Neither qualifies the current checkout.
 
 ### Run a pinned two-host recipe
 
@@ -262,8 +225,8 @@ access-boundary change, run `protected` (transport **and** released-client build
 [separate local identity check](#check-separate-local-identities). Get independent read-only review.
 Both checkout commands include `ci` and `native`. Operator diagnosis is optional.
 
-The [transport rationale](../DESIGN.md#proxy-transport-choices) explains the nginx selection and
-connection policy.
+The [gateway design](../gateway.md) explains why password checks and uploads run in different
+processes.
 
 Use explicitly provisioned and verified nginx 1.26.3 with `--with-http_auth_request_module` and TLS
 support, `htpasswd` and OpenSSL 3, with bcrypt cost 12. Validate both rendered profiles against the
@@ -351,17 +314,19 @@ live suite doesn't qualify authentication floods or an installed service.
 
 ### Check sccache through the protected gateway
 
-First prepare the pinned fixture through
-[Linux `qualify client`](../TESTING.md#run-linux-qualification). Then run from the repository root:
+The [full protected command](#exercise-protected-tls-and-unix-access) already runs this phase.
+`qualify transport` does not. For a diagnostic rerun, use the same verified nginx, htpasswd and
+OpenSSL tools. Follow the
+[prepared fixture setup](client-qualification.md#rerun-in-a-prepared-checkout) through the
+`SCCACHE_BINARY` export, including the Rust 1.98.0 pin and retained Kuna binary. From that ripgrep
+directory, run this **instead** of the plain client command:
 
 ```sh
-repo=$PWD
-export KUNA_SOURCE_MANIFEST=/absolute/path/to/qualification-results/source-sha256.txt
-cd .build/client-fixture
-export PYTHONPATH="$repo/tests"
-export SCCACHE_BINARY="$PWD/.cache-client-tools/sccache-v0.18.0-x86_64-unknown-linux-musl/sccache"
 python3 -m kuna_tooling.protected_client --output /absolute/path/to/new-protected-client-results
 ```
+
+Check for `completed.json` in the new output directory and exit the fixture shell. This rerun
+doesn't repeat the transport suite or the outer checks.
 
 If `/tmp` is small, set `TMPDIR` to a writable directory on the build disk. The protected client
 uses it for Cargo targets and Kuna stores, keeping Unix sockets and nginx files in a short private

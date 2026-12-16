@@ -1,0 +1,183 @@
+# Disk jobs and the HTTP driver
+
+An upload times out. Once the driver closes the connection it can reuse the slot. It can't reuse a
+buffer a worker is still writing from. And if the worker has already renamed the file, the driver
+has an index to update even though there's nobody left to tell.
+
+[Engine](DESIGN.md#one-coordinator-for-the-server-and-simulator) tracks disk operations separately
+from requests. Follow [a publication](DESIGN.md#follow-a-put-in-the-source) for the value a GET
+sees. This page follows the resources that make the operation possible.
+
+## Operation credits and buffers
+
+A credit reserves space to track one disk operation all the way back to Engine. Taking a job off the
+queue makes room in the queue, not in Engine. For Q operation slots:
+
+```text
+available + retired + preparing + queued + executing + awaiting_application = Q
+```
+
+The server shares eight credits and eight 64 KiB operation buffers across its connections. Engine
+checks `0 < buffers_max <= operations_max <= 16` at startup. Every job needs a credit. Body writes,
+verification and streaming also need a buffer. Setup, open, publication, close and unlink don't. A
+rejected submission returns the exact job in `Preparing`. Rollback restores its resources without
+applying bytes. Receiving a completion alone restores neither credit nor buffer.
+
+Consider a slow download. A verification job takes the descriptor, hash state and buffer. After
+verification, a streaming job returns a chunk. The driver copies it into the connection's output
+buffer. That extra copy lets the disk buffer go back to work while the client takes its time reading
+the first chunk.
+
+If the client leaves, `apply_read` still returns the pin and descriptor to the driver. The worker
+closes the descriptor. Only `apply_close` releases the pin. The
+[native close test](../crates/kuna-server/src/server/native_tests/workers.rs) stops the worker
+**after the descriptor has closed** and checks that the pin, credit and old version's storage charge
+are all still held. An unissued open or a failed read without a descriptor can release its pin
+without a close job. Private close [fences the key](DESIGN.md#namespace-fences) until applied. Read
+close needs only its pin for protection.
+
+## HTTP continuations and passive maintenance
+
+The [driver](../crates/kuna-server/src/server/jobs.rs) keeps the operation ID, cancellation state
+and progress it needs to resume a request. It matches each result against fixed slots by ID. If
+someone else has taken the connection slot, they won't get the old reply. The driver still applies
+the result and arranges to close returned files. Inspection and the eventual reply read progress
+from the same pending record. A short socket write leaves the unsent output intact.
+
+A full queue leaves the unissued job with the driver for another nonblocking offer. If the driver
+[cancels the request](DESIGN.md#cancellation-and-cleanup) before acceptance, it rolls back the
+unissued publication and cancels the ready upload. Existing work can wait for a credit or buffer. A
+read that can't claim its initial resources gets 503. After eviction, admission resumes on the next
+connection turn rather than picking more victims while draining completions.
+
+### When all upload workers stall
+
+If every worker is stuck writing private files, admitting one more PUT can cost a perfectly good
+cached value without getting the new upload any closer to disk. The driver checks for that situation
+**before** asking Engine to [make room](DESIGN.md#making-room-for-a-put).
+
+An eligible PUT waits in its data slot if **every** worker has been executing its current private
+setup or body write for at least 2,000 ms. The driver measures from applying `Started` until it
+receives that operation's result, even if the request has gone away. Queue time doesn't count. This
+is a scheduling heuristic, not a disk health check or a change to readiness.
+
+Each waiter keeps its deadline and input but takes no upload identity, storage, operation credit,
+job buffer or reclamation claim. It reports `headers`. The worker wait ends when any of those
+operations returns, even on failure. A new job on that worker can't extend the wait. Other pressure
+can still delay admission.
+
+Engine checks the key and limits again at admission. Two PUTs for the same key can both wait, but
+once one reserves it the other can get 409. An existing conflict, an oversized body or a charge that
+could never fit takes the ordinary admission path instead. The
+[deferred upload tests](../crates/kuna-server/src/server/native_tests/workers/upload/deferred.rs)
+distinguish a stalled job from a long queue.
+
+### Why wait before reading ahead?
+
+A stalled disk write can look like a
+[proxy timeout](testing/measurements.md#how-a-storage-stall-produced-two-put-504s). Once the socket
+fills, nginx can't forward another byte. Reading ahead gives the sender another chance to make
+progress. Read too soon and the buffer can fill long before the sender needs that chance.
+
+A PUT can read ahead after 1,500 ms of waiting for stalled workers before admission, or after a
+private setup or body write has been pending that long **including queue time**. Each wait starts
+its own delay. The whole request gets **one** 256 KiB allowance, at most 64 KiB per turn. This
+doesn't guarantee a timer refresh, extend Kuna's deadline or improve sustained throughput.
+
+The transfer buffer holds the next body bytes to write (the prefix). The read-ahead buffer holds
+later bytes (the suffix). At the allowance or declared length the driver stops polling for input
+during the wait. It writes the prefix first and drains both buffers before ordinary reads resume.
+EOF checks count all received bytes. Inspection and publication count only applied writes.
+
+### A sender one byte short
+
+A peek can see queued data even when the sender has already stopped one byte short. A truncated PUT
+could then evict a live entry before the driver reaches EOF. On the first admission attempt after a
+worker wait, [the driver](../crates/kuna-server/src/server/requests.rs) takes one extra nonblocking
+input turn if the body is incomplete. It tries up to four reads totaling at most 64 KiB, then peeks
+once for EOF if bytes are still missing. Only actual EOF with missing input proves truncation. A
+short read or a full buffer doesn't.
+
+The turn spends unused read-ahead first. To make room beyond that, the driver moves the oldest
+suffix bytes after the prefix and compacts the suffix once. With a full read-ahead buffer and an
+8,037-byte prefix, only `65,536 − 8,037 = 57,499` more bytes fit. Neither moving nor writing those
+bytes refills the delayed allowance. The driver never waits for more input before trying admission,
+so EOF beyond this turn can still race eviction. Disconnect discards unissued input but doesn't
+release an issued job's resources.
+
+### Cleaning up an idle store
+
+Pending closes get first use of returned credits. While a private descriptor awaits close
+preparation, admission, publication and private cleanup defer. Otherwise the charge could disappear
+before the descriptor did. At most 32 returned or disconnected descriptor owners can wait. The
+driver doesn't allocate a retirement record per request.
+
+The last client might have left a private file behind. Cleanup can't depend on the next client
+arriving. Maintenance scans at most 16 entries per opportunity, twice per poll turn. A full sweep
+takes `ceil(entries_max / 16)` opportunities and doesn't sleep between chunks. After a sweep,
+maintenance waits 100 ms before it can start another. That pause keeps repeated failed unlinks from
+spinning. It's a retry delay, not a deadline. The [poll loop](../crates/kuna-server/src/server.rs)
+can start another idle wait just before the delay expires.
+
+Credit pressure can defer cleanup to a later sweep. Removal still requires returning I/O and a
+successful unlink or confirmed absence.
+
+## Native executor protocol
+
+The [native executor](../crates/kuna-server/src/executor.rs) uses bounded `sync_channel`s. Workers
+share a receiver mutex only to dequeue, never through I/O. At startup Engine must have no pending
+work, readers or uploads. Recovered live files are fine. Queue capacity and worker count must each
+be positive and at most Q. The server uses a queue of eight, four workers and 2 MiB of requested
+stack per worker (permitted range 64 KiB to 8 MiB).
+
+### Reserve the return trip
+
+If workers had to wait for room to report a result while the owner waited for them to exit, shutdown
+could deadlock. Before `try_send`, reserve **two** return slots: one for `Started`, one for
+`Completed` or `Unknown`. A full input queue or insufficient return capacity returns the unissued
+job with no filesystem effect. A full return channel despite the reservation is a fatal protocol
+error.
+
+Receiving a notification frees transport capacity, not the Engine credit. `Started` precedes the
+terminal result for that job. The worker may already be finished before either event is applied.
+Engine holds the key fence across submission so no conflicting transition can slip between
+acceptance and noncancellable publication.
+
+### A wake byte isn't a result
+
+A nonblocking Unix socket pair wakes the poll loop. Drain wake hints, check the queue once more
+before polling and check again after wake. Full wake sockets coalesce hints. A finite poll timeout
+covers missing hints. If a worker's wake write fails permanently, the executor stops accepting work.
+A result already in the return queue remains known. A failed notification doesn't undo a rename or
+authorize retrying it.
+
+Queued jobs, running jobs and returned completions retain the locked store via `Arc<Files>`.
+Returned fields drop descriptors before the lease. A caller extracting a completion must keep the
+lease until the descriptor closes or transfers to another owner of the store. On delivery failure,
+worker-owned returns close on the worker, but the undelivered Engine operations remain unresolved.
+Dropping the executor closes input and detaches workers. Channel destruction can drop queued
+resources on the destroying thread. `Drop` doesn't promise off-thread close, drain or settlement.
+
+## Worker shutdown
+
+On a recoverable listener or poll failure, the driver stops data admission, cancels requests, drains
+and applies known outcomes, schedules descriptor closure and garbage cleanup, closes executor input
+and joins finished workers. During drain, only the separate operator listener can serve inspection.
+If it fails, the driver continues draining without it. Progress assumes fair turns, returning I/O
+and eventually successful cleanup. A stuck call or permanent unlink failure can keep the process
+draining with the store locked. Signals terminate Kuna instead of initiating this sequence.
+
+A latched wake failure is different. The driver can apply an already queued completion, but it
+aborts the process rather than promising to drain through a broken executor. If the client hasn't
+received a PUT acknowledgement, it cannot infer which version is on disk. After process exit the
+next owner locks the store and [checks the named files](DESIGN.md#storage-ownership-and-recovery).
+
+A worker exit guard sends a wake before its queues drop and marks failure on an escaping unwind. A
+caught job panic reports `Unknown` and retires the worker. The owner aborts on `Unknown` or an
+ownership contradiction rather than unwinding file-bearing locals on the metadata thread. The guard
+doesn't run on abort. Store leases last until their owners retire or the process terminates. A kill
+request isn't proof of retirement.
+
+The [executor tests](../crates/kuna-server/src/executor/native_tests.rs) distinguish a lost wake
+with a known result from a panic after rename with no known outcome. Only the first gives Engine a
+result it can apply.

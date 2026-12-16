@@ -1,18 +1,20 @@
 # Client qualification
 
-Build ripgrep with and without sccache and compare compiler hits, output files and executable
-behavior. Then interrupt an upload and check that the next build repairs the missing entry. The
-separate [outage trials](#whole-build-outage-qualification) measure what a failed backend costs the
-whole build.
+Can a cached build produce exactly the same files as a clean one? The Linux client suite builds
+ripgrep both ways and compares the outputs. A smaller compiler probe tests what happens when an
+upload stops halfway through. Neither test establishes
+[how long a whole build can wait during an outage](#whole-build-outage-qualification).
 
 ## Released client and fixture
 
 The fixture builds
 [ripgrep 15.2.0](https://github.com/BurntSushi/ripgrep/tree/e89fff89ac9af12e8d4ce9d5fd07beb408ca730f)
 with its checked lockfile, checksum-pinned
-[sccache 0.18.0](https://github.com/mozilla/sccache/releases/tag/v0.18.0) and Rust 1.98.0.
-`tests/setup-client.sh` owns `.build/client-fixture`, refuses an existing checkout and prepares
-tools and dependencies before offline builds start.
+[sccache 0.18.0](https://github.com/mozilla/sccache/releases/tag/v0.18.0) and Rust 1.98.0. The
+[fixture setup](../../tests/kuna_tooling/client/ripgrep_profile.py) refuses an existing
+`.build/client-fixture`, clones ripgrep there and verifies its revision and lockfile.
+[`setup-client.sh`](../../tests/setup-client.sh) then prepares tools and dependencies for offline
+builds.
 
 The trial owns its stores, Cargo targets, client sockets and loopback listeners. It neither changes
 Kuna's Cargo files nor installs a service. A failed command aborts the trial. Do not retry a
@@ -23,16 +25,13 @@ finish before dependent roots are removed or the run reports completion.
 
 ## Test compiler caching with sccache
 
-From the root of a [prepared Linux x86-64 checkout](../TESTING.md#run-linux-qualification), with a
-new or empty output directory:
-
-```sh
-cargo xtask qualify client --output .build/client-results
-```
+For a first run, follow [Linux qualification](../TESTING.md#run-linux-qualification) in a fresh
+checkout. That command runs this suite. Already have a prepared fixture?
+[Rerun the client phase](#rerun-in-a-prepared-checkout) instead.
 
 The writer builds ripgrep on cold and warm stores, then restarts with retained data and with an
 empty cache. A second client joins from its own checkout for the simultaneous startup check. Only
-the writer runs the interrupted upload and outage trials.
+the writer runs the [compiler probes](#check-failure-and-recovery).
 
 Keep command results, the run summary, worker logs, HTTP traces and uncached references together.
 The runner writes `client/client-completed.json` after the checks pass and its processes exit. See
@@ -40,11 +39,11 @@ The runner writes `client/client-completed.json` after the checks pass and its p
 
 ### Compare outputs and observe startup
 
-Compare the writer’s complete compiler-output inventory and executable behavior against its own
-uncached build. Agreement between two cached builds is not enough. Empty or incomplete inventories
-must fail even if they match. Warm and retained-cache restart builds must reuse all eligible
-compilations. Writer builds require no cache-write errors and settled client writes. Those counters
-do not prove physical server settlement.
+Compare the writer's complete compiler-output inventory and executable behavior against its own
+uncached build. Two cached builds can agree because both are missing the same file. Empty or
+incomplete inventories must fail. Warm and retained-cache restart builds must reuse all eligible
+compilations. Healthy writer builds require zero cache-write errors and settled client writes. Those
+counters can't tell you whether the server has finished its disk work.
 
 Trace both workers' actual startup GETs and PUTs rather than trusting daemon exit status. A 409
 conflict is not publication: require the other worker's successful write of matching bytes in that
@@ -57,34 +56,48 @@ physical effects while they happen.
 
 ### Check failure and recovery
 
-Reject invalid compilation without accepting cached output. For the interrupted PUT, the proxy keeps
-the upstream socket open until it reads the forwarded prefix from a new private file in the writer's
-store. If no matching prefix appears, the trial fails: a 404 alone could mean Kuna never admitted
-the upload. The proxy disconnects both peers, then checks that the private file disappears within
-two seconds of the upstream disconnect. The writer checks for a miss directly at Kuna **before**
-starting the repair build.
+The [compiler probe](../../tests/kuna_tooling/client/compiler_probe.py) deliberately interrupts a
+PUT. Here the client must report **one** cache-write error and still produce the right local files.
+The proxy keeps the upstream socket open until it reads the forwarded prefix from a new private file
+in the writer's store. If no matching prefix appears, the trial fails: a 404 alone could mean Kuna
+never admitted the upload. The proxy disconnects both peers, then checks that the private file
+disappears within two seconds of the upstream disconnect. The writer checks for a miss directly at
+Kuna **before** starting the repair build.
 
 For the same key, the trace must then show the repair build's GET (404) and PUT (201), followed by
 the warm build's GET (200). Compare the warm response length and SHA-256 with the repair PUT. The
 interrupted archive can differ even when the compiler outputs match. Compare the outputs of all
 three builds with the uncached control.
 
-Exercise backend absence during both runtime and startup. With sccache 0.18.0, the runtime probe
-compiles locally and matches its uncached output. Starting a new daemon against the absent backend
-fails.
+Invalid source must fail compilation without a cache hit. Backend absence is a different test. With
+sccache 0.18.0, the runtime probe compiles locally and matches its uncached output. Starting a new
+daemon against the absent backend fails.
 
 ### Rerun in a prepared checkout
 
-In a prepared ripgrep checkout, keep `SCCACHE_BINARY` and `KUNA_BINARY` from the original run and
-give `KUNA_ARTIFACT_DIR` a new directory. If the original `source-sha256.txt` is not in that
-directory or its parent, set `KUNA_SOURCE_MANIFEST` to its absolute path:
+The [runner](../../tests/kuna_tooling/run.py) sets the compiler and binary paths for its children,
+not your shell. For a diagnostic rerun, use the same source, prepared fixture and retained results.
+In a separate shell at the Kuna repository root, set `results` to the absolute path of the original
+results directory containing `kuna` and `source-sha256.txt`. Stop if any step fails:
 
 ```sh
-PYTHONPATH=/path/to/kuna/tests python3 -m kuna_tooling.client
+export KUNA_BINARY="${results:?set results to the original run directory}/kuna"
+export KUNA_SOURCE_MANIFEST="$results/source-sha256.txt"
+export PYTHONPATH="$PWD/tests"
+export RUSTUP_TOOLCHAIN=1.98.0 CARGO_BUILD_JOBS=4
+cd .build/client-fixture
+export SCCACHE_BINARY="$PWD/.cache-client-tools/sccache-v0.18.0-x86_64-unknown-linux-musl/sccache"
 ```
 
-This runs the whole suite, including its observers, with fresh worker roots. Don't interpret the
-timings as uninstrumented build performance.
+From that ripgrep directory, choose a new output directory and run the client phase:
+
+```sh
+KUNA_ARTIFACT_DIR=/absolute/path/to/new-results python3 -m kuna_tooling.client
+```
+
+Look for `client-completed.json` in the new directory. This uses fresh worker roots but doesn't
+rerun the outer checks. Exit this shell when you're done so the fixture compiler doesn't override
+Kuna's own toolchain.
 
 <a id="worker-root-reuse"></a>
 
@@ -129,30 +142,9 @@ output with its reference. The server may already have published the entry.
 
 ### Why per-lookup timeouts are insufficient
 
-The timeout experiment tested an upstream change,
-[sccache #2953](https://github.com/mozilla/sccache/pull/2953) at merge revision
-`dac6c807c65f5c9009efe492f458288a3c16248a`. It added `SCCACHE_CACHE_READ_TIMEOUT_SECS`, which starts
-again on each lookup. It doesn't cover startup or writes. A build with several levels of
-dependencies can therefore outwait the budget even if each lookup times out as configured. The read
-timeout in the 0.18.0 fixture remains fixed at 60 seconds.
-
-A synthetic experiment used four independent chains of eight Rust libraries, four Cargo jobs, fixed
-compiler-visible paths and no incremental compilation. Cached compiler and executable outputs
-matched worker-local uncached controls. The unoptimized research executable SHA-256 was
-`db64b9b0d140131a32be9f675576d54d27756d981099cffe3eb112c2ab95cb63`:
-
-| Observation                           | Elapsed seconds | Additional seconds against uncached |
-| ------------------------------------- | --------------: | ----------------------------------: |
-| Uncached clean build                  |            0.67 |                                 n/a |
-| Response-free runtime GETs            |            9.02 |                                8.35 |
-| Second clean build in the same daemon |            8.66 |                                7.99 |
-
-Both stalled builds completed without watchdog assistance. Healthy reuse and subsequent recovery
-each produced 32 hits. The windows excluded startup and final client retirement, so they already
-exceeded the five-second additional whole-build allowance without those costs.
-
-[sccache #3025](https://github.com/mozilla/sccache/pull/3025) proposes skipping reads from a backend
-after repeated timeouts, then probing it after a cooldown. On the same four-chain workload, the PR
-author reports a stalled build of 1.84 seconds against 0.71 seconds uncached on macOS. GETs stalled
-while PUTs succeeded. Writes still go to the backend. A stalled PUT timed through daemon shutdown
-tests the cost that read backoff leaves open.
+A timeout that starts over on each lookup can cost a build the same delay at every level of its
+dependency graph. In a
+[separate experiment with a configurable read timeout](earlier-results.md#one-timeout-per-lookup),
+stalled reads added 8.35 seconds to one clean build and 7.99 seconds to the next. Both exceeded the
+allowance before counting startup and shutdown. Skipping slow reads alone wouldn't bound a stalled
+PUT through daemon shutdown.

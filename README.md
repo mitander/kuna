@@ -1,7 +1,7 @@
 # Kuna
 
 Kuna is a single-node HTTP cache for build and pipeline artifacts. Trusted workers share results
-through GET and PUT without a shared filesystem or a separate database.
+with GET and PUT. They don't need a shared filesystem, a database or even the same build tool.
 
 Suppose two CI workers need the same API index. Worker A generates the index and uploads it to Kuna.
 Worker B can fetch and reuse it instead of running the generator again. Both workers derive the same
@@ -15,14 +15,38 @@ Generate index ── PUT key ──► │
                               └──── API index ─────► Reuse index
 ```
 
-Kuna stores complete values on local disk. The client decides whether a hit is usable. **Cache only
-what you can recompute.** Entries can be evicted, and even an acknowledged PUT can be lost on power
-failure.
+For Worker B, a hit is worth having if it takes less time to fetch and
+[check the index](docs/client.md#read-before-generating) than to generate it. If the index is
+missing or describes a different source tree, Worker B runs the generator itself.
 
-The [0.1.0 Linux x86-64 release](docs/releases/0.1.0.md) is experimental. See its
-[installation instructions](docs/releases/0.1.0.md#install-010) and
-[measurements](docs/releases/0.1.0.md#performance-measurements). The quick start below builds this
-checkout.
+**Cache only what you can recompute.** Kuna stores complete values on local disk. It can evict them,
+and even an acknowledged PUT can be lost on power failure.
+
+[Try it locally](#quick-start) · [See how replacement works](#how-replacement-works) ·
+[Find a guide](docs/README.md)
+
+## Why build a cache?
+
+In an [early test](docs/DESIGN.md#how-a-put-becomes-visible), an upload to another server stopped
+halfway through. The next GET returned HTTP 200 and exactly half an archive. The build succeeded
+because the compiler cache spotted the damage and recompiled.
+
+Kuna keeps an upload private until it's complete. Even then, there's a moment when the new file has
+taken the old one's name, the index still describes the old file and a reader may have it open. The
+[simulator](docs/testing/simulation.md#model-the-intervals-another-operation-can-observe) can hold
+that moment for as long as a test needs. It runs the same coordinator as the server.
+
+The goal is to make one small machine useful to a whole build pipeline, even when the cache is full.
+That means [keeping up as old files make way for new ones](docs/testing/artifact-qualification.md).
+It also means a build should
+[stop waiting when the cache goes away](docs/DESIGN.md#whole-build-outage-allowance). That's still
+an open problem for sccache.
+
+**Kuna is experimental.** The Linux x86-64 release completed
+[7,200 scheduled operations on each tested route](docs/releases/0.1.0.md#performance-measurements)
+at two requests per second. Those measurements and
+[installation instructions](docs/releases/0.1.0.md#install-010) belong to **0.1.0**. The quick start
+below builds this checkout.
 
 ## Quick start
 
@@ -137,9 +161,9 @@ New GET                          waits ──────► second version
 ```
 
 After the rename, the coordinator updates its index before replying with 201. A new GET for the same
-key waits through that gap. Otherwise it could open the new file with the old checksum. The
-[simulator](docs/testing/simulation.md#model-the-intervals-another-operation-can-observe) can pause
-at exactly that point using the same coordinator as the server.
+key waits through that gap. Otherwise it could open the new file with the old checksum. The writer
+might never see the 201. [Retrying the PUT](docs/client.md#publish-the-result) could overwrite
+someone else's newer result.
 
 There's a cost. Kuna reserves space for the entire new value while the old one still counts.
 [Both versions count](docs/DESIGN.md#replacement-with-an-active-reader) until the last reader of the
@@ -161,15 +185,15 @@ experimental. An unavailable cache can delay a build or prevent sccache startup.
 
 ## Documentation
 
-- [User guides and reference](docs/README.md): integrate a client, size a store or troubleshoot a
-  service.
-- [Design](docs/DESIGN.md): follow a PUT through publication, eviction and recovery.
+[Find a guide](docs/README.md) to write a client, size a store or troubleshoot a service. To see
+where the bytes go,
+[follow the PUT through the Rust code](docs/DESIGN.md#follow-a-put-in-the-source).
 
 ## Contributing
 
-[Prepare a change for review](CONTRIBUTING.md). If you're investigating a replacement bug,
-[choose a test](docs/TESTING.md#what-the-tests-establish) that can tell you when the old file
-actually closed.
+[Prepare a change for review](CONTRIBUTING.md) or
+[replay a cancellation](docs/testing/simulation.md#capture-a-checkpoint). Watch an upload slot
+change hands while a disk write for its previous owner is still in flight.
 
 ## License
 

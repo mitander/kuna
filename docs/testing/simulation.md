@@ -1,12 +1,25 @@
 # Simulation and replay
 
-The simulator runs the same Engine as the server. What changes is the disk: tests choose when an
-operation executes, when its result arrives and when Engine applies it. That makes an awkward race
-repeatable without adding sleeps to a worker test.
+Cancel an upload, give its slot to someone else, then let the old write finish. Did the new upload
+just get credit for bytes it never sent?
+
+You can stop at each of those steps. The simulator runs the
+[same Engine](../DESIGN.md#one-coordinator-for-the-server-and-simulator) as the server. What changes
+is the disk: tests choose when an operation executes, when its result arrives and when Engine
+applies it. No guessing how long a worker needs to sleep.
 
 ## Capture a checkpoint
 
-From the repository root after [setup](../DEVELOPMENT.md#setup):
+A successful [`explore` run](../../crates/kuna-server/src/replay.rs) puts **two separate histories**
+in one JSON document:
+
+- `simulation` runs the [seeded scheduler](../../crates/kuna-server/src/simulation/seeded.rs) for
+  `--events` steps, then checks that the work settles. `--seed` chooses the sequence.
+- `debug` runs only after that succeeds. It starts over with one upload slot and follows the
+  [fixed cancellation history](../../crates/kuna-server/src/simulation/debug.rs) to `--debug-stage`.
+  Neither the seed nor the event count changes that history.
+
+From the repository root after [setup](../DEVELOPMENT.md#setup), choose unused output filenames:
 
 ```sh
 cargo xtask explore -- --seed 7 --events 1000 --debug-stage reservation_released > capture.json
@@ -15,15 +28,17 @@ cargo xtask explore -- --seed 7 --events 1000 --debug-stage stale_rejected > sta
 cargo xtask explore -- --seed 7 --events 1000 --debug-stage complete > complete.json
 ```
 
-These commands stop the
-[same cancellation history](../TESTING.md#inspect-an-upload-after-cancellation) at different points:
+Compare `debug.final` across the four files. It shows the state at the selected checkpoint, not
+necessarily the end of the run. The
+[first upload](../TESTING.md#inspect-an-upload-after-cancellation) is ten bytes, the second is
+twenty. Each needs a 48-byte envelope. The `simulation` result should stay the same.
 
-| Stage                  | What to look for                                                          |
-| ---------------------- | ------------------------------------------------------------------------- |
-| `reservation_released` | Zero reserved bytes, but 58 bytes still charged as garbage                |
-| `slot_reused`          | Same upload slot, new generation                                          |
-| `stale_rejected`       | The old write returned. The replacement's written position is still zero. |
-| `complete`             | Zero reserved bytes, 68 stored bytes, one rejected stale notification     |
+| `debug.stage`          | What to look for in `debug.final`                                                   |
+| ---------------------- | ----------------------------------------------------------------------------------- |
+| `reservation_released` | `reserved_bytes` drops to 0, but `stored_bytes` still includes 58 bytes of garbage. |
+| `slot_reused`          | `uploads[0].generation` is now 2. The new upload reserves 68 bytes.                 |
+| `stale_rejected`       | `stale_count` rises to 1. `uploads[0].written_bytes` stays at 0.                    |
+| `complete`             | `reserved_bytes` is 0 and `stored_bytes` is 68. Only the second file remains.       |
 
 [`cancel_reuse.json`](../../crates/kuna-server/src/snapshots/cancel_reuse.json) records the reviewed
 expectation. A changed private layout isn't a reason to regenerate it, and neither is a failing
@@ -41,16 +56,18 @@ cargo xtask explore -- --seed 19 --events 100000 > replay-19.json
 ```
 
 Defaults are `--seed 1 --events 1000 --debug-stage complete`. Counts above one million, unknown or
-repeated flags and missing values are errors. Reduce `--events` to find the first failing prefix.
-Prefix N+1 replays from the beginning and takes one more step. A capture isn't a checkpoint you can
-resume or a way to roll back a live server.
+repeated flags and missing values are errors.
+
+For a **seeded failure**, shorten `--events` with the same seed. Prefix N+1 replays from the
+beginning and takes one more step **before** its own settlement tail. A shorter prefix can leave
+different cleanup work behind. For a **fixed cancellation failure**, change `--debug-stage` instead.
+Neither capture can resume execution or roll back a live server.
 
 A reproducible history needs source, compiler, target, config, initial state, scheduler version,
 seed and prefix. A seed alone won't survive a change in RNG draw order. Keep operation selection and
 draw order stable during refactors. Bump the scheduler version for intentional changes. Keep the
 binary unchanged from launch through replay: hashing a replaced pathname doesn't identify the
-already-loaded image, including on macOS. Retain the failing history as a fixed regression. Add a
-general shrinker when there's a failure prefix replay can't isolate.
+already-loaded image, including on macOS. Retain the failing history as a fixed regression.
 
 ## Simulation contract
 
@@ -60,6 +77,14 @@ Let a rename succeed but withhold its completion. The filesystem now names the r
 Core still names the old version. A new open on that key must wait. Another key with spare resources
 should still progress. Model execution, notification and application separately wherever collapsing
 them would hide an observable state.
+
+Find `sim_lifecycle_fences_physical_namespace_until_application_and_preserves_pins` in the
+[fixed histories](../../crates/kuna-server/src/simulation/operations.rs). Even after Engine receives
+the successful result, the test expects the old index entry, a busy key and a charge for both files.
+Only `apply_publication` can change the visible version. The
+[native counterpart](../../crates/kuna-server/src/server/native_tests.rs),
+`native_rename_completion_retains_namespace_and_descriptors_until_application`, also checks the
+actual files and inodes.
 
 Use production jobs and completions, not a second coordinator. Generated histories must reach the
 declared faults and overlaps during exploration, with healthy work between fault-heavy intervals.

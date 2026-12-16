@@ -1,9 +1,15 @@
 # Contributing
 
-Start with the operation you're changing. For a replacement, a 201 tells you the PUT succeeded. Can
-the reader that opened the old file still finish? Follow the
-[replacement example](docs/DESIGN.md#replacement-with-an-active-reader), then choose a
-[test that can observe the old descriptor](docs/TESTING.md#what-the-tests-establish).
+Pick one request and follow it far enough to see the effect of your change. For a replacement, don't
+stop at the 201. The old file might still be open. Who keeps it in the byte count, and what finally
+makes that space available?
+
+The [source map](docs/README.md#read-the-code) pairs each question with the implementation and a
+test. For this one, start with the
+[two versions in the accounts](docs/DESIGN.md#replacement-with-an-active-reader), then find
+`native_worker_close_holds_pin_and_credit_before_and_after_physical_closure` in the
+[worker tests](crates/kuna-server/src/server/native_tests/workers.rs). It pauses a real close on
+either side of the system call.
 
 ## Build and check
 
@@ -34,8 +40,19 @@ loopback listeners.
   the return code.
 - **Documentation** changes with the promise, limit or procedure. Update the
   [owning guide](docs/README.md), its summaries and the check that would catch a regression.
-  [Style](STYLE.md#documentation-responsibilities) explains where each fact belongs. Run
-  [documentation checks](docs/DEVELOPMENT.md#check-documentation) and try changed examples.
+  [Style](STYLE.md#documentation-responsibilities) explains where each fact belongs.
+
+## Check the reading path
+
+Start at the link a reader would follow, not the paragraph you changed. Can they make the next
+decision without reading the whole design? For example,
+[a 507 with space left on disk](docs/protected-access.md#diagnose-storage-and-resource-pressure)
+needs a check they can run. The reason a pinned file still counts belongs beside the accounting
+example. The exact schedule that proves it belongs in the test.
+
+Run the [documentation checks](docs/DEVELOPMENT.md#check-documentation) and try changed examples.
+Follow links into the middle of a page too. A result for an older binary needs its version and
+limits next to the numbers, even if the introduction already mentions them.
 
 ## Before review
 

@@ -26,13 +26,17 @@ print(path)
 ```
 
 This produces a path starting with `/rust-ci/v1/c/0/f/c0f`. The final component is the full 64-digit
-lowercase hex key. Agree on the exact encoding across clients. Changing `public` to `internal` must
-change the key, even for the same source tree.
+lowercase hex key.
+
+Changing `public` to `internal` must change the key, even for the same source tree. Now leave
+`public` alone and change the first JSON separator from `","` to `", "`. You get a different key for
+the same work. That's why both workers need to agree on the exact encoding.
 
 ## Read before generating
 
-Give optional cache work a total time budget. Count connection setup, transfers and retries against
-it. A fresh timeout per lookup can stall a build one dependency at a time.
+A one-second timeout per lookup can still cost you ten seconds on a chain of ten dependencies. Give
+optional cache work one time budget for the whole build, including connection setup, transfers and
+retries.
 
 1. **GET the path.** On 200, read the full `Content-Length` into private storage. Discard a short
    response. Delivery can still fail after verification.
