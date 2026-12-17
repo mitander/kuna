@@ -73,6 +73,8 @@ struct Server {
     pending: [Option<Pending>; kuna_engine::OPERATIONS_MAX],
     closing: [Option<Closing<std::fs::File>>; CONNECTION_COUNT + kuna_engine::OPERATIONS_MAX],
     started: Instant,
+    #[cfg(test)]
+    fixed_now_ms: Option<u64>,
     cleanup_cursor: usize,
     cleanup_remaining: usize,
     cleanup_next_ms: u64,
@@ -148,6 +150,8 @@ impl Server {
             pending: std::array::from_fn(|_| None),
             closing: std::array::from_fn(|_| None),
             started: Instant::now(),
+            #[cfg(test)]
+            fixed_now_ms: None,
             cleanup_cursor: 0,
             cleanup_remaining,
             cleanup_next_ms: 0,
@@ -160,6 +164,10 @@ impl Server {
     }
 
     fn now_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(now_ms) = self.fixed_now_ms {
+            return now_ms;
+        }
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 

@@ -1,4 +1,4 @@
-//! Real worker stalls before PUT reservation. Advance server time only after observing Started.
+//! Real worker stalls before PUT reservation. The test clock separates queue age from execution.
 
 use std::sync::mpsc;
 
@@ -22,7 +22,7 @@ fn deferred(poller: &PollFixture, slot: usize) -> bool {
 fn one_stalled_setup(mut fixture: Fixture) -> (PollFixture, TcpStream, Release) {
     let target = OperationTarget::default();
     let gate = Arc::new(Gate::default());
-    fixture.server.started = Instant::now() + WAIT;
+    fixture.server.fixed_now_ms = Some(0);
     let mut poller = PollFixture::start_settings(
         fixture,
         Settings { workers_max: 1, ..Settings::default() },
@@ -37,7 +37,7 @@ fn one_stalled_setup(mut fixture: Fixture) -> (PollFixture, TcpStream, Release) 
     poller.until(|p| gate.entered() && p.fixture.server.engine.operations().executing == 1);
     assert!(!poller.fixture.server.uploads_stalled_at(1999));
     assert!(poller.fixture.server.uploads_stalled_at(2000));
-    poller.fixture.server.started = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+    poller.fixture.server.fixed_now_ms = Some(2000);
     (poller, holder, release)
 }
 
@@ -109,14 +109,15 @@ fn native_deferred_wait_tracks_started_id_not_queue_age_or_replacement_job() {
     let _release_dequeue = Release(Arc::clone(&dequeue));
     let _release_a = Release(Arc::clone(&first));
     let _release_b = Release(Arc::clone(&second));
+    poller.fixture.server.fixed_now_ms = Some(0);
     target_a.select_key(&mut poller, OperationKind::Setup, key());
     let a = poller.request("PUT", b'a', 1, b"");
     poller.until(|p| p.fixture.server.engine.operations().queued == 1);
     target_b.select_key(&mut poller, OperationKind::Setup, object(b'b'));
-    poller.fixture.server.started -= Duration::from_secs(2);
+    poller.fixture.server.fixed_now_ms = Some(2000);
     let b = poller.request("PUT", b'b', 1, b"b");
     poller.until(|p| p.fixture.server.engine.operations().preparing == 1);
-    poller.fixture.server.started -= Duration::from_secs(2);
+    poller.fixture.server.fixed_now_ms = Some(4000);
     let server = &poller.fixture.server;
     assert!(!server.uploads_stalled_at(server.now_ms()));
     dequeue.release();
@@ -127,7 +128,7 @@ fn native_deferred_wait_tracks_started_id_not_queue_age_or_replacement_job() {
     // Disconnect frees A's request, but the same worker still owes the setup result.
     drop(a);
     poller.until(|p| p.connections[0].request.is_none());
-    poller.fixture.server.started -= Duration::from_secs(2);
+    poller.fixture.server.fixed_now_ms = Some(6000);
     poller.fixture.assert_charges(49, 49);
     let d = poller.request("PUT", b'd', 1, b"d");
     let duplicate = poller.request("PUT", b'd', 1, b"d");
@@ -149,7 +150,7 @@ fn native_deferred_wait_tracks_started_id_not_queue_age_or_replacement_job() {
     assert_eq!(rx.recv_timeout(WAIT).unwrap(), *target_b.id.get().unwrap());
     let server = &mut poller.fixture.server;
     server.progress_jobs(&mut poller.connections).unwrap();
-    server.started -= Duration::from_secs(2);
+    server.fixed_now_ms = Some(8000);
     assert!(server.uploads_stalled_at(server.now_ms()));
     poller.turn();
     assert!(!deferred(&poller, 0));
@@ -159,7 +160,7 @@ fn native_deferred_wait_tracks_started_id_not_queue_age_or_replacement_job() {
     for peer in [b, d] {
         assert!(poller.response(peer).starts_with(b"HTTP/1.1 201 "));
     }
-    poller.until(|p| p.settled(98).is_ok());
+    settle_after_cancellation(&mut poller, 98);
 }
 
 #[test]
@@ -199,16 +200,17 @@ fn native_deferred_puts_share_no_credits_and_keep_one_window_through_setup() {
     let _release_write = Release(Arc::clone(&write));
     let _release_setup = Release(Arc::clone(&setup));
     let _release_resumed = Release(Arc::clone(&resumed));
+    poller.fixture.server.fixed_now_ms = Some(0);
     target_write.select(&mut poller, |op, _| op.kind.is_none());
     let b = poller.request("PUT", b'b', 1, b"b");
     poller.until(|p| write.entered() && p.fixture.server.engine.operations().executing == 1);
-    poller.fixture.server.started -= Duration::from_secs(2);
+    poller.fixture.server.fixed_now_ms = Some(2000);
     target_setup.select_key(&mut poller, OperationKind::Setup, object(b'c'));
     let c = poller.request("PUT", b'c', 1, b"c");
     poller.until(|p| setup.entered() && p.fixture.server.engine.operations().executing == 2);
     let server = &poller.fixture.server;
     assert!(!server.uploads_stalled_at(server.now_ms()));
-    poller.fixture.server.started -= Duration::from_secs(2);
+    poller.fixture.server.fixed_now_ms = Some(4000);
 
     let suffix: Vec<_> = (0_u8..251).cycle().take(262_144).collect();
     let body = [b"abc".as_slice(), &suffix, b"tail", b"last"].concat();
@@ -219,7 +221,7 @@ fn native_deferred_puts_share_no_credits_and_keep_one_window_through_setup() {
     d.write_all(&suffix[..1]).unwrap();
     let idle = assert_backpressure(&mut poller, 2, 0);
     assert!(idle.timeout.tv_nsec > 0, "{idle:?}");
-    poller.fixture.server.started -= Duration::from_millis(1500);
+    poller.fixture.server.fixed_now_ms = Some(5500);
     poller.until(|p| p.connections[2].request.as_ref().unwrap().suffix.end == 1);
     fill_window(&mut poller, 2, &mut d, &suffix[1..]);
     d.write_all(b"tail").unwrap();
@@ -254,7 +256,7 @@ fn native_deferred_puts_share_no_credits_and_keep_one_window_through_setup() {
         .unwrap();
     assert_eq!(view.transferred_bytes, 0);
     d.write_all(b"last").unwrap();
-    poller.fixture.server.started -= Duration::from_millis(1500);
+    poller.fixture.server.fixed_now_ms = Some(7000);
 
     // GET verification can require an immediate turn. Compaction must not restore D's interest.
     assert_backpressure(&mut poller, 2, b'l');
@@ -299,7 +301,7 @@ fn native_deferred_unix_put_distinguishes_queued_eof_from_complete_and_open_send
             let body = [b"abc".as_slice(), &suffix, b"tail"].concat();
             let mut peer = unix_waiter(&mut poller, 1, body.len() as u64);
             if !suffix.is_empty() {
-                poller.fixture.server.started -= Duration::from_millis(1500);
+                poller.fixture.server.fixed_now_ms = Some(3500);
                 fill_window(&mut poller, 1, &mut peer, &suffix);
             }
             peer.write_all(b"tai").unwrap();
@@ -375,18 +377,17 @@ fn native_deferred_tcp_put_preserves_half_closed_and_delayed_last_byte() {
             peer.write_all(b"l").unwrap();
         }
         let path = poller.fixture.directory.0.join("d".repeat(64));
-        let stored = if open || sent == 4 {
+        if open || sent == 4 {
             assert!(poller.response(peer).starts_with(b"HTTP/1.1 201 "));
             assert_eq!(&fs::read(path).unwrap()[48..], b"tail");
-            49 + 52
+            poller.until(|p| p.settled(49 + 52).is_ok());
         } else {
             // TCP can deliver the FIN after admission. Check retirement, not its timing.
             poller.until(|p| p.connections[1].request.is_none());
             assert!(!path.try_exists().unwrap());
-            49
-        };
+            settle_after_cancellation(&mut poller, 49);
+        }
         assert!(poller.response(holder).starts_with(b"HTTP/1.1 201 "));
-        poller.until(|p| p.settled(stored).is_ok());
     }
 }
 
@@ -452,7 +453,7 @@ fn native_deferred_read_ahead_stops_when_only_reclamation_blocks_admission() {
     release.0.release();
     poller.until(|p| p.fixture.server.engine.admission_owner().is_some());
     assert!(deferred(&poller, 2));
-    poller.fixture.server.started -= Duration::from_millis(1500);
+    poller.fixture.server.fixed_now_ms = Some(3500);
     d.write_all(b"defg").unwrap();
     assert_backpressure(&mut poller, 2, b'd');
     assert_eq!(poller.connections[2].request.as_ref().unwrap().suffix, 0..0);
@@ -476,7 +477,7 @@ fn native_deferred_put_preserves_buffered_body_through_reclamation_or_expires_wi
         let (mut poller, holder, release) = one_stalled_setup(fixture);
         let victim = poller.fixture.directory.0.join("a".repeat(64));
         let mut peer = unix_waiter(&mut poller, 1, 7);
-        poller.fixture.server.started -= Duration::from_millis(1500);
+        poller.fixture.server.fixed_now_ms = Some(3500);
         fill_window(&mut poller, 1, &mut peer, &b"defg"[..buffered]);
         peer.write_all(&b"defg"[buffered..]).unwrap();
         peer.shutdown(Shutdown::Write).unwrap();
@@ -488,7 +489,7 @@ fn native_deferred_put_preserves_buffered_body_through_reclamation_or_expires_wi
         poller.fixture.assert_charges(49, 51);
         assert_eq!(&fs::read(&victim).unwrap()[48..], b"old");
         if expire {
-            poller.fixture.server.started -= Duration::from_secs(7);
+            poller.fixture.server.fixed_now_ms = Some(10_000);
             poller.turn();
             assert!(poller.connections[1].request.is_none());
             assert!(poller.fixture.server.engine.admission_owner().is_none());
@@ -508,7 +509,7 @@ fn native_deferred_put_preserves_buffered_body_through_reclamation_or_expires_wi
             assert_eq!(peer.read(&mut [0]).unwrap(), 0);
             assert!(poller.response(holder).is_empty());
             assert_eq!(&fs::read(victim).unwrap()[48..], b"old");
-            poller.until(|p| p.settled(51).is_ok());
+            settle_after_cancellation(&mut poller, 51);
         } else {
             assert!(poller.response(holder).starts_with(b"HTTP/1.1 201 "));
             assert_created(&mut peer);

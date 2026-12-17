@@ -18,6 +18,14 @@ fn unix_request() -> (Request, UnixStream) {
     (Request::new(socket, REQUEST_LIFETIME_MS), peer)
 }
 
+fn settle_after_cancellation(poller: &mut PollFixture, stored_bytes: u64) {
+    // Let issued I/O and closes finish before advancing to the next passive cleanup sweep.
+    poller.until(|p| p.fixture.server.engine.operations().available == 8);
+    let server = &mut poller.fixture.server;
+    server.fixed_now_ms = Some(server.now_ms() + 100);
+    poller.until(|p| p.settled(stored_bytes).is_ok());
+}
+
 fn assert_created(peer: &mut UnixStream) {
     let mut reply = Vec::new();
     peer.read_to_end(&mut reply).unwrap();
@@ -47,18 +55,21 @@ fn assert_queued_byte(poller: &PollFixture, slot: usize, expected: u8) {
     assert_eq!(next, [expected]);
 }
 
-fn assert_backpressure(poller: &mut PollFixture, slot: usize, expected: u8) -> PollSample {
-    let server = &mut poller.fixture.server;
-    server.poll_probe = Some(PollProbe {
+fn sample_poll(poller: &mut PollFixture, slot: usize, omit_read_interest: bool) -> PollSample {
+    poller.fixture.server.poll_probe = Some(PollProbe {
         slot,
-        omit_read_interest: false,
+        omit_read_interest,
         before_first_wait: None,
         requested: PollFlags::empty(),
         last: None,
     });
     poller.turn();
     let probe = poller.fixture.server.poll_probe.take().unwrap();
-    let sample = probe.last.unwrap();
+    probe.last.expect("interrupted poll: no readiness sample")
+}
+
+fn assert_backpressure(poller: &mut PollFixture, slot: usize, expected: u8) -> PollSample {
+    let sample = sample_poll(poller, slot, false);
     assert!(sample.requested.is_empty(), "{sample:?}");
     assert_queued_byte(poller, slot, expected);
     sample
@@ -100,6 +111,7 @@ fn native_worker_waiting_close_claims_the_setup_credit_before_a_buffered_write()
     );
     let _release_setup = Release(Arc::clone(&setup));
     let _release_next = Release(Arc::clone(&next));
+    poller.fixture.server.fixed_now_ms = Some(0);
     let read = poller.fixture.open_read();
     let reader = read.reader();
     let path = poller.fixture.directory.0.join("a".repeat(64));
@@ -121,7 +133,7 @@ fn native_worker_waiting_close_claims_the_setup_credit_before_a_buffered_write()
         .unwrap();
     poller.connections[0] = connection;
     poller.until(|p| setup.entered() && p.fixture.server.engine.operations().executing == 1);
-    poller.fixture.server.started -= Duration::from_secs(2);
+    poller.fixture.server.fixed_now_ms = Some(2000);
     let newcomer = poller.request("PUT", b'b', 1, b"y");
     poller.until(|p| {
         matches!(
@@ -210,6 +222,7 @@ fn native_stalled_setup_retains_prefix_and_suffix_until_application_or_cancellat
             ..Controls::default()
         });
         let _release = Release(Arc::clone(&gate));
+        poller.fixture.server.fixed_now_ms = Some(0);
         target.select_key(&mut poller, OperationKind::Setup, key());
         let (mut connection, mut peer) = connected_pair();
         peer.set_nonblocking(true).unwrap();
@@ -241,7 +254,7 @@ fn native_stalled_setup_retains_prefix_and_suffix_until_application_or_cancellat
             &b"defgh"[..]
         };
         peer.write_all(suffix).unwrap();
-        poller.fixture.server.started -= Duration::from_millis(1500);
+        poller.fixture.server.fixed_now_ms = Some(1500);
         poller.until(|p| p.connections[0].request.as_ref().unwrap().suffix.len() == suffix.len());
         let request = poller.connections[0].request.as_ref().unwrap();
         assert_eq!(request.deadline_ms, deadline);
@@ -250,7 +263,7 @@ fn native_stalled_setup_retains_prefix_and_suffix_until_application_or_cancellat
         peer.shutdown(Shutdown::Write).unwrap();
 
         if outcome == Outcome::Deadline {
-            poller.fixture.server.started -= Duration::from_secs(10);
+            poller.fixture.server.fixed_now_ms = Some(10_000);
         }
         if matches!(outcome, Outcome::Deadline | Outcome::EarlyEof) {
             poller.until(|p| p.connections[0].request.is_none());
@@ -274,7 +287,7 @@ fn native_stalled_setup_retains_prefix_and_suffix_until_application_or_cancellat
                 assert_eq!(&fs::read(private).unwrap()[48..], b"abcdef");
                 *partial.lock().unwrap() = Faults::default();
             }
-            poller.until(|p| p.settled(0).is_ok());
+            settle_after_cancellation(&mut poller, 0);
             assert!(!visible.try_exists().unwrap());
         }
     }
@@ -295,23 +308,25 @@ fn wait_for_upload_prefix(poller: &mut PollFixture, expected: &[u8]) -> PathBuf 
 #[ignore = "real workers and HTTP upload deadline: cargo xtask native"]
 fn native_upload_progress_does_not_extend_the_request_deadline() {
     let mut poller = PollFixture::new(Controls::default());
+    poller.fixture.server.fixed_now_ms = Some(0);
     let mut peer = poller.request("PUT", b'a', 8, b"abc");
     poller.turn();
-    assert!(poller.connections[0].request.is_some());
-    let accepted = poller.fixture.server.started.elapsed();
+    assert_eq!(
+        poller.connections[0].request.as_ref().unwrap().deadline_ms,
+        10_000
+    );
     wait_for_upload_prefix(&mut poller, b"abc");
 
-    // Move elapsed server time, not the request's deadline. Keep the sender open throughout.
-    let origin_at_age = |age| Instant::now().checked_sub(accepted + age).unwrap();
-    poller.fixture.server.started = origin_at_age(Duration::from_secs(9));
+    // Move server time, not the request's deadline. Keep the sender open throughout.
+    poller.fixture.server.fixed_now_ms = Some(9000);
     peer.write_all(b"de").unwrap();
     wait_for_upload_prefix(&mut poller, b"abcde");
 
-    poller.fixture.server.started = origin_at_age(Duration::from_millis(10_001));
+    poller.fixture.server.fixed_now_ms = Some(10_000);
     poller.turn();
     assert!(poller.connections[0].request.is_none());
     assert!(poller.response(peer).is_empty());
-    poller.until(|p| p.settled(0).is_ok());
+    settle_after_cancellation(&mut poller, 0);
     let miss = poller.request("GET", b'a', 0, b"");
     assert!(poller.response(miss).starts_with(b"HTTP/1.1 404 "));
 
