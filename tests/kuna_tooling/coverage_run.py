@@ -82,12 +82,14 @@ def executed_lines(report: object, suffix: str) -> int:
     raise ValueError(f"no executed Rust lines in {suffix}")
 
 
-def check_covered_functions(output: str, markers: tuple[str, ...]) -> None:
-    # llvm-profdata --covered lists only executed function names. Allocator/runtime activity alone
-    # must not let a test binary with an empty test filter satisfy a test-family observation.
-    for marker in markers:
-        if not any(marker in name for name in output.splitlines()):
-            raise ValueError(f"no executed functions matching {marker}")
+def check_covered_functions(output: str, functions: tuple[str, ...]) -> None:
+    # llvm-profdata --covered prints mangled names. For these ASCII paths, Rust's v0 symbols end
+    # in length-prefixed identifiers. Ignore the crate hash, not the end of the function name.
+    names = output.splitlines()
+    for function in functions:
+        suffix = "".join(f"{len(part)}{part}" for part in function.split("::"))
+        if not any(name.endswith(suffix) for name in names):
+            raise ValueError(f"no executed functions matching {function}")
 
 
 def check_python_report(report: object) -> None:
@@ -365,12 +367,20 @@ class CoverageRun:
                 {"termination": termination, "pid": pid, "parser_lines": parser_line_count}
             )
 
+        # A unit can live in native_tests, and every family exercises the parser. Require a
+        # representative test or the server entry point from the Python-launched executable.
+        required_functions = {
+            "rust": (
+                "unit_strict_framing_and_header_boundaries",
+                "sim_interleaved_faults_independent_values_and_ownership",
+            ),
+            "native": (
+                "native_rename_completion_retains_namespace_and_descriptors_until_application",
+            ),
+            "python": ("kuna::server::execute", "kuna::protocol::parse"),
+        }
         profile_counts: dict[str, int] = {}
-        for prefix, markers in (
-            ("rust", ("unit_", "sim_")),
-            ("native", ("native_",)),
-            ("python", ("protocol",)),
-        ):
+        for prefix, functions in required_functions.items():
             raw_profiles = sorted(self.instrumented_target_dir.glob(prefix + "-*.profraw"))
             if not raw_profiles:
                 raise ValueError(f"no {prefix} coverage profiles")
@@ -384,7 +394,7 @@ class CoverageRun:
                 "covered-family-" + prefix,
                 [str(llvm_bin / "llvm-profdata"), "show", "--covered", str(indexed_profile)],
             )
-            check_covered_functions(covered_functions_path.read_text(), markers)
+            check_covered_functions(covered_functions_path.read_text(), functions)
 
         self.summary["profiles"] = profile_counts
         (self.output / "collection.json").write_text(json.dumps(observations, indent=2) + "\n")

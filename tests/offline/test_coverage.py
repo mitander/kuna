@@ -14,7 +14,6 @@ from unittest.mock import patch
 
 from kuna_tooling.coverage_run import (
     CoverageRun,
-    check_covered_functions,
     check_python_report,
     executed_lines,
     main,
@@ -22,6 +21,20 @@ from kuna_tooling.coverage_run import (
     profiling_flags,
 )
 from kuna_tooling.evidence_json import object_record
+
+# Representative llvm-profdata --covered names, without build-specific crate hashes.
+_UNIT = "_RNvNtNtC4kuna8protocol5testss_41unit_strict_framing_and_header_boundaries"
+_SIMULATION = (
+    "_RNvNtNtNtC4kuna10simulation6seeded5testss_"
+    "55sim_interleaved_faults_independent_values_and_ownership"
+)
+_NATIVE = (
+    "_RNvNtNtC4kuna6server12native_testss_"
+    "76native_rename_completion_retains_namespace_and_descriptors_until_application"
+)
+_SERVER = "_RNvNtC4kuna6server7execute"
+_PARSER = "_RNvNtC4kuna8protocol5parse"
+_PROBES = {"probe-term-123": "17", "probe-kill-456": "29"}
 
 
 def rust_report(filename: str, covered_line_count: int) -> dict[str, object]:
@@ -131,11 +144,44 @@ class CoverageTests(unittest.TestCase):
             with self.subTest(report=report), self.assertRaises(ValueError):
                 executed_lines(report, parser_suffix)
 
-    def test_empty_test_filters_cannot_be_hidden_by_allocator_counters(self) -> None:
-        check_covered_functions("_Runit_checks\n_Rsim_history\n_Rallocation", ("unit_", "sim_"))
-        for markers in (("unit_",), ("sim_",), ("native_",), ("protocol",)):
-            with self.subTest(markers=markers), self.assertRaises(ValueError):
-                check_covered_functions("_Rallocation\n_Rmain", markers)
+    def test_collection_rejects_profiles_from_other_families(self) -> None:
+        # Ordinary units mention native_ in both a test name and a module. All three families parse.
+        rust = "\n".join(
+            (
+                _UNIT,
+                _SIMULATION,
+                "_RNvNtNtC5xtask5testss_57unit_native_artifact_uses_cargo_path_not_a_default_target",
+                "_RNvNtNtC4kuna8executor12native_testss_"
+                "67unit_executor_settings_bound_queue_workers_and_stack_before_startup",
+                _PARSER,
+            )
+        )
+        families = {
+            "rust": rust,
+            "native": f"{_NATIVE}\n{_PARSER}",
+            "python": f"{_SERVER}\n{_PARSER}",
+        }
+        healthy = _PROBES | families
+        _collect_profiles(healthy)
+
+        substitutes = families | {"empty": "", "allocator": "_Rallocation\n_Rmain"}
+        for target in families:
+            missing = healthy.copy()
+            del missing[target]
+            with (
+                self.subTest(missing=target),
+                self.assertRaisesRegex(ValueError, f"no {target} coverage profiles"),
+            ):
+                _collect_profiles(missing)
+
+            for source, symbols in substitutes.items():
+                if source == target:
+                    continue
+                with (
+                    self.subTest(target=target, source=source),
+                    self.assertRaisesRegex(ValueError, "no executed functions matching"),
+                ):
+                    _collect_profiles(healthy | {target: symbols})
 
     def test_python_report_requires_branches_and_exercised_observers(self) -> None:
         files: dict[str, object] = {
@@ -307,14 +353,13 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(run.summary["phases"][0]["status"], "failed")
         self.assertIn("failure detail", (self.output / "broken.log").read_text())
 
-    def test_collection_needs_current_pid_profiles_and_nonzero_parser_execution(self) -> None:
-        healthy = {
-            "rust-1": "_Runit_checks",
-            "rust-2": "_Rsim_history",
-            "native-3": "_Rnative_storage",
-            "python-4": "_Rprotocol_parse",
-            "probe-term-123": "17",
-            "probe-kill-456": "29",
+    def test_collection_checks_each_probe_pid_and_merged_family(self) -> None:
+        healthy = _PROBES | {
+            "rust-1": _UNIT,
+            "rust-2": _SIMULATION,
+            "native-3": _NATIVE,
+            "python-4": _SERVER,
+            "python-5": _PARSER,
         }
         self.assertEqual(
             _collect_profiles(healthy),
@@ -326,16 +371,23 @@ class CoverageTests(unittest.TestCase):
 
         wrong_pid = healthy.copy()
         wrong_pid["probe-kill-123"] = wrong_pid.pop("probe-kill-456")
-        missing_native = healthy.copy()
-        del missing_native["native-3"]
-        swapped = {"native-3": healthy["python-4"], "python-4": healthy["native-3"]}
         for profiles, rejection in (
             (healthy | {"probe-kill-456": "0"}, "no executed Rust lines"),
             (wrong_pid, "missing or ambiguous profile after kill"),
-            (missing_native, "no native coverage profiles"),
-            (healthy | swapped, "no executed functions matching native_"),
+            (healthy | {"rust-1": "_Rallocation"}, "no executed functions matching unit_"),
             (healthy | {"rust-2": "_Rallocation"}, "no executed functions matching sim_"),
-            (healthy | {"python-4": "_Rallocation"}, "no executed functions matching protocol"),
+            (
+                healthy | {"native-3": _NATIVE.replace("76native_", "81unit_native_")},
+                "no executed functions matching native_",
+            ),
+            (
+                healthy | {"python-4": _SERVER + "s_0B5_"},
+                "no executed functions matching kuna::server::execute",
+            ),
+            (
+                healthy | {"python-5": "_Rallocation"},
+                "no executed functions matching kuna::protocol::parse",
+            ),
         ):
             with self.subTest(rejection=rejection), self.assertRaisesRegex(ValueError, rejection):
                 _collect_profiles(profiles)

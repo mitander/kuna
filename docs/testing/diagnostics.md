@@ -50,10 +50,15 @@ endpoint.
 
 Two controls upload and fetch literal bytes through the process fixture, then terminate the server.
 The runner independently merges each PID's profile and requires executed lines in the production
-HTTP parser. An all-zero profile file doesn't count. Each test family must also execute its expected
-unit, simulation, native or protocol functions, so an empty filter can't pass on allocator activity
-alone. `collection.json`, probe exports and per-family profiles retain those checks. They establish
-working collection, not storage durability.
+HTTP parser. An all-zero profile file doesn't count. `collection.json` records each PID and its
+parser line count.
+
+The runner also checks the executed functions in each `covered-family-*.log`. The Rust workspace run
+must show a specific unit test and simulation, and the native run must show a specific ignored test.
+All three families use the parser, so the Python run must show both `kuna::server::execute` and
+`kuna::protocol::parse`. If a required function is missing, check the test selection and profile
+names before updating the [collector](../../tests/kuna_tooling/coverage_run.py) for a rename. These
+checks show that each family contributed data, not that every test ran or that storage is durable.
 
 After changing collection or setup, run `ci`, `native` and Linux `coverage` on the finished inputs.
 
