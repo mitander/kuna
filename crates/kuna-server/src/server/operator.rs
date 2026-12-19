@@ -247,10 +247,12 @@ impl Operator {
                 }
             }
             OperatorPhase::Response(output) if events.contains(PollFlags::OUT) => {
-                if output.sent_bytes == output.used_bytes {
-                    return Ok(ConnectionAction::Close);
-                }
-                return send(&request.socket, &connection.buffer, output);
+                return send(
+                    &connection.buffer,
+                    output,
+                    ConnectionAction::Close,
+                    |bytes| request.socket.write(bytes),
+                );
             }
             OperatorPhase::Headers { .. } | OperatorPhase::Response(_) => {}
         }

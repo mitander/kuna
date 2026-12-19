@@ -17,6 +17,7 @@ use std::{
     },
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 use kuna_core::{Config, EntryId, Key, UploadId};
@@ -404,8 +405,14 @@ impl Fixture {
 
     fn put(&mut self, body: &[u8]) -> EntryId {
         let (mut connection, _peer) = connected_pair();
-        self.begin_upload(&mut connection, body.len() as u64, body)
+        let (initial, remaining) = body.split_at(body.len().min(TRANSFER_BYTES));
+        self.begin_upload(&mut connection, body.len() as u64, initial)
             .unwrap();
+        for chunk in remaining.chunks(TRANSFER_BYTES) {
+            connection.buffer[..chunk.len()].copy_from_slice(chunk);
+            self.write_upload_chunk(&mut connection, chunk.len())
+                .unwrap();
+        }
         assert!(connection.buffer.starts_with(b"HTTP/1.1 201 "));
         let entry = self.server.engine.lookup(key()).unwrap();
         let stored = fs::read(self.directory.0.join("a".repeat(64))).unwrap();
@@ -597,7 +604,7 @@ fn native_descriptor_observer_rejects_false_closure_and_wrong_file() {
 
 #[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
-fn native_connection_actions_keep_waiting_and_sending_open_until_close() {
+fn native_connection_actions_keep_waiting_open_and_close_on_the_last_write() {
     let mut fixture = Fixture::new(4096);
     let (mut connection, peer) = connected_pair();
     for events in [PollFlags::empty(), PollFlags::IN] {
@@ -636,32 +643,73 @@ fn native_connection_actions_keep_waiting_and_sending_open_until_close() {
         ConnectionAction::KeepOpen,
     );
 
-    // Sending the last bytes leaves the connection open. The next turn notices it is done.
+    // Limit the actual write, not the output range. The rest of the response is still pending.
+    let request = connection.request.as_mut().unwrap();
+    let Phase::Response(response) = &mut request.phase else {
+        panic!("expected a buffered reply");
+    };
+    let output = &mut response.output;
+    let write_one = |bytes: &[u8]| request.socket.write(&bytes[..1]);
     assert_eq!(
-        fixture
-            .step_connection(&mut connection, PollFlags::OUT)
-            .unwrap(),
-        ConnectionAction::KeepOpen,
+        send(
+            &connection.buffer,
+            output,
+            ConnectionAction::Close,
+            write_one
+        ),
+        Ok(ConnectionAction::KeepOpen)
     );
-    let mut has_closed = false;
-    for _ in 0..16 {
-        if fixture
-            .step_connection(&mut connection, PollFlags::OUT)
-            .unwrap()
-            == ConnectionAction::Close
-        {
-            fixture.close_connection(&mut connection).unwrap();
-            has_closed = true;
-            break;
-        }
+    assert_eq!(output.sent_bytes, 1);
+    assert!(output.sent_bytes < output.used_bytes);
+    for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted] {
+        assert_eq!(
+            send(
+                &connection.buffer,
+                output,
+                ConnectionAction::Close,
+                |_| Err(kind.into())
+            ),
+            Ok(ConnectionAction::KeepOpen)
+        );
+        assert_eq!(output.sent_bytes, 1);
     }
-    assert!(
-        has_closed,
-        "a small buffered response must finish within the turn budget"
-    );
+
+    fixture.server.fixed_now_ms = Some(0);
+    fixture.connections[0] = connection;
     let mut received = Vec::new();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while let Some(request) = &fixture.connections[0].request {
+        let Phase::Response(response) = &request.phase else {
+            panic!("a short write must retain the response");
+        };
+        let output = &response.output;
+        assert!(output.sent_bytes < output.used_bytes);
+        let start = received.len();
+        received.resize(output.sent_bytes, 0);
+        peer.read_exact(&mut received[start..]).unwrap();
+        assert!(Instant::now() < deadline);
+        poll_once(&mut fixture);
+    }
     peer.read_to_end(&mut received).unwrap();
     assert_eq!(received, b"HTTP/1.1 400 Result\r\nContent-Length: 16\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\ninvalid request\n");
+}
+
+fn poll_once(fixture: &mut Fixture) -> PollSample {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    fixture.server.poll_probe = Some(PollProbe {
+        slot: 0,
+        omit_read_interest: false,
+        before_first_wait: None,
+        requested: PollFlags::empty(),
+        last: None,
+    });
+    fixture
+        .server
+        .poll_turn(&Listener::Tcp(listener), &mut fixture.connections)
+        .unwrap();
+    fixture.server.poll_probe.take().unwrap().last.unwrap()
 }
 
 fn input_events(connection: &Connection) -> PollFlags {

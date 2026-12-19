@@ -4,23 +4,6 @@ use kuna_engine::inspection::OperationKind;
 
 use super::*;
 
-fn poll_once(fixture: &mut Fixture) -> PollSample {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    fixture.server.poll_probe = Some(PollProbe {
-        slot: 0,
-        omit_read_interest: false,
-        before_first_wait: None,
-        requested: PollFlags::empty(),
-        last: None,
-    });
-    fixture
-        .server
-        .poll_turn(&Listener::Tcp(listener), &mut fixture.connections)
-        .unwrap();
-    fixture.server.poll_probe.take().unwrap().last.unwrap()
-}
-
 fn apply_events(fixture: &mut Fixture) {
     fixture
         .server

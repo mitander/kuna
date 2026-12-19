@@ -509,12 +509,21 @@ fn nonblocking_read(result: io::Result<usize>) -> Result<Option<usize>, Error> {
     }
 }
 
-fn send(socket: &Socket, buffer: &[u8], output: &mut Output) -> Result<ConnectionAction, Error> {
-    match socket.write(&buffer[output.sent_bytes..output.used_bytes]) {
+fn send(
+    buffer: &[u8],
+    output: &mut Output,
+    on_drain: ConnectionAction,
+    write: impl FnOnce(&[u8]) -> io::Result<usize>,
+) -> Result<ConnectionAction, Error> {
+    match write(&buffer[output.sent_bytes..output.used_bytes]) {
         Ok(0) => Ok(ConnectionAction::Close),
         Ok(count) => {
             output.sent_bytes += count;
-            Ok(ConnectionAction::KeepOpen)
+            if output.sent_bytes == output.used_bytes {
+                Ok(on_drain)
+            } else {
+                Ok(ConnectionAction::KeepOpen)
+            }
         }
         Err(error)
             if matches!(

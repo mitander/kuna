@@ -56,6 +56,28 @@ pub(super) fn capture(poller: &mut PollFixture, path: &std::path::Path) -> serde
 
 #[test]
 #[ignore = "real Unix socket operator routing: cargo xtask native"]
+fn native_operator_releases_the_slot_on_the_last_write() {
+    let mut poller = PollFixture::new(Controls::default());
+    poller.fixture.server.fixed_now_ms = Some(0);
+    let path = enable(&mut poller);
+    let mut peer = request(&path, "/missing");
+    let expected = b"HTTP/1.1 404 Result\r\nContent-Length: 10\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nnot found\n";
+    let mut received = Vec::new();
+    poller.until(|_| match peer.read_to_end(&mut received) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => received.len() >= expected.len(),
+        Err(error) => panic!("operator response failed: {error}"),
+    });
+
+    // Don't drive another operator turn to get EOF.
+    assert_eq!(received, expected);
+    let operator = poller.fixture.server.operator.as_ref().unwrap();
+    assert_eq!(operator.view().connections_used, 0);
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+#[ignore = "real Unix socket operator routing: cargo xtask native"]
 fn native_operator_complete_head_selects_page_or_first_rejection() {
     let mut poller = PollFixture::new(Controls::default());
     let path = enable(&mut poller);

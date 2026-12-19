@@ -531,6 +531,98 @@ fn native_buffer_pressure_defers_verification_without_losing_pins() {
 
 #[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
+fn native_get_closes_on_the_last_write_without_a_close_credit() {
+    for body_bytes in [0, 65_543] {
+        let mut fixture = Fixture::new(1024 * 1024);
+        fixture.server.engine = Engine::new(
+            fixture.server.engine.config(),
+            Limits { operations_max: 1, buffers_max: 1 },
+        )
+        .unwrap();
+        fixture.server.fixed_now_ms = Some(0);
+        let body: Vec<_> = (0_u8..251).cycle().take(body_bytes).collect();
+        let old = fixture.put(&body);
+        let (mut connection, mut peer) = connected_pair();
+        fixture.begin_read(&mut connection);
+        let Phase::Verify(read) = &connection.request.as_ref().unwrap().phase else {
+            panic!("expected a pinned read before verification");
+        };
+        let reader = read.reader();
+        let descriptor = DescriptorObservation::new(
+            read.file().unwrap(),
+            &fixture.directory.0.join("a".repeat(64)),
+        );
+        fixture.put(b"new");
+        fixture.connections[0] = connection;
+
+        // Drain the socket between turns, including any short writes of the first body chunk.
+        // Hold the only credit once the final buffer is ready, before the next writable event.
+        let mut held_open = None;
+        let mut received = Vec::new();
+        peer.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Some(request) = &fixture.connections[0].request {
+            assert!(Instant::now() < deadline);
+            if let Phase::Send(download) = &request.phase
+                && download.read.streamed_bytes() == body_bytes as u64
+            {
+                assert!(
+                    download.output.sent_bytes < download.output.used_bytes,
+                    "a drained final buffer must not need another writable event"
+                );
+                if held_open.is_none() {
+                    held_open = fixture
+                        .server
+                        .engine
+                        .prepare_read::<fs::File>(key())
+                        .unwrap();
+                    assert_eq!(fixture.server.engine.operations().available, 0);
+                }
+            }
+            poll_once(&mut fixture);
+            if let Err(error) = peer.read_to_end(&mut received) {
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            }
+        }
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.read_to_end(&mut received).unwrap();
+        let head =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {body_bytes}\r\nConnection: close\r\n\r\n");
+        assert_eq!(received, [head.as_bytes(), &body].concat());
+
+        assert!(fixture.server.has_close_debt());
+        descriptor.assert_open();
+        assert_eq!(fixture.server.engine.reader(reader).unwrap().entry(), old);
+        fixture.assert_charges(0, 51 + 48 + body_bytes as u64);
+
+        // Returning the credit lets the driver schedule close. Execution alone cannot unpin.
+        let open = held_open.expect("the final write must run without a free credit");
+        assert!(fixture.server.engine.rollback_read(open).unwrap().is_none());
+        fixture
+            .server
+            .progress_jobs(&mut fixture.connections)
+            .unwrap();
+        assert!(!fixture.server.has_close_debt());
+        fixture.server.executor.execute_next();
+        descriptor.assert_closed();
+        assert_eq!(fixture.server.engine.operations().available, 0);
+        assert_eq!(fixture.server.engine.reader(reader).unwrap().entry(), old);
+        fixture.assert_charges(0, 51 + 48 + body_bytes as u64);
+
+        fixture
+            .server
+            .progress_jobs(&mut fixture.connections)
+            .unwrap();
+        assert!(fixture.server.engine.reader(reader).is_none());
+        assert!(fixture.server.engine.entry(old).is_none());
+        assert_eq!(fixture.server.engine.operations().available, 1);
+        fixture.assert_charges(0, 51);
+    }
+}
+
+#[test]
+#[ignore = "real filesystem and sockets: cargo xtask native"]
 fn native_stream_buffer_exhaustion_retains_file_and_retired_charge_until_close() {
     let mut fixture = Fixture::new(4096);
     fixture.server.engine = Engine::new(

@@ -136,8 +136,13 @@ a 48-byte envelope. With enough free capacity and no other work:
 
 A **pin** keeps a version in the accounts. The open descriptor keeps that version's bytes accessible
 after rename. The coordinator takes the pin and blocks conflicting changes until it applies the
-worker's open result. Even on the error-response path, the descriptor must close before the pin is
-released.
+worker's open result.
+
+The driver frees the connection slot as soon as the socket accepts the last response byte. If the
+read holds a descriptor, the pin and storage charge remain until the coordinator applies the close
+result, even for an error response. With no operation credit, the driver keeps the descriptor as
+close debt. If the open failed without returning a descriptor, the coordinator can release the pin
+without a close job.
 
 Reserving just the size difference would undercount the overlap. Even a smaller replacement can fail
 admission near capacity. If you're investigating a 507,

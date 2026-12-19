@@ -137,10 +137,15 @@ impl Server {
                     return Ok(ConnectionAction::KeepOpen);
                 }
                 if download.output.sent_bytes < download.output.used_bytes {
-                    return send(&request.socket, buffer, &mut download.output);
-                }
-                if download.read.streamed_bytes() == download.read.body_bytes() {
-                    return Ok(ConnectionAction::Close);
+                    // Stream progress counts bytes read from disk, including this pending buffer.
+                    let on_drain = if download.read.streamed_bytes() == download.read.body_bytes() {
+                        ConnectionAction::Close
+                    } else {
+                        ConnectionAction::KeepOpen
+                    };
+                    return send(buffer, &mut download.output, on_drain, |bytes| {
+                        request.socket.write(bytes)
+                    });
                 }
                 let read = request.take_read()?;
                 let streamed_bytes = read.streamed_bytes();
@@ -170,10 +175,12 @@ impl Server {
                 if !events.contains(PollFlags::OUT) {
                     return Ok(ConnectionAction::KeepOpen);
                 }
-                if response.output.sent_bytes == response.output.used_bytes {
-                    return Ok(ConnectionAction::Close);
-                }
-                return send(&request.socket, buffer, &mut response.output);
+                return send(
+                    buffer,
+                    &mut response.output,
+                    ConnectionAction::Close,
+                    |bytes| request.socket.write(bytes),
+                );
             }
             Phase::Pending { .. } | Phase::Admitting(_) => {
                 if events.contains(PollFlags::IN)
