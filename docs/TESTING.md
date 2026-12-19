@@ -58,8 +58,17 @@ archive. A valid link can still lead to instructions for the wrong version.
 | Is the cache useful at the claimed load?                             | [Measurements](testing/measurements.md) and [artifact qualification](testing/artifact-qualification.md)                                           | Successful operations under churn, latency by outcome, CPU, RSS and physical headroom           |
 
 `ci` runs units, simulation and offline tests of the Python fixtures and their observers. `native`
-runs ignored Rust adapter tests and executable/socket checks. The simulator shares Engine with the
-server, not the kernel or worker scheduler. It can't tell you whether a real descriptor closed.
+runs ignored `native_` adapter tests and executable/socket checks. The simulator shares Engine with
+the server, not the kernel or worker scheduler. It can't tell you whether a real descriptor closed.
+
+Before running the Rust tests, `ci` runs `cargo xtask audit`. It compares the compiled workspace
+test inventory with the names libtest lists for each filter. Start the function name with `unit_`
+for a unit test or `sim_` for a simulation. For a native test, use `native_` and give the reason in
+`#[ignore = "…"]`. A module named `native_tests` doesn't make a test native. The only other case is
+the ignored `protected_operator_diagnosis`, which must stay out of ordinary native checks.
+
+The audit checks selection in the test profile, not execution or the contents of a release build. It
+excludes doctests. `ci` still runs them with the workspace tests.
 
 Engine's doctests also check the Rust interface. Use
 `cargo test --locked --offline -p kuna-engine --doc -- --show-output` to inspect compile-fail

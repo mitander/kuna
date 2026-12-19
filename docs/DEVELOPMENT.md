@@ -35,9 +35,10 @@ cargo xtask fmt
 cargo xtask ci
 ```
 
-`ci` checks formatting, Python lints and types, all-target Clippy and documentation. It runs unit
-tests, offline Python tests, bounded simulation and a release build. For sockets, clients or
-benchmarks, see [required checks by change](TESTING.md#required-checks-for-a-change).
+`ci` checks formatting, Python lints and types, all-target Clippy, documentation and Rust test
+selection. It runs unit tests, offline Python tests, bounded simulation and a release build. For
+sockets, clients or benchmarks, see
+[required checks by change](TESTING.md#required-checks-for-a-change).
 
 After setup, `fmt` and `fmt-check` don't need Node or Pyright. `python-check` needs Ruff and Pyright
 with Node.js 22+, but not rustfmt, dprint or its plugins.
@@ -47,6 +48,7 @@ with Node.js 22+, but not rustfmt, dprint or its plugins.
 | `cargo xtask fmt-check`            | Formatting, Python lints and shell syntax                                          |
 | `cargo xtask python-check`         | Selected Ruff rules and strict Pyright across maintained Python                    |
 | `cargo xtask docs-check`           | Local Markdown links, shared Rust declarations and rustdoc including private items |
+| `cargo xtask audit`                | Rust test names, ignore status and lane selections without running the tests       |
 | `cargo xtask unit`                 | Workspace `unit_` tests                                                            |
 | `cargo xtask sim`                  | Server `sim_` tests                                                                |
 | `cargo test --locked -p kuna-core` | Core without compiling the server                                                  |
@@ -90,10 +92,12 @@ standard `unittest` discovery. Executable and socket tests have separate entry p
 cargo xtask native
 ```
 
-`native` exercises the release executable with real files and loopback sockets and runs the ignored
-Rust adapter tests in an optimized test binary. Trace-proxy checks cover partial uploads, complete
-downloads and credential redaction. Each fixture owns its store and listeners. Report the tested
-source or executable along with the command and result.
+`native` exercises the release executable with real files and loopback sockets and runs ignored
+`native_` adapter tests in an optimized test binary. The
+[operator diagnosis exercise](testing/service-qualification.md#practice-diagnosing-resource-pressure)
+requires a separate command. Trace-proxy checks cover partial uploads, complete downloads and
+credential redaction. Each fixture owns its store and listeners. Report the tested source or
+executable along with the command and result.
 
 xtask finds `kuna-server`'s `kuna` executable from Cargo artifact messages, including with a custom
 `CARGO_TARGET_DIR`. It saves the path in `.build/binary-path`. Python launchers use `KUNA_BINARY` or

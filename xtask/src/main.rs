@@ -7,6 +7,7 @@
 
 mod documentation;
 mod package;
+mod test_routes;
 mod tools;
 
 use std::{
@@ -26,6 +27,11 @@ const BUILD_BINARY_ARGUMENTS: [&str; 9] = [
     "kuna",
     "--message-format=json-render-diagnostics",
 ];
+
+const SERVER_PACKAGE: [&str; 2] = ["--package", "kuna-server"];
+const UNIT_FILTER: [&str; 1] = ["unit_"];
+const SIM_FILTER: [&str; 1] = ["sim_"];
+const NATIVE_FILTER: [&str; 4] = ["native_", "--ignored", "--skip", "protected_operator_diagnosis"];
 
 enum FormatMode {
     Write,
@@ -76,8 +82,9 @@ fn execute() -> Result<(), String> {
             tools.check_python_types()
         }
         "ci" => check_ci(),
-        "unit" => cargo(&["test", "--offline", "--locked", "--workspace", "unit_"]),
-        "sim" => cargo(&["test", "--offline", "--locked", "--package", "kuna-server", "sim_"]),
+        "audit" => test_routes::audit(),
+        "unit" => run(cargo_test().arg("--workspace").arg("--").args(UNIT_FILTER)),
+        "sim" => run(cargo_test().args(SERVER_PACKAGE).arg("--").args(SIM_FILTER)),
         "native" => check_native(),
         "explore" => {
             let mut command = Command::new("cargo");
@@ -125,7 +132,7 @@ fn execute() -> Result<(), String> {
             println!(
                 "Usage: cargo xtask COMMAND\n\n\
                 Setup:    setup [coverage|mutants]\n\
-                Check:    fmt, fmt-check, python-check, docs-check, unit, sim, ci, native\n\
+                Check:    fmt, fmt-check, python-check, docs-check, audit, unit, sim, ci, native\n\
                 Inspect:  explore [OPTIONS], mutants [--list], coverage [--output DIR]\n\
                 Qualify:  qualify [client|transport|protected] --output DIR\n\
                 Measure:  experiment bench --output DIR\n\
@@ -160,7 +167,8 @@ fn check_ci() -> Result<(), String> {
     run(Command::new("python3")
         .args(["-m", "unittest", "discover", "-s", "tests/offline", "-t", "tests"])
         .env("PYTHONDONTWRITEBYTECODE", "1"))?;
-    cargo(&["test", "--offline", "--locked", "--workspace"])?;
+    test_routes::audit()?;
+    run(cargo_test().arg("--workspace"))?;
 
     build_binary().map(|_| ())
 }
@@ -172,20 +180,11 @@ fn check_native() -> Result<(), String> {
         .args(["tests/test_server.py", "--binary"])
         .arg(binary)
         .env("PYTHONDONTWRITEBYTECODE", "1"))?;
-    cargo(&[
-        "test",
-        "--offline",
-        "--locked",
-        "--release",
-        "--package",
-        "kuna-server",
-        "native_",
-        "--",
-        "--ignored",
-        // This worker fixture also has an explicitly selected TLS/authentication lane.
-        "--skip",
-        "protected_operator_diagnosis",
-    ])?;
+    run(cargo_test()
+        .arg("--release")
+        .args(SERVER_PACKAGE)
+        .arg("--")
+        .args(NATIVE_FILTER))?;
     run(Command::new("python3")
         .args(["-m", "unittest", "discover", "-s", "tests", "-p", "test_trace_proxy.py"])
         .env("PYTHONDONTWRITEBYTECODE", "1"))?;
@@ -267,6 +266,12 @@ fn check_documentation() -> Result<(), String> {
             "--document-private-items",
         ])
         .env("RUSTDOCFLAGS", "-D warnings"))
+}
+
+fn cargo_test() -> Command {
+    let mut command = Command::new("cargo");
+    command.args(["test", "--offline", "--locked"]);
+    command
 }
 
 fn cargo(arguments: &[&str]) -> Result<(), String> {
