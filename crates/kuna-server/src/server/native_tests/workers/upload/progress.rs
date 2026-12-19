@@ -162,23 +162,8 @@ fn upload_progress(connection: &Connection) -> Option<UploadProgress> {
 }
 
 fn start_with_prefix(poller: &mut PollFixture, slot: usize, body_bytes: u64) -> UnixStream {
-    // Supply parsed prefixes so socket segmentation can't change which write stalls.
-    let (mut request, peer) = unix_request();
-    let connection = &mut poller.connections[slot];
     let key = Key::object(&[b"abcd"[slot]; 64]).unwrap();
-    poller
-        .fixture
-        .server
-        .begin_upload(
-            &mut request,
-            &mut connection.buffer,
-            key,
-            body_bytes,
-            b"abc",
-        )
-        .unwrap();
-    connection.request = Some(request);
-    peer
+    begin_unix_upload(poller, slot, key, body_bytes, b"abc")
 }
 
 fn disconnect_after_read_ahead(

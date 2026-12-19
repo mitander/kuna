@@ -18,6 +18,33 @@ fn unix_request() -> (Request, UnixStream) {
     (Request::new(socket, REQUEST_LIFETIME_MS), peer)
 }
 
+// Supply the parsed prefix directly so socket segmentation can't choose the boundary.
+// Leave the first poll turn to the caller.
+fn begin_unix_upload(
+    poller: &mut PollFixture,
+    slot: usize,
+    key: Key,
+    body_bytes: u64,
+    prefix: &[u8],
+) -> UnixStream {
+    let (mut request, peer) = unix_request();
+    let connection = &mut poller.connections[slot];
+    assert!(connection.request.is_none());
+    poller
+        .fixture
+        .server
+        .begin_upload(
+            &mut request,
+            &mut connection.buffer,
+            key,
+            body_bytes,
+            prefix,
+        )
+        .unwrap();
+    connection.request = Some(request);
+    peer
+}
+
 fn settle_after_cancellation(poller: &mut PollFixture, stored_bytes: u64) {
     // Let issued I/O and closes finish before advancing to the next passive cleanup sweep.
     poller.until(|p| p.fixture.server.engine.operations().available == 8);

@@ -53,23 +53,8 @@ fn apply_setup_return(poller: &mut PollFixture, release: &Release) {
     }
 }
 
-// Supply the exact parsed body prefix separately so stream segmentation can't choose the boundary.
 fn unix_waiter(poller: &mut PollFixture, slot: usize, declared: u64) -> UnixStream {
-    let (mut request, peer) = unix_request();
-    let connection = &mut poller.connections[slot];
-    assert!(connection.request.is_none());
-    poller
-        .fixture
-        .server
-        .begin_upload(
-            &mut request,
-            &mut connection.buffer,
-            object(b'd'),
-            declared,
-            b"abc",
-        )
-        .unwrap();
-    connection.request = Some(request);
+    let peer = begin_unix_upload(poller, slot, object(b'd'), declared, b"abc");
     assert!(deferred(poller, slot));
     peer
 }
