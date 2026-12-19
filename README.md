@@ -3,50 +3,24 @@
 Kuna is a single-node HTTP cache for build and pipeline artifacts. Trusted workers share results
 with GET and PUT. They don't need a shared filesystem, a database or even the same build tool.
 
-Suppose two CI workers need the same API index. Worker A generates the index and uploads it to Kuna.
-Worker B can fetch and reuse it instead of running the generator again. Both workers derive the same
-key from the source, generator version and settings. Kuna doesn't need to understand any of them.
+Clients choose their own keys. Kuna is written in Rust and stores artifacts on local disk.
 
-```text
-Worker A                    Kuna                     Worker B
-                              │
-Generate index ── PUT key ──► │
-                              │ ◄── GET same key ─── Request index
-                              └──── API index ─────► Reuse index
-```
-
-For Worker B, a hit is worth having if it takes less time to fetch and
-[check the index](docs/client.md#read-before-generating) than to generate it. If the index is
-missing or describes a different source tree, Worker B runs the generator itself.
-
-**Cache only what you can recompute.** Kuna stores complete values on local disk. It can evict them,
-and even an acknowledged PUT can be lost on power failure.
-
-[Try it locally](#quick-start) · [See how replacement works](#how-replacement-works) ·
-[Find a guide](docs/README.md)
-
-## Why build a cache?
+## Why Kuna?
 
 In an [early test](docs/DESIGN.md#how-a-put-becomes-visible), an upload to another server stopped
-halfway through. The next GET returned HTTP 200 and exactly half an archive. The build succeeded
-because the compiler cache spotted the damage and recompiled.
+halfway through. The next GET returned HTTP 200 and exactly half an archive. The build passed
+anyway. sccache caught the damage and recompiled.
 
-Kuna keeps an upload private until it's complete. Even then, there's a moment when the new file has
-taken the old one's name, the index still describes the old file and a reader may have it open. The
-[simulator](docs/testing/simulation.md#model-the-intervals-another-operation-can-observe) can hold
-that moment for as long as a test needs. It runs the same coordinator as the server.
+Kuna keeps uploads private until they're complete. Readers can finish downloading the old version
+while a new one takes its place.
 
-The goal is to make one small machine useful to a whole build pipeline, even when the cache is full.
-That means [keeping up as old files make way for new ones](docs/testing/artifact-qualification.md).
-It also means a build should
-[stop waiting when the cache goes away](docs/DESIGN.md#whole-build-outage-allowance). That's still
-an open problem for sccache.
+When the cache fills up, which bytes can Kuna reuse? If a client disconnects mid-write, the upload
+still counts against the storage limit until cleanup finishes. The
+[simulator](docs/testing/simulation.md) runs the server's coordinator, so tests can stall the write
+and replay the disconnect.
 
-**Kuna is experimental.** The Linux x86-64 release completed
-[7,200 scheduled operations on each tested route](docs/releases/0.1.0.md#performance-measurements)
-at two requests per second. Those measurements and
-[installation instructions](docs/releases/0.1.0.md#install-010) belong to **0.1.0**. The quick start
-below builds this checkout.
+Kuna is experimental. **Cache only what you can recompute.** Kuna can evict entries, and even an
+acknowledged PUT can be lost on power failure.
 
 ## Quick start
 
@@ -92,8 +66,8 @@ second version
 
 The all-zero key is just for this example. Keys have 64 lowercase hex digits. The three path
 components before the key repeat its first three digits. `rust-ci/v1` is the route for all
-artifacts, not just Rust outputs. See
-[how to choose a key](docs/client.md#key-the-work-not-the-result) for the API index.
+artifacts, not just Rust outputs. The [client guide](docs/client.md#key-the-work-not-the-result)
+shows how to choose a key for a generated API index.
 
 ### Inspect the cache
 
@@ -185,15 +159,8 @@ experimental. An unavailable cache can delay a build or prevent sccache startup.
 
 ## Documentation
 
-[Find a guide](docs/README.md) to write a client, size a store or troubleshoot a service. To see
-where the bytes go,
-[follow the PUT through the Rust code](docs/DESIGN.md#follow-a-put-in-the-source).
-
-## Contributing
-
-[Prepare a change for review](CONTRIBUTING.md) or
-[replay a cancellation](docs/testing/simulation.md#capture-a-checkpoint). Watch an upload slot
-change hands while a disk write for its previous owner is still in flight.
+[Guides](docs/README.md) · [Design](docs/DESIGN.md) ·
+[Release notes and installation (0.1.0)](docs/releases/0.1.0.md) · [Contributing](CONTRIBUTING.md)
 
 ## License
 
