@@ -133,7 +133,16 @@ use a targeted implementation mutation and retain the patch, source and binary i
 and failure. A production assertion firing isn't independent detection.
 [Mutation testing](diagnostics.md#challenge-accounting-and-ownership-tests) is opt-in.
 
-Routine CI runs a fixed seed set and checks required overlaps. Longer campaigns need a question and
-a budget. For release-guard or overflow changes, also run a small declared seed set through the
-optimized executable, for example seeds 0, 7 and 19 at 1,000 events with `cargo xtask explore`. Keep
-stdout and stderr.
+Routine CI checks required overlaps across a fixed seed set. To find a seed for an overlap, run:
+
+```sh
+cargo test --locked --offline -p kuna-server sim_interleaved_faults_independent_values_and_ownership -- --nocapture
+```
+
+For each overlap, `count` totals occurrences across the 1,000-event prefixes and `first_seed` is the
+first seed with a nonzero count. Replay that seed with `--events 1000` and check
+`simulation.semantic_coverage`. Settlement events don't contribute to these counts.
+
+Longer campaigns need a question and a budget. For release-guard or overflow changes, also run a
+small declared seed set through the optimized executable, for example seeds 0, 7 and 19 at 1,000
+events with `cargo xtask explore`. Keep stdout and stderr.

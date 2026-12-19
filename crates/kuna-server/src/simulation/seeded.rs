@@ -2115,12 +2115,81 @@ mod tests {
         eprintln!("generated cleanup control: reached={reached}, rejected={rejected}");
     }
 
+    #[derive(Default)]
+    struct CoverageWitness {
+        count: u32,
+        first_seed: Option<u64>,
+    }
+
+    impl CoverageWitness {
+        fn record(&mut self, seed: u64, count: u32) {
+            if count > 0 {
+                self.count += count;
+                self.first_seed.get_or_insert(seed);
+            }
+        }
+
+        fn check(&self, name: &str) {
+            let Some(seed) = self.first_seed else {
+                panic!("missing semantic coverage in generated prefixes: {name}");
+            };
+            eprintln!(
+                "generated semantic coverage: {name} count={} first_seed={seed}",
+                self.count
+            );
+        }
+    }
+
+    // Destructure every prefix exhaustively so a new counter requires a named expectation.
+    macro_rules! required_coverage {
+        ($($counter:ident,)+) => {
+            #[derive(Default)]
+            struct RequiredCoverage {
+                $($counter: CoverageWitness,)+
+            }
+
+            impl RequiredCoverage {
+                fn record(&mut self, seed: u64, prefix: SemanticCoverage) {
+                    let SemanticCoverage { $($counter,)+ } = prefix;
+                    $(self.$counter.record(seed, $counter);)+
+                }
+
+                fn check(&self) {
+                    $(self.$counter.check(stringify!($counter));)+
+                }
+            }
+        };
+    }
+
+    required_coverage! {
+        cancel_with_pending_io,
+        stale_completion_after_reuse,
+        failed_publication,
+        replacement_with_pinned_reader,
+        metadata_exhaustion,
+        failed_write_after_partial,
+        publication_executed,
+        publication_notified,
+        fenced_read,
+        fenced_admission,
+        unrelated_work_while_result_held,
+        publication_applied_while_other_held,
+        failed_cleanup,
+        close_prepared,
+        close_executed,
+        close_notified,
+        close_credit_pressure,
+        close_after_pressure,
+        replacement_while_closing,
+        unrelated_work_while_close_held,
+    }
+
     #[test]
     fn sim_interleaved_faults_independent_values_and_ownership() {
         let mut coverage = 0;
         let mut healthy_published_count = 0;
         let mut fault_window_published_count = 0;
-        let mut semantic = [0; 20];
+        let mut semantic = RequiredCoverage::default();
         for seed in 0..32 {
             let initial = run(seed, 0).unwrap();
             assert_eq!(initial.healthy_published_count, 0);
@@ -2133,6 +2202,7 @@ mod tests {
                 "seed {seed}: settlement budget"
             );
             coverage |= first.coverage;
+            semantic.record(seed, first.semantic_coverage);
             healthy_published_count += first.healthy_published_count;
 
             let fault_start = WORKLOAD_WINDOW_EVENTS;
@@ -2145,41 +2215,11 @@ mod tests {
             );
             fault_window_published_count +=
                 after_fault.published_count - before_fault.published_count;
-
-            let counters = first.semantic_coverage;
-            for (sum, count) in semantic.iter_mut().zip([
-                counters.cancel_with_pending_io,
-                counters.stale_completion_after_reuse,
-                counters.failed_publication,
-                counters.replacement_with_pinned_reader,
-                counters.metadata_exhaustion,
-                counters.failed_write_after_partial,
-                counters.publication_executed,
-                counters.publication_notified,
-                counters.fenced_read,
-                counters.fenced_admission,
-                counters.unrelated_work_while_result_held,
-                counters.publication_applied_while_other_held,
-                counters.failed_cleanup,
-                counters.close_prepared,
-                counters.close_executed,
-                counters.close_notified,
-                counters.close_credit_pressure,
-                counters.close_after_pressure,
-                counters.replacement_while_closing,
-                counters.unrelated_work_while_close_held,
-            ]) {
-                *sum += count;
-            }
         }
-        assert!(
-            semantic.iter().all(|&count| count != 0),
-            "missing semantic coverage: {semantic:?}"
-        );
+        semantic.check();
 
         // Keep the expected coverage independent of the operation list under test.
         assert_eq!(coverage, 0x3ffff);
-        eprintln!("generated semantic coverage: {semantic:?}");
         assert!(
             healthy_published_count > 0,
             "healthy windows must publish new values"
