@@ -83,8 +83,13 @@ client's 201.
 
 ### Cancellation and cleanup
 
+Finishing the last private write doesn't authorize publication. The driver applies the result, then
+checks the request deadline before offering publication. The same check applies after setup for an
+empty PUT and before retrying a rejected offer. If the deadline has passed, the driver cancels the
+upload instead. Once the executor accepts publication, even an expired request can't undo it.
+
 Closing the client socket isn't a cancellation request. Once the driver has the full body, it can
-submit publication when the last write completes, even if the client disconnected in the meantime.
+still submit publication before the deadline even if the client has disconnected.
 
 When the driver cancels a receiving or ready upload, its slot is available immediately. Its **full
 reservation** moves to garbage. Reusing the slot is safe because a late write carries the old

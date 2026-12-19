@@ -2,6 +2,7 @@
 //! sockets. Run them with `cargo xtask native`. Scenarios can hold an I/O result before the server
 //! applies it, then check the descriptor, pin or charge on either side of that transition.
 
+mod deadlines;
 mod namespace;
 mod reads;
 mod workers;
@@ -252,7 +253,7 @@ impl Fixture {
         self.progress_connection(connection)
     }
 
-    /// Routes controlled executor results and drives bounded admission turns, not full settlement.
+    /// Routes controlled executor results and drives bounded admission and upload turns.
     /// Use the server methods directly when a test needs to observe queued work before routing.
     ///
     /// Slot zero must have no request. The two connections are swapped back even on `Err`.
@@ -260,18 +261,15 @@ impl Fixture {
         assert!(self.connections[0].request.is_none());
         std::mem::swap(&mut self.connections[0], connection);
         let result = (|| {
-            // Controlled physical execution still yields between admission turns. Drive the same
-            // connection step as polling, without inventing another reclamation coordinator.
-            for _ in 0..self.server.engine.config().entries_max + 2 {
+            // Allow one turn per victim, then reservation, prefix write and publication.
+            for _ in 0..self.server.engine.config().entries_max + 4 {
                 self.server.progress_jobs(&mut self.connections)?;
-                let Some(Request { phase: Phase::Admitting(admission), .. }) =
-                    &self.connections[0].request
-                else {
+                let Some(request) = &self.connections[0].request else {
                     break;
                 };
-                let owner = self.server.engine.admission_owner();
-                if self.server.engine.operations().available == 0
-                    || owner.is_some() && admission.pressure() != owner
+                if !matches!(request.phase, Phase::Admitting(_) | Phase::Upload(_))
+                    || !self.server.engine.has_operation_credit()
+                    || !self.server.request_ready(request)?
                 {
                     break;
                 }
@@ -519,9 +517,18 @@ fn native_controlled_execution_routes_queued_results_after_request_and_upload_sl
     assert_ne!(old.generation(), replacement.generation());
     assert_eq!(fixture.server.engine.operations().queued, 3);
 
-    // The same production router applies starts/results, resumes both live requests and schedules
-    // closure for the obsolete setup. The controlled executor has no Engine or request authority.
+    // The router applies setup and schedules closure for the obsolete file. The two live
+    // connections each take a write turn and a publication turn.
     fixture.server.progress_jobs(&mut connections).unwrap();
+    for _ in 0..2 {
+        for connection in &mut connections[..2] {
+            fixture
+                .server
+                .step_connection(connection, PollFlags::empty())
+                .unwrap();
+        }
+        fixture.server.progress_jobs(&mut connections).unwrap();
+    }
     for (connection, progress) in connections.iter().zip([7, 5]) {
         assert!(connection.buffer.starts_with(b"HTTP/1.1 201 "));
         assert!(matches!(

@@ -36,9 +36,19 @@ struct Controlled {
     events: VecDeque<Event>,
     returns_reserved: usize,
     stopped: bool,
+    manual: bool,
     wake_reader: UnixStream,
     _wake_writer: UnixStream,
     store: Arc<Files>,
+}
+
+impl Controlled {
+    fn execute_next(&mut self) {
+        let issued = self.jobs.pop_front().expect("expected a queued disk job");
+        self.events.push_back(Event::Started(issued.job.id()));
+        self.events
+            .push_back(Event::Completed(issued.job.execute(issued.store)));
+    }
 }
 
 impl From<Executor> for DiskExecutor {
@@ -72,6 +82,7 @@ impl DiskExecutor {
                 events: VecDeque::with_capacity(2 * kuna_engine::OPERATIONS_MAX),
                 returns_reserved: 0,
                 stopped: false,
+                manual: false,
                 wake_reader,
                 _wake_writer: wake_writer,
                 store,
@@ -111,20 +122,24 @@ impl DiskExecutor {
         }
     }
 
-    /// Returns the next event. With no queued events, the controlled backend executes one queued
-    /// job inline before returning `Started`, so receiving it is not a chance to intervene before
-    /// I/O. The driver still receives `Started` before `Completed` and applies both to Engine.
+    /// Executes one controlled job and queues both events for the next driver turn. From here on
+    /// only explicit calls execute jobs, so the test can inspect each unapplied physical effect.
+    pub(crate) fn execute_next(&mut self) {
+        let Backend::Controlled(executor) = &mut self.backend else {
+            panic!("native workers schedule their own jobs");
+        };
+        executor.manual = true;
+        executor.execute_next();
+    }
+
+    /// Returns the next event. Unless switched to manual execution, the controlled backend fills
+    /// an empty event queue by executing one job inline before returning `Started`.
     pub(crate) fn try_next(&mut self) -> Result<Option<Event>, Error> {
         match &mut self.backend {
             Backend::Native(executor) => executor.try_next(),
             Backend::Controlled(executor) => {
-                if executor.events.is_empty()
-                    && let Some(issued) = executor.jobs.pop_front()
-                {
-                    executor.events.push_back(Event::Started(issued.job.id()));
-                    executor
-                        .events
-                        .push_back(Event::Completed(issued.job.execute(issued.store)));
+                if !executor.manual && executor.events.is_empty() && !executor.jobs.is_empty() {
+                    executor.execute_next();
                 }
 
                 let event = executor.events.pop_front();

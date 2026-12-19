@@ -44,11 +44,17 @@ someone else has taken the connection slot, they won't get the old reply. The dr
 the result and arranges to close returned files. Inspection and the eventual reply read progress
 from the same pending record. A short socket write leaves the unsent output intact.
 
-A full queue leaves the unissued job with the driver for another nonblocking offer. If the driver
-[cancels the request](DESIGN.md#cancellation-and-cleanup) before acceptance, it rolls back the
-unissued publication and cancels the ready upload. Existing work can wait for a credit or buffer. A
-read that can't claim its initial resources gets 503. After eviction, admission resumes on the next
-connection turn rather than picking more victims while draining completions.
+A full queue leaves the unissued job with the driver for another nonblocking offer. The driver
+retries PUT work only for a matching request within its original deadline. On
+[cancellation](DESIGN.md#cancellation-and-cleanup) it rolls back unissued work and schedules any
+returned descriptor for closure. Accepted jobs still have to settle.
+
+Setup and write results return the private file to the request. The next connection turn decides
+whether to write more bytes or publish. A fully written PUT or a GET waiting to open a file needs no
+socket event. With a free credit and no conflicting fence, the driver polls without waiting so it
+can resume the request even if it already consumed the worker wake. A read that can't claim its
+initial resources gets 503. After eviction, admission also resumes on the next connection turn
+rather than picking more victims while draining completions.
 
 ### When all upload workers stall
 

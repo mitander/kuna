@@ -5,11 +5,12 @@
 
 use std::{fs::File, ops::Range};
 
-use kuna_engine::{Closing, OPERATIONS_MAX, OperationError, OperationId, WriteJob};
+use kuna_engine::{Closing, Engine, OPERATIONS_MAX, OperationError, OperationId, WriteJob};
 
 use super::{
-    Admission, CONNECTION_COUNT, Connection, ConnectionView, DiskJob, Download, EntryState, Error,
-    Output, Phase, ReadFailure, Request, Response, Server, Upload, UploadProgress,
+    Admission, CONNECTION_COUNT, Connection, ConnectionView, DiskExecutor, DiskJob, Download,
+    EntryState, Error, Output, Phase, ReadFailure, Request, Response, Server, Upload,
+    UploadProgress,
     connection::{self, AdmissionState, PendingRequest},
     fatal_invariant, operation_error, read_error, response,
 };
@@ -54,6 +55,29 @@ pub(super) enum Continuation {
     Close,
 }
 
+impl Pending {
+    fn is_put(&self) -> bool {
+        matches!(
+            self.continuation,
+            Continuation::Setup(_)
+                | Continuation::Write(_)
+                | Continuation::Publish { .. }
+                | Continuation::Admission(_)
+        )
+    }
+
+    fn submit(&mut self, engine: &mut Engine, executor: &mut DiskExecutor) -> Result<(), Error> {
+        let job = self.job.take().ok_or(Error::State)?;
+        if let Err((error, job)) = job.submit(engine, executor) {
+            self.job = Some(job);
+            if error != OperationError::Submission {
+                return Err(Error::State);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Server {
     /// Pairs the request's cancellable upload and acknowledged offset with the prepared write.
     /// The driver keeps the full progress record and must settle the job even after disconnect.
@@ -92,9 +116,10 @@ impl Server {
             .iter_mut()
             .find(|slot| slot.is_none())
             .unwrap_or_else(|| fatal_invariant());
-        *slot = Some(pending);
 
-        self.submit_pending()
+        // This turn authorizes only this job, not another request's rejected upload.
+        slot.insert(pending)
+            .submit(&mut self.engine, &mut self.executor)
     }
 
     /// Applies at most `2 * OPERATIONS_MAX` notifications, including results for disconnected
@@ -161,7 +186,7 @@ impl Server {
         }
 
         self.schedule_closes()?;
-        self.submit_pending()?;
+        self.retry_pending(connections)?;
         if self.executor.failure().is_some() {
             return Err(Error::State);
         }
@@ -220,20 +245,31 @@ impl Server {
         }
     }
 
-    fn submit_pending(&mut self) -> Result<(), Error> {
-        let executor = &mut self.executor;
-        for pending in self.pending.iter_mut().flatten() {
-            let Some(job) = pending.job.take() else {
+    fn retry_pending(&mut self, connections: &[Connection; CONNECTION_COUNT]) -> Result<(), Error> {
+        for index in 0..self.pending.len() {
+            let Some(pending) = &self.pending[index] else {
                 continue;
             };
-            match job.submit(&mut self.engine, executor) {
-                Ok(_) => {}
-                Err((OperationError::Submission, job)) => pending.job = Some(job),
-                Err((_, job)) => {
-                    pending.job = Some(job);
-                    return Err(Error::State);
+            if pending.job.is_none() {
+                continue;
+            }
+
+            // Returns can free queue space before the poll loop checks deadlines. Leave expired
+            // work unissued for close_connection to roll back, even on the final queue check.
+            if pending.is_put() {
+                let request = connections
+                    .iter()
+                    .filter_map(|connection| connection.request.as_ref())
+                    .find(|request| request.pending_operation() == Some(pending.id))
+                    .ok_or(Error::State)?;
+                if self.now_ms() >= request.deadline_ms {
+                    continue;
                 }
             }
+            self.pending[index]
+                .as_mut()
+                .unwrap_or_else(|| fatal_invariant())
+                .submit(&mut self.engine, &mut self.executor)?;
         }
         Ok(())
     }
@@ -276,11 +312,6 @@ impl Server {
                     file: applied.private.ok_or(Error::State)?,
                 });
 
-                if progress.body_bytes == 0 {
-                    self.publish_upload(request)?;
-                } else if progress.buffered_bytes > 0 && !self.has_close_debt() {
-                    self.write_upload_chunk(request, buffer, progress.buffered_bytes)?;
-                }
                 Ok(())
             }
             (Continuation::Write(mut progress), DiskCompletion::Write(completion)) => {
@@ -300,9 +331,6 @@ impl Server {
                     return Err(Error::Io);
                 }
 
-                if progress.written_bytes == progress.body_bytes {
-                    self.publish_upload(request)?;
-                }
                 Ok(())
             }
             (
@@ -468,52 +496,37 @@ impl Server {
         Ok(())
     }
 
-    /// Rejected publication is still Ready, not Publishing. Disconnect must roll it back before
-    /// cancelling the upload. Accepted work has no owner-side job and must settle normally.
-    pub(super) fn cancel_unissued_publication(&mut self, id: OperationId) -> Result<(), Error> {
-        let Some(index) = self.pending.iter().position(|slot| {
+    /// Rolls back rejected PUT work before the request cancels its reservation or admission.
+    /// Only publication keeps its cancellation identity here. Accepted jobs must still settle.
+    pub(super) fn cancel_unissued_upload(&mut self, id: OperationId) -> Result<(), Error> {
+        let Some(slot) = self.pending.iter_mut().find(|slot| {
             slot.as_ref().is_some_and(|pending| {
-                pending.id == id
-                    && pending.job.is_some()
-                    && matches!(pending.continuation, Continuation::Publish { .. })
+                pending.id == id && pending.job.is_some() && pending.is_put()
             })
         }) else {
             return Ok(());
         };
-        let Pending { job, continuation, .. } = self.pending[index]
-            .take()
-            .unwrap_or_else(|| fatal_invariant());
-        let (Some(DiskJob::PublishClosed(job)), Continuation::Publish { upload, entry, .. }) =
-            (job, continuation)
-        else {
-            fatal_invariant()
-        };
-        let file = checked(self.engine.rollback_publication(job));
-        self.retire(Closing::Private(entry, file))?;
-        self.engine.cancel_upload(upload)?;
-        Ok(())
-    }
-
-    /// Rolls back a pressure victim that the executor never accepted. The request still owns its
-    /// admission identity and cancels that lease after this returns. Issued unlink is not undone.
-    pub(super) fn cancel_unissued_admission(&mut self, id: OperationId) -> Result<(), Error> {
-        let Some(index) = self.pending.iter().position(|slot| {
-            slot.as_ref().is_some_and(|pending| {
-                pending.id == id
-                    && pending.job.is_some()
-                    && matches!(pending.continuation, Continuation::Admission(_))
-            })
-        }) else {
-            return Ok(());
-        };
-        let pending = self.pending[index]
-            .take()
-            .unwrap_or_else(|| fatal_invariant());
-        let Some(DiskJob::Evict(job)) = pending.job else {
-            fatal_invariant()
-        };
-        checked(self.engine.rollback_eviction(job));
-        Ok(())
+        let Pending { job, continuation, .. } = slot.take().unwrap_or_else(|| fatal_invariant());
+        match (job, continuation) {
+            (Some(DiskJob::Setup(job)), Continuation::Setup(_)) => {
+                checked(self.engine.rollback_setup(job))
+            }
+            (Some(DiskJob::Write(job)), Continuation::Write(progress)) => {
+                let file = checked(self.engine.rollback_write(job));
+                return self.retire(Closing::Private(progress.entry, file));
+            }
+            (Some(DiskJob::PublishClosed(job)), Continuation::Publish { upload, entry, .. }) => {
+                let file = checked(self.engine.rollback_publication(job));
+                self.retire(Closing::Private(entry, file))?;
+                self.engine.cancel_upload(upload)?;
+                return Ok(());
+            }
+            (Some(DiskJob::Evict(job)), Continuation::Admission(_)) => {
+                checked(self.engine.rollback_eviction(job))
+            }
+            _ => fatal_invariant(),
+        }
+        self.schedule_closes()
     }
 
     /// Projects the connection's applied facts. A suspended publication must still have a

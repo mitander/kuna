@@ -208,6 +208,7 @@ impl Server {
             }
         }
         let has_operation_credit = self.engine.has_operation_credit();
+        let now_ms = self.now_ms();
         let mut has_ready_work = self.cleanup_remaining > 0;
         for (index, connection) in connections.iter().enumerate() {
             if let Some(request) = &connection.request {
@@ -240,15 +241,8 @@ impl Server {
                     .as_mut()
                     .map_or(interest, |probe| probe.register(index, interest));
                 poll_fds[index + 1] = PollFd::new(&request.socket, interest);
-                has_ready_work |= has_operation_credit
-                    && match &request.phase {
-                        Phase::Verify(_) | Phase::CreatingUpload(_) => true,
-                        Phase::Admitting(admission) => self.admission_ready(admission),
-                        Phase::Upload(upload) => {
-                            upload.progress.buffered_bytes > 0 || !request.suffix.is_empty()
-                        }
-                        _ => false,
-                    };
+                has_ready_work |= now_ms >= request.deadline_ms
+                    || has_operation_credit && self.request_ready(request)?;
             }
         }
         let timeout = Timespec {
@@ -339,6 +333,25 @@ impl Server {
         self.maintenance()
     }
 
+    // A worker wake may already have been drained by the time a fence or credit clears.
+    fn request_ready(&self, request: &Request) -> Result<bool, Error> {
+        Ok(match &request.phase {
+            Phase::Verify(_) | Phase::CreatingUpload(_) => true,
+            Phase::Admitting(admission) => self.admission_ready(admission),
+            Phase::OpeningRead(key) => !self.engine.has_namespace_conflict(*key),
+            Phase::Upload(Upload { progress, .. })
+                if progress.written_bytes == progress.body_bytes =>
+            {
+                let entry = self.engine.entry(progress.entry).ok_or(Error::State)?;
+                !self.has_close_debt() && !self.engine.has_namespace_conflict(entry.value().key())
+            }
+            Phase::Upload(upload) => {
+                upload.progress.buffered_bytes > 0 || !request.suffix.is_empty()
+            }
+            _ => false,
+        })
+    }
+
     fn record_io_failure(&mut self, failure: Error) {
         self.io_failure_count = self.io_failure_count.saturating_add(1);
         self.last_io_failure = Some(failure.tag());
@@ -349,8 +362,7 @@ impl Server {
             return Ok(());
         };
         if let Some(operation) = request.pending_operation() {
-            self.cancel_unissued_publication(operation)?;
-            self.cancel_unissued_admission(operation)?;
+            self.cancel_unissued_upload(operation)?;
         }
 
         // Pending publication has no request-owned cleanup: unissued work was rolled back above,

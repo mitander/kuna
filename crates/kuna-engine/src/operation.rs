@@ -346,10 +346,10 @@ impl Engine {
         Ok(true)
     }
 
-    /// Scans at most operations_max records. A namespace operation retains its entry incarnation
-    /// until settlement, so no separate key table, conflict capacity or release lifecycle is
-    /// needed.
-    pub(super) fn has_namespace_conflict(&self, key: Key) -> bool {
+    /// Reports whether a pending operation fences this key. Polling can defer an open or
+    /// publication while fenced, but preparation must still check for conflicts. Scans at most
+    /// `operations_max` records, each retaining its entry incarnation until settlement.
+    pub fn has_namespace_conflict(&self, key: Key) -> bool {
         self.operations.iter().any(|operation| {
             let Some(work) = operation
                 .phase
