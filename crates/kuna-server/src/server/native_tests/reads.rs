@@ -268,7 +268,7 @@ fn native_corrupt_cleanup_waits_for_unapplied_rename() {
         .unwrap();
     let renamed = fixture
         .execute_job(job, |job, storage| {
-            job.publish(|file, entry, value| storage.publish(file, entry, value).is_ok())
+            job.publish(|file, entry, value| storage.try_publish(file, entry, value).unwrap())
         })
         .unwrap();
     let path = fixture.directory.0.join("a".repeat(64));

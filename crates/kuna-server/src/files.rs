@@ -18,6 +18,7 @@ use std::{
 use kuna_core::{Digest, ENVELOPE_BYTES, EntryId, Failure, Key, OBJECT_BYTES_MAX, Value};
 use kuna_engine::{Engine, OpenResult, ReadFailure};
 use rustix::fs::{self, AtFlags, Dir, FlockOperation, Mode, OFlags};
+use rustix::io::Errno;
 use sha2::{Digest as _, Sha256};
 
 /// Fixed transfer-buffer capacity shared by serving and startup body verification.
@@ -246,15 +247,60 @@ impl Files {
 
     /// Writes the final envelope, then atomically replaces the name. Supply this entry's private
     /// file and sealed value while holding the namespace boundary.
-    /// Settle a failure as garbage. Apply success to metadata before another same-key namespace
-    /// operation. The copied entry and value do not keep the entry alive or permit using a
-    /// reused slot.
-    pub(super) fn publish(
+    /// Apply `Ok(true)` before another same-key namespace operation. Only `Ok(false)` permits
+    /// garbage cleanup. An error leaves the destination unknown and requires process recovery.
+    pub(super) fn try_publish(
         &self,
         file: &mut File,
         entry: EntryId,
         value: Value,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Errno> {
+        if Self::write_final_envelope(file, value).is_err() {
+            return Ok(false);
+        }
+        let mut private = [0; PRIVATE_NAME_BYTES_MAX];
+        let mut name = [0; KEY_NAME_BYTES];
+        let Ok(source) = private_name(entry.slot(), entry.generation(), &mut private) else {
+            return Ok(false);
+        };
+        let Ok(destination) = key_name(value.key(), &mut name) else {
+            return Ok(false);
+        };
+
+        let rename = |name: &CStr| fs::renameat(&self.root, source, &self.root, name);
+        #[cfg(test)]
+        let result = faults::rename(destination, rename);
+        #[cfg(not(test))]
+        let result = rename(destination);
+
+        // POSIX excludes EIO from the unaffected-destination guarantee. Don't infer a refusal
+        // from an unrecognized filesystem-specific error either.
+        match result {
+            Ok(()) => Ok(true),
+            Err(
+                Errno::ACCESS
+                | Errno::BUSY
+                | Errno::EXIST
+                | Errno::INVAL
+                | Errno::ISDIR
+                | Errno::LOOP
+                | Errno::MLINK
+                | Errno::NAMETOOLONG
+                | Errno::NOENT
+                | Errno::NOSPC
+                | Errno::NOTDIR
+                | Errno::NOTEMPTY
+                | Errno::PERM
+                | Errno::ROFS
+                | Errno::XDEV
+                | Errno::BADF
+                | Errno::DQUOT,
+            ) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn write_final_envelope(file: &mut File, value: Value) -> Result<(), Error> {
         file.seek(SeekFrom::Start(0))?;
         let envelope = encode_envelope(value.body_bytes(), value.digest());
         #[cfg(test)]
@@ -263,18 +309,6 @@ impl Files {
             return Err(Error::Io);
         }
         file.write_all(&envelope)?;
-
-        let mut private = [0; PRIVATE_NAME_BYTES_MAX];
-        let mut name = [0; KEY_NAME_BYTES];
-        let name = key_name(value.key(), &mut name)?;
-        #[cfg(test)]
-        let name = faults::rename_destination(name);
-        fs::renameat(
-            &self.root,
-            private_name(entry.slot(), entry.generation(), &mut private)?,
-            &self.root,
-            name,
-        )?;
         Ok(())
     }
 

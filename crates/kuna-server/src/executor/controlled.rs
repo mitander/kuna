@@ -46,8 +46,12 @@ impl Controlled {
     fn execute_next(&mut self) {
         let issued = self.jobs.pop_front().expect("expected a queued disk job");
         self.events.push_back(Event::Started(issued.job.id()));
-        self.events
-            .push_back(Event::Completed(issued.job.execute(issued.store)));
+        self.events.push_back(Event::Completed(
+            issued
+                .job
+                .execute(issued.store)
+                .expect("controlled schedules require known outcomes"),
+        ));
     }
 }
 

@@ -21,18 +21,27 @@ fn native_restart_serves_the_value_named_at_replacement_crash() {
         // the environment alone must never allow writes or recursive cleanup in the caller's cwd.
         rustix::process::fchdir(io::stdin()).expect("child needs the parent's scratch directory");
         match mode.as_str() {
-            "before" | "after" | "broken-wake" => hold_replacement(&mode),
-            "recover-A" => verify_restart("before", b'A'),
-            "recover-B" => verify_restart("after", b'B'),
-            "recover-wake" => verify_restart("broken-wake", b'B'),
+            "before" | "after" | "broken-wake" | "eio-before" | "eio-after" => {
+                hold_replacement(&mode)
+            }
+            "recover-A" => verify_restart("before", b"A"),
+            "recover-B" => verify_restart("after", b"BB"),
+            "recover-wake" => verify_restart("broken-wake", b"BB"),
+            "recover-eio-A" => verify_restart("eio-before", b"A"),
+            "recover-eio-B" => verify_restart("eio-after", b"BB"),
             _ => panic!("unexpected replacement child mode: {mode}"),
         }
         return;
     }
 
-    for (stage, restart) in
-        [("before", "recover-A"), ("after", "recover-B"), ("broken-wake", "recover-wake")]
-    {
+    for (stage, restart) in [
+        ("before", "recover-A"),
+        ("after", "recover-B"),
+        ("broken-wake", "recover-wake"),
+        ("eio-before", "recover-eio-A"),
+        ("eio-after", "recover-eio-B"),
+    ] {
+        let expect_abort = !matches!(stage, "before" | "after");
         let directory = OwnedDirectory::new();
         let spawn = |mode| {
             Command::new(std::env::current_exe().unwrap())
@@ -56,14 +65,14 @@ fn native_restart_serves_the_value_named_at_replacement_crash() {
                 Files::open(&directory.0.join("store")),
                 Err(files::Error::Io)
             ));
-            if stage == "broken-wake" {
+            if expect_abort {
                 fs::write(directory.0.join("release"), []).unwrap();
                 return false;
             }
             true
         });
-        if stage == "broken-wake" {
-            assert!(directory.0.join("wake-failed").exists());
+        if expect_abort {
+            assert!(directory.0.join("failure-latched").exists());
             assert!(!directory.0.join("retried").exists());
             assert_eq!(status.signal(), Some(6), "server must abort, not return");
         } else {
@@ -94,11 +103,20 @@ fn hold_replacement(stage: &str) {
     let gate = Arc::new(Gate::default());
     let target = OperationTarget::default();
     let broken_wake = stage == "broken-wake";
+    let rename_before_eio = match stage {
+        "eio-before" => Some(false),
+        "eio-after" => Some(true),
+        _ => None,
+    };
     let mut controls = Controls {
+        faults: Some(Arc::new(Mutex::new(Faults {
+            rename_before_eio,
+            ..Faults::default()
+        }))),
         break_publication_wake: broken_wake,
         ..Controls::default()
     };
-    if broken_wake {
+    if broken_wake || rename_before_eio.is_some() {
         controls.after_started = Some(Arc::new(|_| {
             if std::path::Path::new(HELD).exists() {
                 fs::write("retried", []).unwrap();
@@ -115,7 +133,7 @@ fn hold_replacement(stage: &str) {
     let _release = Release(Arc::clone(&gate));
 
     // Settle setup and body writes in the fixture. Only publication goes to the native worker.
-    let (id, file) = poller.fixture.written_upload(b"B");
+    let (id, file) = poller.fixture.written_upload(b"BB");
     let entry = poller.fixture.server.engine.upload(id).unwrap().entry();
     target.select(&mut poller, move |op, _| {
         op.kind == Some(OperationKind::Publish) && op.upload == Some(id)
@@ -130,8 +148,8 @@ fn hold_replacement(stage: &str) {
         progress: UploadProgress {
             id,
             entry,
-            body_bytes: 1,
-            written_bytes: 1,
+            body_bytes: 2,
+            written_bytes: 2,
             buffered_bytes: 0,
         },
         file,
@@ -140,25 +158,30 @@ fn hold_replacement(stage: &str) {
     poller.connections[0] = connection;
     poller.until(|_| gate.entered());
 
-    if stage == "before" {
+    if matches!(stage, "before" | "eio-before") {
         assert_eq!(&fs::read(&visible).unwrap()[48..], b"A");
-        assert_eq!(&fs::read(private).unwrap()[48..], b"B");
+        assert_eq!(&fs::read(private).unwrap()[48..], b"BB");
     } else {
-        assert_eq!(&fs::read(&visible).unwrap()[48..], b"B");
+        assert_eq!(&fs::read(&visible).unwrap()[48..], b"BB");
         assert!(!private.try_exists().unwrap());
     }
     assert_eq!(poller.fixture.server.engine.lookup(key()), Some(old));
 
     fs::write("observed", stage).unwrap();
     fs::rename("observed", HELD).unwrap();
-    if !broken_wake {
+    if !broken_wake && rename_before_eio.is_none() {
         std::thread::sleep(WAIT);
         panic!("parent did not terminate the held replacement");
     }
-    resume_with_broken_wake(&mut poller, &gate);
+    let expected = if broken_wake {
+        crate::executor::Error::Wake
+    } else {
+        crate::executor::Error::Worker
+    };
+    resume_with_failure(&mut poller, &gate, expected);
 }
 
-fn resume_with_broken_wake(poller: &mut PollFixture, gate: &Gate) {
+fn resume_with_failure(poller: &mut PollFixture, gate: &Gate, expected: crate::executor::Error) {
     let deadline = Instant::now() + WAIT;
     while !std::path::Path::new("release").exists() {
         assert!(
@@ -169,27 +192,35 @@ fn resume_with_broken_wake(poller: &mut PollFixture, gate: &Gate) {
     }
     gate.release();
 
-    // The worker queues Completed before attempting the wake. Polling the owner here could
-    // acknowledge the PUT before the wake write fails.
+    // In the broken-wake case, polling now could acknowledge the queued Completed before the
+    // wake write fails. On EIO the worker latches failure before sending Unknown.
     while poller.fixture.server.executor.failure().is_none() {
-        assert!(Instant::now() < deadline, "completion wake did not fail");
+        assert!(Instant::now() < deadline, "executor did not latch failure");
         std::thread::yield_now();
     }
+    assert_eq!(poller.fixture.server.executor.failure(), Some(expected));
+    poller.fixture.assert_charges(50, 49);
     assert_eq!(
-        poller.fixture.server.executor.failure(),
-        Some(crate::executor::Error::Wake)
+        poller
+            .fixture
+            .server
+            .engine
+            .prepare_read::<fs::File>(key())
+            .err(),
+        Some(OperationError::Core(Failure::Busy))
     );
-    fs::write("wake-failed", []).unwrap();
+    assert_eq!(poller.fixture.server.engine.operations().available, 7);
+    fs::write("failure-latched", []).unwrap();
     let result = poller
         .fixture
         .server
         .serve(&poller.listener, &mut poller.connections);
-    eprintln!("broken wake returned from serving: {result:?}");
+    eprintln!("latched failure returned from serving: {result:?}");
     // Don't let the fixture's own drain-on-drop disguise a return from the serving loop.
     std::process::exit(1);
 }
 
-fn verify_restart(stage: &str, expected: u8) {
+fn verify_restart(stage: &str, expected: &[u8]) {
     assert_eq!(fs::read(HELD).unwrap(), stage.as_bytes());
     let mut fixture = Fixture::in_directory(4096, OwnedDirectory(PathBuf::from("store")));
     fixture
@@ -200,18 +231,21 @@ fn verify_restart(stage: &str, expected: u8) {
     let mut poller = PollFixture::start(fixture, Controls::default());
 
     // Check recovery itself, before the poll loop gets any chance to schedule cleanup.
-    assert_eq!(poller.settled(49), Ok(()));
-    let check_get = |poller: &mut PollFixture, body| {
+    assert_eq!(poller.settled(48 + expected.len() as u64), Ok(()));
+    let check_get = |poller: &mut PollFixture, body: &[u8]| {
         let get = poller.request("GET", b'a', 0, b"");
-        let mut response =
-            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n".to_vec();
-        response.push(body);
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
         assert_eq!(poller.response(get), response);
     };
     check_get(&mut poller, expected);
 
     let put = poller.request("PUT", b'a', 1, b"C");
     assert!(poller.response(put).starts_with(b"HTTP/1.1 201 "));
-    check_get(&mut poller, b'C');
+    check_get(&mut poller, b"C");
     poller.until(|p| p.settled(49).is_ok());
 }

@@ -139,21 +139,35 @@ impl<F> Job<Publication<F>> {
     /// owner transition can run.
     /// Apply its start notification before recording the returned result.
     pub fn publish(
-        mut self,
+        self,
         publish: impl FnOnce(&mut F, EntryId, Value) -> bool,
     ) -> PublicationCompletion<F> {
+        self.try_publish(|file, entry, value| {
+            Ok::<_, std::convert::Infallible>(publish(file, entry, value))
+        })
+        .unwrap_or_else(|never| match never {})
+    }
+
+    /// Executes an accepted publication like [`Self::publish`], but permits an unknown outcome.
+    /// Return `Ok(false)` only for a definite failure. On `Err`, the worker drops the private
+    /// file without producing a completion. Report the unknown operation and stop serving.
+    /// Engine retains the credit, fence and reservation until process recovery.
+    pub fn try_publish<E>(
+        mut self,
+        publish: impl FnOnce(&mut F, EntryId, Value) -> Result<bool, E>,
+    ) -> Result<PublicationCompletion<F>, E> {
         let succeeded = publish(
             self.payload.private.file_mut(),
             self.payload.entry,
             self.payload.value,
-        );
-        Completion {
+        )?;
+        Ok(Completion {
             job: Job {
                 id: self.id,
                 payload: Published { private: Some(self.payload.private) },
             },
             outcome: Outcome::Lifecycle(succeeded),
-        }
+        })
     }
 }
 

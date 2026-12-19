@@ -1146,7 +1146,11 @@ fn native_rename_completion_retains_namespace_and_descriptors_until_application(
                 ..Faults::default()
             });
             job.publish(|file, entry, value| {
-                fixture.server.storage.publish(file, entry, value).is_ok()
+                fixture
+                    .server
+                    .storage
+                    .try_publish(file, entry, value)
+                    .unwrap()
             })
         };
         let published_path = if succeeds { &visible } else { &private };

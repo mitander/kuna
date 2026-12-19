@@ -20,8 +20,13 @@ pub(super) fn progress_other_key(fixture: &mut Fixture, held: NamespaceOwner) {
         .unwrap();
     let owner = NamespaceOwner::Publication(job.id());
     let job = issue_job(&mut fixture.server.engine, job);
-    let completion = job
-        .publish(|file, entry, value| fixture.server.storage.publish(file, entry, value).is_ok());
+    let completion = job.publish(|file, entry, value| {
+        fixture
+            .server
+            .storage
+            .try_publish(file, entry, value)
+            .unwrap()
+    });
     assert_eq!(&fs::read(&path).unwrap()[48..], b"bravo");
     assert_owners(fixture, &[held, owner]);
     assert_eq!(fixture.server.engine.lookup(Key::Probe), None);
@@ -223,7 +228,7 @@ fn native_cancelled_open_orders_same_key_publication_without_blocking_other_keys
         .unwrap();
     let completion = fixture
         .execute_job(job, |job, storage| {
-            job.publish(|file, entry, value| storage.publish(file, entry, value).is_ok())
+            job.publish(|file, entry, value| storage.try_publish(file, entry, value).unwrap())
         })
         .unwrap();
     assert!(

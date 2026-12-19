@@ -16,7 +16,7 @@ fn seed(fixture: &mut Fixture) {
             .unwrap();
         let completion = fixture
             .execute_job(job, |job, storage| {
-                job.publish(|file, entry, value| storage.publish(file, entry, value).is_ok())
+                job.publish(|file, entry, value| storage.try_publish(file, entry, value).unwrap())
             })
             .unwrap();
         let applied = fixture.server.engine.apply_publication(completion).unwrap();

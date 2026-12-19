@@ -179,10 +179,10 @@ received a PUT acknowledgement, it cannot infer which version is on disk. After 
 next owner locks the store and [checks the named files](DESIGN.md#storage-ownership-and-recovery).
 
 A worker exit guard sends a wake before its queues drop and marks failure on an escaping unwind. A
-caught job panic reports `Unknown` and retires the worker. The owner aborts on `Unknown` or an
-ownership contradiction rather than unwinding file-bearing locals on the metadata thread. The guard
-doesn't run on abort. Store leases last until their owners retire or the process terminates. A kill
-request isn't proof of retirement.
+caught job panic or an ambiguous rename latches worker failure before reporting `Unknown` and
+retiring the worker. The owner aborts on `Unknown` or an ownership contradiction rather than
+unwinding file-bearing locals on the metadata thread. The guard doesn't run on abort. Store leases
+last until their owners retire or the process terminates. A kill request isn't proof of retirement.
 
 The [executor tests](../crates/kuna-server/src/executor/native_tests.rs) distinguish a lost wake
 with a known result from a panic after rename with no known outcome. Only the first gives Engine a

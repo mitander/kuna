@@ -115,7 +115,8 @@ impl DiskJob {
 
     /// Executes only physical effects after accepted submission. The owner applies Started before
     /// recording this result, not necessarily before the worker physically starts.
-    pub(crate) fn execute(self, store: Arc<Files>) -> Returned {
+    /// An error means publication is unknown. Latch worker failure instead of settling the job.
+    pub(crate) fn execute(self, store: Arc<Files>) -> Result<Returned, rustix::io::Errno> {
         let operation = self.id();
         let completion = match self {
             Self::Setup(job) => DiskCompletion::Setup(job.setup(|entry| {
@@ -131,7 +132,7 @@ impl DiskJob {
             Self::Write(job) => DiskCompletion::Write(job.execute(files::write_private)),
             Self::PublishClosed(job) => {
                 let published =
-                    job.publish(|file, entry, value| store.publish(file, entry, value).is_ok());
+                    job.try_publish(|file, entry, value| store.try_publish(file, entry, value))?;
                 DiskCompletion::Publication(published.close_publication_file())
             }
             Self::Cleanup(job) => {
@@ -144,7 +145,7 @@ impl DiskJob {
             Self::Evict(job) => DiskCompletion::Eviction(job.evict(|key| store.evict(key).is_ok())),
             Self::Close(job) => DiskCompletion::Close(job.close()),
         };
-        Returned { operation, completion, store }
+        Ok(Returned { operation, completion, store })
     }
 }
 

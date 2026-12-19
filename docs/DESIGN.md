@@ -67,8 +67,8 @@ To see why losing a reply doesn't undo a replacement, follow the last write back
    [`Engine::submit`](../crates/kuna-engine/src/operation.rs) for the point where acceptance makes
    publication noncancellable.
 2. The worker runs [`DiskJob::PublishClosed`](../crates/kuna-server/src/executor/work.rs).
-   [`Files::publish`](../crates/kuna-server/src/files.rs) changes the name on disk. The worker
-   doesn't change the index.
+   [`Files::try_publish`](../crates/kuna-server/src/files.rs) attempts the rename and classifies the
+   result. The worker doesn't change the index.
 3. In [`apply_return`](../crates/kuna-server/src/server/jobs.rs), look at the order of the
    `Continuation::Publish` branch. It calls
    [`Engine::apply_publication`](../crates/kuna-engine/src/lifecycle.rs) even when there's no
@@ -106,6 +106,16 @@ reservation into stored bytes and a known failure leaves garbage. Cleanup can re
 after outstanding work settles, descriptors close and private unlink succeeds or confirms absence.
 Failed unlink retains the entry slot and charge for retry. Dropping a Rust `File` by itself
 establishes none of that except closure.
+
+An envelope write can fail before the worker attempts rename. The old name is then untouched. On
+local storage with
+[POSIX rename semantics](https://pubs.opengroup.org/onlinepubs/9799919799/functions/rename.html),
+Kuna also treats explicit refusals such as permission denied, a read-only directory or a full disk
+as known failures. The [file adapter](../crates/kuna-server/src/files.rs) lists those errors. POSIX
+excludes `EIO` from its guarantee that the destination stays unchanged. On `EIO` or an unrecognized
+rename error, the worker reports `Unknown`. The server aborts without retrying, acknowledging the
+PUT or reclaiming either version. [Recovery](#storage-ownership-and-recovery) checks the file
+actually named on disk and rebuilds its charge.
 
 Try [reusing a slot with seven bytes still in flight](testing/simulation.md#capture-a-checkpoint).
 The new upload mustn't get seven bytes of free progress.

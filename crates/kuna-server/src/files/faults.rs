@@ -23,6 +23,8 @@ pub(crate) struct Faults {
     pub(crate) should_fail_envelope_read: bool,
     /// Make the publication rename fail.
     pub(crate) should_fail_rename: bool,
+    /// Report EIO instead of a known result, performing the rename first only when true.
+    pub(crate) rename_before_eio: Option<bool>,
     /// Make removal of the private file fail.
     pub(crate) should_fail_private_unlink: bool,
 }
@@ -35,6 +37,7 @@ thread_local! {
         final_envelope_prefix_bytes: None,
         should_fail_envelope_read: false,
         should_fail_rename: false,
+        rename_before_eio: None,
         should_fail_private_unlink: false,
     }) };
 }
@@ -105,14 +108,24 @@ pub(crate) fn should_fail_envelope_read() -> bool {
     ACTIVE.get().should_fail_envelope_read
 }
 
-/// Redirects rename to the store directory itself to obtain a real syscall failure, even as root.
-/// The private source and original value name remain untouched on this known failure.
-pub(crate) fn rename_destination(name: &CStr) -> &CStr {
-    if ACTIVE.get().should_fail_rename {
+/// Reports EIO on either side of replacement, or redirects to the store directory itself
+/// for a real, definite refusal even as root. Otherwise returns the actual rename result.
+pub(crate) fn rename(
+    name: &CStr,
+    perform: impl FnOnce(&CStr) -> rustix::io::Result<()>,
+) -> rustix::io::Result<()> {
+    let faults = ACTIVE.get();
+    if let Some(replace) = faults.rename_before_eio {
+        if replace {
+            perform(name).unwrap();
+        }
+        return Err(rustix::io::Errno::IO);
+    }
+    perform(if faults.should_fail_rename {
         c"."
     } else {
         name
-    }
+    })
 }
 
 /// Returns whether private-file cleanup should keep failing in this test scope.

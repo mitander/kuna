@@ -542,7 +542,7 @@ impl Worker {
             }));
 
             match outcome {
-                Ok(returned) => {
+                Ok(Ok(returned)) => {
                     #[cfg(test)]
                     if break_wake {
                         self.wake
@@ -554,7 +554,7 @@ impl Worker {
                         break;
                     }
                 }
-                Err(_) => {
+                Ok(Err(_)) | Err(_) => {
                     self.wake
                         .health
                         .worker_failed

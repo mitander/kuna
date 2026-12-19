@@ -827,14 +827,26 @@ fn native_executor_failed_publication_wake_preserves_matching_success() {
 #[test]
 #[ignore = "actual threads, files and wake sockets: cargo xtask native"]
 fn native_executor_panic_after_rename_retains_unknown_credit_and_conflict() {
+    check_unknown_replacement(true);
+}
+
+#[test]
+#[ignore = "actual threads, files and wake sockets: cargo xtask native"]
+fn native_executor_eio_after_rename_retains_unknown_credit_and_conflict() {
+    check_unknown_replacement(false);
+}
+
+fn check_unknown_replacement(inject_panic: bool) {
     let store = Store::new();
     let mut engine = engine(2);
     let target = Arc::new(Mutex::new(None));
+    let faults = Arc::new(Mutex::new(crate::files::faults::Faults::default()));
     let controls = Controls {
+        faults: Some(Arc::clone(&faults)),
         after_execute: Some(Arc::new({
             let target = Arc::clone(&target);
             move |id| {
-                if *target.lock().unwrap() == Some(id) {
+                if inject_panic && *target.lock().unwrap() == Some(id) {
                     panic!("injected lost rename result");
                 }
             }
@@ -849,6 +861,9 @@ fn native_executor_panic_after_rename_retains_unknown_credit_and_conflict() {
     let job = engine.prepare_publication(upload, private).unwrap();
     let id = job.id();
     *target.lock().unwrap() = Some(id);
+    if !inject_panic {
+        faults.lock().unwrap().rename_before_eio = Some(true);
+    }
     submit(
         &mut engine,
         &mut executor,
@@ -866,7 +881,7 @@ fn native_executor_panic_after_rename_retains_unknown_credit_and_conflict() {
     }
     match next(&mut executor) {
         Event::Unknown(unknown) => assert_eq!(unknown, id),
-        _ => panic!("panic became a known result"),
+        _ => panic!("unknown rename became a known result"),
     }
     assert_eq!(executor.failure(), Some(Error::Worker));
     assert_eq!(fs::metadata(store.path.join("probe")).unwrap().len(), 48);
