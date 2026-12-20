@@ -144,9 +144,20 @@ def measurement_identity(evidence: Path, configuration: object) -> MeasurementId
         if not source_manifest_path.exists():
             source_manifest_path = evidence.parent / "source-sha256.txt"
 
+    return measurement_identity_for(
+        hashlib.sha256(executable_path.read_bytes()).hexdigest(),
+        hashlib.sha256(source_manifest_path.read_bytes()).hexdigest(),
+        configuration,
+    )
+
+
+def measurement_identity_for(
+    binary_sha256: str, source_manifest_sha256: str, configuration: object
+) -> MeasurementIdentity:
+    """Record host conditions and configuration for an already identified build."""
     return {
-        "binary_sha256": hashlib.sha256(executable_path.read_bytes()).hexdigest(),
-        "source_manifest_sha256": hashlib.sha256(source_manifest_path.read_bytes()).hexdigest(),
+        "binary_sha256": binary_sha256,
+        "source_manifest_sha256": source_manifest_sha256,
         "configuration": configuration,
         "configuration_sha256": hashlib.sha256(
             json.dumps(configuration, sort_keys=True).encode()

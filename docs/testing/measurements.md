@@ -7,9 +7,10 @@ with no errors can flatter a slow server if the client politely waits for it to 
 | ------------------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------- |
 | What does a transfer, eviction or inspection cost?      | [HTTP benchmark](#run-an-experiment)                 | The next batch waits for the slowest request.           |
 | Can a full cache keep up without losing recent results? | [Sustained trial](#run-the-sustained-capacity-trial) | A new operation is due every half second, ready or not. |
+| Did startup or a lookup miss get cheaper?               | [Recovery comparison](#compare-recovery-and-misses)  | Two executables alternate on the same warm files.       |
 
 For published numbers, [compare releases](#compare-releases). For a stuck upload,
-[diagnose a PUT timeout](#diagnose-a-put-timeout). Neither benchmark runs a compiler.
+[diagnose a PUT timeout](#diagnose-a-put-timeout). These experiments don't run a compiler.
 
 ## Run an experiment
 
@@ -25,6 +26,57 @@ comparison, such as measuring what inspection after each PUT costs, specify the 
 before looking at timings. The ordinary benchmark has no speed threshold. It doesn't qualify a
 release. Run it on [prepared Linux](../TESTING.md#run-linux-qualification) or manually dispatch
 [Checks](../TESTING.md#hosted-ci) and read the benchmark job’s result.
+
+## Compare recovery and misses
+
+On one Linux host, keep the `kuna` executable and matching `source-sha256.txt` from each
+[qualification run](../TESTING.md#run-linux-qualification). Use
+[stationary, standalone regular files](evidence.md#read-retained-files-safely) with no symlinks in
+either path and no `..` components. The executable limit is 128 MiB and the manifest limit is 4 MiB.
+The comparison hashes each file but can't prove which source produced a binary.
+
+From the candidate checkout, set `ref` and `new` to the two result directories. Use a new output
+directory each time. First measure noise with the same build on both sides, then change just the
+candidate:
+
+```sh
+ref=.build/reference
+new=.build/candidate
+PYTHONPATH=tests python3 -B -m kuna_tooling.benchmark.recovery \
+  --reference "$ref/kuna" "$ref/source-sha256.txt" \
+  --candidate "$ref/kuna" "$ref/source-sha256.txt" --output .build/recovery-aa
+PYTHONPATH=tests python3 -B -m kuna_tooling.benchmark.recovery \
+  --reference "$ref/kuna" "$ref/source-sha256.txt" \
+  --candidate "$new/kuna" "$new/source-sha256.txt" --output .build/recovery-ab
+```
+
+The [comparison](../../tests/kuna_tooling/benchmark/recovery.py) creates disposable stores and
+private Unix sockets under `/tmp`. It holds bodies at 16 MiB across four file/slot counts: 256/256,
+256/4096, 1024/4096 and 4096/4096. The first object is always 4 KiB. The others split the remaining
+bytes as evenly as possible. Reading and hashing every file before each spawn favors warm pages but
+doesn't guarantee residency.
+
+- **Startup** spans process creation through the first verified GET, triggered by the listening
+  line. It includes recovery, worker startup, HTTP and client verification, not just admission.
+- **Misses** start after the first read settles. Each request opens a new connection for the same
+  absent key. Block zero warms both builds and calibrates one request count for all seven measured
+  blocks. The fastest warmup sets the count, targeting 80 process CPU ticks up to 262,144 requests.
+  The builds swap order each block.
+
+Check the exit status first. Every object must match the expected bytes, every miss must return an
+empty 404 and the owned process must report `16 MiB + 48 × files` stored bytes with no reservations.
+`identity.json` records the inputs and host. `samples.json` keeps execution order, CPU ticks, client
+elapsed times and Core pool sizes. For a failed sample, inspect `failure.json` and the command error
+before retrying. To interrupt a run, send SIGTERM to the runner and let it reap the child before
+removing any [retained directories](evidence.md#fixture-retirement).
+
+After retirement, read `comparison.json` for each range, median and paired difference (candidate
+minus reference). `inconclusive` flags differences that change sign or fall within clock resolution.
+The comparison checks the median CPU difference in ticks before converting to seconds. Differences
+of at most two ticks for startup or four ticks for a miss window are inconclusive. So are startup
+samples below two ticks and miss windows below 50 ticks. Treat differences within the repeat spread
+or A/A noise as inconclusive too. These timings don't gate a release or replace the ordinary HTTP
+benchmark.
 
 ## Run the sustained capacity trial
 

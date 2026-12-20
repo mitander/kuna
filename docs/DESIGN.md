@@ -175,11 +175,15 @@ or storage. The original request deadline still applies.
 
 #### Making room for a PUT
 
-Lookup scans the entry array. If an upload fits, [Engine](../crates/kuna-engine/src/admission.rs)
-reserves it immediately. If the body plus envelope couldn't fit even in an empty store, Engine
-rejects it **without evicting anything**. Only entry or byte pressure can start reclamation. The
-key, object limit and available request/upload identities must still be valid. Callers that don't
-allow eviction can request a reservation directly.
+To find a competing writer, Core scans at most `uploads_max` slots. Each private entry belongs to
+one active upload until publication or discard. Core checks that upload's entry generation before
+comparing keys. Finding a free entry or looking up a published key still scans the entry array.
+
+If an upload fits, [Engine](../crates/kuna-engine/src/admission.rs) reserves it immediately. If the
+body plus envelope couldn't fit even in an empty store, Engine rejects it **without evicting
+anything**. Only entry or byte pressure can start reclamation. The key, object limit and available
+request/upload identities must still be valid. Callers that don't allow eviction can request a
+reservation directly.
 
 One pending admission at a time gets to make room. Otherwise a series of small uploads could spend
 the capacity just reclaimed for a larger one. Other new uploads wait. Reads, reserved uploads and

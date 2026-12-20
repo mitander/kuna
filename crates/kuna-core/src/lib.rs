@@ -762,6 +762,42 @@ mod tests {
     }
 
     #[test]
+    fn unit_same_key_writer_exclusion_follows_the_upload_through_publication_and_reuse() {
+        let mut state = Core::new(Config { uploads_max: 2, ..Config::standard(196) }).unwrap();
+        let other = state.begin_upload(key(0), 1).unwrap();
+        let cancelled = state.begin_upload(Key::Probe, 1).unwrap();
+        let garbage = state.cancel_upload(cancelled).unwrap();
+        let writer = state.begin_upload(Key::Probe, 1).unwrap();
+        assert_eq!(writer.slot(), cancelled.slot());
+        assert!(!state.wrote(cancelled, 0, 1).unwrap());
+
+        // The second slot owns the key even with a free slot before it and garbage of the same key.
+        let other_garbage = state.cancel_upload(other).unwrap();
+        let check_conflict = |state: &mut Core| {
+            assert_eq!(
+                state.begin_upload(Key::Probe, 67_108_865),
+                Err(Failure::Oversize)
+            );
+            assert_eq!(state.begin_upload(Key::Probe, 2), Err(Failure::Busy));
+            assert_eq!(state.check_reclamation(Key::Probe, 1), Err(Failure::Busy));
+            assert_eq!((state.reserved_bytes, state.stored_bytes), (49, 98));
+        };
+        check_conflict(&mut state);
+        assert!(state.wrote(writer, 0, 1).unwrap());
+        state.seal(writer, [7; 32]).unwrap();
+        check_conflict(&mut state);
+        state.start_publish(writer).unwrap();
+        check_conflict(&mut state);
+
+        state.published(writer).unwrap();
+        assert_eq!(state.check_reclamation(Key::Probe, 1), Ok(()));
+        state.reaped(garbage).unwrap();
+        state.reaped(other_garbage).unwrap();
+        publish_one_byte(&mut state, Key::Probe);
+        assert_eq!((state.reserved_bytes, state.stored_bytes), (0, 49));
+    }
+
+    #[test]
     fn unit_cancellation_and_publication_failure_require_distinct_facts() {
         let mut state = Core::new(Config::standard(1024)).unwrap();
         let receiving = state.begin_upload(key(0), 3).unwrap();

@@ -323,12 +323,16 @@ impl Core {
         if body_bytes > OBJECT_BYTES_MAX {
             return Err(Failure::Oversize);
         }
-        if self
-            .entries
-            .iter()
-            .any(|entry| entry.state == EntryState::Private && entry.key == key)
-        {
-            return Err(Failure::Busy);
+
+        // Admission pairs each private entry with an upload until publication or discard.
+        for upload in self.uploads() {
+            let entry = self
+                .entry(upload.entry)
+                .expect("active upload retains its entry incarnation");
+            assert_eq!(entry.state, EntryState::Private);
+            if entry.value.key == key {
+                return Err(Failure::Busy);
+            }
         }
         Ok(())
     }
