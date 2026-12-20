@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -167,7 +169,10 @@ class ProtectedEntrypointTests(unittest.TestCase):
                     side_effect=execute,
                 ),
             ):
-                self.assertEqual(main(), expected_exit_code)
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output):
+                    exit_code = main()
+                self.assertEqual(exit_code, expected_exit_code, output.getvalue())
 
     def test_wrong_openssl_is_not_a_skip(self) -> None:
         tools = dict.fromkeys(("NGINX_BINARY", "HTPASSWD_BINARY", "OPENSSL_BINARY"), sys.executable)
