@@ -4,20 +4,21 @@
 //! selected operation through production Engine jobs. Model retains expected values and owners
 //! separately from those jobs, then checks them after every event. Conditional RNG draws stay in
 //! selected operation branches. Publication execution, notification and application are separate
-//! choices, as are read-close preparation, execution, notification and application in version 6.
+//! choices, as are read-close and pressure eviction turns.
 //! Every explored prefix also has a bounded fair settlement tail.
 //!
 //! Semantic version digests do not claim body-integrity coverage. Fixed read histories use literal
 //! bytes and published digest vectors instead.
 
 mod oracle;
+mod pressure;
 mod scheduler;
 
 use kuna_core::{Digest, EntryId, Failure, Key, ReaderId, RequestId, UploadId};
 use kuna_engine::{
-    AppliedWrite, CloseCompletion, CloseJob, Closing, Engine, OpenResult, OperationError,
-    OperationId, PinnedRead, PrivateFile, PublicationCompletion, PublicationJob, WriteJob,
-    inspection::OperationPhase,
+    AdmissionId, AppliedWrite, CloseCompletion, CloseJob, Closing, Engine, EvictionCompletion,
+    EvictionJob, OpenResult, OperationError, OperationId, PinnedRead, PrivateFile,
+    PublicationCompletion, PublicationJob, WriteJob, inspection::OperationPhase,
 };
 
 use super::{
@@ -35,11 +36,16 @@ use self::scheduler::{Operation, Random, Selection};
 const KEY_COUNT: usize = 8;
 const PINNED_READS_MAX: usize = MODEL_CONFIG.readers_max;
 
-// Changing these fixture sizes changes version 6 histories even if the draw order is unchanged.
+// Changing these fixture sizes changes histories even if the draw order is unchanged.
 const INITIAL_VALUE_COUNT: usize = 2;
 const INITIAL_BODY_BYTES: u64 = 32;
 const WRITE_CHUNK_BYTES_MAX: usize = 17;
 const UPLOAD_BODY_BYTES_MAX: u64 = 64;
+
+// Two 80-byte values leave 352 bytes free, then 432 after one unlink. Only the competitor
+// fits then. Both requests are individually possible in the empty 512-byte store.
+const PRESSURE_BODY_BYTES: u64 = 400;
+const COMPETITOR_BODY_BYTES: u64 = 320;
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -57,11 +63,19 @@ const SETTLEMENT_EVENT_ALLOWANCE: u32 = {
     // Each drain sweep visits every obligation without new arrivals or restarts. With returning,
     // successful I/O, a credit holder can advance without another credit; with no holders, no
     // credit pressure or fence can block the next step. So at least one step advances per sweep.
+    // Only one of the two exceptional requests can become an upload. Each initial value
+    // costs at most one visit/submission, execution, notification and application. A final
+    // admission turn either reserves the upload or reports that pinned values prevented it.
+    let extra_chunks =
+        PRESSURE_BODY_BYTES.div_ceil(WRITE_CHUNK_BYTES_MAX as u64) - write_chunks_max;
+    let pressure_events = INITIAL_VALUE_COUNT as u64 * 4 + 1;
     let drain_advances_max = PENDING_UPLOADS_MAX as u64 * upload_events_max
+        + extra_chunks * write_events_per_chunk
+        + pressure_events
         + PINNED_READS_MAX as u64 * close_events_per_reader;
 
     // Pressure and fence retries consume events too, so charge the full width for every sweep.
-    let attempts_per_sweep_max = (PENDING_UPLOADS_MAX + PINNED_READS_MAX) as u64;
+    let attempts_per_sweep_max = (PENDING_UPLOADS_MAX + PINNED_READS_MAX + 1) as u64;
     let drain_events_max = drain_advances_max * attempts_per_sweep_max;
 
     // After the drain, any live entry is an eligible victim. Budget an admission attempt and a
@@ -210,8 +224,30 @@ struct ReadExecution {
     completion: Option<CloseCompletion>,
 }
 
+#[derive(Clone, Copy)]
+struct PendingUnlink {
+    operation: OperationId,
+    entry: EntryId,
+    key_index: u8,
+    phase: OperationPhase,
+}
+
+#[derive(Clone, Copy)]
+struct Admission {
+    id: AdmissionId,
+    visits: u8,
+    unlink: Option<PendingUnlink>,
+    cancelled: bool,
+}
+
+enum EvictionOwner {
+    Job(EvictionJob),
+    Completion(EvictionCompletion),
+}
+
 struct Execution {
     state: Engine,
+    eviction: Option<EvictionOwner>,
     namespace: [Option<Value>; KEY_COUNT],
     uploads: [UploadExecution; PENDING_UPLOADS_MAX],
     reads: [ReadExecution; PINNED_READS_MAX],
@@ -221,6 +257,7 @@ impl Execution {
     fn new() -> Result<Self, Error> {
         Ok(Self {
             state: Engine::new(MODEL_CONFIG, SEEDED_ENGINE_LIMITS)?,
+            eviction: None,
             namespace: [None; KEY_COUNT],
             uploads: std::array::from_fn(|_| UploadExecution::default()),
             reads: std::array::from_fn(|_| ReadExecution::default()),
@@ -252,6 +289,7 @@ impl Execution {
 // Expected values, progress and pins come from the history, not Engine's counters or eviction
 // choices. Physical jobs must not become the source of their own expected owner records.
 struct Model {
+    admission: Option<Admission>,
     disk: [Option<Value>; KEY_COUNT],
     live: [Option<Value>; KEY_COUNT],
     pending: [Option<PendingUpload>; PENDING_UPLOADS_MAX],
@@ -261,6 +299,7 @@ struct Model {
 impl Model {
     fn empty() -> Self {
         Self {
+            admission: None,
             disk: [None; KEY_COUNT],
             live: [None; KEY_COUNT],
             pending: [None; PENDING_UPLOADS_MAX],
@@ -281,6 +320,8 @@ struct History {
     suppress_close_application: bool,
     #[cfg(test)]
     suppressed_close_attempts: u32,
+    #[cfg(test)]
+    suppressed_eviction_attempts: Option<u32>,
 }
 
 /// Runs a bounded event prefix from two specified complete values, checking independent value and
@@ -345,11 +386,13 @@ impl History {
             suppress_close_application: false,
             #[cfg(test)]
             suppressed_close_attempts: 0,
+            #[cfg(test)]
+            suppressed_eviction_attempts: None,
         })
     }
 
     fn advance(&mut self, random: &mut Random, event_index: u32) -> Result<(), Error> {
-        let selection = Selection::choose(random, event_index);
+        let selection = Selection::choose(random, event_index, self.model.admission.is_some());
         let result = self.step(&selection, random).and_then(|()| self.check());
         if let Err(error) = &result {
             eprintln!("simulation event {event_index}: {error}");
@@ -407,6 +450,9 @@ impl History {
             Operation::NotifyClose => self.notify_close(selection.read_index)?,
             Operation::ApplyClose => self.apply_close(selection)?,
             Operation::Evict => self.evict()?,
+            Operation::BeginPressure => self.begin_pressure()?,
+            Operation::AdvanceAdmission => self.advance_admission()?,
+            Operation::CancelAdmission => self.cancel_admission()?,
             Operation::Restart => self.restart(selection.event_index)?,
             Operation::ReapGarbage => self.reap_garbage(
                 selection.upload_index,
@@ -463,6 +509,10 @@ impl History {
             .execution
             .state
             .begin_upload(key_for(key_index), value.body_bytes);
+        if self.model.admission.is_some() {
+            require(admitted == Err(Failure::Busy), "upload bypassed pressure")?;
+            return Ok(false);
+        }
         if self.model.is_fenced(selection.key_index) {
             require(
                 admitted == Err(Failure::Busy),
@@ -473,24 +523,7 @@ impl History {
         }
         match admitted {
             Ok(upload) => {
-                self.model.pending[index] = Some(PendingUpload {
-                    upload,
-                    entry: self
-                        .execution
-                        .state
-                        .upload(upload)
-                        .ok_or(Error::Check("admitted upload absent"))?
-                        .entry(),
-                    key_index,
-                    value,
-                    written_bytes: 0,
-                    physical_bytes: 0,
-                    is_private_closed: false,
-                    phase: Phase::Writing,
-                    pending_io: None,
-                });
-                self.execution.uploads[index].private =
-                    Some(setup(&mut self.execution.state, upload)?);
+                self.setup_upload(index, upload, key_index, value)?;
                 Ok(true)
             }
             Err(Failure::MetadataFull) => {
@@ -500,6 +533,34 @@ impl History {
             Err(Failure::Busy | Failure::Capacity | Failure::UploadsFull) => Ok(false),
             Err(failure) => Err(failure.into()),
         }
+    }
+
+    fn setup_upload(
+        &mut self,
+        index: usize,
+        upload: UploadId,
+        key_index: u8,
+        value: Value,
+    ) -> Result<(), Error> {
+        let entry = self
+            .execution
+            .state
+            .upload(upload)
+            .ok_or(Error::Check("admitted upload absent"))?
+            .entry();
+        self.model.pending[index] = Some(PendingUpload {
+            upload,
+            entry,
+            key_index,
+            value,
+            written_bytes: 0,
+            physical_bytes: 0,
+            is_private_closed: false,
+            phase: Phase::Writing,
+            pending_io: None,
+        });
+        self.execution.uploads[index].private = Some(setup(&mut self.execution.state, upload)?);
+        Ok(())
     }
 
     fn issue_write(&mut self, index: usize) -> Result<bool, Error> {
@@ -905,9 +966,11 @@ impl History {
         if self.model.is_fenced(selection.key_index) {
             require(
                 prepared.err() == Some(OperationError::Core(Failure::Busy)),
-                "read crossed publication fence",
+                "read crossed namespace fence",
             )?;
-            self.result.semantic_coverage.fenced_read += 1;
+            if self.model.admission.is_none() {
+                self.result.semantic_coverage.fenced_read += 1;
+            }
             return Ok(false);
         }
         let job = match prepared {
@@ -1157,6 +1220,7 @@ impl History {
         self.execution = Execution::new()?;
         self.execution.namespace = namespace;
         self.model.live = self.model.disk;
+        self.model.admission = None;
         self.model.pending = [None; PENDING_UPLOADS_MAX];
         self.model.pinned = [None; PINNED_READS_MAX];
         for (index, stored) in self.model.disk.iter().enumerate() {
@@ -1247,7 +1311,21 @@ impl History {
         // erase a stuck obligation, and each attempted turn consumes the finite allowance.
         while self.model.pending.iter().any(Option::is_some)
             || self.model.pinned.iter().any(Option::is_some)
+            || self.model.admission.is_some()
         {
+            if self.model.admission.is_some() {
+                self.settlement_event(
+                    &Selection {
+                        event_index: self.result.events,
+                        key_index: 0,
+                        upload_index: 0,
+                        read_index: 0,
+                        operation: Operation::AdvanceAdmission,
+                        is_healthy_window: true,
+                    },
+                    events,
+                )?;
+            }
             for index in 0..PENDING_UPLOADS_MAX {
                 let Some(request) = self.model.pending[index] else {
                     continue;
@@ -1316,7 +1394,8 @@ impl History {
     fn check_settled(&mut self) -> Result<(), Error> {
         self.check()?;
         require(
-            self.model.pending.iter().all(Option::is_none)
+            self.model.admission.is_none()
+                && self.model.pending.iter().all(Option::is_none)
                 && self.model.pinned.iter().all(Option::is_none),
             "temporary model obligations",
         )?;
@@ -1352,6 +1431,7 @@ impl History {
             self.execution.namespace == self.model.disk,
             "physical namespace values",
         )?;
+        self.check_eviction_owner()?;
         for (pin, resources) in self.model.pinned.iter().zip(&self.execution.reads) {
             let expected = match pin {
                 None => ReadOwner::None,
@@ -1720,7 +1800,7 @@ mod tests {
     fn sim_scheduler_keeps_conditional_draws_in_the_selected_operation() {
         let mut random = Random(7);
         let mut expected = Random(7);
-        let _ = Selection::choose(&mut random, 0);
+        let _ = Selection::choose(&mut random, 0, false);
         for _ in 0..5 {
             expected.next();
         }
@@ -2182,6 +2262,7 @@ mod tests {
         close_after_pressure,
         replacement_while_closing,
         unrelated_work_while_close_held,
+        competitor_waited_for_cancelled_unlink,
     }
 
     #[test]
@@ -2219,7 +2300,7 @@ mod tests {
         semantic.check();
 
         // Keep the expected coverage independent of the operation list under test.
-        assert_eq!(coverage, 0x3ffff);
+        assert_eq!(coverage, 0x1f_ffff);
         assert!(
             healthy_published_count > 0,
             "healthy windows must publish new values"

@@ -6,13 +6,13 @@
 use kuna_core::inspection::CoreSnapshot;
 use kuna_engine::{
     Engine,
-    inspection::{EngineSnapshot, NamespaceOwner, OperationKind, OperationPhase},
+    inspection::{AdmissionView, EngineSnapshot, NamespaceOwner, OperationKind, OperationPhase},
 };
 
 use super::super::operations::check_credits_with_lifecycles;
 use super::{
-    CloseIntent, EXPECTED_ENVELOPE_BYTES, Error, Model, PendingIo, Phase, SEEDED_ENGINE_LIMITS,
-    SIGNATURE_PRIME, key_for, require, value_digest,
+    CloseIntent, EXPECTED_ENVELOPE_BYTES, Error, MODEL_CONFIG, Model, PRESSURE_BODY_BYTES,
+    PendingIo, Phase, SEEDED_ENGINE_LIMITS, SIGNATURE_PRIME, key_for, require, value_digest,
 };
 
 impl Model {
@@ -214,6 +214,23 @@ impl Model {
                 "close operation identity",
             )?;
         }
+        if let Some(unlink) = self.admission.and_then(|owner| owner.unlink) {
+            count += 1;
+            require(
+                capture.operations.iter().flatten().any(|view| {
+                    view.operation == unlink.operation
+                        && view.entry == unlink.entry
+                        && view.phase == unlink.phase
+                        && view.kind == Some(OperationKind::Evict)
+                        && view.request.is_none()
+                        && view.upload.is_none()
+                        && view.reader.is_none()
+                        && view.offset_bytes == 0
+                        && view.count_bytes == 0
+                }),
+                "pressure victim identity",
+            )?;
+        }
         require(
             capture.operations.iter().flatten().count() == count,
             "extra operation identity",
@@ -275,14 +292,21 @@ impl Model {
             self.lifecycle_phases(),
             SEEDED_ENGINE_LIMITS,
         )?;
+        require(capture.retired == 0, "unexpected credit owner")?;
+        let expected = self.admission.map(|owner| AdmissionView {
+            admission: owner.id,
+            body_bytes: PRESSURE_BODY_BYTES,
+            scan_remaining: MODEL_CONFIG.entries_max - usize::from(owner.visits),
+            pending: owner.unlink.map(|unlink| unlink.operation),
+            is_cancelled: owner.cancelled,
+        });
         require(
-            capture.retired == 0 && capture.pressure_admission.is_none(),
-            "unexpected credit owner",
-        )?;
-        Ok(())
+            capture.pressure_admission == expected,
+            "pressure admission owner",
+        )
     }
 
-    /// Checks that only modeled pending publications hold namespace fences in this history.
+    /// Checks the exact publication and eviction operations holding namespace fences.
     pub(super) fn check_namespace(&self, capture: &EngineSnapshot) -> Result<(), Error> {
         let mut expected = 0;
         for request in self.pending.iter().flatten() {
@@ -295,6 +319,15 @@ impl Model {
                     "publication namespace owners",
                 )?;
             }
+        }
+        if let Some(unlink) = self.admission.and_then(|owner| owner.unlink) {
+            expected += 1;
+            require(
+                capture
+                    .namespace_owners
+                    .contains(&Some(NamespaceOwner::Eviction(unlink.operation))),
+                "eviction namespace owner",
+            )?;
         }
         require(
             capture.namespace_owners.iter().flatten().count() == expected,
@@ -311,7 +344,7 @@ impl Model {
             .count()
     }
 
-    /// Counts credits from modeled publication and close intents in Preparing, Queued, Executing
+    /// Counts credits from publication, eviction and close intents in Preparing, Queued, Executing
     /// and AwaitingApplication order. Physical completion still holds an Executing credit until
     /// notification.
     pub(super) fn lifecycle_phases(&self) -> [usize; 4] {
@@ -323,6 +356,9 @@ impl Model {
         };
 
         let mut phases = [0; 4];
+        if let Some(unlink) = self.admission.and_then(|owner| owner.unlink) {
+            phases[phase_index(unlink.phase)] += 1;
+        }
         for request in self.pending.iter().flatten() {
             if let Some(PendingIo::Publish { stage, .. }) = request.pending_io {
                 phases[phase_index(stage.phase())] += 1;
@@ -342,11 +378,14 @@ impl Model {
             < SEEDED_ENGINE_LIMITS.operations_max
     }
 
-    /// Predicts whether a pending publication fences the selected fixture key.
+    /// Predicts whether publication or eviction fences the selected fixture key.
     pub(super) fn is_fenced(&self, key_index: usize) -> bool {
-        self.pending.iter().flatten().any(|request| {
-            request.key_index as usize == key_index
-                && matches!(request.pending_io, Some(PendingIo::Publish { .. }))
-        })
+        self.admission
+            .and_then(|owner| owner.unlink)
+            .is_some_and(|unlink| usize::from(unlink.key_index) == key_index)
+            || self.pending.iter().flatten().any(|request| {
+                request.key_index as usize == key_index
+                    && matches!(request.pending_io, Some(PendingIo::Publish { .. }))
+            })
     }
 }

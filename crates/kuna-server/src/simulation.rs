@@ -51,7 +51,7 @@ pub(super) const MODEL_CONFIG: Config = Config {
 pub(super) const INITIAL_STATE_ID: &str = "two_complete_values_v1";
 
 /// Version of operation selection and RNG draw order, recorded with the source and seed.
-pub(super) const SCHEDULER_VERSION: u32 = 6;
+pub(super) const SCHEDULER_VERSION: u32 = 7;
 
 /// Largest event prefix accepted by both exploration and its CLI adapter.
 pub(super) const EVENT_COUNT_MAX: u32 = 1_000_000;
@@ -161,6 +161,7 @@ pub(super) struct SemanticCoverage {
     close_after_pressure: u32,
     replacement_while_closing: u32,
     unrelated_work_while_close_held: u32,
+    competitor_waited_for_cancelled_unlink: u32,
 }
 
 /// Semantic signature and coverage for one seeded prefix, plus its required settlement event count.

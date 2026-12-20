@@ -1,4 +1,4 @@
-//! Scheduler version 6 operation inventory, selection policy and deterministic random stream.
+//! Scheduler version 7 operation inventory, selection policy and deterministic random stream.
 //!
 //! Selection consumes five unconditional draws per event. The selected branch in History
 //! determines whether any additional draws occur.
@@ -52,11 +52,17 @@ pub(super) enum Operation {
     ReapGarbage,
     /// Observe the current state without intentionally mutating it.
     Inspect,
+    /// Request a PUT that needs both initial values reclaimed.
+    BeginPressure,
+    /// Give the pressure request or its outstanding eviction one turn.
+    AdvanceAdmission,
+    /// Disconnect during the second physical result, racing its notification.
+    CancelAdmission,
 }
 
 impl Operation {
-    // Keep these positions stable for version 6 replay. Coverage bits come from enum order.
-    const ALL: [Self; 18] = [
+    // Preserve the ordinary stream. Pressure turns reuse draws for otherwise idle upload work.
+    const ORDINARY: [Self; 18] = [
         Self::BeginUpload,
         Self::IssueWrite,
         Self::CompleteIo,
@@ -101,15 +107,16 @@ pub(super) struct Selection {
 
 impl Selection {
     /// Always draws the key, hot-key bias, upload index, read index and operation, in that order.
-    /// The healthy-window remap uses the operation already drawn.
-    pub(super) fn choose(random: &mut Random, event_index: u32) -> Self {
+    /// One quarter of seeds start with pressure. Neither remap consumes another draw.
+    pub(super) fn choose(random: &mut Random, event_index: u32, has_pressure: bool) -> Self {
+        let starts_pressure = event_index == 0 && random.0.is_multiple_of(4);
         let mut key_index = random.below(KEY_COUNT as u64);
         if random.below(2) == 1 {
             key_index %= HOT_KEY_COUNT;
         }
         let upload_index = random.below(PENDING_UPLOADS_MAX as u64);
         let read_index = random.below(PINNED_READS_MAX as u64);
-        let mut operation = Operation::ALL[random.below(Operation::ALL.len() as u64)];
+        let mut operation = Operation::ORDINARY[random.below(Operation::ORDINARY.len() as u64)];
 
         let is_healthy_window = event_index % WORKLOAD_WINDOW_EVENTS >= FAULT_WINDOW_EVENTS;
         if is_healthy_window
@@ -119,6 +126,18 @@ impl Selection {
             )
         {
             operation = Operation::CompleteIo;
+        }
+
+        if starts_pressure {
+            operation = Operation::BeginPressure;
+        } else if has_pressure {
+            operation = match operation {
+                Operation::IssueWrite | Operation::CompleteIo | Operation::Evict => {
+                    Operation::AdvanceAdmission
+                }
+                Operation::CancelUpload | Operation::FailIo => Operation::CancelAdmission,
+                other => other,
+            };
         }
 
         Self {

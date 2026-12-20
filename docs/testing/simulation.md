@@ -143,6 +143,21 @@ For each overlap, `count` totals occurrences across the 1,000-event prefixes and
 first seed with a nonzero count. Replay that seed with `--events 1000` and check
 `simulation.semantic_coverage`. Settlement events don't contribute to these counts.
 
+For example, replay the pressure admission race with scheduler version 7:
+
+```sh
+cargo xtask explore -- --seed 16 --events 47
+cargo xtask explore -- --seed 16 --events 48
+```
+
+Compare `simulation.semantic_coverage.competitor_waited_for_cancelled_unlink`. At 47 events it's
+zero. The first eviction freed enough space for the smaller PUT, but the cancelled admission still
+owns the second unlink. The competitor waited both before and after Engine received the result.
+Event 48 applies it and the same competitor reserves its upload. Only that prefix counts the
+witness, even though both runs settle. The
+[pressure history](../../crates/kuna-server/src/simulation/seeded/pressure.rs) checks the victim,
+fence, credit and stored bytes while the result is held.
+
 Longer campaigns need a question and a budget. For release-guard or overflow changes, also run a
 small declared seed set through the optimized executable, for example seeds 0, 7 and 19 at 1,000
 events with `cargo xtask explore`. Keep stdout and stderr.
