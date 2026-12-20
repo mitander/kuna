@@ -165,19 +165,64 @@ combining pages.
 
 ## Diagnose storage and resource pressure
 
-A 507 doesn't necessarily mean the disk is full. Check [readiness](DESIGN.md#readiness) and compare
-successive `/_inspect` responses. On the [local server](../README.md#start-kuna), use
-`curl -fsS http://127.0.0.1:8080/_inspect`. For a shared cache, use the operator command above.
+A PUT can return 507 even with plenty of free disk space.
+[Keep the local result](client.md#publish-the-result). If the response says `file creation failed`
+or `publication failed`, investigate storage I/O. `upload rejected` means Kuna couldn't admit the
+upload. That can happen under pressure or when an eviction fails.
 
-| Observation                                          | What to check                                                                                                                                                  |
-| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The new body plus 48 bytes exceeds the logical limit | No amount of eviction can make it fit. Check the [configured limits](configuration.md#capacity).                                                               |
-| Retired entries have a nonzero `reader_count`        | Check `core.readers` for slow consumers. [Both versions count](DESIGN.md#replacement-with-an-active-reader) until the old file closes and its pin is released. |
-| Garbage stays charged in `stored_bytes`              | Look for pending `cleanup` or repeated I/O failures. Check permissions, free space and filesystem health. Don't delete files manually.                         |
-| `engine.available` is zero                           | All operation credits are held. Reduce load and check for stalled storage or results awaiting application. More connections won't free credits.                |
+Compare successive `/_inspect` responses from the same process. On the
+[local server](../README.md#start-kuna), use `curl -fsS http://127.0.0.1:8080/_inspect`. For a
+shared cache, use the [operator command](#connect-clients-and-operators). Check
+[readiness](DESIGN.md#readiness) first. Even `ready` doesn't mean a particular upload fits.
 
-A pin during a GET is normal. One page can't rule out owners in other slots. A probe timeout alone
-doesn't diagnose disk failure or justify a restart. For a gateway timeout, see
+### Why a one-byte PUT can fail
+
+Suppose the `listening` line shows `entries_max=1 disk_bytes_max=4096`. A client starts uploading
+1,024 bytes to an empty store. While it's still sending, a one-byte PUT for a **different key**
+gets 507. Look at `core` in the inspection response:
+
+- `stored_bytes` is 0 and `reserved_bytes` is 1,072. The first upload reserves its whole body plus
+  48 bytes. That leaves 3,024 bytes. The second PUT needs only 49.
+- `last_admission_failure` is `MetadataFull` and `entries[0].state` is `private`. The first upload
+  owns the only slot. Kuna can't evict it.
+
+With one slot and twice the byte budget (8,192 bytes), the second PUT still gets 507. With two slots
+and the original 4,096 bytes, it gets 201.
+
+Let the first upload finish. If uploads regularly overlap,
+[size the store](configuration.md#size-a-store) for more entries.
+
+### Identify the resource under pressure
+
+`core.last_admission_failure` describes the last failed attempt, not necessarily your PUT.
+`core.admission_rejection_count` can rise even on a successful PUT if the first attempt fails and
+[eviction makes room](DESIGN.md#making-room-for-a-put).
+
+| Last admission failure | What to check                                                                                                                         |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `MetadataFull`         | No entry slot was reusable. Check `entries_max` on the startup line and the states in `core.entries`.                                 |
+| `Capacity`             | Too few logical bytes were free. Compare the body plus 48 bytes with `core.disk_bytes_max - core.stored_bytes - core.reserved_bytes`. |
+| `UploadsFull`          | No upload slot was reusable. Check `core.uploads` for progress and reduce concurrent PUTs.                                            |
+
+If the body plus 48 bytes exceeds `core.disk_bytes_max`, even an empty store can't fit it. Reduce
+the body or raise the [logical limit](configuration.md#capacity). Otherwise check what's still in
+use:
+
+- **Pinned files:** A nonzero `reader_count` on a `retired` entry means an old version
+  [still counts](DESIGN.md#replacement-with-an-active-reader). Check `core.readers` and
+  `close_debt`. A pin during a GET is normal. Investigate slow readers or pending closes if it
+  persists.
+- **Cleanup or I/O failures:** `garbage` stays charged until cleanup succeeds. Look for `cleanup` in
+  `engine.operations`. If cleanup stalls or `io_failure_count` rises, check permissions, device
+  space and filesystem health. Don't delete files manually.
+- **No operation credits:** If `engine.available` stays at zero, reduce load and check for stalled
+  storage or results awaiting application. More connections won't free credits.
+
+One page can't rule out other owners. If `core.next_slot` isn't null, use its value as `N` in
+`/_inspect?slot=N`. Follow the [rules for combining pages](DESIGN.md#inspection-schema). On the
+local data listener, each probe advances `adapter_event_position`, so read the pages separately.
+
+A probe timeout alone doesn't diagnose disk failure or justify a restart. For a gateway timeout, see
 [what a PUT 504 tells you](testing/measurements.md#diagnose-a-put-timeout).
 
 ## Use a prepared Linux archive
