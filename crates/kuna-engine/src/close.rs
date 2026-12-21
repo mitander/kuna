@@ -31,7 +31,8 @@ pub(super) struct CloseWork {
 /// ```
 #[must_use = "prepare and apply closure through the Engine, dropping this owner does not release its pin or authorize cleanup"]
 pub enum Closing<F> {
-    /// A private descriptor whose charge must not be cleaned up before closure.
+    /// Supply the file's own entry ID so the close fences the right key. Engine checks the
+    /// entry and outstanding work, not which file the descriptor refers to.
     Private(EntryId, PrivateFile<F>),
     /// An idle read whose pin stays active until close application, or descriptor-free preparation.
     Read(PinnedRead<F>),

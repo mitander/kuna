@@ -35,7 +35,7 @@ impl Job<EvictionOperation> {
 }
 
 impl Engine {
-    /// Checks for credit, then examines up to `scan_max` live publications in age order.
+    /// Checks for credit, then examines up to `scan_max` live or corrupt entries in age order.
     /// Continues the standalone traversal, restarting at the oldest when it is exhausted.
     /// A pressure admission owns the traversal exclusively and returns Busy here. With no
     /// eligible victim, an unpinned, fenced candidate returns Busy, otherwise None.

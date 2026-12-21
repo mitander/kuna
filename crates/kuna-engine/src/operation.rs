@@ -99,7 +99,8 @@ impl<P> Job<P> {
 pub enum Submission<J> {
     /// The executor retained the job.
     Accepted,
-    /// The caller still owns this unchanged job for rollback or retry.
+    /// The caller retains the unchanged job for retry. For jobs other than close, the caller
+    /// can also roll back.
     Rejected(J),
 }
 
@@ -149,7 +150,8 @@ impl<P> Completion<P> {
     }
 }
 
-/// Operation-specific immutable coordination facts, separate from the executor-owned payload.
+/// Coordinator state kept apart from the executor's payload so the owner can still cancel
+/// read delivery while the job runs.
 #[derive(Clone, Copy)]
 pub(crate) enum Work {
     /// Private write with a claimed transfer buffer.

@@ -279,18 +279,18 @@ impl Core {
         }
     }
 
-    /// Starts the sole eviction traversal at the oldest live publication.
+    /// Starts the sole eviction traversal at the oldest live or named corrupt entry.
     /// The coordinator must keep other traversals from resetting it mid-admission.
     pub fn start_eviction_scan(&mut self) {
         self.eviction_next = self.oldest;
     }
 
-    /// Reports whether another live entry remains to be examined in this traversal.
+    /// Reports whether another named entry remains to be examined in this traversal.
     pub fn eviction_scan_has_more(&self) -> bool {
         self.eviction_next.is_some()
     }
 
-    /// Advances by one live publication, including pinned values, without wrapping.
+    /// Advances by one named entry, including pinned or corrupt values, without wrapping.
     /// The caller must select only unpinned, unfenced entries and immediately claim the namespace.
     /// Retiring the next entry between turns advances this traversal before its slot can be reused.
     pub fn next_eviction_entry(&mut self) -> Option<EntryDescription> {
@@ -301,8 +301,8 @@ impl Core {
         Some(entry.describe(slot))
     }
 
-    /// Applies successful unlink of an unpinned live value before another same-key namespace
-    /// operation. A failed unlink must not call this transition or release the value's charge.
+    /// Applies successful unlink of an unpinned live or corrupt value before another same-key
+    /// namespace operation. A failed unlink must not call this transition or release the charge.
     pub fn evicted(&mut self, handle: EntryId) -> Result<(), Failure> {
         self.advance();
         let entry = self.entries.get(handle.slot).ok_or(Failure::Stale)?;
@@ -383,7 +383,7 @@ impl Core {
         self.newest = Some(slot);
     }
 
-    /// Retires an already-validated live entry after its pathname has been unlinked or replaced.
+    /// Retires a validated live or corrupt entry after its pathname has been unlinked or replaced.
     fn retire(&mut self, handle: EntryId) {
         let slot = handle.slot;
         let older = self.entries[slot].older.take();

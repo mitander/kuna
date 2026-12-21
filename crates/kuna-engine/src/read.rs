@@ -72,8 +72,9 @@ enum ReadState {
 
 /// One read's descriptor, integrity state and pin. Only Engine constructs this owner.
 /// A failed open can own a pin without a descriptor while an error response is pending.
-/// Retire an idle owner through Engine::prepare_close and Engine::apply_close. Dropping it cannot
-/// release the Core pin.
+/// Retire an idle owner with [`Engine::prepare_close`]. It releases a descriptor-free pin
+/// immediately. If it returns a job, apply its completion with [`Engine::apply_close`] to release
+/// the pin. Dropping the owner cannot release it.
 ///
 /// Extracting the read from an applied result still requires an owner:
 ///
@@ -149,9 +150,10 @@ pub(crate) enum ReadChunkKind {
 /// Copied read coordination: only chunks claim a buffer slot and bounded body progress facts.
 #[derive(Clone, Copy)]
 pub(crate) enum ReadKind {
-    /// Open and validate the file for a pinned entry.
+    /// Open a pinned entry and check its envelope before body verification.
     Open,
-    /// Read a bounded prefix into the operation's buffer.
+    /// Read at most `TRANSFER_BYTES` at a body offset that excludes the envelope. The job owns
+    /// the buffer. `buffer_slot` identifies where to return it.
     Chunk {
         kind: ReadChunkKind,
         offset_bytes: u64,
@@ -222,8 +224,7 @@ pub type ReadCompletion<F> = Completion<ReadOperation<F>>;
 /// ```
 #[must_use = "retain or close the returned read through its Engine, dropping the applied result does not release its pin"]
 pub struct AppliedRead<F> {
-    /// Returned pin/file owner, including cancelled work and failed reads. Retire obsolete owners
-    /// through Engine::prepare_close and Engine::apply_close before releasing their pins.
+    /// Retire this [`PinnedRead`] even after cancellation or failure, with or without a file.
     pub read: PinnedRead<F>,
     /// Actual progress and failure, independent of delivery to an active request.
     pub outcome: ReadOutcome,

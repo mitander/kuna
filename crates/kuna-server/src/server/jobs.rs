@@ -19,10 +19,12 @@ use crate::executor::{Event, Returned, work::DiskCompletion};
 
 const UPLOAD_STALL_MS: u64 = 2_000;
 
-/// One operation retained independently of its socket. Before acceptance this also owns the job
-/// for retry or rollback. After acceptance only the continuation stays, until result application.
+/// The driver retains the operation ID, timing and continuation independently of the socket.
+/// Only the job transfers to the executor on acceptance.
 pub(super) struct Pending {
     id: OperationId,
+    // Read-ahead delay includes the wait for submission. Stall detection counts only time
+    // since the driver applied Started.
     enqueued_ms: u64,
     started_ms: Option<u64>,
     job: Option<DiskJob>,
@@ -36,7 +38,8 @@ pub(super) enum Continuation {
     Setup(UploadProgress),
     /// Apply body progress and route the returned private owner.
     Write(UploadProgress),
-    /// Apply the namespace outcome and reply to any still-live request.
+    /// Before acceptance, `upload` lets the driver cancel after rollback. `entry` identifies
+    /// any file returned for closure. `written_bytes` preserves progress for inspection.
     Publish {
         upload: kuna_core::UploadId,
         entry: kuna_core::EntryId,

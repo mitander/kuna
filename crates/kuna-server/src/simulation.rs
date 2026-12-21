@@ -69,7 +69,7 @@ pub(super) enum Error {
     Core(Failure),
     /// Engine rejected a modeled operation.
     Operation(OperationError),
-    /// An independent model observation did not match the expected result.
+    /// Diagnostic label for a failed simulation check, including bounds or progress checks.
     Check(&'static str),
 }
 
@@ -164,9 +164,10 @@ pub(super) struct SemanticCoverage {
     competitor_waited_for_cancelled_unlink: u32,
 }
 
-/// Semantic signature and coverage for one seeded prefix, plus its required settlement event count.
-/// Prefix counters exclude the fair tail. Pair this with source and configuration identities before
-/// using it as replay evidence.
+/// Observations for one seeded prefix, plus the number of events needed to settle it.
+/// `coverage` marks operations exercised, not just successes. `signature` folds expected live
+/// digests, not pending owners or the full model state. Prefix counters exclude the fair tail.
+/// Pair this with source and configuration identities before using it as replay evidence.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(super) struct RunResult {
     signature: u64,

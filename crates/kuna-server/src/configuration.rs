@@ -54,11 +54,11 @@ pub(super) enum Error {
     InvalidPort,
     /// Unix socket path is not accepted.
     InvalidSocketPath,
-    /// Logical disk budget could not be parsed or is not allowed.
+    /// The logical disk budget could not be parsed as a `u64`.
     InvalidDiskBytes,
-    /// Entry limit could not be parsed or is not allowed.
+    /// The entry limit could not be parsed as a `usize`.
     InvalidEntries,
-    /// Core pool byte limit could not be parsed or is not allowed.
+    /// The Core pool byte limit was zero or could not be parsed as a `usize`.
     InvalidPoolBytes,
     /// Core rejected the requested configuration.
     Core(Failure),

@@ -90,7 +90,8 @@ impl Settings {
 /// Static startup/protocol errors. No OS messages or store paths escape through these tags.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Error {
-    /// Requested worker, queue, or stack bounds are invalid.
+    /// Invalid worker, queue or stack bounds, or Engine still owns operations, a pressure
+    /// admission, uploads or readers.
     Settings,
     /// Worker handle storage could not be reserved.
     Allocation,
@@ -115,7 +116,8 @@ pub(super) enum Pressure {
     Stopped,
 }
 
-/// Per-job order is Started then Completed/Unknown. Other jobs can interleave freely.
+/// Delivered events for one job follow Started then Completed or Unknown. Jobs may interleave.
+/// Worker loss can leave accepted work without any notification. Silence doesn't release its credit.
 #[expect(
     clippy::large_enum_variant,
     reason = "Return slots own inline resources without per-operation allocation"
@@ -186,7 +188,8 @@ pub(super) struct Controls {
     pub(super) after_started: Option<Arc<dyn Fn(OperationId) + Send + Sync>>,
     /// Hook after execution and before sending the terminal result.
     pub(super) after_execute: Option<Arc<dyn Fn(OperationId) + Send + Sync>>,
-    /// Shared fault configuration installed by workers for physical work.
+    /// Workers copy these settings before `after_started` on each job. Fault countdowns change
+    /// only the worker's local copy.
     pub(super) faults: Option<Arc<Mutex<crate::files::faults::Faults>>>,
     /// Leave the wake socket quiet even when an event is queued.
     pub(super) suppress_wake: bool,

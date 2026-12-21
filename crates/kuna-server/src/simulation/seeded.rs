@@ -153,6 +153,7 @@ struct PendingUpload {
     entry: EntryId,
     key_index: u8,
     value: Value,
+    // A cancelled write can extend the private file without advancing Core's accepted progress.
     written_bytes: u64,
     physical_bytes: u64,
     is_private_closed: bool,

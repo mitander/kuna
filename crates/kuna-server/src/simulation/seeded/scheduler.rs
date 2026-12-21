@@ -36,7 +36,7 @@ pub(super) enum Operation {
     CancelUpload,
     /// Open a pinned read of the selected fixture key.
     BeginRead,
-    /// Prepare or release a selected read for retirement.
+    /// Request or retry close preparation without releasing the reader pin.
     EndRead,
     /// Physically close a prepared read before reporting the result.
     ExecuteClose,
@@ -48,7 +48,7 @@ pub(super) enum Operation {
     Evict,
     /// Rebuild modeled state from the values visible across restart.
     Restart,
-    /// Settle removal of a selected abandoned private entry.
+    /// Attempt to unlink abandoned private storage. Failure leaves it charged for retry.
     ReapGarbage,
     /// Observe the current state without intentionally mutating it.
     Inspect,
@@ -89,11 +89,12 @@ impl Operation {
     }
 }
 
-/// One scheduled turn. Indices select fixture records, not Core pool slots.
+/// One scheduled turn. Indices select fixture records, not Core pool slots. The seeded prefix
+/// uses random choices. Settlement selects records directly and forces healthy behavior.
 pub(super) struct Selection {
-    /// Zero-based event position in the seeded history.
+    /// Zero-based prefix position. Settlement reuses the prefix length or zero.
     pub(super) event_index: u32,
-    /// Fixture key chosen after applying the hot-key bias.
+    /// Fixture key index, subject to hot-key bias in the prefix.
     pub(super) key_index: usize,
     /// Candidate slot in the model's pending-upload array.
     pub(super) upload_index: usize,
@@ -152,6 +153,7 @@ impl Selection {
 }
 
 /// SplitMix64 stream for deterministic replay, independent of library RNG changes.
+/// The field starts at the seed and holds stream state, not the last mixed output.
 /// Use it for fixture scheduling, not cryptographic decisions.
 pub(super) struct Random(pub(super) u64);
 

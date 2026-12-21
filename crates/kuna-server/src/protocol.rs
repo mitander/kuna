@@ -22,9 +22,9 @@ const PREFIX: &str = "/rust-ci/v1/";
 pub(super) enum Route {
     /// One object identified by a validated cache key.
     Object(Key),
-    /// The collection root rather than an individual object.
+    /// A collection root or intermediate fanout directory, not an individual object.
     Collection,
-    /// Read-only capture starting at the requested entry-page offset.
+    /// Read-only capture starting at the supplied entry slot, not a page number.
     Inspection(usize),
 }
 
@@ -63,7 +63,7 @@ pub(super) enum Method {
 /// The target still needs routing. A missing Content-Length is distinct from an explicit zero.
 #[derive(Debug)]
 pub(super) struct Head<'a> {
-    /// Recognized method before checking whether the selected route permits it.
+    /// Method classification, including [`Method::Unsupported`], before route checks.
     pub(super) method: Method,
     /// Borrowed request target before route validation.
     pub(super) target: &'a str,

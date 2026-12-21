@@ -43,7 +43,8 @@ pub(super) struct Request {
     pub(super) socket: Socket,
     /// Absolute expiration in milliseconds since server startup.
     pub(super) deadline_ms: u64,
-    /// Unissued suffix in the slot's read-ahead buffer. Writes advance only the start.
+    /// Unread range in the slot's read-ahead buffer. Copying bytes to transfer storage advances
+    /// the start before the driver prepares a disk write.
     pub(super) suffix: Range<usize>,
     /// Exclusive end for delayed reads. Moving bytes to transfer storage doesn't refund them.
     pub(super) suffix_limit: usize,
@@ -65,12 +66,12 @@ pub(super) enum Phase {
     CreatingUpload(UploadProgress),
     /// Receive or write body bytes with the private descriptor locally owned.
     Upload(Upload),
-    /// Wait for the driver to apply an operation result.
+    /// Wait for the driver to submit the job or apply its result.
     Pending {
         operation: OperationId,
         request: PendingRequest,
     },
-    /// Hold the pinned descriptor for the next verification chunk.
+    /// Hold the pin for verification or error handling. A failed open can leave it without a file.
     Verify(PinnedRead<File>),
     /// Send verified data and retain the descriptor for subsequent chunks.
     Send(Download),
@@ -88,7 +89,8 @@ pub(super) enum PendingRequest {
         upload: UploadId,
         written_bytes: u64,
     },
-    /// Namespace change awaiting result application rather than request cancellation.
+    /// Publication can roll back until the executor accepts it. After that, disconnect only
+    /// suppresses the reply.
     Publication,
     /// File open in flight. The reader identity remains available for cancellation.
     ReadOpen { reader: ReaderId },

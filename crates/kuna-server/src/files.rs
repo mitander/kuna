@@ -61,7 +61,7 @@ pub(super) enum Error {
     Corrupt,
     /// The directory does not satisfy the owned-store checks.
     DirectoryNotOwned,
-    /// Recovery hit its configured work or capacity limit.
+    /// Recovery exceeded the directory record scan limit.
     RecoveryLimit,
     /// Core rejected a metadata operation.
     Core(Failure),
@@ -360,7 +360,8 @@ impl Files {
     }
 
     /// Unlinks a named value without changing metadata. Failure retains the charge.
-    /// Serving holds the namespace boundary from selection until unlink and `evicted` succeed.
+    /// During service, Engine holds the key's fence until it applies a known unlink result,
+    /// including failure.
     /// Startup recovery may discard recognized corrupt or excess files before metadata admission.
     pub(super) fn evict(&self, key: Key) -> Result<(), Error> {
         let mut name = [0; KEY_NAME_BYTES];

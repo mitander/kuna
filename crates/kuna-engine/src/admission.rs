@@ -45,11 +45,12 @@ pub enum AdmissionStart {
     Reclaim(AdmissionId),
 }
 
-/// One nonblocking admission turn. Only Evict needs physical execution before another turn.
+/// Result of one nonblocking admission turn.
 pub enum AdmissionProgress {
     /// Core reserved the complete upload. The pressure owner is released.
     Reserved(UploadId),
-    /// A selected victim owns its ordinary operation credit and key-local fence.
+    /// The victim holds a credit and key-local fence. Before another turn, roll back the unissued
+    /// job or apply its completion.
     Evict(EvictionJob),
     /// Yield before another bounded turn. No physical work was issued.
     Continue,
@@ -107,8 +108,8 @@ impl Engine {
         Ok(AdmissionStart::Reclaim(id))
     }
 
-    /// Tries the full reservation, otherwise examines at most scan_max remaining pool slots and
-    /// prepares at most one ordinary eviction. The attempt stops at the end of the live publication
+    /// Tries the full reservation, otherwise visits at most `scan_max` live or corrupt entries and
+    /// prepares at most one ordinary eviction. The attempt stops at the end of publication
     /// order or after `entries_max` visits, whichever comes first. Credit pressure consumes no scan
     /// budget. Known terminal rejection releases the owner. An outstanding unlink must settle before
     /// this method can run again.

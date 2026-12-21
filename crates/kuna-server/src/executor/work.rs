@@ -21,11 +21,11 @@ pub(crate) enum DiskJob {
     PublishClosed(PublicationJob<File>),
     /// Unlink an abandoned private file.
     Cleanup(CleanupJob),
-    /// Open and validate a pinned value.
+    /// Open a pinned value and check its envelope against metadata. Later reads verify the body.
     Open(ReadJob<File>),
     /// Verify or stream a body chunk from an open descriptor.
     Read(ReadJob<File>),
-    /// Unlink the selected live victim.
+    /// Unlink the selected live or named corrupt value.
     Evict(EvictionJob),
     /// Physically close a descriptor before metadata settlement.
     Close(CloseJob<File>),

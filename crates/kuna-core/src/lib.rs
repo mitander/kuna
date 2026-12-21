@@ -112,7 +112,8 @@ pub struct ReaderId {
 #[serde(transparent)]
 pub struct RequestId(u64);
 
-/// Key, body length and digest for storage and verification, without pool state or reader counts.
+/// Storage facts for an object or the startup probe. A copy taken before sealing has no valid
+/// digest. Fetch a fresh copy after sealing to verify the body.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Value {
     key: Key,
@@ -121,7 +122,7 @@ pub struct Value {
 }
 
 impl Value {
-    /// Returns the filename key chosen by the client, separate from the body digest.
+    /// Returns the object key or fixed probe key, separate from the body digest.
     pub fn key(self) -> Key {
         self.key
     }
@@ -131,7 +132,7 @@ impl Value {
         self.body_bytes
     }
 
-    /// Returns the expected body checksum for publication and read verification.
+    /// Returns the expected body checksum for a sealed value, or a placeholder before sealing.
     pub fn digest(self) -> Digest {
         self.digest
     }
@@ -232,12 +233,12 @@ impl ReaderDescription {
     }
 }
 
-/// Visibility lifecycle. Private entries retain reservations. Live, retired and garbage entries
-/// retain stored-byte charges until their readers or physical cleanup permit release.
+/// Visibility lifecycle. Private entries retain reservations. Live, corrupt, retired and garbage
+/// entries retain stored-byte charges until their readers or physical cleanup permit release.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EntryState {
-    /// Reusable metadata without a storage charge.
+    /// Uncharged slot. Reuse requires another generation.
     #[default]
     Free,
     /// Unpublished value backed by a full reservation.
@@ -257,14 +258,14 @@ pub enum EntryState {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UploadState {
-    /// Reusable upload record with no operation owner.
+    /// Unowned upload slot. Reuse requires another generation.
     #[default]
     Free,
     /// Accepting sequential body acknowledgments.
     Receiving,
     /// Exact body length and digest recorded, not yet publishing.
     Ready,
-    /// Namespace outcome must settle before cancellation or new namespace work.
+    /// The outcome must settle before cancellation or conflicting namespace work on this key.
     Publishing,
 }
 
@@ -382,6 +383,8 @@ pub struct Core {
     disk_bytes_max: u64,
     event_position: u64,
     request_sequence: u64,
+    // Publication order includes both live and named corrupt entries. Removing the next entry
+    // advances the eviction cursor before its slot can be reused.
     oldest: Option<usize>,
     newest: Option<usize>,
     eviction_next: Option<usize>,

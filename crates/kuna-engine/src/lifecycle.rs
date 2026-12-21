@@ -90,7 +90,8 @@ pub enum SetupResult<F> {
     },
 }
 
-/// Applied setup or publication resources. Close any returned descriptor before cleanup.
+/// Applied setup or publication resources. Close any returned descriptor before preparing
+/// removal or replacement of its entry. See [`Engine::prepare_close`].
 /// Dropping this result can close the descriptor but does not settle a remaining storage charge.
 ///
 /// ```compile_fail
@@ -102,7 +103,8 @@ pub enum SetupResult<F> {
 /// ```
 #[must_use = "handle the outcome and retain or explicitly close any returned file before cleanup, dropping it does not settle a remaining charge"]
 pub struct AppliedUpload<F> {
-    /// Returned file, if setup created one or publication owned one.
+    /// File created during setup or retained after publication. Absent if the worker already
+    /// closed the publication file.
     pub private: Option<PrivateFile<F>>,
     /// Observed physical success. Missing/ambiguous outcomes never become applied results.
     pub succeeded: bool,

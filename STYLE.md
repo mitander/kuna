@@ -200,11 +200,16 @@ the original. Shared constants get rustdoc like other shared items. Private cons
 comment when the name and value are enough. Use `//` for a local reason such as why a bound exists
 or why a test value is deliberately independent.
 
-Give every named struct field with shared visibility and every variant of a shared enum its own
-rustdoc. This applies to `pub`, `pub(crate)`, `pub(super)` and `pub(in …)`, but not `pub(self)`.
-Explain a variant's payload in the variant docs and a tuple struct's payload on the type. Keep
-private member details in the type's invariant or an adjacent `//` reason. The compiler may also
-require documentation on exported members outside the source check's scope.
+For named struct fields, follow the field's visibility, not the struct's. Give each `pub`,
+`pub(crate)`, `pub(super)` or `pub(in …)` field its own rustdoc, even on a private struct. Explain
+what a caller needs beyond the name and type, such as which files count toward a byte limit.
+
+Document each variant of a shared enum. Explain the payload on the variant and a tuple struct's
+contents on the type. Add field docs where the compiler requires them for exported payloads.
+
+Give a private struct or enum rustdoc when its role or an invariant isn't clear from the
+declaration. For private fields, including `pub(self)`, explain relationships on the type or put a
+local reason in an adjacent `//` comment. Leave self-explanatory details alone.
 
 Distinguish what a caller must do from what the function checks. Document bounds, ownership
 transfers, side effects, failure, cancellation and ordering at their owning interface. Add

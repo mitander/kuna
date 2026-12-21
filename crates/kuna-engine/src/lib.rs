@@ -126,13 +126,13 @@ pub struct OperationId {
 /// Why owned disk work could not transition. Rejection returns the owned input unchanged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OperationError {
-    /// The Core identity or phase no longer admits this operation.
+    /// Core rejected the operation, for example because of a stale ID or exhausted capacity.
     Core(Failure),
     /// All operation records are occupied or retired.
     OperationsFull,
     /// Every transfer buffer is owned by an unfinished operation.
     BuffersFull,
-    /// Offered or reported progress exceeds its bound, or application output is too small.
+    /// Progress exceeds its bound, a reported success is incomplete, or output is too small.
     Length,
     /// The operation identity or expected phase differs.
     State,

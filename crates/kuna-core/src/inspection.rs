@@ -67,7 +67,7 @@ pub struct CoreSnapshot {
     pub event_position: u64,
     /// Full body-plus-envelope reservations for private uploads.
     pub reserved_bytes: u64,
-    /// Live, retired and garbage body-plus-envelope charges.
+    /// Body-plus-envelope charges for live, named corrupt, retired and garbage entries.
     pub stored_bytes: u64,
     /// Validated logical byte budget, not physical device space.
     pub disk_bytes_max: u64,

@@ -60,7 +60,7 @@ pub enum OperationKind {
     Verify,
     /// Read one bounded chunk from a verified descriptor.
     Stream,
-    /// Unlink one selected unpinned live value.
+    /// Unlink an unpinned live or named corrupt value.
     Evict,
     /// Close a descriptor before releasing its pin or permitting private cleanup.
     Close,
@@ -71,13 +71,13 @@ pub enum OperationKind {
 pub struct OperationView {
     /// Identifies this use of an operation slot.
     pub operation: OperationId,
-    /// Identifies the admitted request, even after cancellation.
+    /// Admitted request, even after cancellation. Absent for cleanup, eviction and close.
     pub request: Option<RequestId>,
-    /// Identifies the original upload slot incarnation, not a replacement request.
+    /// Original upload incarnation for setup, writes and publication. Absent during close.
     pub upload: Option<UploadId>,
-    /// Original read pin, including cancelled work awaiting settlement.
+    /// Original read pin, including cancelled work and read close, but not private close.
     pub reader: Option<ReaderId>,
-    /// Read/eviction or upload lifecycle kind, or null for a private body write.
+    /// Operation kind, including descriptor close. Only private body writes use null.
     pub kind: Option<OperationKind>,
     /// Identifies the entry whose charge this operation protects.
     pub entry: EntryId,
@@ -96,7 +96,7 @@ pub struct AdmissionView {
     pub admission: AdmissionId,
     /// Full requested body, excluding the envelope. No body bytes are included.
     pub body_bytes: u64,
-    /// Remaining victim-scan slots in the attempt's single pool traversal.
+    /// Maximum further visits to eviction candidates. The traversal can end sooner.
     pub scan_remaining: usize,
     /// Selected unlink awaiting rollback or result application.
     pub pending: Option<OperationId>,
