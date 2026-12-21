@@ -170,8 +170,23 @@ Start with [Linux qualification](TESTING.md#run-linux-qualification) for the rel
 [reference workload](testing/artifact-qualification.md#qualify-a-selected-artifact-client).
 
 To trace a run, start at [`QualificationRun.execute`](../tests/kuna_tooling/run.py). It saves the
-executable and selects the phases. The [client journey](../tests/kuna_tooling/client/journey.py) or
+executable and selects the phases. The console shows each phase's status and elapsed time. The log
+names are relative to the output directory. Read `summary.json` for the recorded results and the
+named log for the command's output. The [client journey](../tests/kuna_tooling/client/journey.py) or
 [HTTP campaign](../tests/kuna_tooling/benchmark/campaign.py) decides what to run next. If a result
 looks too good, check
 [who decides it counts](testing/evidence.md#keep-acceptance-independent-of-the-workload). The
 workload doesn't get to grade itself.
+
+### Print a human-readable report
+
+Print the outcome first, then one `label: value` per line. Keep IDs, paths and states whole. Let the
+terminal wrap plain text. For progress use a short phase name, not command arguments or environment
+variables. [xtask](../xtask/src/terminal.rs) sends progress to stderr and reports to stdout.
+[Python tools](../tests/kuna_tooling/terminal.py) use `event` and `failure` for progress and
+`printable` for external text. `saved` records an observation, not a passing check. Keep secrets out
+of diagnostics and progress out of captured bytes, JSON and replay output.
+
+Preview the output with `cargo xtask help` and `cargo xtask audit`. Try a narrow window and redirect
+stdout to a file. For a failure, run `cargo xtask unknown` and check stderr for the command name and
+next action. Leave Cargo and test runner output in their native formats.

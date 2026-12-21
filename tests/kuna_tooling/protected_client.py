@@ -5,7 +5,6 @@ not system trust. This does not qualify the unchanged whole-build outage require
 service. NGINX_BINARY, HTPASSWD_BINARY and SCCACHE_BINARY select already-provisioned tools.
 """
 
-import argparse
 import hashlib
 import json
 import os
@@ -19,6 +18,7 @@ from kuna_tooling.client.ripgrep import RipgrepWorkload
 from kuna_tooling.measurement import measurement_identity, store_snapshot, write_json
 from kuna_tooling.protected_access import BCRYPT_COST, CONFIG, VERIFIER_CONFIG, ProtectedNginx
 from kuna_tooling.resources import FixtureResources
+from kuna_tooling.terminal import CommandParser
 
 
 def reject_retained_credentials(evidence: Path, values: list[str]) -> None:
@@ -173,7 +173,7 @@ def run(evidence: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = CommandParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     arguments = parser.parse_args()
     evidence = arguments.output.resolve()

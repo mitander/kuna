@@ -12,6 +12,7 @@ import signal
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -24,6 +25,7 @@ from kuna_tooling.http_wire import bounded_connection, request_with_deadline
 from kuna_tooling.protected_access import BCRYPT_COST, CONFIG, VERIFIER_CONFIG, ProtectedNginx
 from kuna_tooling.resources import FixtureResources, retire_thread
 from kuna_tooling.server import Daemon, binary_path, object_path
+from kuna_tooling.terminal import event, printable
 from kuna_tooling.trace_proxy import InterruptPut, TraceProxy
 from kuna_tooling.verify_evidence import TRANSPORT_CASES
 from transport_backend_fixture import Mode, Upstream
@@ -968,15 +970,14 @@ def main() -> int:
     result = unittest.main(exit=False, testRunner=runner).result
     expected = {f"{__name__}.ProtectedAccessTests.{case}" for case in TRANSPORT_CASES}
     if set(completed) != expected or len(completed) != len(expected):
-        print(
-            "protected inventory mismatch:",
-            "missing",
-            sorted(expected - set(completed)),
-            "unexpected",
-            sorted(set(completed) - expected),
-            "duplicate",
-            sorted({case for case in completed if completed.count(case) > 1}),
-        )
+        event(sys.stdout, "failed", "protected inventory mismatch")
+        for label, cases in (
+            ("missing", expected - set(completed)),
+            ("unexpected", set(completed) - expected),
+            ("duplicate", {case for case in completed if completed.count(case) > 1}),
+        ):
+            for case in sorted(cases):
+                print(f"  {label}: {printable(case)}")
         return 1
     return 0 if result.wasSuccessful() and not result.skipped else 1
 

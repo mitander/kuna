@@ -4,17 +4,17 @@ The Rust worker fixture owns fault schedules and pumps the production owner. Thi
 nginx/TLS/authentication and one bounded observation. It supplies no fault or metadata API.
 """
 
-import argparse
 import json
 import os
 import time
 from pathlib import Path
 
 from kuna_tooling.protected_access import ProtectedNginx
+from kuna_tooling.terminal import CommandParser
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = CommandParser(description=__doc__)
     parser.add_argument("--socket", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     arguments = parser.parse_args()

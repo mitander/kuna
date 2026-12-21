@@ -150,8 +150,11 @@ def check(root: Path) -> list[str]:
 
 def main() -> int:
     failures = check(Path(__file__).resolve().parents[2])
-    for failure in failures:
-        print(failure, file=sys.stderr)
+    # This gate runs with -I and cannot import checkout modules.
+    if failures:
+        print("failed   Markdown links", file=sys.stderr)
+        for failure in failures:
+            print("  " + (failure if failure.isprintable() else ascii(failure)), file=sys.stderr)
     return int(bool(failures))
 
 

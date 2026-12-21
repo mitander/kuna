@@ -2,14 +2,17 @@
 # Provision only into a new owned directory. No sudo, service, system trust or guest setup.
 set -euo pipefail
 
-if (($# < 1 || $# > 2)); then
-  printf 'usage: setup-protected.sh NEW_TOOL_DIRECTORY [APT_SOURCE_LIST]\n' >&2
+fail() {
+  printf 'failed   setup-protected.sh\n  %s\n' "$1" >&2
   exit 2
+}
+
+if (($# < 1 || $# > 2)); then
+  fail 'usage: setup-protected.sh NEW_TOOL_DIRECTORY [APT_SOURCE_LIST]'
 fi
 sources=${2:-/etc/apt/sources.list.d/ubuntu.sources}
 if [[ ! "$sources" =~ ^/[a-zA-Z0-9_./-]+$ ]] || [[ ! -r "$sources" ]]; then
-  printf 'supply a readable absolute distribution APT source-list file\n' >&2
-  exit 2
+  fail 'Supply a readable absolute distribution APT source-list file.'
 fi
 mkdir "$1"
 cd "$1"

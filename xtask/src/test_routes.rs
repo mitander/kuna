@@ -59,7 +59,7 @@ pub(super) fn audit() -> Result<(), String> {
 
     listings.check()?;
     println!(
-        "Rust test selections: {} unit, {} sim, {} native, {} protected (opt-in). No tests run.",
+        "Rust tests (not run)\n  unit: {}\n  sim: {}\n  native: {}\n  protected (opt-in): {}",
         listings.unit.len(),
         listings.sim.len(),
         listings.native.len(),

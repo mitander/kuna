@@ -6,7 +6,7 @@ use std::{
     process::Command,
 };
 
-use super::{capture_stdout, run};
+use super::{capture_stdout, run, terminal};
 
 const DPRINT_VERSION: &str = "0.60.1";
 const RUFF_VERSION: &str = "0.16.6";
@@ -225,15 +225,17 @@ impl Tools {
     /// Checks all maintained Python with the repository's strict configuration.
     /// Requires a successful Pyright preflight. Does not install tools or open sockets.
     pub(super) fn check_python_types(&self) -> Result<(), String> {
-        run(self
-            .pyright_command()
-            .args(["--project", "pyrightconfig.json", "--warnings"]))
+        run(
+            "Pyright",
+            self.pyright_command()
+                .args(["--project", "pyrightconfig.json", "--warnings"]),
+        )
     }
 
     /// Runs a dprint operation with this checkout's config, plugins and cache.
     /// Check tool readiness first. The operation must be chosen by xtask, not untrusted input.
     pub(super) fn dprint(&self, operation: &str) -> Result<(), String> {
-        run(&mut self.dprint_command(operation))
+        run("dprint", &mut self.dprint_command(operation))
     }
 
     /// Builds the local dprint invocation without executing it or checking tool readiness.
@@ -259,7 +261,10 @@ pub(super) fn setup() -> Result<(), String> {
     fs::create_dir_all(tools.root.join("plugins")).map_err(|error| error.to_string())?;
 
     for component in ["clippy", "rustfmt"] {
-        run(Command::new("rustup").args(["component", "add", component]))?;
+        run(
+            component,
+            Command::new("rustup").args(["component", "add", component]),
+        )?;
     }
 
     let pyright_archive = tools.root.join("pyright.tgz");
@@ -269,12 +274,15 @@ pub(super) fn setup() -> Result<(), String> {
         PYRIGHT_SHA256,
     )?;
     fs::create_dir_all(tools.root.join("pyright")).map_err(|error| error.to_string())?;
-    run(Command::new("tar")
-        .arg("-xzf")
-        .arg(&pyright_archive)
-        .arg("-C")
-        .arg(tools.root.join("pyright"))
-        .arg("--strip-components=1"))?;
+    run(
+        "extract Pyright",
+        Command::new("tar")
+            .arg("-xzf")
+            .arg(&pyright_archive)
+            .arg("-C")
+            .arg(tools.root.join("pyright"))
+            .arg("--strip-components=1"),
+    )?;
 
     let dprint_archive = tools.root.join("dprint.zip");
     download_verified(
@@ -284,12 +292,15 @@ pub(super) fn setup() -> Result<(), String> {
         &dprint_archive,
         host.dprint_sha256,
     )?;
-    run(Command::new("unzip")
-        .args(["-o", "-q"])
-        .arg(&dprint_archive)
-        .arg("dprint")
-        .arg("-d")
-        .arg(tools.root.join("bin")))?;
+    run(
+        "extract dprint",
+        Command::new("unzip")
+            .args(["-o", "-q"])
+            .arg(&dprint_archive)
+            .arg("dprint")
+            .arg("-d")
+            .arg(tools.root.join("bin")),
+    )?;
     fs::remove_file(dprint_archive).map_err(|error| error.to_string())?;
 
     let ruff_archive = tools.root.join("ruff.tar.gz");
@@ -300,12 +311,15 @@ pub(super) fn setup() -> Result<(), String> {
         &ruff_archive,
         host.ruff_sha256,
     )?;
-    run(Command::new("tar")
-        .arg("-xzf")
-        .arg(&ruff_archive)
-        .arg("-C")
-        .arg(tools.root.join("bin"))
-        .args(["--strip-components=1", &format!("ruff-{target}/ruff")]))?;
+    run(
+        "extract Ruff",
+        Command::new("tar")
+            .arg("-xzf")
+            .arg(&ruff_archive)
+            .arg("-C")
+            .arg(tools.root.join("bin"))
+            .args(["--strip-components=1", &format!("ruff-{target}/ruff")]),
+    )?;
     fs::remove_file(ruff_archive).map_err(|error| error.to_string())?;
 
     for (name, digest) in PLUGINS {
@@ -330,7 +344,10 @@ pub(super) fn setup_coverage() -> Result<(), String> {
     let tools = Tools::local();
 
     fs::create_dir_all(tools.root.join("bin")).map_err(|error| error.to_string())?;
-    run(Command::new("rustup").args(["component", "add", "llvm-tools-preview"]))?;
+    run(
+        "llvm-tools-preview",
+        Command::new("rustup").args(["component", "add", "llvm-tools-preview"]),
+    )?;
 
     let llvm_cov_archive = tools.root.join("cargo-llvm-cov.tar.gz");
     download_verified(
@@ -340,19 +357,25 @@ pub(super) fn setup_coverage() -> Result<(), String> {
         &llvm_cov_archive,
         host.llvm_cov_sha256,
     )?;
-    run(Command::new("tar")
-        .arg("-xzf")
-        .arg(&llvm_cov_archive)
-        .arg("-C")
-        .arg(tools.root.join("bin"))
-        .arg("cargo-llvm-cov"))?;
+    run(
+        "extract cargo-llvm-cov",
+        Command::new("tar")
+            .arg("-xzf")
+            .arg(&llvm_cov_archive)
+            .arg("-C")
+            .arg(tools.root.join("bin"))
+            .arg("cargo-llvm-cov"),
+    )?;
 
     let coverage_archive = tools.root.join("coverage.whl");
     download_verified(COVERAGE_URL, &coverage_archive, COVERAGE_SHA256)?;
-    run(Command::new("python3")
-        .args(["-m", "zipfile", "-e"])
-        .arg(&coverage_archive)
-        .arg(tools.root.join("coverage")))?;
+    run(
+        "extract coverage.py",
+        Command::new("python3")
+            .args(["-m", "zipfile", "-e"])
+            .arg(&coverage_archive)
+            .arg(tools.root.join("coverage")),
+    )?;
 
     tools.check_coverage()
 }
@@ -362,17 +385,20 @@ pub(super) fn setup_coverage() -> Result<(), String> {
 /// Cargo verifies registry checksums. No shell or global executable installation is changed.
 pub(super) fn setup_mutants() -> Result<(), String> {
     let tools = Tools::local();
-    run(Command::new("cargo")
-        .args(["install", "--locked", "--version", MUTANTS_VERSION, "--root"])
-        .arg(&tools.root)
-        .arg("cargo-mutants"))?;
+    run(
+        "install cargo-mutants",
+        Command::new("cargo")
+            .args(["install", "--locked", "--version", MUTANTS_VERSION, "--root"])
+            .arg(&tools.root)
+            .arg("cargo-mutants"),
+    )?;
 
     tools.mutants().map(|_| ())
 }
 
 fn check_version(path: &Path, expected: &str) -> Result<(), String> {
     let observed = capture_stdout(Command::new(path).arg("--version"))
-        .map_err(|error| format!("{}: {error}\nRun cargo xtask setup.", path.display()))?;
+        .map_err(|error| format!("{error}\nRun cargo xtask setup."))?;
     if observed != expected {
         return Err(format!(
             "expected {expected}, found {observed}. Run cargo xtask setup."
@@ -422,20 +448,23 @@ fn download_verified(url: &str, path: &Path, digest: &str) -> Result<(), String>
         return Ok(());
     }
 
-    run(Command::new("curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--max-time",
-            "120",
-            "--output",
-        ])
-        .arg(path)
-        .arg(url))?;
+    run(
+        &format!("download {}", terminal::path(path)),
+        Command::new("curl")
+            .args([
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--location",
+                "--proto",
+                "=https",
+                "--max-time",
+                "120",
+                "--output",
+            ])
+            .arg(path)
+            .arg(url),
+    )?;
 
     if let Err(error) = verify_checksum(path, digest) {
         #[expect(
@@ -454,7 +483,7 @@ fn verify_checksum(path: &Path, digest: &str) -> Result<(), String> {
     if observed.split_whitespace().next() != Some(digest) {
         return Err(format!(
             "{}: checksum mismatch. Run cargo xtask setup.",
-            path.display()
+            terminal::path(path)
         ));
     }
     Ok(())
@@ -531,7 +560,8 @@ mod tests {
         let tools = Tools::at(&missing);
         for (required, missing_tool) in [(FORMAT_TOOLS, "dprint"), (PYTHON_TOOLS, "ruff")] {
             let error = tools.check(required).unwrap_err();
-            assert!(error.contains(missing_tool), "{error}");
+            let program = format!("/bin/{missing_tool}:");
+            assert_eq!(error.matches(&program).count(), 1, "{error}");
             assert!(error.contains("cargo xtask setup"), "{error}");
         }
         assert!(Tools::at(&missing).check_coverage().is_err());

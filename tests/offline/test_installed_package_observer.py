@@ -8,7 +8,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
-from contextlib import nullcontext, redirect_stderr
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from typing import BinaryIO
@@ -167,8 +167,15 @@ class InstalledPackageTests(unittest.TestCase):
                 ):
                     main()
                 trial_type.assert_not_called()
-                with patch("sys.argv", arguments(evidence_directory)):
+                with (
+                    patch("sys.argv", arguments(evidence_directory)),
+                    redirect_stdout(io.StringIO()) as console,
+                ):
                     main()
+                self.assertEqual(
+                    console.getvalue(),
+                    "passed   installed archive trial  Storage and its owner retained.\n",
+                )
 
             private_archive = evidence_directory / "input.tar.gz"
             trial_type.assert_called_once_with(private_archive, archive_sha256, evidence_directory)

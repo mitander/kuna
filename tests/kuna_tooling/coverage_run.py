@@ -1,6 +1,5 @@
 """Measure existing tests with isolated builds and verify that terminated servers contributed data."""
 
-import argparse
 import fcntl
 import hashlib
 import json
@@ -18,6 +17,7 @@ from typing import Literal, TypedDict
 
 from kuna_tooling.evidence_json import array, integer, object_record, records, text
 from kuna_tooling.source import ROOT, source_manifest
+from kuna_tooling.terminal import CommandParser, event, failure, printable
 
 
 class CoveragePhase(TypedDict):
@@ -170,7 +170,7 @@ class CoverageRun:
         self.summary["phases"].append(phase)
         self.save()
         log_path = self.output / phase["log"]
-        print(f"+ {name}. Log: {log_path}", flush=True)
+        event(sys.stdout, "running", name, str(log_path))
         phase_started_at_seconds = time.monotonic()
         stdout_path = self.output / output if output else log_path
 
@@ -192,6 +192,7 @@ class CoverageRun:
                 phase["status"] = "failed"
             phase["elapsed_seconds"] = round(time.monotonic() - phase_started_at_seconds, 3)
             self.save()
+            event(sys.stdout, phase["status"], name, f"{phase['elapsed_seconds']:.3f}s")
         return stdout_path
 
     def profile_environment(self, prefix: str, *, continuous: bool = False) -> dict[str, str]:
@@ -446,7 +447,7 @@ class CoverageRun:
 
 
 def main(arguments: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = CommandParser(description=__doc__)
     parser.add_argument("--output", type=Path, help="new or empty report directory")
     args = parser.parse_args(arguments)
     if platform.system() != "Linux":
@@ -485,12 +486,14 @@ def main(arguments: list[str] | None = None) -> int:
         ) as error:
             run.summary["status"] = "failed"
             run.summary["error"] = str(error)
-            print(f"FAILED: {error}. See {output / 'summary.json'}", file=sys.stderr)
+            failure(sys.stderr, "coverage", error, evidence=output / "summary.json")
             return 1
         finally:
             run.summary["elapsed_seconds"] = round(time.monotonic() - run_started_at_seconds, 3)
             run.save()
 
-    print(f"Rust coverage: {output / 'rust/html/index.html'}")
-    print(f"Python coverage: {output / 'python/html/index.html'}")
+    event(sys.stdout, "passed", "coverage")
+    print(f"  Rust: {printable(output / 'rust/html/index.html')}")
+    print(f"  Python: {printable(output / 'python/html/index.html')}")
+    print(f"  summary: {printable(output / 'summary.json')}")
     return 0

@@ -17,8 +17,9 @@ Coverage setup adds LLVM components to the pinned toolchain and installs cargo-l
 coverage.py under `.dev-tools`. Ordinary setup doesn't install them. macOS profiling isn't
 supported.
 
-Open the two HTML reports under the printed `.build/coverage/run-*` path. Each run gets a new
-directory. To choose another new or empty directory:
+Each `running` line names the phase log. If collection fails, check the last failed phase and
+`summary.json`. On success, open the printed Rust and Python HTML reports under
+`.build/coverage/run-*`. Each run gets a new directory. To choose another new or empty directory:
 
 ```sh
 cargo xtask coverage --output .build/coverage-report

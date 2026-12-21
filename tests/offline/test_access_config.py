@@ -385,7 +385,7 @@ class CredentialEvidenceTests(unittest.TestCase):
 
             phase_log = (artifacts / "protected-client.log").read_text()
             self.assertIn("compile exited with status 7", phase_log)
-            self.assertIn("stats: exit 0", phase_log)
+            self.assertIn("saved    stats  exit 0", phase_log)
             self.assertIn("REDACTED", (evidence / "results.json").read_text())
             self.assertIn("REDACTED", (evidence / "compile.log").read_text())
             for path in artifacts.rglob("*"):

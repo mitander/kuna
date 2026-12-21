@@ -152,7 +152,7 @@ def permission_workspace(processes: list[subprocess.Popen[bytes]]) -> Generator[
             )
         except BaseException:
             print(
-                "retained permission fixture root after unresolved retirement:",
+                "failed   permission fixture retirement\n  retained root:",
                 root,
                 file=sys.stderr,
             )

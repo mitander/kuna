@@ -1,5 +1,8 @@
 """Exercise the documentation gate against an isolated checkout and its archive layout."""
 
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,6 +60,21 @@ class MarkdownTests(unittest.TestCase):
                 "README.md:3: missing heading: docs/guide.md#gone",
                 "README.md:4: missing path: gone.png",
             ],
+        )
+
+    def test_isolated_command_keeps_locations_but_escapes_control_characters(self) -> None:
+        script = self.root / "tests/kuna_tooling/markdown.py"
+        script.parent.mkdir(parents=True)
+        shutil.copyfile(Path(__file__).parents[1] / "kuna_tooling/markdown.py", script)
+        self.readme.write_text("[Lost](gone\x1b[2J.md)\n")
+        result = subprocess.run(
+            [sys.executable, "-IB", str(script)], capture_output=True, timeout=10
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(
+            result.stderr,
+            b"failed   Markdown links\n  'README.md:1: missing path: gone\\x1b[2J.md'\n",
         )
 
     def test_fenced_heading_does_not_replace_the_archive_installation_anchor(self) -> None:

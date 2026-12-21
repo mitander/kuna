@@ -1,10 +1,12 @@
 """Exercise local dispatch with an inert driver, never a guest or network endpoint."""
 
 import hashlib
+import io
 import json
 import subprocess
 import tempfile
 import unittest
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,9 +19,10 @@ def sha(data: bytes) -> str:
 
 class TwoHostDispatchTests(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        cleanup = ExitStack()
+        self.addCleanup(cleanup.close)
+        self.root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+        self.console = cleanup.enter_context(redirect_stdout(io.StringIO()))
         self.recipe = self.root / "recipe"
         self.recipe.mkdir()
         self.output = self.root / "new-run"
@@ -60,6 +63,10 @@ class TwoHostDispatchTests(unittest.TestCase):
         with patch.object(subprocess, "run", side_effect=AssertionError("unexpected dispatch")):
             qualify_two_host.qualify(self.recipe, expected, output=None)
         self.assertEqual(list(self.root.iterdir()), [self.recipe])
+        output = self.console.getvalue()
+        self.assertIn("recipe verified", output)
+        self.assertIn(f"recipe: {expected}", output)
+        self.assertIn(f"archive: {sha(b'frozen candidate')}", output)
 
     def test_run_uses_only_frozen_files_and_refuses_existing_output(self) -> None:
         expected = self.freeze()
@@ -69,6 +76,14 @@ class TwoHostDispatchTests(unittest.TestCase):
             json.loads((self.output / "campaign-reconciliation.json").read_bytes()), self.result
         )
         self.assertFalse((self.output / "guest-state.json").exists())
+        self.assertTrue(
+            self.console.getvalue().startswith(
+                "running  two-host qualification  private directory: "
+            )
+        )
+        self.assertIn(
+            "passed   two-host qualification  6 windows verified", self.console.getvalue()
+        )
         with self.assertRaises(FileExistsError):
             qualify_two_host.qualify(self.recipe, expected, output=self.output)
 
@@ -101,6 +116,7 @@ class TwoHostDispatchTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             qualify_two_host.qualify(self.recipe, self.freeze(3), output=self.output)
         self.assertTrue((self.output / "campaign-reconciliation.json").is_file())
+        self.assertNotIn("passed", self.console.getvalue())
 
     def test_zero_exit_with_wrong_identity_or_windows_is_not_success(self) -> None:
         invalid: dict[str, object] = {"archive_sha256": sha(b"different"), "windows": []}

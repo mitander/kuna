@@ -2,13 +2,14 @@
 
 import hashlib
 import http.client
+import io
 import json
 import queue
 import socket
 import tempfile
 import threading
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -52,6 +53,7 @@ class ProxyFaultScheduleTests(unittest.TestCase):
                     "kuna_tooling.trace_proxy.threading.Thread.start",
                     side_effect=RuntimeError("thread start failed"),
                 ),
+                redirect_stderr(io.StringIO()) as errors,
                 self.assertRaisesRegex(RuntimeError, "startup is unresolved"),
                 FixtureResources() as resources,
             ):
@@ -60,6 +62,7 @@ class ProxyFaultScheduleTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "thread start failed"):
                     fixture.start_trace(12345)
 
+        self.assertIn("fixture cleanup", errors.getvalue())
         self.assertEqual(len(opened_proxies), 1)
         self.assertEqual(opened_proxies[0].socket.fileno(), -1)
 
@@ -76,12 +79,14 @@ class ProxyFaultScheduleTests(unittest.TestCase):
                         "transport_backend_fixture.threading.Thread.start",
                         side_effect=RuntimeError("thread start failed"),
                     ),
+                    redirect_stderr(io.StringIO()) as errors,
                     self.assertRaises((OSError, RuntimeError)),
                     FixtureResources() as resources,
                 ):
                     upstream = Upstream("echo", unix_socket=endpoint)
                     resources.callback(upstream.close)
                     upstream.start()
+                self.assertEqual("fixture cleanup" in errors.getvalue(), failure == "thread")
                 self.assertEqual(listener.fileno(), -1)
 
     def test_backend_start_error_after_real_start_still_retires_its_serving_thread(self) -> None:
@@ -272,9 +277,11 @@ class TraceProxyTests(unittest.TestCase):
 
                 with (
                     patch("kuna_tooling.trace_proxy.RETIREMENT_SECONDS", 0.05),
+                    redirect_stderr(io.StringIO()) as errors,
                     self.assertRaisesRegex(RuntimeError, "thread did not retire"),
                 ):
                     self.resources.close()
+                self.assertIn(f"retained root: {self.root}", errors.getvalue())
                 self.assertTrue(handler_threads[0].is_alive())
                 self.assertTrue(self.root.is_dir())
                 release_handler.set()
@@ -308,9 +315,11 @@ class TraceProxyTests(unittest.TestCase):
 
                 with (
                     patch("kuna_tooling.trace_proxy.RETIREMENT_SECONDS", 0.05),
+                    redirect_stderr(io.StringIO()) as errors,
                     self.assertRaisesRegex(RuntimeError, "thread did not retire"),
                 ):
                     self.resources.close()
+                self.assertIn(f"retained root: {self.root}", errors.getvalue())
                 self.assertTrue(handler_threads[0].is_alive())
                 self.assertTrue(self.root.is_dir())
                 self.assertEqual(self.proxy.socket.fileno(), -1)

@@ -1,6 +1,5 @@
 """Check or run an explicitly trusted, digest-pinned two-host recipe on the operator's Mac."""
 
-import argparse
 import hashlib
 import json
 import os
@@ -11,6 +10,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from kuna_tooling.evidence_json import array, count, digest, object_record, require
+from kuna_tooling.terminal import CommandParser, event, failure
 
 MANIFEST = "observer-sources.json"
 ARCHIVE = "kuna-linux-x86_64.tar.gz"
@@ -76,7 +76,7 @@ def qualify(recipe: Path, expected: str, *, output: Path | None) -> None:
         output = output.parent.resolve(strict=True) / output.name
         require(not output.is_relative_to(recipe), "keep run state outside the recipe")
         output.mkdir(mode=0o700, exist_ok=False)
-        print(f"Private run directory: {output}", flush=True)
+        event(sys.stdout, "running", "two-host qualification", f"private directory: {output}")
         (output / MANIFEST).write_bytes(raw)
 
     for name, checksum in inputs.items():
@@ -101,7 +101,9 @@ def qualify(recipe: Path, expected: str, *, output: Path | None) -> None:
         (BUNDLE, "observer_bundle_sha256"),
     ):
         require(control.get(key) == inputs[name], f"{name} does not match the loopback control")
-    print(f"Verified recipe {expected}, archive {inputs[ARCHIVE]}", flush=True)
+    print(
+        f"recipe verified (SHA-256)\n  recipe: {expected}\n  archive: {inputs[ARCHIVE]}", flush=True
+    )
     if output is None:
         return
 
@@ -116,11 +118,13 @@ def qualify(recipe: Path, expected: str, *, output: Path | None) -> None:
         env["SSH_AUTH_SOCK"] = agent
     subprocess.run([sys.executable, "-ESBu", str(output / DRIVER)], cwd=output, env=env, check=True)
     _check_result(output, inputs)
-    print(f"Verified all six windows. Results: {output / REPORT}")
+    event(
+        sys.stdout, "passed", "two-host qualification", "6 windows verified", str(output / REPORT)
+    )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = CommandParser(description=__doc__)
     parser.add_argument("action", choices=("check", "run"))
     parser.add_argument(
         "recipe", type=Path, help="private recipe directory, not a results directory"
@@ -135,7 +139,11 @@ def main() -> None:
     if args.action == "run" and sys.platform != "darwin":
         parser.error("run requires the selected trusted Mac")
     os.umask(0o077)
-    qualify(args.recipe, args.sha256, output=args.output)
+    try:
+        qualify(args.recipe, args.sha256, output=args.output)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        failure(sys.stderr, "two-host " + args.action, error)
+        raise SystemExit(1) from error
 
 
 if __name__ == "__main__":

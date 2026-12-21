@@ -1,5 +1,6 @@
 """Observe client command-group retirement with real disposable processes."""
 
+import io
 import os
 import signal
 import subprocess
@@ -7,7 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr
 from pathlib import Path
 from typing import BinaryIO
 from unittest.mock import patch
@@ -208,8 +209,12 @@ class CommandLifecycleTests(unittest.TestCase):
             leaders = {call.args[0] for call in inventory.call_args_list}
             self.assertEqual(len(leaders), 2)
             inventory.reset_mock()
-            with self.assertRaisesRegex(RuntimeError, "no inventory"):
+            with (
+                redirect_stderr(io.StringIO()) as errors,
+                self.assertRaisesRegex(RuntimeError, "no inventory"),
+            ):
                 cleanup.close()
+            self.assertIn(str(root), errors.getvalue())
             self.assertEqual({call.args[0] for call in inventory.call_args_list}, leaders)
         self.assertTrue(root.exists())
         cleanup.close()

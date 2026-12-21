@@ -82,6 +82,11 @@ class ProtectedSetupTests(unittest.TestCase):
                         check=False,
                     )
                     self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, b"")
+                    self.assertEqual(
+                        result.stderr,
+                        b"failed   setup-protected.sh\n  Supply a readable absolute distribution APT source-list file.\n",
+                    )
                     self.assertFalse(tools.exists())
 
 
@@ -173,6 +178,14 @@ class ProtectedEntrypointTests(unittest.TestCase):
                 with redirect_stdout(output), redirect_stderr(output):
                     exit_code = main()
                 self.assertEqual(exit_code, expected_exit_code, output.getvalue())
+                if state == "passed":
+                    self.assertNotIn("inventory mismatch", output.getvalue())
+                else:
+                    self.assertIn("protected inventory mismatch", output.getvalue())
+                    category = {"duplicate": "duplicate", "added": "unexpected"}.get(
+                        state, "missing"
+                    )
+                    self.assertIn(f"{category}: ", output.getvalue())
 
     def test_wrong_openssl_is_not_a_skip(self) -> None:
         tools = dict.fromkeys(("NGINX_BINARY", "HTPASSWD_BINARY", "OPENSSL_BINARY"), sys.executable)

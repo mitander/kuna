@@ -1,10 +1,12 @@
 """Observe dependent roots across successful, failed and interrupted client cleanup."""
 
+import io
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -46,7 +48,10 @@ class FixtureResourceTests(unittest.TestCase):
             raise RuntimeError("retirement unresolved")
 
         root: Path | None = None
-        with self.assertRaisesRegex(RuntimeError, "retirement unresolved"):
+        with (
+            redirect_stderr(io.StringIO()) as errors,
+            self.assertRaisesRegex(RuntimeError, "retirement unresolved"),
+        ):
             with resources:
                 root = resources.directory(prefix="client-", parent=self.root)
                 (root / "shutdown-path").write_bytes(b"owned endpoint")
@@ -55,12 +60,28 @@ class FixtureResourceTests(unittest.TestCase):
 
         if root is None:
             self.fail("client workspace was not created")
+        self.assertIn(str(root), errors.getvalue())
         self.assertEqual(events, ["unresolved", "independent"])
         self.assertIsNone(process.poll())
         self.assertEqual((root / "shutdown-path").read_bytes(), b"owned endpoint")
         with self.assertRaisesRegex(RuntimeError, "cannot be reused"), resources:
             self.fail("an unresolved resource scope was reused")
         self.assertTrue(root.is_dir())
+
+    def test_closed_stderr_preserves_cleanup_error_and_retained_root(self) -> None:
+        resources = FixtureResources()
+        root = resources.directory(prefix="owned-", parent=self.root)
+        errors = io.StringIO()
+        errors.close()
+        with (
+            redirect_stderr(errors),
+            patch("kuna_tooling.resources.shutil.rmtree", side_effect=PermissionError("denied")),
+            self.assertRaisesRegex(PermissionError, "denied"),
+        ):
+            resources.close()
+        self.assertTrue(root.is_dir())
+        resources.close()
+        self.assertFalse(root.exists())
 
     def test_scenario_failure_removes_roots_only_after_proven_retirement(self) -> None:
         process = self._start_child()
@@ -112,8 +133,12 @@ class FixtureResourceTests(unittest.TestCase):
 
         resources.callback(lambda: events.append("redact"))
         resources.callback(retire)
-        with self.assertRaisesRegex(RuntimeError, "still running"):
+        with (
+            redirect_stderr(io.StringIO()) as errors,
+            self.assertRaisesRegex(RuntimeError, "still running"),
+        ):
             resources.close()
+        self.assertIn(str(root), errors.getvalue())
         self.assertTrue(root.is_dir())
 
         should_fail_retirement = False
@@ -135,11 +160,15 @@ class FixtureResourceTests(unittest.TestCase):
             remove_tree(root)
 
         with (
+            redirect_stderr(io.StringIO()) as errors,
             patch("kuna_tooling.resources.shutil.rmtree", side_effect=fail_first_removal),
             self.assertRaisesRegex(PermissionError, "root removal failed"),
         ):
             resources.close()
         self.assertEqual([root for root in roots if root.exists()], [failed_root])
+        self.assertIn("fixture cleanup", errors.getvalue())
+        self.assertIn(f"retained root: {failed_root}", errors.getvalue())
+        self.assertEqual(errors.getvalue().count("retained root:"), 1)
 
         resources.close()
         self.assertFalse(any(root.exists() for root in roots))
@@ -166,8 +195,12 @@ class FixtureResourceTests(unittest.TestCase):
                     ),
                 ):
                     if unresolved:
-                        with patch.object(Daemon, "stop", side_effect=RuntimeError("reap failed")):
+                        with (
+                            patch.object(Daemon, "stop", side_effect=RuntimeError("reap failed")),
+                            redirect_stderr(io.StringIO()) as errors,
+                        ):
                             case.run(result)
+                        self.assertIn(str(case.root), errors.getvalue())
                     else:
                         case.run(result)
                 self.assertEqual(len(result.errors), 2 if unresolved else 1)
@@ -199,11 +232,13 @@ class FixtureResourceTests(unittest.TestCase):
                     "kuna_tooling.benchmark.campaign.capture",
                     side_effect=ValueError("scenario failed"),
                 ),
+                redirect_stderr(io.StringIO()) as errors,
                 self.assertRaisesRegex(RuntimeError, "reap failed"),
             ):
                 http_benchmark.benchmark(self.root)
             self.assertEqual(len(daemons), 1)
             daemon = daemons[0]
+            self.assertIn(str(daemon.root), errors.getvalue())
             self.assertTrue(daemon.root.is_dir())
             if daemon.process is None:
                 self.fail("owned child disappeared")
@@ -218,12 +253,19 @@ class FixtureResourceTests(unittest.TestCase):
         process = self._start_child()
         root: Path | None = None
         try:
-            with self.assertRaisesRegex(RuntimeError, "processes did not retire"):
+            with (
+                redirect_stderr(io.StringIO()) as errors,
+                self.assertRaisesRegex(RuntimeError, "processes did not retire"),
+            ):
                 with test_access_permissions.permission_workspace([process]) as root:
                     (root / "shutdown-path").write_bytes(b"owned endpoint")
             if root is None:
                 self.fail("permission workspace was not created")
             self.assertIsNone(process.poll())
+            self.assertEqual(
+                errors.getvalue(),
+                f"failed   permission fixture retirement\n  retained root: {root}\n",
+            )
             self.assertEqual((root / "shutdown-path").read_bytes(), b"owned endpoint")
         finally:
             process.terminate()

@@ -215,7 +215,7 @@ fn resume_with_failure(poller: &mut PollFixture, gate: &Gate, expected: crate::e
         .fixture
         .server
         .serve(&poller.listener, &mut poller.connections);
-    eprintln!("latched failure returned from serving: {result:?}");
+    eprintln!("failed   replacement  Serving returned after a latched failure: {result:?}");
     // Don't let the fixture's own drain-on-drop disguise a return from the serving loop.
     std::process::exit(1);
 }

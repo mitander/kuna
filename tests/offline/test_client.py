@@ -1,6 +1,7 @@
 """Exercise live qualification entry points, independent outputs and owned lifetimes."""
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -8,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -43,6 +44,33 @@ class ClientTests(unittest.TestCase):
         self.fixture = ClientFixture(self.root, self.root, cache_endpoint="http://127.0.0.1:12345")
         self.addCleanup(self.fixture.close)
         self.session = self.fixture.session
+
+    def test_saving_an_expected_rejection_is_not_a_qualification_verdict(self) -> None:
+        with redirect_stdout(io.StringIO()) as output:
+            self.fixture.save_result(
+                "unavailable-startup", {"exit_code": 1, "seconds": 1, "argv": ["private"]}
+            )
+        self.assertEqual(output.getvalue(), "saved    unavailable-startup  exit 1\n")
+
+    def test_setup_errors_keep_their_status_and_do_not_echo_arguments(self) -> None:
+        script = Path(__file__).resolve().parents[1] / "setup-client.sh"
+        for environment, code, hint in (
+            ({}, 1, "Set KUNA_ARTIFACT_DIR"),
+            ({"KUNA_ARTIFACT_DIR": str(self.root)}, 2, "accepts no arguments"),
+        ):
+            result = subprocess.run(
+                ["bash", str(script), "private"],
+                cwd=self.root,
+                env={"HOME": str(self.root), **environment},
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, code)
+            self.assertEqual(result.stdout, "")
+            self.assertTrue(result.stderr.startswith("failed   setup-client.sh\n  "))
+            self.assertIn(hint, result.stderr)
+            self.assertNotIn("private", result.stderr)
 
     def test_direct_client_endpoint_bypasses_proxy(self) -> None:
         with patch("socket.socket", side_effect=AssertionError("unexpected port selection")):
@@ -91,7 +119,14 @@ class ClientTests(unittest.TestCase):
 
     def test_completion_requires_observed_startups_and_retirement(self) -> None:
         source = self.root / "source"
-        subprocess.run(["git", "init", "--quiet", "--bare", str(source)], check=True)
+        subprocess.run(["git", "init", "--quiet", str(source)], check=True)
+        # Give each worker a real HEAD instead of warning about an empty clone on every run.
+        identity = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"]
+        subprocess.run(
+            ["git", *identity, "commit", "--quiet", "--allow-empty", "-m", "fixture"],
+            cwd=source,
+            check=True,
+        )
         cwd_command = [sys.executable, "-c", "import os; print(os.getcwd())"]
 
         def check(
@@ -163,7 +198,9 @@ class ClientTests(unittest.TestCase):
         unexpected_build = (RuntimeError, "startup-only worker recorded")
         check(writer, peer, unexpected_build, peer_results=({"name": "peer-build"},))
         unavailable = RuntimeError("backend retirement unavailable")
-        check(writer, peer, (RuntimeError, "retirement unavailable"), stop_error=unavailable)
+        with redirect_stderr(io.StringIO()) as errors:
+            check(writer, peer, (RuntimeError, "retirement unavailable"), stop_error=unavailable)
+        self.assertIn("retained root:", errors.getvalue())
 
     def test_faults_follow_startup_and_observe_invisibility_and_cleanup_before_repair(self) -> None:
         suite = ClientSuite(self.fixture, backend=12345)
@@ -520,8 +557,9 @@ class ProtectedClientTests(unittest.TestCase):
     def _check_failed_retirement(self, stop: Mock) -> None:
         failure = RuntimeError("retirement unresolved")
         stop.side_effect = failure
-        with self.assertRaises(RuntimeError) as raised:
+        with redirect_stderr(io.StringIO()) as errors, self.assertRaises(RuntimeError) as raised:
             self._run()
+        self.assertIn(str(self.backend.root.parent), errors.getvalue())
         self.assertIs(raised.exception, failure)
         self.assertFalse(self.completion.exists())
         self._assert_cleanup(retained=True)

@@ -1897,7 +1897,7 @@ mod tests {
             reached, rejected,
             "exercised mistake accepted by the oracle"
         );
-        eprintln!("generated publication controls: reached={reached:?}, rejected={rejected:?}");
+        eprintln!("passed   publication controls  reached={reached:?}  rejected={rejected:?}");
     }
 
     #[test]
@@ -2043,7 +2043,7 @@ mod tests {
             reached, rejected,
             "exercised close mistake accepted by oracle"
         );
-        eprintln!("generated close controls: reached={reached:?}, rejected={rejected:?}");
+        eprintln!("passed   close controls  reached={reached:?}  rejected={rejected:?}");
     }
 
     #[test]
@@ -2085,7 +2085,7 @@ mod tests {
             .unwrap();
         }
         assert!(reached > 0, "unexercised close pressure recovery");
-        eprintln!("generated close pressure recovery: reached={reached}, settled={reached}");
+        eprintln!("passed   close pressure recovery  reached={reached}  settled={reached}");
     }
 
     #[test]
@@ -2128,7 +2128,7 @@ mod tests {
         }
         assert!(reached > 0, "unexercised close settlement control");
         assert_eq!(reached, rejected, "exercised missing closure accepted");
-        eprintln!("generated close settlement control: reached={reached}, rejected={rejected}");
+        eprintln!("passed   close settlement control  reached={reached}  rejected={rejected}");
     }
 
     #[test]
@@ -2192,7 +2192,7 @@ mod tests {
         }
         assert!(reached > 0, "unexercised cleanup control");
         assert_eq!(reached, rejected, "exercised cleanup suppression accepted");
-        eprintln!("generated cleanup control: reached={reached}, rejected={rejected}");
+        eprintln!("passed   cleanup control  reached={reached}  rejected={rejected}");
     }
 
     #[derive(Default)]
@@ -2214,7 +2214,7 @@ mod tests {
                 panic!("missing semantic coverage in generated prefixes: {name}");
             };
             eprintln!(
-                "generated semantic coverage: {name} count={} first_seed={seed}",
+                "passed   semantic coverage  {name}  count={}  first_seed={seed}",
                 self.count
             );
         }

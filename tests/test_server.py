@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import http.client
+import io
 import json
 import os
 import sched
@@ -15,7 +16,7 @@ import time
 import unittest
 import xml.etree.ElementTree as xml
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
 from functools import partial
 from pathlib import Path
 from unittest.mock import ANY, Mock, patch
@@ -342,10 +343,12 @@ class FixtureReadinessTests(unittest.TestCase):
                     patch.object(
                         process, "wait", side_effect=subprocess.TimeoutExpired("kuna", 10)
                     ),
+                    redirect_stderr(io.StringIO()) as errors,
                     self.assertRaises(subprocess.TimeoutExpired),
                 ):
                     resources.close()
 
+                self.assertIn(f"retained root: {root}", errors.getvalue())
                 self.assertTrue(root.is_dir())
                 if endpoint is not None:
                     self.assertTrue(stat.S_ISSOCK(endpoint.stat().st_mode))

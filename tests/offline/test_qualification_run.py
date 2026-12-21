@@ -24,7 +24,7 @@ class QualificationRunTests(unittest.TestCase):
     def setUp(self) -> None:
         cleanup = ExitStack()
         self.addCleanup(cleanup.close)
-        cleanup.enter_context(redirect_stdout(io.StringIO()))
+        self.console = cleanup.enter_context(redirect_stdout(io.StringIO()))
         self.root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
         self.artifacts = self.root / "artifacts"
         self.artifacts.mkdir()
@@ -40,6 +40,30 @@ class QualificationRunTests(unittest.TestCase):
         # Make each retained phase log or replay identify the invocation that produced it.
         stdout.write(json.dumps(arguments).encode() + b"\n")
         return subprocess.CompletedProcess(arguments, 0)
+
+    def test_live_progress_stays_out_of_phase_logs_and_summary(self) -> None:
+        run = QualificationRun(self.root, self.artifacts, None)
+        with (
+            patch("kuna_tooling.run.time.monotonic", side_effect=[2.0, 3.25]),
+            patch("kuna_tooling.run.subprocess.run", side_effect=self.simulate_command),
+        ):
+            run.phase("ci", ["cargo", "xtask", "ci"])
+
+        self.assertEqual(self.console.getvalue(), "running  ci  ci.log\npassed   ci  1.250s\n")
+        self.assertEqual((self.artifacts / "ci.log").read_bytes(), b'["cargo", "xtask", "ci"]\n')
+        summary = object_record(json.loads((self.artifacts / "summary.json").read_bytes()))
+        self.assertEqual(
+            summary["phases"],
+            [{"name": "ci", "status": "passed", "log": "ci.log", "elapsed_seconds": 1.25}],
+        )
+
+    def test_closed_progress_stream_preserves_the_failed_phase(self) -> None:
+        run = QualificationRun(self.root, self.artifacts, None)
+        with self.assertRaisesRegex(RuntimeError, "verification failed"):
+            with run.observe("verify", {"status": "running"}):
+                self.console.close()
+                raise RuntimeError("verification failed")
+        self.assertEqual(run.summary["status"], "failed")
 
     def test_prepare_once_and_check_before_passing_the_selected_work(self) -> None:
         common_phase_names = [
@@ -214,10 +238,16 @@ class QualificationRunTests(unittest.TestCase):
                         if failure_case == "verify-interrupted"
                         else ValueError("incomplete observations"),
                     ) as verify,
-                    redirect_stderr(io.StringIO()),
+                    redirect_stderr(io.StringIO()) as errors,
                 ):
                     self.assertEqual(main(["qualify", suite, "--output", str(artifacts)]), 1)
 
+                phase = "verify" if failure_case.startswith("verify") else failure_case
+                self.assertIn(f"failed   {phase}  ", self.console.getvalue().splitlines()[-1])
+                self.assertTrue(errors.getvalue().startswith(f"failed   {suite}\n"))
+                self.assertIn(str(artifacts / "summary.json"), errors.getvalue())
+                if failure_case == "verify-interrupted":
+                    self.assertIn("KeyboardInterrupt", errors.getvalue())
                 summary = object_record(json.loads((artifacts / "summary.json").read_text()))
                 self.assertEqual(summary["status"], "failed")
                 if failure_case.startswith("verify"):

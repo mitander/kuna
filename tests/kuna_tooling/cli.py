@@ -10,6 +10,7 @@ from pathlib import Path
 
 from kuna_tooling.run import QualificationRun, Suite
 from kuna_tooling.source import ROOT
+from kuna_tooling.terminal import CommandParser, event, failure
 
 
 def run_selected(parser: argparse.ArgumentParser, suite: Suite | None, output: Path) -> int:
@@ -41,13 +42,18 @@ def run_selected(parser: argparse.ArgumentParser, suite: Suite | None, output: P
     ) as error:
         run.summary["status"] = "failed"
         run.summary["error"] = str(error)
-        print(f"FAILED: {error}. See {artifacts / 'summary.json'}", file=sys.stderr)
+        failure(
+            sys.stderr,
+            suite or "common checks",
+            error,
+            evidence=artifacts / "summary.json",
+        )
         return 1
     finally:
         run.summary["elapsed_seconds"] = round(time.monotonic() - run_started_at_seconds, 3)
         run.save()
 
-    print(f"PASSED: {suite or 'common checks'}. See {artifacts / 'summary.json'}")
+    event(sys.stdout, "passed", suite or "common checks", str(artifacts / "summary.json"))
     return 0
 
 
@@ -58,7 +64,7 @@ def main(arguments: list[str] | None = None) -> int:
 
         return coverage_main(arguments[1:])
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = CommandParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
     qualify = commands.add_parser("qualify", help="common checks and an optional conformance suite")
     qualify.add_argument(

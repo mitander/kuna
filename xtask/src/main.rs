@@ -7,6 +7,7 @@
 
 mod documentation;
 mod package;
+mod terminal;
 mod test_routes;
 mod tools;
 
@@ -39,34 +40,49 @@ enum FormatMode {
 }
 
 fn main() -> ExitCode {
-    match execute() {
-        Ok(()) => ExitCode::SUCCESS,
+    let mut arguments = env::args().skip(1);
+    let lane = arguments.next().unwrap_or_else(|| "help".into());
+    match execute(&lane, arguments.collect()) {
+        Ok(()) => {
+            if matches!(
+                lane.as_str(),
+                "setup"
+                    | "fmt"
+                    | "fmt-check"
+                    | "python-check"
+                    | "docs-check"
+                    | "ci"
+                    | "native"
+                    | "unit"
+                    | "sim"
+            ) {
+                terminal::passed(&lane, &[]);
+            }
+            ExitCode::SUCCESS
+        }
         Err(error) => {
-            eprintln!("{error}");
+            terminal::failure(&lane, &error);
             ExitCode::FAILURE
         }
     }
 }
 
-fn execute() -> Result<(), String> {
+fn execute(lane: &str, lane_arguments: Vec<String>) -> Result<(), String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask's manifest directory is a child of the workspace root");
     env::set_current_dir(root).map_err(|error| error.to_string())?;
 
-    let mut arguments = env::args().skip(1);
-    let lane = arguments.next().unwrap_or_else(|| "help".into());
-    let lane_arguments: Vec<String> = arguments.collect();
     if !lane_arguments.is_empty()
         && !matches!(
-            lane.as_str(),
+            lane,
             "explore" | "qualify" | "experiment" | "coverage" | "setup" | "mutants" | "package"
         )
     {
-        return Err(format!("{lane} does not accept arguments"));
+        return Err("This lane does not accept arguments. Run cargo xtask help.".into());
     }
 
-    match lane.as_str() {
+    match lane {
         "setup" if lane_arguments == ["mutants"] => tools::setup_mutants(),
         "setup" if lane_arguments == ["coverage"] => tools::setup_coverage(),
         "setup" if lane_arguments.is_empty() => tools::setup(),
@@ -78,13 +94,22 @@ fn execute() -> Result<(), String> {
         "python-check" => {
             let tools = tools::Tools::local();
             tools.check(tools::PYTHON_TOOLS)?;
-            run(Command::new(&tools.ruff).args(["check", "tests", "config"]))?;
+            run(
+                "Ruff lint",
+                Command::new(&tools.ruff).args(["check", "tests", "config"]),
+            )?;
             tools.check_python_types()
         }
         "ci" => check_ci(),
         "audit" => test_routes::audit(),
-        "unit" => run(cargo_test().arg("--workspace").arg("--").args(UNIT_FILTER)),
-        "sim" => run(cargo_test().args(SERVER_PACKAGE).arg("--").args(SIM_FILTER)),
+        "unit" => run(
+            "unit",
+            cargo_test().arg("--workspace").arg("--").args(UNIT_FILTER),
+        ),
+        "sim" => run(
+            "sim",
+            cargo_test().args(SERVER_PACKAGE).arg("--").args(SIM_FILTER),
+        ),
         "native" => check_native(),
         "explore" => {
             let mut command = Command::new("cargo");
@@ -105,7 +130,7 @@ fn execute() -> Result<(), String> {
                     .iter()
                     .filter(|argument| argument.as_str() != "--"),
             );
-            run(&mut command)
+            run("explore", &mut command)
         }
         "mutants" => {
             if !lane_arguments.is_empty() && lane_arguments != ["--list"] {
@@ -114,33 +139,47 @@ fn execute() -> Result<(), String> {
                 );
             }
             let tool = tools::Tools::local().mutants()?;
-            run(&mut mutation_command(&tool, &lane_arguments))
+            run(
+                "cargo-mutants",
+                &mut mutation_command(&tool, &lane_arguments),
+            )
         }
         "coverage" => {
             tools::Tools::local().check_coverage()?;
-            run(Command::new("python3")
-                .args(["tests/tooling.py", "coverage"])
-                .args(&lane_arguments)
-                .env("PYTHONDONTWRITEBYTECODE", "1"))
+            run(
+                lane,
+                Command::new("python3")
+                    .args(["tests/tooling.py", "coverage"])
+                    .args(&lane_arguments)
+                    .env("PYTHONDONTWRITEBYTECODE", "1"),
+            )
         }
-        "qualify" | "experiment" => run(Command::new("python3")
-            .arg("tests/tooling.py")
-            .arg(&lane)
-            .args(&lane_arguments)
-            .env("PYTHONDONTWRITEBYTECODE", "1")),
+        "qualify" | "experiment" => run(
+            lane,
+            Command::new("python3")
+                .arg("tests/tooling.py")
+                .arg(lane)
+                .args(&lane_arguments)
+                .env("PYTHONDONTWRITEBYTECODE", "1"),
+        ),
         "help" | "--help" | "-h" => {
             println!(
-                "Usage: cargo xtask COMMAND\n\n\
-                Setup:    setup [coverage|mutants]\n\
-                Check:    fmt, fmt-check, python-check, docs-check, audit, unit, sim, ci, native\n\
-                Inspect:  explore [OPTIONS], mutants [--list], coverage [--output DIR]\n\
-                Qualify:  qualify [client|transport|protected] --output DIR\n\
-                Measure:  experiment bench --output DIR\n\
-                Package:  package [--release-tag TAG] --output NEW_DIR"
+                "cargo xtask COMMAND
+
+  setup [coverage|mutants]
+  fmt, fmt-check, python-check, docs-check
+  audit, unit, sim, ci, native
+
+  explore [OPTIONS]
+  mutants [--list]
+  coverage [--output DIR]
+  qualify [client|transport|protected] --output DIR
+  experiment bench --output DIR
+  package [--release-tag TAG] --output NEW_DIR"
             );
             Ok(())
         }
-        _ => Err(format!("unknown lane: {lane}")),
+        _ => Err("Unknown lane. Run cargo xtask help.".into()),
     }
 }
 
@@ -152,23 +191,29 @@ fn check_ci() -> Result<(), String> {
 
     // Cargo 1.100's build.warnings=deny does not fail raw JSON diagnostic runs. Keep
     // compiler warning denial so the gate remains strict regardless of output format.
-    cargo(&[
-        "clippy",
-        "--offline",
-        "--locked",
-        "--workspace",
-        "--all-targets",
-        "--",
-        "-D",
-        "warnings",
-    ])?;
+    run(
+        "Clippy",
+        Command::new("cargo").args([
+            "clippy",
+            "--offline",
+            "--locked",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ]),
+    )?;
     check_documentation()?;
 
-    run(Command::new("python3")
-        .args(["-m", "unittest", "discover", "-s", "tests/offline", "-t", "tests"])
-        .env("PYTHONDONTWRITEBYTECODE", "1"))?;
+    run(
+        "offline Python tests",
+        Command::new("python3")
+            .args(["-m", "unittest", "discover", "-s", "tests/offline", "-t", "tests"])
+            .env("PYTHONDONTWRITEBYTECODE", "1"),
+    )?;
     test_routes::audit()?;
-    run(cargo_test().arg("--workspace"))?;
+    run("workspace tests", cargo_test().arg("--workspace"))?;
 
     build_binary().map(|_| ())
 }
@@ -176,18 +221,27 @@ fn check_ci() -> Result<(), String> {
 fn check_native() -> Result<(), String> {
     let binary = build_binary()?;
 
-    run(Command::new("python3")
-        .args(["tests/test_server.py", "--binary"])
-        .arg(binary)
-        .env("PYTHONDONTWRITEBYTECODE", "1"))?;
-    run(cargo_test()
-        .arg("--release")
-        .args(SERVER_PACKAGE)
-        .arg("--")
-        .args(NATIVE_FILTER))?;
-    run(Command::new("python3")
-        .args(["-m", "unittest", "discover", "-s", "tests", "-p", "test_trace_proxy.py"])
-        .env("PYTHONDONTWRITEBYTECODE", "1"))?;
+    run(
+        "server tests",
+        Command::new("python3")
+            .args(["tests/test_server.py", "--binary"])
+            .arg(binary)
+            .env("PYTHONDONTWRITEBYTECODE", "1"),
+    )?;
+    run(
+        "native adapter tests",
+        cargo_test()
+            .arg("--release")
+            .args(SERVER_PACKAGE)
+            .arg("--")
+            .args(NATIVE_FILTER),
+    )?;
+    run(
+        "trace proxy tests",
+        Command::new("python3")
+            .args(["-m", "unittest", "discover", "-s", "tests", "-p", "test_trace_proxy.py"])
+            .env("PYTHONDONTWRITEBYTECODE", "1"),
+    )?;
     Ok(())
 }
 
@@ -206,13 +260,13 @@ fn format(mode: FormatMode) -> Result<(), String> {
     let tools = tools::Tools::local();
     tools.check(tools::FORMAT_TOOLS)?;
 
-    for mut command in format_commands(mode, &tools) {
-        run(&mut command)?;
+    for (name, mut command) in format_commands(mode, &tools) {
+        run(name, &mut command)?;
     }
     Ok(())
 }
 
-fn format_commands(mode: FormatMode, tools: &tools::Tools) -> Vec<Command> {
+fn format_commands(mode: FormatMode, tools: &tools::Tools) -> Vec<(&'static str, Command)> {
     let mut rustfmt = Command::new("cargo");
     rustfmt
         .args(["fmt", "--all"])
@@ -220,7 +274,7 @@ fn format_commands(mode: FormatMode, tools: &tools::Tools) -> Vec<Command> {
     if matches!(mode, FormatMode::Check) {
         rustfmt.arg("--check");
     }
-    let mut commands = vec![rustfmt];
+    let mut commands = vec![("rustfmt", rustfmt)];
 
     let mut ruff_check = Command::new(&tools.ruff);
     ruff_check.args(["check", "--no-cache"]);
@@ -228,7 +282,14 @@ fn format_commands(mode: FormatMode, tools: &tools::Tools) -> Vec<Command> {
         ruff_check.args(["--fix", "--select=I001", "--exit-zero"]);
     }
     ruff_check.args(["tests", "config"]);
-    commands.push(ruff_check);
+    commands.push((
+        if matches!(mode, FormatMode::Write) {
+            "Ruff imports"
+        } else {
+            "Ruff lint"
+        },
+        ruff_check,
+    ));
 
     let mut ruff_format = Command::new(&tools.ruff);
     ruff_format.args(["format", "--no-cache"]);
@@ -240,42 +301,44 @@ fn format_commands(mode: FormatMode, tools: &tools::Tools) -> Vec<Command> {
         }
     };
     ruff_format.args(["tests", "config"]);
-    commands.push(ruff_format);
-    commands.push(tools.dprint_command(operation));
+    commands.push(("Ruff format", ruff_format));
+    commands.push(("dprint", tools.dprint_command(operation)));
 
     if matches!(mode, FormatMode::Check) {
         for script in ["tests/setup-client.sh", "tests/setup-protected.sh"] {
             let mut syntax = Command::new("bash");
             syntax.args(["-n", script]);
-            commands.push(syntax);
+            commands.push((script, syntax));
         }
     }
     commands
 }
 
 fn check_documentation() -> Result<(), String> {
-    run(Command::new("python3").args(["-IB", "tests/kuna_tooling/markdown.py"]))?;
+    run(
+        "Markdown links",
+        Command::new("python3").args(["-IB", "tests/kuna_tooling/markdown.py"]),
+    )?;
     documentation::check(Path::new("."))?;
-    run(Command::new("cargo")
-        .args([
-            "doc",
-            "--offline",
-            "--locked",
-            "--workspace",
-            "--no-deps",
-            "--document-private-items",
-        ])
-        .env("RUSTDOCFLAGS", "-D warnings"))
+    run(
+        "rustdoc",
+        Command::new("cargo")
+            .args([
+                "doc",
+                "--offline",
+                "--locked",
+                "--workspace",
+                "--no-deps",
+                "--document-private-items",
+            ])
+            .env("RUSTDOCFLAGS", "-D warnings"),
+    )
 }
 
 fn cargo_test() -> Command {
     let mut command = Command::new("cargo");
     command.args(["test", "--offline", "--locked"]);
     command
-}
-
-fn cargo(arguments: &[&str]) -> Result<(), String> {
-    run(Command::new("cargo").args(arguments))
 }
 
 /// Use Cargo's artifact message, not a guessed target directory. A custom Cargo configuration
@@ -290,17 +353,20 @@ fn build_binary() -> Result<PathBuf, String> {
 /// build reports exactly one Kuna executable.
 fn build_binary_with(mut command: Command, log: Option<&Path>) -> Result<PathBuf, String> {
     command.args(BUILD_BINARY_ARGUMENTS);
-    eprintln!("+ {command:?}");
-    let output = command.output().map_err(|error| error.to_string())?;
+    terminal::running("release build");
+    let output = command
+        .output()
+        .map_err(|error| format!("release build: {error}"))?;
 
     if let Some(path) = log {
         std::fs::write(path, &output.stderr).map_err(|error| error.to_string())?;
     }
     if !output.status.success() {
-        return Err(format!(
-            "{command:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
+        let diagnostics = match log {
+            Some(path) => format!("see {}", terminal::path(path)),
+            None => String::from_utf8_lossy(&output.stderr).into_owned(),
+        };
+        return Err(format!("release build: {}\n{diagnostics}", output.status));
     }
 
     let messages = std::str::from_utf8(&output.stdout).map_err(|error| error.to_string())?;
@@ -331,31 +397,75 @@ fn parse_kuna_executable(messages: &str) -> Result<PathBuf, String> {
     binary.ok_or_else(|| "Cargo did not report the Kuna executable".into())
 }
 
-fn run(command: &mut Command) -> Result<(), String> {
-    eprintln!("+ {command:?}");
-    let status = command.status().map_err(|error| error.to_string())?;
+fn run(name: &str, command: &mut Command) -> Result<(), String> {
+    terminal::running(name);
+    let status = command
+        .status()
+        .map_err(|error| format!("{name}: {error}"))?;
     if status.success() {
         Ok(())
     } else {
-        Err(format!("{command:?}: {status}"))
+        Err(format!("{name}: {status}"))
     }
 }
 
 fn capture_stdout(command: &mut Command) -> Result<String, String> {
-    let output = command.output().map_err(|error| error.to_string())?;
+    Ok(String::from_utf8_lossy(&capture_bytes(command)?)
+        .trim()
+        .to_owned())
+}
+
+fn capture_bytes(command: &mut Command) -> Result<Vec<u8>, String> {
+    let program = terminal::path(Path::new(command.get_program()));
+    let output = command
+        .output()
+        .map_err(|error| format!("{program}: {error}"))?;
     if !output.status.success() {
         return Err(format!(
-            "{command:?}: {}",
+            "{program}: {}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    Ok(output.stdout)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_build_failure_keeps_original_log_bytes_and_one_evidence_location() {
+        let root = capture_stdout(Command::new("mktemp").args(["-d", "-t", "kuna-build.XXXXXXXX"]))
+            .unwrap();
+        let log = Path::new(&root).join("a\nb.log");
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf 'private\\n' >&2; exit 7"]);
+        let reason = build_binary_with(command, Some(&log)).unwrap_err();
+        assert_eq!(std::fs::read(&log).unwrap(), b"private\n");
+        std::fs::remove_file(&log).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        assert_eq!(
+            reason,
+            format!("release build: exit status: 7\nsee {root}/a\\nb.log")
+        );
+    }
+
+    #[test]
+    fn unit_failed_commands_identify_the_phase_without_dumping_invocations() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "exit 7", "private argument"])
+            .env("PRIVATE", "hidden");
+        assert_eq!(
+            run("check", &mut command).unwrap_err(),
+            "check: exit status: 7"
+        );
+        assert_eq!(
+            capture_bytes(&mut command).unwrap_err(),
+            "sh: exit status: 7\n"
+        );
+    }
 
     #[test]
     fn unit_mutation_command_selects_core_and_engine_without_reusing_build_outputs() {
@@ -418,12 +528,12 @@ mod tests {
         ] {
             let commands = format_commands(mode, &tools::Tools::local());
             assert_eq!(
-                commands[0].get_envs().collect::<Vec<_>>(),
+                commands[0].1.get_envs().collect::<Vec<_>>(),
                 vec![("RUSTUP_AUTO_INSTALL".as_ref(), Some("0".as_ref()))]
             );
             let actual: Vec<Vec<&str>> = commands
                 .iter()
-                .map(|command| {
+                .map(|(_, command)| {
                     let program = Path::new(command.get_program())
                         .file_name()
                         .unwrap()

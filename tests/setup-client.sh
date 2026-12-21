@@ -8,13 +8,19 @@ export RUSTUP_TOOLCHAIN=1.98.0
 export CARGO_BUILD_JOBS=4
 export CARGO_TERM_COLOR=never
 
-: "${KUNA_ARTIFACT_DIR:?set an artifact directory}"
+fail() {
+  printf 'failed   setup-client.sh\n  %s\n' "$1" >&2
+  exit "$2"
+}
+
+if [[ -z ${KUNA_ARTIFACT_DIR:-} ]]; then
+  fail 'Set KUNA_ARTIFACT_DIR to the artifact directory.' 1
+fi
 export KUNA_ARTIFACT_DIR
 mkdir -p "$KUNA_ARTIFACT_DIR" .cache-client-tools
 
 if (($#)); then
-  printf 'setup-client.sh accepts no arguments\n' >&2
-  exit 2
+  fail 'This script accepts no arguments.' 2
 fi
 
 curl --fail --location --silent --show-error --max-time 120 \

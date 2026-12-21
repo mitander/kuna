@@ -4,6 +4,7 @@ Workloads and scenarios own their ordering and acceptance. This fixture knows no
 Cargo build or compiler probe. Close it before removing its work and socket roots.
 """
 
+import sys
 from collections.abc import Mapping
 from contextlib import ExitStack
 from pathlib import Path
@@ -12,6 +13,7 @@ from kuna_tooling.client.command import ClientCommands
 from kuna_tooling.client.records import CommandResult
 from kuna_tooling.client.sccache import SccacheSession
 from kuna_tooling.measurement import write_json
+from kuna_tooling.terminal import event
 from kuna_tooling.trace_proxy import TraceProxy
 
 
@@ -75,7 +77,7 @@ class ClientFixture:
         self.results.append({"name": name, **result})
         write_json(self.evidence / "results.json", self.results)
         # Arguments and tool-supplied statistics belong only in the redacted evidence tree.
-        print(f"{name}: exit {result['exit_code']}", flush=True)
+        event(sys.stdout, "saved", name, f"exit {result['exit_code']}")
 
     def close(self) -> None:
         """Attempt every owned retirement even if another resource fails to stop."""

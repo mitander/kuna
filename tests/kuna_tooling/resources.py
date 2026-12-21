@@ -5,10 +5,12 @@ import sys
 import tempfile
 import threading
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from types import TracebackType
 from typing import Literal
+
+from kuna_tooling.terminal import event, printable
 
 
 def retire_thread(thread: threading.Thread, *, timeout_seconds: float = 10) -> None:
@@ -71,5 +73,8 @@ class FixtureResources:
                 for root in self._roots:
                     root_removals.callback(self._remove_root, root)
         except BaseException:
-            print("retained fixture roots after cleanup failure:", *self._roots, file=sys.stderr)
+            event(sys.stderr, "failed", "fixture cleanup")
+            with suppress(OSError, ValueError):
+                for root in self._roots:
+                    print(f"  retained root: {printable(root)}", file=sys.stderr)
             raise

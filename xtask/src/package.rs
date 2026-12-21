@@ -12,6 +12,8 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
+use super::{capture_bytes, terminal};
+
 const TARGET: &str = "x86_64-unknown-linux-gnu";
 const FLAGS: &str = "-Ctarget-cpu=x86-64\x1f-Clinker=cc";
 const NAME: &str = "kuna-linux-x86_64";
@@ -91,7 +93,8 @@ pub(super) fn prepare(arguments: &[String]) -> Result<(), String> {
 
     // Refuse even an empty existing destination. A failed assembly remains visibly partial and is
     // never repaired by deleting or overwriting somebody else's files.
-    fs::create_dir(&output).map_err(|error| format!("create {}: {error}", output.display()))?;
+    fs::create_dir(&output)
+        .map_err(|error| format!("create {}: {error}", terminal::path(&output)))?;
     let package = output.join(NAME);
     fs::create_dir(&package).map_err(|error| error.to_string())?;
 
@@ -176,6 +179,7 @@ pub(super) fn prepare(arguments: &[String]) -> Result<(), String> {
 
     let archive = format!("{NAME}.tar.gz");
     super::run(
+        "archive",
         Command::new("tar")
             .args(["--owner=0", "--group=0", "--numeric-owner", "-czf"])
             .arg(output.join(&archive))
@@ -189,9 +193,9 @@ pub(super) fn prepare(arguments: &[String]) -> Result<(), String> {
         format!("{archive_digest}  {archive}\n").as_bytes(),
     )?;
 
-    eprintln!(
-        "Package prepared: {} (not installed or qualified)",
-        output.join(archive).display()
+    terminal::passed(
+        "package",
+        &[&output.join(archive).to_string_lossy(), "Not installed or qualified."],
     );
     Ok(())
 }
@@ -400,7 +404,8 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 fn read(path: impl AsRef<Path>) -> Result<Vec<u8>, String> {
-    fs::read(path.as_ref()).map_err(|error| format!("read {}: {error}", path.as_ref().display()))
+    fs::read(path.as_ref())
+        .map_err(|error| format!("read {}: {error}", terminal::path(path.as_ref())))
 }
 
 fn put(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -424,17 +429,6 @@ fn capture(command: &mut Command) -> Result<String, String> {
     String::from_utf8(capture_bytes(command)?)
         .map(|text| text.trim_end_matches('\n').to_owned())
         .map_err(|error| error.to_string())
-}
-
-fn capture_bytes(command: &mut Command) -> Result<Vec<u8>, String> {
-    let output = command.output().map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        return Err(format!(
-            "{command:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    Ok(output.stdout)
 }
 
 #[cfg(test)]

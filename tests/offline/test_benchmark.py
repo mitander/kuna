@@ -11,7 +11,7 @@ import unittest
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -312,8 +312,12 @@ class BenchmarkCommandTests(unittest.TestCase):
             self.assertFalse((self.root / value / "benchmark-completed.json").exists())
         self.daemon.return_value.start.assert_not_called()
         self.daemon.return_value.stop.side_effect = RuntimeError("retirement failed")
-        with self.assertRaisesRegex(RuntimeError, "retirement failed"):
+        with (
+            redirect_stderr(io.StringIO()) as errors,
+            self.assertRaisesRegex(RuntimeError, "retirement failed"),
+        ):
             self.run_command("retirement")
+        self.assertIn(str(self.daemon.call_args.args[0]), errors.getvalue())
 
         # No process was started by this stand-in. Remove the deliberately retained empty store.
         self.daemon.call_args.args[0].rmdir()

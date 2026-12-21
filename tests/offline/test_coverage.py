@@ -343,7 +343,10 @@ class CoverageTests(unittest.TestCase):
 
     def test_command_failure_keeps_log_and_failed_phase(self) -> None:
         run = CoverageRun(self.root, self.output)
-        with redirect_stdout(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
+        with (
+            redirect_stdout(io.StringIO()) as console,
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
             run.command(
                 "broken", [sys.executable, "-c", "print('failure detail'); raise SystemExit(7)"]
             )
@@ -351,7 +354,39 @@ class CoverageTests(unittest.TestCase):
         summary = object_record(json.loads((self.output / "summary.json").read_text()))
         self.assertEqual(summary["status"], "running")
         self.assertEqual(run.summary["phases"][0]["status"], "failed")
-        self.assertIn("failure detail", (self.output / "broken.log").read_text())
+        self.assertEqual((self.output / "broken.log").read_bytes(), b"failure detail\n")
+        running, failed = console.getvalue().splitlines()
+        self.assertEqual(running, f"running  broken  {self.output / 'broken.log'}")
+        self.assertRegex(failed, r"^failed   broken  \d+\.\d{3}s$")
+
+    def test_closed_progress_pipe_cannot_replace_the_failed_command(self) -> None:
+        run = CoverageRun(self.root, self.output)
+        with (
+            redirect_stdout(io.StringIO()) as console,
+            patch.object(console, "flush", side_effect=[None, BrokenPipeError()]),
+            self.assertRaises(subprocess.CalledProcessError) as failure,
+        ):
+            run.command("broken", [sys.executable, "-c", "raise SystemExit(7)"])
+        self.assertEqual(failure.exception.returncode, 7)
+        self.assertEqual(run.summary["phases"][0]["status"], "failed")
+
+    def test_cli_prints_report_locations_separately_from_captured_output(self) -> None:
+        def collect(run: CoverageRun) -> None:
+            run.command("probe", [sys.executable, "-c", "print(42)"], output="probe.json")
+            run.summary["status"] = "passed"
+
+        with (
+            patch("kuna_tooling.coverage_run.ROOT", self.root),
+            patch.object(CoverageRun, "execute", collect),
+            redirect_stdout(io.StringIO()) as console,
+        ):
+            self.assertEqual(main(["--output", str(self.output)]), 0)
+        self.assertEqual((self.output / "probe.json").read_bytes(), b"42\n")
+        self.assertEqual((self.output / "probe.log").read_bytes(), b"")
+        output = console.getvalue()
+        self.assertRegex(output, r"passed +probe +\d+\.\d{3}s\npassed +coverage\n")
+        for path in ("rust/html/index.html", "python/html/index.html", "summary.json"):
+            self.assertIn(str(self.output.resolve() / path), output)
 
     def test_collection_checks_each_probe_pid_and_merged_family(self) -> None:
         healthy = _PROBES | {
@@ -416,8 +451,15 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual(sentinel.read_text(), "existing results")
             (self.root / ".build").rmdir()
             failed = self.root / "failed"
-            with patch.object(CoverageRun, "execute", side_effect=ValueError("missing profiles")):
+            with (
+                patch.object(CoverageRun, "execute", side_effect=ValueError("missing profiles")),
+                redirect_stderr(io.StringIO()) as errors,
+            ):
                 self.assertEqual(main(["--output", str(failed)]), 1)
+            self.assertEqual(
+                errors.getvalue(),
+                f"failed   coverage\n  missing profiles\n  see {failed.resolve() / 'summary.json'}\n",
+            )
 
         summary = object_record(json.loads((failed / "summary.json").read_text()))
         self.assertEqual(summary["status"], "failed")

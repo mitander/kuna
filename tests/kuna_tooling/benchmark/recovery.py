@@ -1,6 +1,5 @@
 """Opt-in paired Linux recovery and absent-GET measurements on private Unix sockets."""
 
-import argparse
 import hashlib
 import json
 import math
@@ -35,6 +34,7 @@ from kuna_tooling.measurement import (
 )
 from kuna_tooling.resources import FixtureResources
 from kuna_tooling.server import Daemon, object_path
+from kuna_tooling.terminal import CommandParser
 
 CASES = ((256, 256), (256, 4096), (1024, 4096), (4096, 4096))
 BODY_BYTES = 16 * 1024**2
@@ -263,7 +263,7 @@ def _run(builds: dict[str, tuple[Path, Path]], output: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = CommandParser(description=__doc__)
     for arm in ("reference", "candidate"):
         parser.add_argument(
             f"--{arm}", type=Path, nargs=2, metavar=("BINARY", "MANIFEST"), required=True

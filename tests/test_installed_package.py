@@ -1082,7 +1082,7 @@ def main() -> None:
     check_archive(private_archive, arguments.archive_sha256)
 
     InstalledTrial(private_archive, arguments.archive_sha256, evidence_directory).run()
-    print("Installed archive trial passed. Storage and its owner retained.")
+    print("passed   installed archive trial  Storage and its owner retained.")
 
 
 if __name__ == "__main__":

@@ -5,7 +5,6 @@ facts, the evidence checker owns independent expectations, and this module owns 
 and live fault observations. Completion follows retirement of all owned resources.
 """
 
-import argparse
 import hashlib
 import json
 import os
@@ -29,6 +28,7 @@ from kuna_tooling.evidence_files import EvidenceFiles
 from kuna_tooling.measurement import measurement_identity, write_json
 from kuna_tooling.resources import FixtureResources
 from kuna_tooling.server import Daemon, unused_port
+from kuna_tooling.terminal import CommandParser
 from kuna_tooling.trace_proxy import InterruptPut
 
 BACKEND_CAPACITY_BYTES = 1024 * 1048576
@@ -280,7 +280,7 @@ def run(source_root: Path, evidence: Path) -> None:
 
 
 def main() -> None:
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    CommandParser(description=__doc__).parse_args()
     evidence = Path(os.environ["KUNA_ARTIFACT_DIR"]).resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     run(Path.cwd().resolve(), evidence)

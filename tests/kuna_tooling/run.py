@@ -19,6 +19,7 @@ from typing import Literal, TypedDict
 from kuna_tooling.client.ripgrep_profile import prepare as prepare_ripgrep
 from kuna_tooling.evidence_files import RETAINED_BINARY_BYTES_MAX, EvidenceFiles
 from kuna_tooling.source import source_manifest
+from kuna_tooling.terminal import event
 
 Suite = Literal["client", "transport", "protected", "bench"]
 
@@ -99,7 +100,7 @@ class QualificationRun:
 
             record["elapsed_seconds"] = round(time.monotonic() - started_at_seconds, 3)
             self.save()
-            print(f"{name}: {record['status']} ({record['elapsed_seconds']}s)", flush=True)
+            event(sys.stdout, record["status"], name, f"{record['elapsed_seconds']:.3f}s")
 
     def phase(
         self,
@@ -113,7 +114,7 @@ class QualificationRun:
     ) -> None:
         phase_record: PhaseRecord = {"name": name, "log": f"{name}.log", "status": "running"}
         self.summary["phases"].append(phase_record)
-        print(f"+ {name}: {' '.join(command)}. Log: {phase_record['log']}", flush=True)
+        event(sys.stdout, "running", name, phase_record["log"])
 
         # Close command output files before recording the phase outcome.
         with self.observe(name, phase_record), ExitStack() as opened_files:
@@ -192,6 +193,7 @@ class QualificationRun:
         verification_record: ObservationRecord = {"status": "running"}
         self.summary["verification"] = verification_record
 
+        event(sys.stdout, "running", "verify")
         with self.observe("verify", verification_record):
             verify_assembled_data(self.artifacts, self.root, self.summary)
 
