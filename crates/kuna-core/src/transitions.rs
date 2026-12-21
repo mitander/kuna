@@ -1,7 +1,7 @@
-//! Deterministic admission, visibility and charge transitions on Core's fixed pools.
-//!
-//! Uploads, reader pins, retirement and cleanup share one accounting owner. Reported physical
-//! outcomes must already be known before these transitions can release their obligations.
+//! Core tracks which files are visible and how much space uploads and stored files occupy.
+//! These transitions update fixed pools without performing I/O. Callers must know the physical
+//! outcome before reporting it. For example, cancelling an upload leaves its full charge in place
+//! until cleanup succeeds.
 
 use crate::{
     Core, Digest, ENVELOPE_BYTES, Entry, EntryDescription, EntryId, EntryState, Failure, Key,

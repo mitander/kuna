@@ -18,7 +18,12 @@ selected. For published measurements see [0.1.0](../releases/0.1.0.md#performanc
 
 ## Test an existing binary
 
-With Python 3.10+ and this test harness, test the supplied executable without rebuilding it:
+Use Python 3.10+ and the tests from the same source revision as the executable. For the
+[published 0.1.0 archive](../releases/0.1.0.md), run the command from the unpacked `source/`
+directory or a checkout of `v0.1.0`. The tests in this checkout also expect `--help` and
+`--version`, which that binary doesn't support.
+
+Pass the absolute path to the executable you want to test. The command doesn't rebuild it:
 
 ```sh
 python3 tests/test_server.py --binary /absolute/path/to/kuna

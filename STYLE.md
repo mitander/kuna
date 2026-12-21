@@ -274,8 +274,7 @@ describe the mechanism or consequence in an explanation. Keep sibling headings p
 serve the same purpose.
 
 Use language-tagged fences and relative links to the relevant section. Let dprint wrap prose to 100
-columns. Use tables for comparisons and `text` diagrams for short traces. Reserve `<details>` for
-optional material, never prerequisites or warnings.
+columns. Reserve `<details>` for optional material, never prerequisites or warnings.
 
 Use
 [GitHub alerts](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#alerts)
@@ -283,3 +282,27 @@ sparingly, just before the decision they affect. Use `[!NOTE]` for context, `[!T
 shortcut and `[!IMPORTANT]` for a prerequisite easy to miss. Use `[!WARNING]` for a likely failure
 and `[!CAUTION]` for an action that can lose data or cause an unintended replacement. Name the risk
 and the safer action. Keep the text useful without color or icons.
+
+### Diagrams and tables
+
+Use a [timeline](README.md#how-replacement-works) for overlapping operations, a
+[route map](docs/gateway.md) for connections and a short sequence for state changes. Use a
+[table](docs/DESIGN.md#replacement-with-an-active-reader) when readers need to compare values. Keep
+commands in language-tagged blocks and literal output or equations in `text`.
+
+Write diagrams directly in `text diagram` fences. Keep each one to a single point and state it in
+nearby prose. Number repeated requests in order (`GET 1`, `GET 2`) and use the same names in the
+text. Draw left to right with printable ASCII labels, spaces and at most 80 columns per line.
+
+- Leave space around `→`. Fonts can draw arrows and strokes at different heights. Line spacing can
+  break vertical joins, so give each route its own row and align the arrows. For alternatives, align
+  the arrows where the paths diverge. Use a table for effects that happen together.
+- On a timeline, draw ongoing work with `─` and a labelled wait with `┄`. Line length doesn't
+  measure time. Separate event labels by at least two spaces on the first line. Use `╰` and `╯` for
+  events that start and end an interval, `┴` for events during it. Center each mark under its label,
+  using the right middle column for even widths. Keep one space on each side of a timeline arrow so
+  results from the same event line up.
+
+[Check the layout](docs/DEVELOPMENT.md#check-documentation), inspect the rendered page and trace
+each path against the implementation. An aligned arrow can still put a reply before the operation
+that permits it.

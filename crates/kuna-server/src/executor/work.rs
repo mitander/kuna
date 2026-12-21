@@ -1,4 +1,5 @@
-//! Concrete disk work and returned resources. Workers receive no Core or request-slot authority.
+//! A disk job carries the resources its worker needs. The worker returns the result and resources
+//! to the driver without touching Core or a connection slot.
 
 use std::{fs::File, sync::Arc};
 

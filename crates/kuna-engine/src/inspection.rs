@@ -1,7 +1,8 @@
-//! Bounded applied-state operation and credit observations, without keys, paths or payloads.
+//! Snapshots show the operation phases and credit counts Engine has recorded. If a worker finishes
+//! before Engine processes its start notification, the job still appears as `queued`.
 //!
-//! Executor notifications describe only facts already applied by the metadata owner. These copies
-//! are not resource owners and cannot restore or release an operation.
+//! Snapshots have a fixed size and omit keys, paths and payloads. The copied records can't restore
+//! an operation or release its resources.
 
 use kuna_core::{EntryId, ReaderId, RequestId, UploadId};
 use serde::Serialize;

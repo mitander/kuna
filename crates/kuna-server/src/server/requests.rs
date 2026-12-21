@@ -1,7 +1,7 @@
-//! HTTP routing and bounded progression of data requests on the existing Server owner.
+//! The HTTP driver routes requests and advances each connection one bounded step per turn.
 //!
-//! Request phases prepare Engine jobs and retain their resources under pressure. Completion routing
-//! stays in jobs, while polling supplies readiness, deadlines and opportunities to make progress.
+//! The poll loop checks readiness and deadlines. These methods prepare Engine jobs and keep track
+//! of what the request still owns while it waits. The `jobs` module handles disk completions.
 
 use std::{io, ops::Range};
 

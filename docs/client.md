@@ -1,8 +1,8 @@
 # Write a Kuna client
 
-A build worker can skip generating an API index if another worker has already cached it for the same
-inputs. The server verifies the stored bytes. Only the client can tell whether they describe the
-right API.
+The client derives the key, validates hits and handles fallback. Kuna checks the stored bytes
+against their checksum. For a generated API index, the client must also verify that the source
+snapshot, generator version and settings match.
 
 Start with a [dedicated local store](../README.md#start-kuna). For multiple workers, use the
 [protected cache endpoint](protected-access.md#connect-clients-and-operators), not the operator
@@ -10,9 +10,9 @@ endpoint. Trust every writer. A different key prefix doesn't isolate tenants.
 
 ## Key the work, not the result
 
-The worker needs the key **before** it runs the generator. Include the artifact type and format,
-immutable source identity, generator version and every setting that affects the output. Here
-`snapshot-42` identifies the same immutable tree on both workers. A branch name wouldn't do.
+Compute the key before running the generator. Include the artifact type and format, immutable source
+identity, generator version and every setting that affects the output. Here `snapshot-42` identifies
+the same immutable tree on both workers. A branch name can refer to different revisions.
 
 ```python
 import hashlib
@@ -28,15 +28,14 @@ print(path)
 This produces a path starting with `/rust-ci/v1/c/0/f/c0f`. The final component is the full 64-digit
 lowercase hex key.
 
-Changing `public` to `internal` must change the key, even for the same source tree. Now leave
-`public` alone and change the first JSON separator from `","` to `", "`. You get a different key for
-the same work. That's why both workers need to agree on the exact encoding.
+Changing `public` to `internal` must change the key, even for the same source tree. Workers must
+also agree on the exact encoding. Using `", "` instead of `","` as the JSON separator produces a
+different key for the same recipe.
 
 ## Read before generating
 
-A one-second timeout per lookup can still cost you ten seconds on a chain of ten dependencies. Give
-optional cache work one time budget for the whole build, including connection setup, transfers and
-retries.
+Bound total cache time across the build, including connection setup, transfers and retries.
+Per-request timeouts accumulate along the dependency chain.
 
 1. **GET the path.** On 200, read the full `Content-Length` into private storage. Discard a short
    response. Delivery can still fail after verification.

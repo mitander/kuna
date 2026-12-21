@@ -1,4 +1,5 @@
-//! Kernel backpressure and absolute output expiry at the private operator owner.
+//! Block an inspection response in the kernel and check that the operator slot still expires
+//! at the original deadline.
 
 use std::{
     fs,

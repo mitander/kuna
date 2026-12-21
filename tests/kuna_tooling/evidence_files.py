@@ -1,7 +1,7 @@
-"""Read bounded stationary retained files without knowing workload acceptance.
+"""Read result files with limits on file size, read count and total bytes.
 
-The caller must keep the root unchanged. Descriptor-relative reads reject artifact
-links and special files, but do not provide an atomic snapshot against concurrent writers.
+The caller must keep the directory tree unchanged. Descriptor-relative reads reject links and
+special files but don't provide an atomic snapshot. The caller decides what the results mean.
 """
 
 import hashlib

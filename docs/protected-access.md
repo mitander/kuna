@@ -1,7 +1,7 @@
 # Configure protected access
 
 > [!IMPORTANT]
-> Downloaded the [published 0.1.0 archive](releases/0.1.0.md)? Follow its bundled guide or the
+> For the [published 0.1.0 archive](releases/0.1.0.md), follow the bundled operator guide or the
 > [guide at the release tag](https://github.com/mitander/kuna/blob/v0.1.0/docs/protected-access.md#use-a-prepared-linux-archive).
 > That archive has neither the separate nginx verifier nor the optional boot units described here.
 
@@ -83,7 +83,8 @@ htpasswd -cB -C 12 operators.htpasswd operator
 
 The proxy identity owns these files and its TLS key. Every writer must appear in both writer and
 cache account files. **Trust every writer:** it can replace any cache entry, including another
-writer's artifact. A correct stored-byte checksum cannot establish artifact applicability.
+writer's artifact. The checksum verifies the stored bytes. Only the client can tell whether those
+bytes are the right result for its inputs.
 
 **Keep the verifier directory private.** nginx sets the socket mode to 0666 after binding. Check
 trusted ancestors and ACLs, exclude competing launchers and unset `NGINX` to prevent inherited
@@ -170,10 +171,23 @@ A PUT can return 507 even with plenty of free disk space.
 or `publication failed`, investigate storage I/O. `upload rejected` means Kuna couldn't admit the
 upload. That can happen under pressure or when an eviction fails.
 
-Compare successive `/_inspect` responses from the same process. On the
-[local server](../README.md#start-kuna), use `curl -fsS http://127.0.0.1:8080/_inspect`. For a
-shared cache, use the [operator command](#connect-clients-and-operators). Check
-[readiness](DESIGN.md#readiness) first. Even `ready` doesn't mean a particular upload fits.
+To see [readiness](DESIGN.md#readiness) and storage pressure together, start the
+[local server](../README.md#start-kuna) and run this in a second terminal with `jq`. For a shared
+cache, use the [operator command](#connect-clients-and-operators) inside `$(...)` instead of the
+local `curl` command.
+
+```sh
+snapshot=$(curl -fsS --max-time 3 http://127.0.0.1:8080/_inspect) &&
+  printf '%s\n' "$snapshot" | jq '{
+    process_id, readiness, data_admission_open, close_debt,
+    io_failure_count, last_io_failure,
+    core: (.core | {stored_bytes, reserved_bytes, disk_bytes_max, last_admission_failure})
+  }'
+```
+
+Even `ready` doesn't mean a particular upload fits. Compare `io_failure_count` across captures from
+the same process. `last_io_failure` can still name an earlier error. To see the entries and active
+operations on the same page, run `printf '%s\n' "$snapshot" | jq .` after a successful fetch.
 
 ### Why a one-byte PUT can fail
 

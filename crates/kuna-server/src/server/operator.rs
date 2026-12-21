@@ -1,7 +1,9 @@
-//! Independently bounded, read-only operator admission on the same metadata owner.
+//! A separate Unix listener lets operators inspect the cache even when all data slots are busy.
+//! The same coordinator serves both listeners. Inspection doesn't open cache files or use Engine
+//! credits.
 //!
-//! Each turn accepts at most one peer and performs one socket operation per occupied slot. No file
-//! resources or Engine credits enter this lane. Deadlines expire even when consumers never read.
+//! Each turn accepts at most one peer and performs at most one socket operation per occupied slot.
+//! The request deadline still applies if the client never reads the response.
 
 use std::io;
 

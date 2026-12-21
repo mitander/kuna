@@ -1,12 +1,11 @@
 # Simulation and replay
 
-Cancel an upload, give its slot to someone else, then let the old write finish. Did the new upload
-just get credit for bytes it never sent?
+A write can finish after the server has cancelled the upload and reused its slot. The result belongs
+to the old upload. Applying it to the new one would count bytes the new client never sent.
 
-You can stop at each of those steps. The simulator runs the
-[same Engine](../DESIGN.md#one-coordinator-for-the-server-and-simulator) as the server. What changes
-is the disk: tests choose when an operation executes, when its result arrives and when Engine
-applies it. No guessing how long a worker needs to sleep.
+The simulator runs the [same Engine](../DESIGN.md#one-coordinator-for-the-server-and-simulator) as
+the server, with a model of the disk. Tests control when an operation runs, when its result arrives
+and when Engine applies it. You can inspect the upload slot between those steps.
 
 ## Capture a checkpoint
 
@@ -58,10 +57,17 @@ cargo xtask explore -- --seed 19 --events 100000 > replay-19.json
 Defaults are `--seed 1 --events 1000 --debug-stage complete`. Counts above one million, unknown or
 repeated flags and missing values are errors.
 
-For a **seeded failure**, shorten `--events` with the same seed. Prefix N+1 replays from the
-beginning and takes one more step **before** its own settlement tail. A shorter prefix can leave
-different cleanup work behind. For a **fixed cancellation failure**, change `--debug-stage` instead.
-Neither capture can resume execution or roll back a live server.
+For a **seeded failure**, shorten `--events` with the same seed. Both runs start from scratch. The
+longer run takes one more step **before** its settlement tail. That step can change which jobs
+remain.
+
+```text diagram
+N events       replay first N events → settle pending work
+N + 1 events   replay first N events → one more event → settle pending work
+```
+
+For a **fixed cancellation failure**, change `--debug-stage` instead. Neither capture can resume
+execution or roll back a live server.
 
 A reproducible history needs source, compiler, target, config, initial state, scheduler version,
 seed and prefix. A seed alone won't survive a change in RNG draw order. Keep operation selection and

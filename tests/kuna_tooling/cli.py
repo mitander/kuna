@@ -1,4 +1,4 @@
-"""Select developer operations. Workload and evidence policy live in their owners."""
+"""Run a qualification suite, benchmark the server or measure test coverage on Linux."""
 
 import argparse
 import os

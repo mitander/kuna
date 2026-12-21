@@ -1,8 +1,9 @@
-"""Run the existing released-client journey plus reader hits/misses through nginx TLS/Unix.
+"""Test sccache writes, read-only hits and misses through the nginx TLS gateway.
 
-Invoke from the prepared pinned ripgrep checkout. Uses fresh fixture credentials and a private CA,
-not system trust. This does not qualify the unchanged whole-build outage requirement or install a
-service. NGINX_BINARY, HTPASSWD_BINARY and SCCACHE_BINARY select already-provisioned tools.
+Run from the prepared ripgrep checkout with NGINX_BINARY, HTPASSWD_BINARY and SCCACHE_BINARY
+pointing to the installed tools. The gateway uses private Unix sockets, fresh credentials and a
+private CA. The test doesn't install a service, change system trust or measure whole-build delays
+during an outage.
 """
 
 import hashlib

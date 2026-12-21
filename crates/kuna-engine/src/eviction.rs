@@ -1,8 +1,9 @@
-//! Bounded victim selection and owned unlink settlement on the shared operation lifecycle.
+//! Engine scans a bounded number of entries for an eviction candidate. Selecting a file fences
+//! its key without taking a reader pin.
 //!
-//! Selection fences the victim's key without taking a reader pin. A successful unlink retains its
-//! stored charge until application. Failed or unissued unlink retains the value. Lost outcomes
-//! retain the credit and fence.
+//! The file still counts against capacity until Engine applies a successful unlink result. If the
+//! unlink fails or never runs, the entry stays in place. If the result is lost, Engine keeps the
+//! credit and fence.
 
 use kuna_core::{EntryDescription, EntryId, EntryState, Failure, Key};
 

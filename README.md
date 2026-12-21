@@ -1,48 +1,69 @@
-# Kuna
+# kuna
 
-Kuna is a single-node HTTP cache for build and pipeline artifacts. Trusted workers share results
-with GET and PUT. They don't need a shared filesystem, a database or even the same build tool.
+Kuna is a single-node HTTP cache for build and pipeline artifacts. It lets trusted workers reuse
+outputs across jobs without a shared filesystem or a common build tool.
 
-Clients choose their own keys. Kuna is written in Rust and stores artifacts on local disk.
+Your client [chooses the key](docs/client.md#key-the-work-not-the-result) and checks that the
+artifact matches the current inputs. Kuna handles storage, eviction and integrity checks.
 
-## Why Kuna?
-
-In an [early test](docs/DESIGN.md#how-a-put-becomes-visible), an upload to another server stopped
-halfway through. The next GET returned HTTP 200 and exactly half an archive. The build passed
-anyway. sccache caught the damage and recompiled.
-
-Kuna keeps uploads private until they're complete. Readers can finish downloading the old version
-while a new one takes its place.
-
-When the cache fills up, which bytes can Kuna reuse? If a client disconnects mid-write, the upload
-still counts against the storage limit until cleanup finishes. The
-[simulator](docs/testing/simulation.md) runs the server's coordinator, so tests can stall the write
-and replay the disconnect.
-
-Kuna is experimental. **Cache only what you can recompute.** Kuna can evict entries, and even an
-acknowledged PUT can be lost on power failure.
+- **Bounded storage.** Artifacts live on local disk. You set the
+  [entry and byte limits](#configuration). No separate database or cleanup job is needed.
+- **Atomic replacement.** Existing readers finish downloading the old version while new requests see
+  [the replacement](#how-replacement-works). Both versions count against capacity while the old file
+  is in use.
+- **Integrity checks.** Kuna [verifies the entire artifact](docs/DESIGN.md#get-verification) before
+  sending HTTP 200, then streams it in a second pass.
 
 ## Quick start
 
-### Start Kuna
+<a id="start-kuna"></a>
 
-On Linux or macOS, you'll need [rustup](https://rustup.rs/), the
-[pinned Rust toolchain](rust-toolchain.toml) and a system linker to build the server. The examples
-use curl. Once built, the local server runs without Rust or nginx.
+### Start the server
+
+**Linux x86-64:** use the
+[prebuilt 0.1.0 binary](https://github.com/mitander/kuna/releases/tag/v0.1.0). It requires
+`libgcc_s.so.1` and glibc with `GLIBC_2.34` symbols. No Rust toolchain, nginx or service
+installation is needed for this local run.
+
+Download and verify the archive in an empty directory you own:
+
+```sh
+release=https://github.com/mitander/kuna/releases/download/v0.1.0
+curl -fsSLO "$release/kuna-linux-x86_64.tar.gz" &&
+  curl -fsSLO "$release/SHA256SUMS" &&
+  sha256sum --check SHA256SUMS &&
+  tar -xzf kuna-linux-x86_64.tar.gz &&
+  (cd kuna-linux-x86_64 && sha256sum --quiet --check SHA256SUMS) &&
+  kuna="$PWD/kuna-linux-x86_64/bin/kuna"
+```
+
+<details>
+<summary>Build from source instead (Linux or macOS)</summary>
+
+With [rustup](https://rustup.rs/), the [pinned Rust toolchain](rust-toolchain.toml) and a system
+linker, run this from the repository root:
+
+```sh
+cargo build --locked --release --package kuna-server --bin kuna &&
+  kuna="${CARGO_TARGET_DIR:-target}/release/kuna"
+```
+
+</details>
 
 > [!WARNING]
 > The loopback listener has no authentication. Any process that can connect can read or replace
-> entries. Don't forward the port. Use [protected access](docs/protected-access.md) for remote
-> clients.
+> entries. Don't forward the port. Use [protected access](#sharing-a-cache-across-machines) for
+> remote clients.
 
-From the repository root, create an empty directory on local storage for Kuna alone:
+After the download or build succeeds, start the server in the same shell. It runs in the foreground
+with a fresh local store:
 
 ```sh
 cache_dir=$(mktemp -d)
-cargo run --locked --release --package kuna-server --bin kuna -- "$cache_dir" 8080
+"$kuna" "$cache_dir" 8080
 ```
 
-Wait for `listening 127.0.0.1:8080` followed by the active limits. Keep this terminal open.
+Wait for `listening 127.0.0.1:8080` followed by the active limits.
 
 ### Store, read and replace a value
 
@@ -64,10 +85,9 @@ first version
 second version
 ```
 
-The all-zero key is just for this example. Keys have 64 lowercase hex digits. The three path
-components before the key repeat its first three digits. `rust-ci/v1` is the route for all
-artifacts, not just Rust outputs. The [client guide](docs/client.md#key-the-work-not-the-result)
-shows how to choose a key for a generated API index.
+Keys have 64 lowercase hex digits. The three path components before the key repeat its first three
+digits. `rust-ci/v1` is the route for all artifacts, not just Rust outputs. The
+[client guide](docs/client.md#key-the-work-not-the-result) derives a key for a generated API index.
 
 ### Inspect the cache
 
@@ -75,21 +95,21 @@ shows how to choose a key for a generated API index.
 curl -fsS http://127.0.0.1:8080/_inspect
 ```
 
-Look for `stored_bytes` in the `core` object. Once Kuna has released the old file, this fresh store
-accounts for **62 bytes**: 14 for `second version` and 48 for its length, checksum and format
-marker. If you still see both versions counted, [here's why](#how-replacement-works).
+Once the server releases the old file, `core.stored_bytes` is **62 bytes**: 14 for `second version`
+and 48 for its length, checksum and format marker. [Both versions count](#how-replacement-works)
+while a reader holds the old file open.
 
-### Stop and restart Kuna
+### Restart with the same store
 
-Press Ctrl-C in the first terminal to stop Kuna. To try a restart, rerun just the `cargo run`
-command in that terminal. Kuna verifies the files in the same directory before listening. In the
-second terminal, fetch the artifact without uploading it again:
+Stop the server with Ctrl-C and rerun `"$kuna" "$cache_dir" 8080`. It verifies the stored files
+before listening. In the client terminal, fetch the replacement:
 
 ```sh
 curl -fsS -w '\n' "$url"
 ```
 
-You should still see `second version`.
+The GET should return `second version` without another PUT. Entries survive a clean restart, but a
+power failure can still cost you an upload after the server returns HTTP 201.
 
 ## Configuration
 
@@ -105,16 +125,19 @@ capacity options:
 For example, stop the first server and restart it with 4,096 slots and 8 GiB of logical storage:
 
 ```sh
-cargo run --locked --release --package kuna-server --bin kuna -- "$cache_dir" 8080 \
-  --entries-max 4096 --disk-bytes-max 8589934592
+"$kuna" "$cache_dir" 8080 --entries-max 4096 --disk-bytes-max 8589934592
 ```
+
+Under [entry or byte pressure](docs/configuration.md#which-limit-evicted-my-file), the server
+[evicts the oldest eligible publication](docs/DESIGN.md#making-room-for-a-put). GETs don't refresh
+that order, so a burst of one-off uploads can evict a frequently read artifact.
 
 Increasing storage doesn't raise the **64 MiB per object** limit or extend the **10-second data
 request deadline**. See [Configuration](docs/configuration.md) for all options and fixed limits.
 
 > [!NOTE]
-> Logical storage isn't a filesystem quota. Leave room for filesystem overhead. A 507 can mean Kuna
-> ran out of entry slots even when the disk has space.
+> Logical storage isn't a filesystem quota. Leave room for filesystem overhead. Exhausting the entry
+> slots can cause a 507 even when the disk has space.
 > [Diagnose resource pressure](docs/protected-access.md#diagnose-storage-and-resource-pressure) with
 > `/_inspect`.
 
@@ -122,27 +145,28 @@ request deadline**. See [Configuration](docs/configuration.md) for all options a
 
 ## How replacement works
 
-What if the first GET is still downloading when the second PUT arrives? Kuna writes the replacement
-to a private file. Once the upload is complete, a disk worker writes the final checksum and renames
-the file over the old one. The first reader keeps reading from the file it already opened.
+The server writes each replacement to a private file. Once the upload is complete, a disk worker
+writes the final checksum and renames the file over the old one. GET 1 already has the old file open
+and keeps reading from the same descriptor.
 
-```text
-                           rename      index updated
-                              │              │
-First GET    first version ───┼──────────────┼──────────────►
-Second PUT   private upload ──┴──────────────┴─ 201
-New GET                          waits ──────► second version
+```text diagram
+                     file renamed     index updated
+GET 1   read old file ─────┴────────────────┴──────────────── →
+PUT     write new file ────┴────────────────╯ → can send 201
+GET 2                          wait ┄┄┄┄┄┄┄┄╯ → can open new file
 ```
 
-After the rename, the coordinator updates its index before replying with 201. A new GET for the same
-key waits through that gap. Otherwise it could open the new file with the old checksum. The writer
-might never see the 201. [Retrying the PUT](docs/client.md#publish-the-result) could overwrite
-someone else's newer result.
+GET 2 arrives after the rename, while the index still holds the old checksum. It waits for the
+coordinator to apply the rename result, then looks up the key, opens the new file and verifies it.
 
-There's a cost. Kuna reserves space for the entire new value while the old one still counts.
-[Both versions count](docs/DESIGN.md#replacement-with-an-active-reader) until the last reader of the
-old version closes its file and the coordinator removes it from the accounts. Even a smaller
-replacement can fail near capacity.
+The server can send 201 as soon as it updates the index. GET 2 doesn't wait for the writer to
+receive it. If the reply is lost, [retrying the PUT](docs/client.md#publish-the-result) could
+overwrite someone else's newer result.
+
+Even a smaller replacement can return 507 near capacity. The server reserves space for the entire
+new value before retiring the old one. If readers still hold the old file,
+[both versions count](docs/DESIGN.md#replacement-with-an-active-reader) until the coordinator
+processes the last reader's close.
 
 <a id="running-a-shared-cache"></a>
 
@@ -150,9 +174,13 @@ replacement can fail near capacity.
 
 ## Sharing a cache across machines
 
-For multiple machines, [configure protected access](docs/protected-access.md) with nginx, TLS and
-private Unix sockets. Give read-only clients reader access. Trust every writer: each can replace
-**any** key. A valid checksum can't tell you whether another worker produced the right artifact.
+Use nginx, TLS and private Unix sockets. For the
+[0.1.0 archive](docs/releases/0.1.0.md#install-010), follow the bundled operator guide. This
+checkout's [protected access guide](docs/protected-access.md) uses a separate nginx verifier that
+isn't part of 0.1.0.
+
+Trust every writer: each can replace **any** key. A valid checksum can't tell you whether another
+worker produced the right artifact.
 
 For compiler outputs, [try a clean rebuild with sccache](docs/sccache.md). This integration is
 experimental. An unavailable cache can delay a build or prevent sccache startup.

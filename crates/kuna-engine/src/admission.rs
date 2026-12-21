@@ -1,8 +1,9 @@
-//! One bounded pressure-admission owner. Reclaimed capacity cannot be spent by another admission.
+//! Only one upload can reclaim space at a time. Otherwise a smaller upload could take the space
+//! just freed for a larger one. Reads, existing uploads and completion processing can continue.
 //!
-//! Reads, existing uploads and settlement remain eligible. Cancellation retains this owner while
-//! its selected unlink is pending, including a lost outcome. No bytes are reserved until Core can
-//! admit the complete upload. The caller supplies bounded turns and an external request deadline.
+//! The caller limits each scan and enforces the request deadline. Core reserves no bytes until the
+//! whole upload fits. If the request is cancelled with an unlink pending, new uploads still wait
+//! until Engine rolls back the unlink or applies its result. A lost result keeps the claim active.
 
 use kuna_core::{Failure, Key, UploadId};
 use serde::Serialize;

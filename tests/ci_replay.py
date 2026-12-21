@@ -1,4 +1,7 @@
-"""Hand the hosted check's replay between steps through an owned loopback Kuna store."""
+"""Publish a replay in one CI step or fetch it in a later step and verify its SHA-256.
+
+Each step starts a fresh loopback server on the same test store.
+"""
 
 import argparse
 import hashlib

@@ -1,7 +1,9 @@
-//! Upload setup, publication and cleanup payloads on the shared owned-operation lifecycle.
+//! Separate jobs create the private file, publish a sealed upload or remove an abandoned file.
+//! None borrows the request. If initialization fails after creating the file, the executor must
+//! still return its descriptor.
 //!
-//! Executors return created descriptors even on ordinary initialization failure. Only metadata
-//! application permits namespace reuse or charge release. No request record is borrowed.
+//! A rename or unlink can finish before Engine receives the result. Engine must apply that result
+//! before releasing the corresponding key fence or storage charge.
 
 use kuna_core::{EntryId, EntryState, Failure, RequestId, UploadId, Value};
 

@@ -1,13 +1,14 @@
 # Measurements and experiments
 
-A fast 507 looks good in a latency histogram unless you count the failures separately. Even a run
-with no errors can flatter a slow server if the client politely waits for it to catch up.
+Measure successful requests separately from failures. A server that rejects uploads quickly can
+otherwise appear to have lower PUT latency. The arrival schedule matters too. If the client waits
+for each batch to finish, a slower server receives fewer requests per second.
 
-| Question                                                | Run                                                  | How requests arrive                                     |
-| ------------------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------- |
-| What does a transfer, eviction or inspection cost?      | [HTTP benchmark](#run-an-experiment)                 | The next batch waits for the slowest request.           |
-| Can a full cache keep up without losing recent results? | [Sustained trial](#run-the-sustained-capacity-trial) | A new operation is due every half second, ready or not. |
-| Did startup or a lookup miss get cheaper?               | [Recovery comparison](#compare-recovery-and-misses)  | Two executables alternate on the same warm files.       |
+| Question                                                | Run                                                  | How requests arrive                               |
+| ------------------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------- |
+| What does a transfer, eviction or inspection cost?      | [HTTP benchmark](#run-an-experiment)                 | The next batch waits for the slowest request.     |
+| Can a full cache keep up without losing recent results? | [Sustained trial](#run-the-sustained-capacity-trial) | One operation is due every half second.           |
+| Did startup or a lookup miss get cheaper?               | [Recovery comparison](#compare-recovery-and-misses)  | Two executables alternate on the same warm files. |
 
 For published numbers, [compare releases](#compare-releases). For a stuck upload,
 [diagnose a PUT timeout](#diagnose-a-put-timeout). These experiments don't run a compiler.
@@ -167,9 +168,9 @@ reading each socket during a private setup or write. Once the socket filled, ngi
 more bytes. The workers finished **more than four seconds after** the 504s. Neither upload reached
 publication.
 
-[Delayed read-ahead](../disk-jobs.md#why-wait-before-reading-ahead) now buys room during a short
-stall. Once the allowance runs out, the same backpressure can return. A 504 without a trace doesn't
-identify the cause.
+With [delayed read-ahead](../disk-jobs.md#why-wait-before-reading-ahead), the driver can keep
+reading from the socket during a short stall. Once the allowance runs out, the same backpressure can
+return. A 504 without a trace doesn't identify the cause.
 
 ### Sustained trial result
 
@@ -182,10 +183,12 @@ qualify the current profile or an installed archive.
 `kuna_tooling.benchmark` sends closed-loop batches, with at most one request per worker. The whole
 batch must finish before the next starts. A slow request therefore reduces the offered rate too.
 Each key has its own independently expected value. The sequence runs three times in fresh stores,
-with `KUNA_BENCH_REPETITIONS` allowing 1 through 5 repetitions. After daemon retirement, the
-command's independent observer checks the actual repetition and window inventories, cardinalities,
-accounting and healthy progress before writing completion. `benchmark.json` remains structured
-measurement output, not a second acceptance input for the outer runner.
+with `KUNA_BENCH_REPETITIONS` allowing 1 through 5 repetitions.
+
+After the servers exit, a [separate checker](../../tests/kuna_tooling/benchmark/evidence.py)
+verifies that every expected repetition and window ran. It checks key counts, sizes, reuse and
+request outcomes before the command records completion. The outer runner doesn't use the
+measurements in `benchmark.json` to decide whether the run passed.
 
 ### Workload matrix
 
@@ -242,8 +245,26 @@ different results.
 
 <a id="backend-comparisons"></a>
 
-To compare backends, run both on matched workloads with the same budgets. Decide in advance what
-difference would matter. The HTTP benchmark doesn't run a competing backend.
+## Compare useful work at capacity
+
+Replay worker demand rather than a fixed HTTP trace. Specify the requested artifacts, expected
+versions and sizes independently of the cache. If workers publish on a miss, generate PUTs from each
+run's own misses. Otherwise a miss in one run can force both caches to process an upload, even when
+the other cache served a hit.
+
+For example, mix a set of frequently reused results with a burst of one-off writes. Then switch
+which set gets reused. Count correct reads during both phases, not just the files left at the end.
+Include repeat uploads, bytes transferred, failed and missed work, delays to small reads during
+large writes and time to reclaim space. A workload replay can expose a bad eviction choice. Use the
+[actual client](artifact-qualification.md#qualify-a-selected-artifact-client) to measure work
+skipped and elapsed time, including population, validation and fallback.
+
+Separate [entry and byte pressure](../configuration.md#which-limit-evicted-my-file). Try changing
+one limit or reducing concurrent writers before changing policy. Report extra resources and any lost
+concurrency. Compare policies or backends at matched budgets, including metadata, verification and
+cleanup costs. Name differences in guarantees and decide in advance what improvement would matter.
+The HTTP benchmark doesn't run a competing backend. These comparisons don't change the
+[standalone criteria](artifact-qualification.md#standalone-final-qualification-criteria).
 
 ## Measurement interpretation
 

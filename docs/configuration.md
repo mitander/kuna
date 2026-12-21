@@ -1,8 +1,8 @@
 # Configure Kuna
 
-Choose the storage directory, listener and capacity when you start `kuna`. For a first run from
-source, see the [local example](../README.md#start-kuna). For a downloaded archive, use the operator
-guide in its `source/docs/` directory. The
+Choose the storage directory, listener and capacity at startup. The
+[quick start](../README.md#start-kuna) covers both the prebuilt binary and a local source build. To
+install a downloaded archive, use the operator guide in its `source/docs/` directory. The
 [systemd setup](protected-access.md#prepare-directories-accounts-and-systemd-units) requires
 explicit capacity settings instead of relying on the command-line defaults below.
 
@@ -13,14 +13,14 @@ kuna STORAGE_DIRECTORY (PORT | --unix-socket DATA_PATH) [DISK_BYTES_MAX | --disk
      [--entries-max N] [--core-pool-bytes-max N] [--operator-socket OPERATOR_PATH]
 ```
 
-`kuna --help` lists the serving and replay modes. `kuna --version` prints the package version.
-Neither opens a store or listener.
+In this checkout, `kuna --help` lists the serving and replay modes and `kuna --version` prints the
+package version. Neither opens a store or listener. The [0.1.0 binary](releases/0.1.0.md) predates
+both options.
 
-`STORAGE_DIRECTORY` must already exist on local storage. Give Kuna exclusive use of it. Start with
-an empty directory or reuse a store Kuna owns. Startup locks the directory and verifies retained
-files before opening a listener. See
-[storage ownership and recovery](DESIGN.md#storage-ownership-and-recovery) for the file format and
-startup failures.
+`STORAGE_DIRECTORY` must already exist on local storage. Give the server exclusive use of an empty
+directory or an existing Kuna store. It locks the directory and verifies retained files before
+opening a listener. See [storage ownership and recovery](DESIGN.md#storage-ownership-and-recovery)
+for the file format and startup failures.
 
 Choose one data endpoint:
 
@@ -46,11 +46,11 @@ Use decimal integers. Byte options take bytes, not suffixes such as `MiB`.
 | `--disk-bytes-max`      |   1 GiB | At least 48 bytes, up to the maximum `u64`                                |
 | `--core-pool-bytes-max` |  64 MiB | Positive byte count that fits a `usize` and covers all three Core pools   |
 
-Kuna validates these settings before allocating pools, recovering storage or binding a listener. The
-startup line reports `entries_max`, `disk_bytes_max`, the required `core_pool_bytes` and the
-configured `core_pool_bytes_max` ceiling. The ceiling doesn't reserve that much RAM or limit the
-whole process. [Memory accounting](DESIGN.md#memory-accounting) covers the other buffers, workers
-and stacks.
+The server validates these settings before allocating pools, recovering storage or binding a
+listener. The startup line reports `entries_max`, `disk_bytes_max`, the required `core_pool_bytes`
+and the configured `core_pool_bytes_max` ceiling. The ceiling doesn't reserve that much RAM or limit
+the whole process. [Memory accounting](DESIGN.md#memory-accounting) covers the other buffers,
+workers and stacks.
 
 > [!CAUTION]
 > Lowering limits on an existing store can discard retained values. Reducing the entry count can
@@ -60,18 +60,59 @@ and stacks.
 
 ### Size a store
 
-Sixteen 64 MiB objects in a 1 GiB cache? You're **768 bytes short**. Every body needs a 48-byte
-envelope, even an empty one. And each file takes an entry slot, so 256 tiny files can fill the
-default store with almost all its byte budget left.
+Budget one entry slot and the body length plus a 48-byte envelope for each object, including empty
+objects. Sixteen 64 MiB bodies require 1 GiB plus 768 bytes. At the default entry limit, 256
+one-byte objects exhaust the slots while using only 12,544 bytes of logical storage.
 
-Size for both limits. Count the largest set of files you need at once, then add 48 bytes per file to
-their combined body lengths.
-
-Allow space for uploads and [overlapping versions](DESIGN.md#replacement-with-an-active-reader).
-Kuna can evict older publications to make room, but an open reader can keep an old file charged. The
-[logical budget](DESIGN.md#logical-storage-accounting) excludes filesystem overhead. Check both
+Allow space for uploads and [overlapping versions](DESIGN.md#replacement-with-an-active-reader). The
+server can evict older publications to make room, but an open reader can keep an old file charged.
+The [logical budget](DESIGN.md#logical-storage-accounting) excludes filesystem overhead. Check both
 `/_inspect` and free space on the device when
 [diagnosing a 507](protected-access.md#diagnose-storage-and-resource-pressure).
+
+### Which limit evicted my file?
+
+To isolate entry pressure from byte pressure, run each case with a fresh store and no other clients.
+Stop the [quick-start server](../README.md#start-kuna) and reuse its `$kuna` executable in the same
+shell:
+
+```sh
+cache_dir=$(mktemp -d)
+"$kuna" "$cache_dir" 8080 --entries-max 2 --disk-bytes-max 156
+```
+
+Once the server is listening, run the following in a second terminal. Each four-byte body costs 52
+bytes with its envelope. The fourth key is an unpublished control:
+
+```sh
+base=http://127.0.0.1:8080
+for n in 1 2 3; do
+  curl -fsS -w '%{http_code}\n' -X PUT --data-binary "$(printf '%04d' "$n")" \
+    "$base/rust-ci/v1/0/0/0/$(printf '%064d' "$n")"
+done
+curl -fsS "$base/_inspect"
+for n in 1 2 3 4; do
+  curl -sS -o /dev/null -w '%{http_code}\n' "$base/rust-ci/v1/0/0/0/$(printf '%064d' "$n")"
+done
+```
+
+Expect three 201s. Look at `core.last_admission_failure` and `core.stored_bytes` in the inspection
+response. Stop the server with Ctrl-C between runs. Repeat both blocks with a new directory each
+time, changing only the two limits:
+
+| Entries | Bytes | Last failed attempt | Stored bytes | GETs in order      |
+| ------: | ----: | ------------------- | -----------: | ------------------ |
+|       2 |   156 | `MetadataFull`      |          104 | 404, 200, 200, 404 |
+|       3 |   104 | `Capacity`          |          104 | 404, 200, 200, 404 |
+|       3 |   156 | `null`              |          156 | 200, 200, 200, 404 |
+
+`MetadataFull` indicates slot exhaustion. `Capacity` indicates insufficient logical storage. Both
+describe the initial reservation attempt. In each case, the third PUT returned 201 after the server
+[evicted the first file](DESIGN.md#making-room-for-a-put).
+
+The evicted key and the unpublished key both return 404. On a shared cache, the
+[last failed attempt](protected-access.md#identify-the-resource-under-pressure) can belong to
+another request. A snapshot can't identify which keys were evicted.
 
 ## Fixed limits
 

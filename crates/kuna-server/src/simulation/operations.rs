@@ -1,7 +1,6 @@
-//! Drive modeled Engine jobs and check their independent resource-owner observations.
-//!
-//! These helpers use production preparation, submission and application. The in-memory descriptor
-//! models physical effects, not filesystem behavior or real worker delivery.
+//! The simulator uses the same Engine methods as the server to prepare jobs, submit them and apply
+//! results. These helpers run the jobs against in-memory files and check pins and charges against
+//! individual records. Native tests cover filesystem behavior and delivery by real workers.
 
 use std::io::{self, Write as _};
 

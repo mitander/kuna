@@ -1,7 +1,7 @@
-//! Entry point for the loopback cache server and deterministic replay command.
+//! Run the HTTP cache over loopback TCP or Unix sockets, or use `explore` for deterministic replay.
 //!
-//! Selects the CLI mode and installs allocation measurement. Policy, storage and serving stay in
-//! their own modules. The executable does not provide a supported Rust SDK.
+//! This entry point selects the command and installs the allocation meter. The executable doesn't
+//! provide a supported Rust SDK.
 
 #[allow(
     unsafe_code,

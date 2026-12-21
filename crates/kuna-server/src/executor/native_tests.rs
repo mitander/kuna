@@ -1,4 +1,6 @@
-//! Actual-thread protocol schedules. Tests own stores, descriptors, wake sockets and all workers.
+//! Exercise the executor with real worker threads. Tests control when workers run and check which
+//! results reach the driver, including when a wake fails. Each test owns its store, descriptors,
+//! wake sockets and workers.
 
 use std::{
     fs,

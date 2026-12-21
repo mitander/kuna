@@ -1,4 +1,4 @@
-"""Opt-in paired Linux recovery and absent-GET measurements on private Unix sockets."""
+"""Compare startup and cache miss costs for two Linux builds over private Unix sockets."""
 
 import hashlib
 import json

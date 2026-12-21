@@ -1,4 +1,4 @@
-"""Check live recovery observations and compare only complete, retired pairs."""
+"""Check recovered files, hits and misses. Compare timings only after both servers exit."""
 
 import hashlib
 from collections.abc import Sequence

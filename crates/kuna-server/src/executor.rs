@@ -1,14 +1,16 @@
-//! Bounded native execution, independent of HTTP and Core mutation.
+//! Disk workers execute jobs without handling HTTP requests or changing Core metadata.
 //!
-//! The owner uses Engine's submit callback to offer a DiskJob. Acceptance reserves two return
-//! records, one Started and one Completed/Unknown, before a worker can own the job. Owner-side
-//! queue access uses only try_send and try_recv. A wake byte is a hint, never the authoritative
-//! outcome queue. Drain wake hints before the final outcome-queue check before polling, and use a
-//! finite poll timeout so a missing wake cannot hide work.
+//! The driver offers a `DiskJob` through Engine's submit callback. Before handing it to a worker,
+//! the executor reserves space for two events: `Started`, then `Completed` or `Unknown`. The driver
+//! uses only `try_send` and `try_recv` on the queues.
 //!
-//! Stop admission on any worker/delivery failure. Unknown retains Engine's credit, fence, pins and
-//! charges. The executor never retries it or manufactures failed I/O. Stop input, drain/apply known
-//! outcomes, then join returning workers. Neither Drop nor a deadline proves issued work retired.
+//! A wake byte tells the driver to check the event queue. Drain the wake socket, then check the
+//! queue again before polling. Use a finite poll timeout in case a wake never arrives.
+//!
+//! For an orderly shutdown, stop input, apply known results and join returning workers. Stop
+//! admission if a worker fails or can't deliver a result. The server aborts on `Unknown` rather
+//! than treating it as a failed operation or retrying it. Engine retains the credit and any fence,
+//! pins and charges. Neither `Drop` nor a deadline proves that issued work has finished.
 
 pub(super) mod work;
 

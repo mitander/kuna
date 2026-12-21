@@ -1,4 +1,4 @@
-"""Client observation records; dictionaries retain the existing evidence representation."""
+"""Describe build results, compiler probes and sccache statistics as typed dictionaries."""
 
 from typing import Literal, TypedDict, TypeGuard
 

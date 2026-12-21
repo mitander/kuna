@@ -1,5 +1,6 @@
-//! A large PUT competes with a smaller one for space reclaimed from the two initial values.
-//! No other upload can start during reclamation. Readers can still pin either candidate.
+//! A large PUT needs space from both initial values. A smaller PUT would fit after the first
+//! eviction but has to wait until reclamation ends. Readers can still pin a candidate until Engine
+//! fences its key for eviction.
 
 use kuna_core::Failure;
 use kuna_engine::{AdmissionProgress, AdmissionStart, OperationError, inspection::OperationPhase};

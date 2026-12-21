@@ -316,7 +316,7 @@ fn format_commands(mode: FormatMode, tools: &tools::Tools) -> Vec<(&'static str,
 
 fn check_documentation() -> Result<(), String> {
     run(
-        "Markdown links",
+        "Markdown links and diagrams",
         Command::new("python3").args(["-IB", "tests/kuna_tooling/markdown.py"]),
     )?;
     documentation::check(Path::new("."))?;

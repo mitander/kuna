@@ -1,7 +1,7 @@
-"""Capture an owned native fixture through the actual protected operator route.
+"""Fetch one authenticated /_inspect response through nginx and save it as JSON.
 
-The Rust worker fixture owns fault schedules and pumps the production owner. This helper only owns
-nginx/TLS/authentication and one bounded observation. It supplies no fault or metadata API.
+The Rust test injects the fault and runs the server's poll loop. This helper starts a temporary
+TLS gateway and checks that the operator request succeeds in under two seconds.
 """
 
 import json

@@ -1,8 +1,8 @@
-"""Check pinned writer builds and concurrent startup from two isolated client roots.
+"""Run the sccache checks from the prepared ripgrep checkout.
 
-The writer recipe is also used through the protected route. Workloads collect
-facts, the evidence checker owns independent expectations, and this module owns order
-and live fault observations. Completion follows retirement of all owned resources.
+Set KUNA_ARTIFACT_DIR to a fresh results directory. One worker builds ripgrep and tests interrupted
+uploads. A second worker joins only for simultaneous daemon startup. The run records completion
+after cleanup and independent checks of build outputs and HTTP traffic.
 """
 
 import hashlib

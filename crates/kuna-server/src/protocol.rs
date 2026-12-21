@@ -1,7 +1,9 @@
-//! HTTP/WebDAV parsing for the released client. Parsed requests still need cache admission.
+//! Parses HTTP requests for cached objects, inspection and the WebDAV operations used by sccache.
+//! Parsing a GET or PUT doesn't reserve any cache resources.
 //!
-//! Targets must match exact ASCII paths. They are not decoded into filesystem names. Framing is
-//! stricter than httparse's syntax. Responses close the connection, so pipelining is unsupported.
+//! Targets must match exact ASCII paths. The parser doesn't decode them into filesystem names.
+//! It enforces stricter framing than `httparse`. Responses close the connection, so pipelining is
+//! unsupported.
 
 use kuna_core::Key;
 

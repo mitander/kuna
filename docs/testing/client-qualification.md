@@ -1,9 +1,8 @@
 # Client qualification
 
-Can a cached build produce exactly the same files as a clean one? The Linux client suite builds
-ripgrep both ways and compares the outputs. A smaller compiler probe tests what happens when an
-upload stops halfway through. Neither test establishes
-[how long a whole build can wait during an outage](#whole-build-outage-qualification).
+The Linux client suite builds ripgrep with and without sccache and compares the compiler outputs. A
+smaller compiler probe checks that an interrupted upload leaves the local build intact. Neither test
+establishes [how long a whole build can wait during an outage](#whole-build-outage-qualification).
 
 ## Released client and fixture
 
@@ -25,9 +24,10 @@ finish before dependent roots are removed or the run reports completion.
 
 ## Test compiler caching with sccache
 
-For a first run, follow [Linux qualification](../TESTING.md#run-linux-qualification) in a fresh
-checkout. That command runs this suite. Already have a prepared fixture?
-[Rerun the client phase](#rerun-in-a-prepared-checkout) instead.
+For a first run, follow the
+[Linux qualification instructions](../TESTING.md#run-linux-qualification) for `client` in a fresh
+checkout. With a prepared fixture, you can
+[rerun just the client phase](#rerun-in-a-prepared-checkout).
 
 The writer builds ripgrep on cold and warm stores, then restarts with retained data and with an
 empty cache. A second client joins from its own checkout for the simultaneous startup check. Only
@@ -50,9 +50,9 @@ conflict is not publication: require the other worker's successful write of matc
 startup pair.
 
 The [client observer](../../tests/kuna_tooling/client/evidence.py) specifies which builds, artifacts
-and HTTP outcomes it expects. It doesn't ask the driver how many builds the driver ran. Change the
-scenario and the expectations together when changing the workload. Check the order of faults and
-physical effects while they happen.
+and HTTP outcomes it expects independently of the driver. When changing the workload, update the
+scenario and the expectations together. Check the order of faults and physical effects while they
+happen.
 
 ### Check failure and recovery
 

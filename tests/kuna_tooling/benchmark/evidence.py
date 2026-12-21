@@ -1,7 +1,8 @@
-"""Judge live HTTP measurements independently of workload dispatch and producer records.
+"""Check that the HTTP benchmark ran every required window and accounted for every request.
 
-The command supplies its existing observations after daemon retirement. Required
-repetitions and windows are expectations here, not a second saved-report format.
+The runner supplies the measurements after the servers exit. This module defines the expected
+windows and checks the repetition count independently of the scheduling code. It doesn't import
+the runner's record types or reload a saved report.
 """
 
 import re

@@ -1,7 +1,9 @@
-//! Private-write preparation, execution and settlement on Engine's shared operation lifecycle.
+//! The caller supplies the private file and its running hash. Engine copies the next chunk into a
+//! fixed buffer from its pool. The job owns the file and buffer without borrowing the request,
+//! connection or metadata records.
 //!
-//! The adapter supplies a single write syscall. This module owns buffer claims, retry, actual prefix
-//! accounting and hashing. No job borrows a request, connection buffer or metadata record.
+//! The adapter performs one write per call. The job retries interrupted calls and hashes only the
+//! bytes written. If a later call fails, the result includes both the byte count and the error.
 
 use std::io;
 

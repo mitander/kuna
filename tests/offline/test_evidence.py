@@ -1,4 +1,4 @@
-"""Challenge common identity and post-retirement completion independently of dispatch."""
+"""Check that missing phases, mismatched inputs and incomplete runs fail verification."""
 
 import shutil
 import unittest

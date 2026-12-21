@@ -1,8 +1,8 @@
 # Use Kuna with sccache
 
-Build twice with the same compiler, checkout path and flags. Between builds, take away Cargo's local
-outputs. If the second build reports compiler cache hits, you know sccache restored work that Cargo
-couldn't reuse on its own.
+Build the server twice with the same compiler, checkout path and flags. The example uses a separate
+Cargo target directory and cleans it between builds. That forces Cargo to request compilation again
+so you can measure reuse through sccache.
 
 > [!WARNING]
 > This integration is experimental. An unavailable backend can prevent sccache startup. Repeated
@@ -51,19 +51,18 @@ cargo build --locked --release --package kuna-server --bin kuna
 sccache --show-stats
 ```
 
-Check `Cache hits` for the second build. The first build populated the cache, and `cargo clean`
-removed the local outputs. Linking still runs. Binaries and procedural macros are among
-[sccache's Rust exceptions](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Rust.md). Stop the
-daemon when you're done:
+Check `Cache hits` for the second build. Linking still runs. Binaries and procedural macros are
+among [sccache's Rust exceptions](https://github.com/mozilla/sccache/blob/v0.18.0/docs/Rust.md).
+Stop the daemon when you're done:
 
 ```sh
 sccache --stop-server
 ```
 
-A hit shows reuse. Did it save time? In [one trial](DESIGN.md#why-sccache-remains-experimental),
-every eligible compilation hit and the full CI run still wasn't faster. Compare the whole build with
-an uncached one, and
-[check the outputs](testing/client-qualification.md#compare-outputs-and-observe-startup) too.
+In [one trial](DESIGN.md#why-sccache-remains-experimental), sccache restored all 108 eligible
+compilations without reducing total CI time. To measure the effect on your build, compare elapsed
+time and [outputs](testing/client-qualification.md#compare-outputs-and-observe-startup) with an
+uncached build.
 
 If a second worker gets misses, check compiler-visible paths as well as flags. sccache includes
 paths in its keys, so two checkouts of the same commit can miss each other.

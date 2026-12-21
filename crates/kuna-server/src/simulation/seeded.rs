@@ -1,14 +1,14 @@
-//! Seeded scheduling, modeled execution and independent expectations for one bounded history.
+//! Replay a sequence of cache operations from a seed. `Selection` makes the random draws common
+//! to every event. `History` makes any additional draws inside the selected branch and runs the
+//! operation through Engine. Changing the draw order changes the replay.
 //!
-//! Selection keeps scheduler policy and its unconditional RNG draws together. History applies the
-//! selected operation through production Engine jobs. Model retains expected values and owners
-//! separately from those jobs, then checks them after every event. Conditional RNG draws stay in
-//! selected operation branches. Publication execution, notification and application are separate
-//! choices, as are read-close and pressure eviction turns.
-//! Every explored prefix also has a bounded fair settlement tail.
+//! For publication, read close and eviction under pressure, the scheduler can run a job, report
+//! its result and apply it in separate turns. `Model` tracks expected values and resource owners
+//! independently of those jobs and checks them after every event. After each explored prefix,
+//! pending work gets round-robin turns to settle within a fixed event budget.
 //!
-//! Semantic version digests do not claim body-integrity coverage. Fixed read histories use literal
-//! bytes and published digest vectors instead.
+//! The digests here identify versions. The fixed read tests use literal bytes and published
+//! digest vectors to check body integrity.
 
 mod oracle;
 mod pressure;

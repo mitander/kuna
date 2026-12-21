@@ -74,8 +74,102 @@ class MarkdownTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"")
         self.assertEqual(
             result.stderr,
-            b"failed   Markdown links\n  'README.md:1: missing path: gone\\x1b[2J.md'\n",
+            b"failed   Markdown links and diagrams\n  'README.md:1: missing path: gone\\x1b[2J.md'\n",
         )
+
+    def test_diagrams_allow_event_markers_branches_and_exactly_eighty_columns(self) -> None:
+        self.readme.write_text(
+            """```text diagram
+      start   done
+read  ──┴───────╯ → old
+write   ╰───────╯ → new
+wait      ┄┄┄┄┄┄╯ → new
+```
+
+~~~~text diagram
+A → gate → yes → B
+         → no  → C
+~~~~
+"""
+        )
+        self.archive.write_text("```text diagram\n" + "a" * 76 + " → b\n```\n")
+        self.assertEqual(check(self.root), [])
+
+    def test_short_routes_and_alternatives_preserve_full_route_columns(self) -> None:
+        self.readme.write_text(
+            """```text diagram
+A → x → y
+      → z
+B → z
+C → x → y
+```
+```text diagram
+A → x → y
+B → z
+C → x  → y
+```
+"""
+        )
+        self.assertEqual(check(self.root), ["README.md:10:8: diagram: expected arrow in column 7"])
+
+    def test_shifted_routes_and_events_report_columns_without_skipping_links(self) -> None:
+        self.readme.write_text(
+            """# Guide
+```text diagram
+A → one → data
+B → two  → inspection
+```
+```text diagram
+    done
+A ────╯ → ready
+B ┄┄┄╯ → ready
+```
+[Missing](gone.md)
+"""
+        )
+        self.assertCountEqual(
+            check(self.root),
+            [
+                "README.md:4:10: diagram: expected arrow in column 9",
+                "README.md:9:6: diagram: center ╯ under an event",
+                "README.md:11: missing path: gone.md",
+            ],
+        )
+
+    def test_diagram_rules_apply_only_to_marked_fences(self) -> None:
+        self.readme.write_text(
+            "```text\n\t┌─ inconsistent -> output\n```\n"
+            "````markdown\n```text diagram\n←\n```\n````\n"
+            "```sh\n# →\n```\n"
+        )
+        self.assertEqual(check(self.root), [])
+
+    def test_diagram_rejects_broken_strokes_and_ambiguous_columns(self) -> None:
+        for row, problem in (
+            ("a\t→ b", "spaces instead of tabs"),
+            ("a" * 77 + " → b", "exceeds 80 columns"),
+            ("a -> b", "use → for arrows"),
+            ("a ─► b", "unsupported character"),
+            ("a → 中", "unsupported character"),
+            ("a ──→ b", "leave space around →"),
+            ("a →b", "leave space around →"),
+            ("  → b", "unaligned alternative"),
+            ("a → b\n   → c", "unaligned alternative"),
+            ("a ─┬─ b\n   ╰─ → c", "unsupported character"),
+            ("a to b", "expected a left-to-right path"),
+            ("a → b ──", "start a timeline with event labels"),
+            ("    end\na ───╯  → b", "one space around timeline arrows"),
+            ("    end\na ───╯ →  b", "one space around timeline arrows"),
+            ("    end\na ── ─╯ → b", "disconnected stroke"),
+            ("    end\na ─┄─╯ → b", "disconnected stroke"),
+            ("    end\na ───┴ → b", "disconnected stroke"),
+            ("    end   later\na ───╯ → b", "event has no marker"),
+        ):
+            with self.subTest(row=row):
+                self.archive.write_text(f"```text diagram\n{row}\n```\n")
+                (error,) = check(self.root)
+                self.assertTrue(error.startswith("xtask/src/package/README.md.in:"), error)
+                self.assertIn(problem, error)
 
     def test_fenced_heading_does_not_replace_the_archive_installation_anchor(self) -> None:
         (self.root / "docs/guide.md").write_text("# Install\n~~~sh\n# Start\n~~~\n")

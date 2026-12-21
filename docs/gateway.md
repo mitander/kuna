@@ -1,25 +1,23 @@
 # Why the gateway has two nginx processes
 
-A client is uploading a file. Someone else connects to inspect the cache. Should checking the second
-client's password stop the first client's upload?
+A synchronous bcrypt check blocks the nginx worker's event loop. If that worker is forwarding an
+upload, the transfer pauses while its inactivity timer keeps running. Adding workers doesn't prevent
+a password check from delaying other requests on the same worker.
 
-A synchronous bcrypt check on the forwarding loop does just that. The clock on the upload's
-inactivity timeout keeps ticking. More mixed workers would still let a check delay every upload on
-the same worker. In this checkout one unprivileged nginx process streams requests and a second
-checks credentials. They share a service identity, not an event loop. This separates scheduling, not
-privileges.
+In this checkout, one nginx process forwards requests and a second checks credentials. Both run
+under the same unprivileged account, but each has its own event loop.
 
-```text
-                         ┌─ check.sock ────→ verifier (decision only)
-cache TLS ─────┐         │
-               ├→ gateway ├─ data.sock ─────→ Kuna: GET / PUT / PROPFIND / MKCOL
-operator TLS ──┘         └─ operator.sock ─→ Kuna: GET /_inspect[?slot=N]
+```text diagram
+cache TLS      → data.sock     → cache operations
+operator TLS   → operator.sock → inspection
+both listeners → check.sock    → verifier (decision only)
 ```
 
-The gateway terminates TLS. The verifier and Kuna listen only on private Unix sockets. Both backend
-sockets reach the same metadata owner. The [operator guide](protected-access.md) covers setup on
-Debian 13 x86-64 with local ext4 SSD storage. The [0.1.0 release](releases/0.1.0.md) uses one nginx
-process instead.
+The gateway terminates TLS. Both listeners ask the same verifier for a decision. The gateway
+forwards authorized cache requests and `GET /_inspect[?slot=N]` to separate backend sockets on the
+same coordinator. All three sockets are private Unix sockets. The
+[operator guide](protected-access.md) covers setup on Debian 13 x86-64 with local ext4 SSD storage.
+The [0.1.0 release](releases/0.1.0.md) uses one nginx process instead.
 
 ## What the gateway waits for
 
@@ -126,7 +124,7 @@ the preparer. Its success must precede sandbox setup, which needs `/run/kuna` to
 `Requisite=` won't start an inactive preparer. An ordinary start can't recreate a missing directory
 or turn a failed boot check into a repair.
 
-Why a separate unit? systemd's
+The preparer uses an exclusive `mkdir` because systemd's
 [`RuntimeDirectory=`](https://manpages.debian.org/trixie/systemd/systemd.exec.5.en.html) can
 recursively change ownership on a mismatch and normally removes the directory at stop. Even a
 `tmpfiles.d` directory rule with create-only mode, user and group can

@@ -1,7 +1,8 @@
-//! Shared owned-job envelope and credit lifecycle for all disk work.
+//! Every disk job has an operation ID and holds a credit from preparation until rollback or
+//! application of its result. Neither dequeuing the job nor reporting completion frees the credit.
 //!
-//! Operation-specific payloads execute I/O and apply metadata. This owner handles identity,
-//! submission, notification and release without freeing credits at dequeue or completion delivery.
+//! This module checks identities and tracks submission and notifications. Each kind of job defines
+//! how to perform its I/O and apply the result to metadata.
 
 use kuna_core::{EntryId, Key};
 

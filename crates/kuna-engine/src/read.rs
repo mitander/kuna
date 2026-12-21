@@ -1,8 +1,9 @@
-//! Owned read-open, bounded verification and streaming on the shared operation lifecycle.
+//! A read pins one version before opening its file. Jobs verify the entire value in bounded chunks
+//! before streaming can begin. Each job uses its own resources without borrowing request buffers.
 //!
-//! A read keeps its Core pin through failed I/O and error responses. Cancellation of pending work
-//! suppresses delivery, but returns the owner for close preparation and application. Executors
-//! never borrow request buffers. Streaming is possible only after complete-value verification.
+//! The pin survives I/O errors and error responses. Cancellation stops delivery to the client.
+//! For an issued job, the caller must still apply the result, pass the returned read to
+//! [`Engine::prepare_close`] and apply any resulting close completion.
 
 use std::io;
 

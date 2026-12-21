@@ -1,7 +1,8 @@
-"""Check a running qualification's observations independently of its producers.
+"""Match a run's results to the selected phases, source, executable and configuration.
 
-This is part of execution, not a public saved-report certification interface.
-The coordinator owns command outcomes and calls this before reporting success.
+The coordinator checks command outcomes and calls this module before reporting success. These
+checks specify the required phases independently of the runner. They can't certify a saved report
+on its own.
 """
 
 from collections.abc import Mapping

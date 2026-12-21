@@ -4,12 +4,12 @@ A worker has just replaced a file. The directory names the new version. The in-m
 describes the old one. If a GET opened the file now, it could check the new bytes against the old
 checksum.
 
-Kuna lets disk workers change files, but only one thread decides what a new reader can open. It
-holds off new opens for that key until it has applied the rename result. A reader that already
-opened the old file can keep going. So can work on other keys if there are resources to spare.
+Disk workers change files, but a single coordinator decides what a new reader can open. It delays
+new opens for that key until it has applied the rename result. A reader that already opened the old
+file can finish the download. Requests for other keys can proceed if resources are available.
 
-A request, a disk operation and a file can all have different lifetimes. Ending one doesn't end the
-other two.
+The request, the disk operation and the file have separate lifetimes. A write can finish after the
+driver cancels an upload. The private file still counts against capacity until cleanup succeeds.
 
 - **Follow a value:** [publication](#how-a-put-becomes-visible) →
   [replacement and eviction](#reads-replacement-and-eviction) →
@@ -31,13 +31,16 @@ The next GET returned those 2,275 bytes with HTTP 200.
 [sccache 0.18.0](https://github.com/mozilla/sccache/tree/v0.18.0) rejected the archive, recompiled
 and repaired it. The build recovered because the _client_ caught the error.
 
-Kuna doesn't need to recognize a broken compiler archive to keep an unfinished upload out of a GET.
-Each upload starts in a private file. The server knows exactly how many bytes to expect.
+The server can prevent a partial upload from reaching readers without knowing the archive format. It
+writes each upload to a private file and checks the byte count against the declared length.
 
-```text
-cancellable    reserve → create private file → write declared body → seal → prepare
-                                          executor accepts publication
-must settle    write final envelope → rename → close → apply success → reply 201
+Sealing the upload doesn't commit the replacement. The driver can still cancel until the executor
+accepts the publication job. After acceptance the coordinator needs the outcome, even if the client
+has disconnected.
+
+```text diagram
+seal → prepare → submit → refused  → retry or roll back
+                        → accepted → wait for the outcome
 ```
 
 1. **Reserve.** Check the path, framing and length. Claim an upload slot, a new entry and space for
@@ -51,12 +54,11 @@ must settle    write final envelope → rename → close → apply success → r
 3. **Seal and submit.** Once exactly the declared body has been written, seal the upload with its
    digest. The key and declared length haven't changed. Preparing publication blocks conflicting
    work on the key. If the executor refuses the job, the driver gets it back unissued. Once the
-   executor accepts it, `cancel_upload` refuses cancellation. Acceptance doesn't tell us whether the
-   rename will succeed.
+   executor accepts it, `cancel_upload` refuses cancellation. The rename can still fail.
 4. **Publish.** A worker writes the final envelope, renames the file over the object's name and
    closes the descriptor. The coordinator applies the result before allowing another open,
-   publication or eviction for that key. Only applied success earns a 201. By then the client may be
-   gone.
+   publication or eviction for that key. The server sends 201 only after the coordinator applies a
+   successful result. By then the client may have disconnected.
 
 ### Follow a PUT in the source
 
@@ -91,15 +93,16 @@ upload instead. Once the executor accepts publication, even an expired request c
 Closing the client socket isn't a cancellation request. Once the driver has the full body, it can
 still submit publication before the deadline even if the client has disconnected.
 
-When the driver cancels a receiving or ready upload, its slot is available immediately. Its **full
-reservation** moves to garbage. Reusing the slot is safe because a late write carries the old
-generation and offset. Reusing the disk space is a different matter: the file can still exist and a
-worker can still hold its descriptor.
+When the driver cancels a receiving or ready upload, the **full reservation** moves to garbage, even
+if the worker has written only part of the body.
 
-```text
-request:  cancel → reuse slot with a new generation
-file:     charge as garbage → settle I/O → close → unlink → reap
-```
+| Resource                     | Available for reuse                                      |
+| ---------------------------- | -------------------------------------------------------- |
+| Upload slot                  | Immediately, with a new generation                       |
+| Entry slot and charged bytes | When the coordinator applies a successful cleanup result |
+
+Engine records the upload generation and offset when it prepares a write. A late result can't
+advance a new upload in the same slot, but the worker can still hold the old file open.
 
 The driver can roll back an unissued publication. Once accepted, a known success turns the
 reservation into stored bytes and a known failure leaves garbage. Cleanup can reclaim garbage only
@@ -117,22 +120,24 @@ rename error, the worker reports `Unknown`. The server aborts without retrying, 
 PUT or reclaiming either version. [Recovery](#storage-ownership-and-recovery) checks the file
 actually named on disk and rebuilds its charge.
 
-Try [reusing a slot with seven bytes still in flight](testing/simulation.md#capture-a-checkpoint).
-The new upload mustn't get seven bytes of free progress.
+The [cancellation example](testing/simulation.md#capture-a-checkpoint) reuses the upload slot with
+seven bytes still in flight. When that write finishes, the new upload's `written_bytes` stays at
+zero.
 
 ## Reads, replacement and eviction
 
 ### Replacement with an active reader
 
-Suppose a GET has opened a 1 KiB value A, and a PUT replaces it with a 2 KiB value B. Each file has
-a 48-byte envelope. With enough free capacity and no other work:
+GET 1 opens A (1 KiB) and a PUT replaces it with B (2 KiB). Each file also has a 48-byte envelope.
+The table shows what GET 2 would see if it arrived at each point, assuming enough free capacity and
+no other work.
 
-| Point                                           | New GET sees | Existing GET holds | Reserved bytes | Stored bytes |
-| ----------------------------------------------- | ------------ | ------------------ | -------------: | -----------: |
-| B is private, before publication preparation    | A            | A                  |          2,096 |        1,072 |
-| Rename succeeded, result not yet applied        | Waits        | A                  |          2,096 |        1,072 |
-| Publication applied                             | B            | A                  |              0 |        3,168 |
-| Last reader of A closes and its pin is released | B            | Nothing            |              0 |        2,096 |
+| Point                                    | GET 1 holds | GET 2 sees | Reserved bytes | Stored bytes |
+| ---------------------------------------- | ----------- | ---------- | -------------: | -----------: |
+| B reserved, publication not yet prepared | A           | A          |          2,096 |        1,072 |
+| Rename succeeded, result not yet applied | A           | Waits      |          2,096 |        1,072 |
+| Publication applied                      | A           | B          |              0 |        3,168 |
+| Engine releases GET 1's pin after close  | Nothing     | B          |              0 |        2,096 |
 
 A **pin** keeps a version in the accounts. The open descriptor keeps that version's bytes accessible
 after rename. The coordinator takes the pin and blocks conflicting changes until it applies the
@@ -151,21 +156,49 @@ writer.
 
 ### GET verification
 
-A successful download takes **two passes** over the body. First it checks the envelope's digest and
-length against the pinned metadata and hashes the entire body, including an empty body, before
-sending HTTP 200. Then it streams from the same descriptor. The extra read catches damaged files
-before a success response without allocating an object-sized buffer.
+A successful download takes **two passes** over the body using the same descriptor. The server
+checks the envelope's digest and length against the pinned metadata and hashes the entire body,
+including an empty body, before sending HTTP 200. For a body with two chunks, A and B, the server
+finishes hashing B and sends the response headers before it reads A again.
 
-This assumes no external writers. Verification can't prevent a hardware or transmission error on the
-second pass. [Clients](client.md#read-before-generating) still have to check that the whole response
-arrived.
+```text diagram
+Pass 1                             Headers    Pass 2
+hash A → hash B → digest matches → send 200 → read A → send A → read B → send B
+```
+
+Reading twice lets the server detect corruption before replying without holding the entire object in
+memory. This assumes no external writers. Verification can't prevent a hardware or transmission
+error on the second pass. [Clients](client.md#read-before-generating) still have to check that the
+whole response arrived.
 
 ### Admission and eviction
 
-A full cache can reject every PUT quickly and still be useless. Eligible reads, reserved uploads,
-result application and cleanup must get bounded turns while new requests compete for space. The
-[sustained trial](testing/measurements.md#run-the-sustained-capacity-trial) measures successful
-reads, replacements and new writes under churn.
+While new uploads compete for space, the server must keep giving other work bounded turns. That
+includes serving reads, processing uploads that already have reservations, applying disk results and
+cleaning up files. The [sustained trial](testing/measurements.md#run-the-sustained-capacity-trial)
+measures successful reads, replacements and new writes under churn.
+
+Even if every PUT succeeds, a worker can miss on every GET. Start with an empty store that fits two
+of three equal-sized files. Request A, B and C in order, one at a time, and publish each miss.
+
+| Request | GET  | PUT evicts | After PUT, oldest first |
+| ------- | ---- | ---------- | ----------------------- |
+| A       | Miss | None       | A                       |
+| B       | Miss | None       | A, B                    |
+| C       | Miss | A          | B, C                    |
+| A       | Miss | B          | C, A                    |
+| B       | Miss | C          | A, B                    |
+| C       | Miss | A          | B, C                    |
+
+Once the store fills, each PUT evicts the **next** file the worker will request. Every pass ends
+with B and C in the store and A due next.
+
+Ownership rules decide **which files are safe to remove**. The eviction policy chooses among them.
+In this example, [room for one more file](configuration.md#which-limit-evicted-my-file) breaks the
+cycle. When the working set won't fit,
+[compare policies](testing/measurements.md#compare-useful-work-at-capacity) by what workers can
+reuse before the next eviction. Only the client knows which results still apply and what they'd cost
+to regenerate.
 
 #### When all upload workers stall
 
@@ -209,10 +242,23 @@ necessary unlinks. No reservation or private file exists during reclamation. The
 deadline holds throughout.
 
 Eviction isn't transactional. Cancellation rolls back an unissued victim. An issued unlink retains
-its credit, fence and admission claim until application. A known unlink failure retains the victim
-and its charge and ends the attempt. An unknown result keeps all outstanding obligations. Pins,
-conflicts, unavailable identities, the scan limit or the deadline can defeat admission after
-successful evictions.
+its credit, fence and admission claim until application.
+
+In this [admission test](../crates/kuna-engine/src/admission/tests.rs), six files of 49 bytes each
+fill a 294-byte store. A PUT needs 98 bytes including its envelope. A second PUT needs just 49. Even
+after the first eviction frees enough for the smaller PUT, it can't spend that space while the
+larger request still has an unlink pending.
+
+| Event                                             | Stored bytes | Reserved bytes | Smaller PUT |
+| ------------------------------------------------- | -----------: | -------------: | ----------- |
+| First eviction applied, second unlink issued      |          245 |              0 | Must wait   |
+| Larger PUT cancelled after second unlink succeeds |          245 |              0 | Must wait   |
+| Engine records the result                         |          245 |              0 | Must wait   |
+| Engine applies the result, smaller PUT retries    |          196 |             49 | Admitted    |
+
+A known unlink failure retains the victim and its charge and ends the attempt. An unknown result
+keeps all outstanding obligations. Pins, conflicts, unavailable identities, the scan limit or the
+deadline can defeat admission after successful evictions.
 
 ## Coordination and resource ownership
 
@@ -220,34 +266,32 @@ successful evictions.
 
 ### One coordinator for the server and simulator
 
-```text
-HTTP driver or simulator → kuna-engine → kuna-core
-                               │              visibility, pins, charges
-                          owned jobs
-                               ↓
-                     real or modeled I/O
-                               │
-                          completions → back to Engine for application
+The HTTP driver and the simulator each use their own instance of Engine to change Core. The driver
+sends jobs to disk workers. The simulator runs the same jobs against a model of the disk. In both
+cases Engine applies the completion.
+
+```text diagram
+HTTP driver → Engine → Core
+simulator   → Engine → Core
 ```
 
 [`kuna-core`](../crates/kuna-core/src/lib.rs) owns the entry, upload and reader pools. Its
-transitions don't allocate, call the OS, read a clock or draw random numbers.
-[`kuna-engine`](../crates/kuna-engine/src/lib.rs) privately owns Core.
-[`kuna-server`](../crates/kuna-server/src/server.rs) supplies the HTTP driver, workers, filesystem
-adapter and diagnostics. It can inspect Core facts but has no mutable path around Engine. These are
-internal Rust interfaces, not an SDK.
+transitions track visibility, pins and storage charges without allocating, calling the OS, reading a
+clock or drawing random numbers. [`kuna-engine`](../crates/kuna-engine/src/lib.rs) privately owns
+Core. [`kuna-server`](../crates/kuna-server/src/server.rs) supplies the HTTP driver, workers,
+filesystem adapter and diagnostics. It can inspect Core facts but has no mutable path around Engine.
+These are internal Rust interfaces, not an SDK.
 
-That split gives a test control over something that's hard to time on a real machine. Let a rename
-succeed. Hold its completion. Try to open the renamed key, then an unrelated one. The
-[simulator](testing/simulation.md#model-the-intervals-another-operation-can-observe) calls the same
-preparation, submission and completion methods as the server. There's no second coordinator guessing
-what production would allow.
+The [simulator](testing/simulation.md#model-the-intervals-another-operation-can-observe) can pause
+after a successful rename but before the coordinator receives the result. A test can then check that
+a new open on the renamed key waits while an unrelated key remains accessible. The simulator uses
+the same Engine methods as the server to prepare, submit and complete jobs.
 
-Sharing the coordinator would make for a terrible test if we also asked it for the expected answer.
-The simulator tracks
-[expected values and owners independently](../crates/kuna-server/src/simulation/seeded/oracle.rs).
-[Native tests](../crates/kuna-server/src/server/native_tests.rs) check things a model can't observe,
-including inode identity and lock lifetime.
+The simulator derives
+[expected values and owners](../crates/kuna-server/src/simulation/seeded/oracle.rs) from the history
+it generated. Deriving them from Engine's own records could hide an error such as a pin on the wrong
+file. [Native tests](../crates/kuna-server/src/server/native_tests.rs) check what the model can't
+observe, including inode identity and lock lifetime.
 
 A job owns what its worker needs: a file, hash state, buffer or immutable value description. Setup
 can create a file, publication takes a sealed file and cleanup needs only an entry identity.
@@ -271,10 +315,14 @@ saturate rather than wrap.
 
 ### Namespace fences
 
-A fence excludes conflicting changes to one key. It spans **application**, not just the syscall:
+A fence blocks conflicting operations on one key. Engine claims the fence when it prepares the job,
+before the driver submits it. Here a GET arrives before the rename. Even after the worker reports
+success, the GET waits for Engine to **apply the result** and update the index.
 
-```text
-prepare → issue → change filesystem → return result → apply metadata → release fence
+```text diagram
+      job prepared     file renamed    result reported   result applied
+Fence       ╰─ held ─────────┴────────────────┴─────────────────╯ → released
+GET              wait ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄╯ → can open
 ```
 
 Engine uses the pending operation record itself as the fence. Its generation-checked entry supplies
@@ -284,11 +332,10 @@ candidates against them. A fenced candidate costs a visit but no new credit. Dir
 with no eligible entry reports Busy if it encountered a fence, otherwise None (including
 all-pinned). An admission can skip a fenced candidate and keep scanning.
 
-Read-open, publication, eviction and private descriptor close hold a fence. Preparation claims it.
-Rollback of unissued work or application of a known outcome releases it. Successful unlink that
-hasn't been applied still holds the fence and charge. Failed unlink keeps the entry charged. A
-healthy value stays visible and a corrupt value stays hidden. An unknown result can't be retried as
-a known failure.
+Read-open, publication, eviction and private descriptor close hold a fence. Rolling back unissued
+work or applying a known outcome releases it. Successful unlink that hasn't been applied still holds
+the fence and charge. Failed unlink keeps the entry charged. A healthy value stays visible and a
+corrupt value stays hidden. An unknown result can't be retried as a known failure.
 
 A GET that encounters a fence waits in its connection slot without taking a pin or credit. The
 driver retries on a later turn within the original deadline. A client can close its write half after
@@ -371,13 +418,15 @@ Unknown names, open failures, enumeration and I/O errors stop startup.
 enumeration error from end of directory. Recovery can allocate within its record limit. Never serve
 from a partially recovered index.
 
-Why read every body before listening? Deferring hashes to GET would start serving sooner but leave
-unread corruption occupying capacity. Every retained file would still need a charge at startup. Kuna
-verifies eagerly. If a file becomes corrupt during service, hiding it doesn't release its pathname
-or charge. Replacement retires it just like a live value. Otherwise, once its readers close, the
-bounded cleanup sweep rechecks the incarnation and uses the ordinary eviction fence to unlink it. A
-failed unlink keeps the charge for another sweep. A late failure on an already replaced descriptor
-never authorizes removing the new name.
+Verifying every body delays startup. Deferring verification until the first GET would leave corrupt
+files occupying capacity indefinitely if nobody reads them. The server would still have to account
+for every retained file at startup.
+
+If a file becomes corrupt during service, hiding it doesn't release its pathname or charge.
+Replacement retires it just like a live value. Otherwise, once its readers close, the bounded
+cleanup sweep rechecks the incarnation and uses the ordinary eviction fence to unlink it. A failed
+unlink keeps the charge for another sweep. A late failure on an already replaced descriptor never
+authorizes removing the new name.
 
 **Process-crash recovery is not power-loss durability.**
 [Rename](https://man7.org/linux/man-pages/man2/rename.2.html) preserves an existing reader's open
@@ -581,11 +630,10 @@ HTTP exposes no fault injection, mutation or rollback controls.
 
 ## Protected cache and operator access
 
-Why give inspection its own socket? Clients can fill every data slot before sending a single
-complete header. That's a bad time to lose the one request that could tell you what's wrong. The
-[protected gateway](gateway.md) sends cache traffic and inspection to separate Unix sockets. Both
-reach the same metadata owner. A second nginx process checks credentials without blocking the
-forwarding loop.
+Clients can fill every data slot before sending a single complete header. On a shared listener, that
+also prevents an operator from inspecting the stalled requests. The [protected gateway](gateway.md)
+routes inspection to a separate Unix socket with its own connection slots. Both sockets reach the
+same coordinator. A second nginx process checks credentials without blocking the forwarding loop.
 
 <a id="installed-boot-and-restart"></a>
 <a id="proxy-transport-choices"></a>

@@ -1,4 +1,5 @@
-//! Descriptor retirement on the shared credit lifecycle. Physical close precedes pin release.
+//! A worker closes the descriptor. Engine releases the operation credit and any reader pin only
+//! when it applies the close result. A read that never acquired a descriptor needs no close job.
 
 use kuna_core::{EntryId, ReaderId};
 

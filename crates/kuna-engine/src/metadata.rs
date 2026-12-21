@@ -1,7 +1,9 @@
-//! Immutable metadata observations and direct upload admission/startup recovery transitions.
+//! These methods inspect Core metadata and let callers reserve, seal and cancel uploads without
+//! performing I/O. [`Engine::begin_upload`] never evicts. Looking up a key doesn't pin the file.
+//! Use Engine jobs to open or evict it.
 //!
-//! File-owning reads and eviction settle through Engine jobs, not metadata compatibility methods.
-//! Recovery reconstructs verified complete values only during exclusive startup.
+//! Only startup recovery can restore a complete, verified value directly. It requires exclusive
+//! access to the store.
 
 use kuna_core::{
     Config, Digest, EntryDescription, EntryId, Failure, Key, ReaderDescription, ReaderId,

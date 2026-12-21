@@ -1,12 +1,13 @@
 # Disk jobs and the HTTP driver
 
-An upload times out. Once the driver closes the connection it can reuse the slot. It can't reuse a
-buffer a worker is still writing from. And if the worker has already renamed the file, the driver
-has an index to update even though there's nobody left to tell.
+When an upload times out, the HTTP driver can reuse the connection slot as soon as it closes the
+socket. A disk worker may still be writing from the upload's buffer. If the worker has already
+renamed the file, the coordinator still has to update the index, even though the client won't get a
+reply.
 
 [Engine](DESIGN.md#one-coordinator-for-the-server-and-simulator) tracks disk operations separately
-from requests. Follow [a publication](DESIGN.md#follow-a-put-in-the-source) for the value a GET
-sees. This page follows the resources that make the operation possible.
+from requests so the driver can match each result to the right job after a disconnect. To see when a
+replacement becomes visible to a new GET, [follow a PUT](DESIGN.md#follow-a-put-in-the-source).
 
 ## Operation credits and buffers
 
@@ -23,18 +24,27 @@ verification and streaming also need a buffer. Setup, open, publication, close a
 rejected submission returns the exact job in `Preparing`. Rollback restores its resources without
 applying bytes. Receiving a completion alone restores neither credit nor buffer.
 
-Consider a slow download. A verification job takes the descriptor, hash state and buffer. After
-verification, a streaming job returns a chunk. The driver copies it into the connection's output
-buffer. That extra copy lets the disk buffer go back to work while the client takes its time reading
-the first chunk.
+During a GET, a verification job takes the descriptor, hash state and buffer. After verification, a
+streaming job returns a chunk. The driver copies it into the connection's output buffer. The extra
+copy frees the disk buffer for another job even if the client reads slowly.
 
-If the client leaves, `apply_read` still returns the pin and descriptor to the driver. The worker
-closes the descriptor. Only `apply_close` releases the pin. The
-[native close test](../crates/kuna-server/src/server/native_tests/workers.rs) stops the worker
-**after the descriptor has closed** and checks that the pin, credit and old version's storage charge
-are all still held. An unissued open or a failed read without a descriptor can release its pin
-without a close job. Private close [fences the key](DESIGN.md#namespace-fences) until applied. Read
-close needs only its pin for protection.
+If the client leaves, `apply_read` still returns the pin and descriptor to the driver. A worker
+closes the descriptor, but only `apply_close` releases the pin and the close job's credit.
+
+The [native close test](../crates/kuna-server/src/server/native_tests/workers.rs) pauses that worker
+while a PUT replaces `old` with `newer`. With their 48-byte envelopes the files cost 51 and 53
+bytes. The old file still counts against capacity after the worker closes it. Engine releases the
+charge when it applies the result.
+
+| After replacement        | Old descriptor | Old reader pins | Free credits | Stored bytes |
+| ------------------------ | -------------- | --------------: | -----------: | -----------: |
+| Worker about to close    | Open           |               1 |            7 |          104 |
+| Worker closed the file   | Closed         |               1 |            7 |          104 |
+| Engine applied the close | Closed         |               0 |            8 |           53 |
+
+An unissued open or a failed read without a descriptor can release its pin without a close job.
+Private close [fences the key](DESIGN.md#namespace-fences) until applied. Read close needs only its
+pin for protection.
 
 ## HTTP continuations and passive maintenance
 
@@ -58,9 +68,9 @@ rather than picking more victims while draining completions.
 
 ### When all upload workers stall
 
-If every worker is stuck writing private files, admitting one more PUT can cost a perfectly good
-cached value without getting the new upload any closer to disk. The driver checks for that situation
-**before** asking Engine to [make room](DESIGN.md#making-room-for-a-put).
+If the disk workers stall, a PUT can trigger an eviction and still time out before writing any of
+its own bytes. The driver checks for stalled workers **before** asking Engine to
+[make room](DESIGN.md#making-room-for-a-put).
 
 An eligible PUT waits in its data slot if **every** worker has been executing its current private
 setup or body write for at least 2,000 ms. The driver measures from applying `Started` until it
@@ -82,8 +92,9 @@ distinguish a stalled job from a long queue.
 
 A stalled disk write can look like a
 [proxy timeout](testing/measurements.md#how-a-storage-stall-produced-two-put-504s). Once the socket
-fills, nginx can't forward another byte. Reading ahead gives the sender another chance to make
-progress. Read too soon and the buffer can fill long before the sender needs that chance.
+fills, nginx can't forward another byte. Reading ahead frees socket space so nginx can resume
+sending. If the driver reads ahead immediately, it can exhaust the allowance well before the
+inactivity timeout.
 
 A PUT can read ahead after 1,500 ms of waiting for stalled workers before admission, or after a
 private setup or body write has been pending that long **including queue time**. Each wait starts

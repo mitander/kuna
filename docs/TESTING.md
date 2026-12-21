@@ -1,9 +1,9 @@
 # Testing
 
-A successful GET tells you which bytes arrived. It doesn't tell you whether Kuna leaked the
-descriptor, released the wrong reader's pin or counted the old version as free space too soon. Those
-are different tests. Use the [check table](#required-checks-for-a-change) for the commands. To
-decide where a regression belongs, see [what the tests establish](#what-the-tests-establish).
+Use the [check table](#required-checks-for-a-change) to find the commands for your change. Add
+regression tests [where the failure is visible](#what-the-tests-establish). A GET can return the
+right bytes even if the server leaks a descriptor, releases the wrong reader's pin or counts the old
+version as free space too soon.
 
 Run checkout commands from the repository root after [setup](DEVELOPMENT.md#setup). If you're
 reading someone else's result, [check what they ran](testing/evidence.md#read-completed-results)
@@ -36,8 +36,9 @@ Changes to `tests/kuna_tooling/http_wire.py` require both benchmark and protecte
 share that request path. A benchmark workload change alone doesn't require a protected run. Finish
 with the required checks and review on the source or binary you intend to merge.
 
-For documentation, [check links and rustdoc](DEVELOPMENT.md#check-documentation), then verify any
-changed examples against their expected output. For quick-start or capacity changes, also run the
+For documentation, [check links, diagrams and rustdoc](DEVELOPMENT.md#check-documentation). Check
+the order of events in diagrams against the implementation and verify changed examples against their
+expected output. For quick-start or capacity changes, also run the
 [README tests](DEVELOPMENT.md#check-documentation). They check the startup defaults, example URLs,
 values and the replacement's byte charge against the actual file. The executable suite checks
 recovery after restart separately. Before release, follow the operator links in the unpacked
@@ -92,32 +93,36 @@ requirements separately on the target host.
 
 ## Independent expectations
 
-Don't ask the code that picked a victim which value should survive. Derive the expected inventory
-from the workload, not the operations that happened to complete. Share configuration and transport,
-not production answers.
+Derive the expected values from the workload, independently of the server's eviction code and the
+operations that happened to complete. Tests can share configuration and transport with the server.
 
-Try a plausible wrong answer. Swap two versions of equal length. The byte total still balances. Does
-your test notice?
-[Feeding the checker a forged observation](testing/evidence.md#keep-acceptance-independent-of-the-workload)
-tests the checker.
-[Mutating the implementation](testing/diagnostics.md#challenge-accounting-and-ownership-tests) can
-separately show the mistake is reachable.
+For example, swapping two versions of equal length leaves the byte count unchanged. Give the
+[checker](testing/evidence.md#keep-acceptance-independent-of-the-workload) the wrong version and
+verify that it rejects the result. A separate
+[mutation test](testing/diagnostics.md#challenge-accounting-and-ownership-tests) can show whether
+the suite catches the same mistake when the server makes it.
 
 ## Inspect an upload after cancellation
 
-Start with a ten-byte upload: three bytes acknowledged, seven in flight. Cancel it and reuse its
-slot for a twenty-byte upload. Cancellation drops the old reservation to zero, but the body and
-48-byte envelope now count as **58 bytes of garbage**. When the seven-byte write completes, its
-generation mustn't advance the new upload. Only after I/O settles, the descriptor closes and unlink
-succeeds can the old charge disappear.
+Upload 1 has a ten-byte body. Three bytes are acknowledged and seven are in flight. Cancel Upload 1
+and reuse its slot for Upload 2, which has a twenty-byte body. The simulator makes the old write
+finish **after** slot reuse.
 
-```text
-request slot: cancel → reuse with new generation → reject old write progress
-old file:     still charged → settle issued write → close → unlink → reap
+```text diagram
+               Upload 1 cancelled     slot reused        old write done
+Slot         Upload 1 ──┴─ free ───────────┴─ Upload 2 (0 B) ───╯ → still 0 B
+Old body          3 B ──┴───────────────────────────────────────╯ → 10 B
+Old charge       58 B ──┴─ garbage ─────────────────────────────╯ → 58 B
 ```
 
+The seven bytes go to the old file. Core sees that the slot now has a different generation, so
+`written_bytes` for Upload 2 stays at zero.
+
+Cancellation releases the old reservation, but the ten-byte body and 48-byte envelope still count as
+**58 bytes of garbage**. The charge remains until the write settles, the descriptor closes and the
+coordinator applies the successful unlink.
+
 [Capture each checkpoint](testing/simulation.md#capture-a-checkpoint) to compare the two lifetimes.
-Events here are ordered by the simulator, not by sleeping and hoping for the race.
 
 ## Run Linux qualification
 

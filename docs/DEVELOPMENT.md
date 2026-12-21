@@ -27,8 +27,8 @@ fail instead. [Coverage and mutation testing](testing/diagnostics.md) have separ
 
 ## Edit and check
 
-Working on one crate? Use the [source map](README.md#read-the-code) to find its tests and the
-focused commands below while editing. For the ordinary offline check, run:
+Use the [source map](README.md#read-the-code) to find the tests for your change and the focused
+commands below to run them while editing. For the ordinary offline check, run:
 
 ```sh
 cargo xtask fmt
@@ -47,7 +47,7 @@ with Node.js 22+, but not rustfmt, dprint or its plugins.
 | ---------------------------------- | ---------------------------------------------------------------------------------- |
 | `cargo xtask fmt-check`            | Formatting, Python lints and shell syntax                                          |
 | `cargo xtask python-check`         | Selected Ruff rules and strict Pyright across maintained Python                    |
-| `cargo xtask docs-check`           | Local Markdown links, shared Rust declarations and rustdoc including private items |
+| `cargo xtask docs-check`           | Local links and diagrams, shared Rust declarations, and private and public rustdoc |
 | `cargo xtask audit`                | Rust test names, ignore status and lane selections without running the tests       |
 | `cargo xtask unit`                 | Workspace `unit_` tests                                                            |
 | `cargo xtask sim`                  | Server `sim_` tests                                                                |
@@ -56,14 +56,18 @@ with Node.js 22+, but not rustfmt, dprint or its plugins.
 
 ### Check documentation
 
-`cargo xtask docs-check` checks [caller-facing rustdoc](../STYLE.md#caller-facing-documentation) and
-local Markdown links offline with Python 3.10+ and the pinned Rust toolchain. The
-[link checker](../tests/kuna_tooling/markdown.py) reads root guides, `docs/` and the
+`cargo xtask docs-check` checks [caller-facing rustdoc](../STYLE.md#caller-facing-documentation),
+local links and diagrams offline with Python 3.10+ and the pinned Rust toolchain. The
+[Markdown checker](../tests/kuna_tooling/markdown.py) reads root guides, `docs/` and the
 [archive README](../xtask/src/package/README.md.in). Use single-line inline links such as
 `[Capacity](configuration.md#capacity)`. The checker rejects `[text][label]` links and `[label]:`
 definitions rather than skipping their targets. It checks case-sensitive paths and GitHub-style
-heading IDs. Bundled guides can't link to `AGENTS.md`, which releases omit. The checker doesn't
-render Markdown, run examples or fetch external URLs. Use `cargo xtask fmt-check` for formatting.
+heading IDs. Bundled guides can't link to `AGENTS.md`, which releases omit.
+
+For [diagrams](../STYLE.md#diagrams-and-tables), label the opening fence `text diagram`. The checker
+reports the first layout error per diagram. It checks the character set, width, arrow spacing, route
+alignment and timeline markers. Ordinary `text` blocks are exempt. The checker doesn't render
+Markdown, run examples or fetch external URLs. Use `cargo xtask fmt-check` for formatting.
 
 `cargo xtask native` checks the [quick start](../README.md#quick-start) URLs, values and output
 against a disposable store. It compares the capacity tables in the README and
@@ -172,11 +176,12 @@ Start with [Linux qualification](TESTING.md#run-linux-qualification) for the rel
 To trace a run, start at [`QualificationRun.execute`](../tests/kuna_tooling/run.py). It saves the
 executable and selects the phases. The console shows each phase's status and elapsed time. The log
 names are relative to the output directory. Read `summary.json` for the recorded results and the
-named log for the command's output. The [client journey](../tests/kuna_tooling/client/journey.py) or
-[HTTP campaign](../tests/kuna_tooling/benchmark/campaign.py) decides what to run next. If a result
-looks too good, check
-[who decides it counts](testing/evidence.md#keep-acceptance-independent-of-the-workload). The
-workload doesn't get to grade itself.
+named log for the command's output.
+
+The [client journey](../tests/kuna_tooling/client/journey.py) and
+[HTTP campaign](../tests/kuna_tooling/benchmark/campaign.py) schedule the builds and requests.
+[Separate checks](testing/evidence.md#keep-acceptance-independent-of-the-workload) specify which
+results to expect. If the driver skips a build, the checker still expects its outputs.
 
 ### Print a human-readable report
 

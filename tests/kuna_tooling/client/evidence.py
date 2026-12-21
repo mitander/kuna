@@ -1,8 +1,8 @@
-"""Judge live client observations independently of workloads and their execution schedule.
+"""Check compiler outputs, cache statistics and HTTP traffic during a client run.
 
-Required work and artifact cardinalities are literal expectations, never derived from
-what the driver chose to execute. Callers retain raw observations for diagnosis, not
-as a second serialized acceptance interface. This module imports no producer records.
+This module specifies the expected builds and artifact counts independently of the driver, so a
+skipped build still fails the check. It doesn't import the driver's record types. Callers keep the
+raw observations for diagnosis, not for a second pass over saved reports.
 """
 
 import re

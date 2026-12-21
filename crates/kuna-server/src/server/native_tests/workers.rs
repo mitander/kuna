@@ -1,4 +1,6 @@
-//! Actual poll-loop histories with worker-held effects, HTTP clients and independent resources.
+//! Pause disk workers while the production poll loop continues to serve HTTP clients. This lets
+//! tests compare the files and descriptors on the host with the state the server reports before
+//! and after it applies a result.
 
 mod admission;
 mod operator;

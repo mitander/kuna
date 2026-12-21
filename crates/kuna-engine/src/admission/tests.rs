@@ -1,3 +1,6 @@
+//! A competing upload may already fit while an eviction is pending. Try it before and after the
+//! unlink notification to check that it waits until Engine applies the result.
+
 use kuna_core::Config;
 
 use super::*;

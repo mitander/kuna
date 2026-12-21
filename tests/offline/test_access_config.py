@@ -1,4 +1,7 @@
-"""Offline rendering checks. Actual access enforcement belongs to the opt-in nginx suite."""
+"""Check nginx configuration, fixture cleanup and redaction without starting nginx.
+
+The protected CI job tests access through a running gateway.
+"""
 
 import io
 import json

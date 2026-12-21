@@ -1,4 +1,4 @@
-"""Check Kuna's local Markdown links without rendering pages or following external URLs."""
+"""Check local Markdown links and text diagrams without rendering pages or fetching URLs."""
 
 import html
 import os
@@ -18,6 +18,11 @@ LINK = re.compile(r"(?<!\\)\[([^\[\]]*)\]\(\s*(<[^>]+>|(?:[^\s()]|\([^()]*\))+)(
 DEFINITION = re.compile(r"^ {0,3}\[[^\]]+\]:")
 REFERENCE = re.compile(r"(?<!\\)\[[^\[\]]+\]\[[^\[\]]*\]")
 
+DIAGRAM_COLUMNS_MAX = 80
+EVENT_MARKERS = "╰┴╯"
+TIMELINE_GLYPHS = EVENT_MARKERS + "─┄"
+INTERVAL = re.compile(r"╰?(?:─+|┄+)(?:┴(?:─+|┄+))*╯?")
+
 
 @dataclass(frozen=True)
 class Page:
@@ -35,6 +40,82 @@ def _slug(heading: str) -> str:
     return re.sub(r"[^\w -]", "", html.unescape(text).lower()).replace(" ", "-")
 
 
+def _diagram_error(rows: list[str], opening: int) -> str | None:
+    """Report the first layout error per diagram, not every consequence of a shifted row."""
+    timeline = False
+    for number, row in enumerate(rows, opening + 1):
+        if "\t" in row:
+            return f"{number}: diagram: use spaces instead of tabs"
+        if len(row) > DIAGRAM_COLUMNS_MAX:
+            return f"{number}: diagram: exceeds {DIAGRAM_COLUMNS_MAX} columns"
+        if "->" in row or "=>" in row or "<-" in row:
+            return f"{number}: diagram: use → for arrows"
+        for column, char in enumerate(row, 1):
+            if char in TIMELINE_GLYPHS:
+                timeline = True
+            elif char != "→" and not " " <= char <= "~":
+                return f"{number}:{column}: diagram: unsupported character {char!r}"
+        if re.search(r"\S→|→\S", row):
+            return f"{number}: diagram: leave space around →"
+
+    if not any("→" in row for row in rows):
+        return f"{opening}: diagram: expected a left-to-right path with →"
+    if timeline:
+        return _timeline_error(rows, opening)
+    return _route_error(rows, opening)
+
+
+def _route_error(rows: list[str], opening: int) -> str | None:
+    longest_route: list[int] = []
+    previous: list[int] = []
+    for number, row in enumerate(rows, opening + 1):
+        arrows = [index for index, char in enumerate(row) if char == "→"]
+        if not arrows:
+            continue
+
+        # Alternatives branch from the preceding row. Short routes don't reset later columns.
+        if row.lstrip().startswith("→"):
+            if arrows[0] not in previous:
+                return f"{number}:{arrows[0] + 1}: diagram: unaligned alternative"
+            reference = previous[previous.index(arrows[0]) :]
+        else:
+            reference = longest_route
+            if len(arrows) > len(longest_route):
+                longest_route = arrows
+
+        for actual, expected in zip(arrows, reference, strict=False):
+            if actual != expected:
+                return f"{number}:{actual + 1}: diagram: expected arrow in column {expected + 1}"
+        previous = arrows
+    return None
+
+
+def _timeline_error(rows: list[str], opening: int) -> str | None:
+    if not rows[0].strip() or not rows[0].isascii():
+        return f"{opening + 1}: diagram: start a timeline with event labels"
+
+    # Two or more spaces separate labels. For even widths use the right middle column.
+    events = {(m.start() + m.end()) // 2 for m in re.finditer(r"\S+(?: \S+)*", rows[0])}
+    marked: set[int] = set()
+    for number, row in enumerate(rows[1:], opening + 2):
+        if "  →" in row or "→  " in row:
+            return f"{number}: diagram: use one space around timeline arrows"
+        for word in re.finditer(r"\S+", row):
+            if not any(char in TIMELINE_GLYPHS for char in word[0]):
+                continue
+            if not INTERVAL.fullmatch(word[0]) or not any(c in EVENT_MARKERS for c in word[0]):
+                return f"{number}:{word.start() + 1}: diagram: disconnected stroke"
+        for column, char in enumerate(row):
+            if char not in EVENT_MARKERS:
+                continue
+            if column not in events:
+                return f"{number}:{column + 1}: diagram: center {char} under an event"
+            marked.add(column)
+    if missing := events - marked:
+        return f"{opening + 1}:{min(missing) + 1}: diagram: event has no marker"
+    return None
+
+
 def _parse(text: str) -> Page:
     anchors: set[str] = set()
     headings: set[str] = set()
@@ -42,15 +123,22 @@ def _parse(text: str) -> Page:
     errors: list[str] = []
     fence = ""
     fence_start = 0
-    for number, line in enumerate(text.splitlines(), 1):
+    diagram = False
+    lines = text.splitlines()
+    for number, line in enumerate(lines, 1):
         marker = FENCE.match(line)
         if fence:
             if marker and marker[1].startswith(fence) and not line[marker.end() :].strip():
+                if diagram:
+                    error = _diagram_error(lines[fence_start : number - 1], fence_start)
+                    if error:
+                        errors.append(error)
                 fence = ""
             continue
         if marker:
             fence = marker[1]
             fence_start = number
+            diagram = line[marker.end() :].split() == ["text", "diagram"]
             continue
 
         if heading := HEADING.match(line):
@@ -116,7 +204,7 @@ def _check_link(root: Path, pages: dict[Path, Page], source: Path, target: str) 
 
 
 def check(root: Path) -> list[str]:
-    """Read the maintained guides once, then resolve links against their headings."""
+    """Check diagrams as each guide is parsed, then resolve links against all the headings."""
     root = root.resolve()
     docs = root / "docs"
     if docs.is_symlink() or not docs.is_dir():
@@ -152,7 +240,7 @@ def main() -> int:
     failures = check(Path(__file__).resolve().parents[2])
     # This gate runs with -I and cannot import checkout modules.
     if failures:
-        print("failed   Markdown links", file=sys.stderr)
+        print("failed   Markdown links and diagrams", file=sys.stderr)
         for failure in failures:
             print("  " + (failure if failure.isprintable() else ascii(failure)), file=sys.stderr)
     return int(bool(failures))

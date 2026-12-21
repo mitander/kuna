@@ -1,7 +1,8 @@
-//! Driver-owned continuations, bounded submission retries and late-result settlement.
+//! The driver matches disk results by operation ID. A connection slot can already belong to a
+//! different request by the time a worker finishes.
 //!
-//! Operation identities route outcomes, never socket-slot positions. Disconnected requests leave
-//! their issued work here. Close debt retains descriptors until a shared Engine credit is available.
+//! The driver retries unissued jobs in bounded turns and applies results even after a disconnect.
+//! If a close has to wait for an Engine credit, the driver keeps the descriptor as close debt.
 
 use std::{fs::File, ops::Range};
 

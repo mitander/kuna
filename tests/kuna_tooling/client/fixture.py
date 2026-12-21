@@ -1,7 +1,7 @@
-"""Compose client sessions with loopback resources and saved command observations.
+"""Manage one sccache session, its commands and an optional loopback trace proxy.
 
-Workloads and scenarios own their ordering and acceptance. This fixture knows no
-Cargo build or compiler probe. Close it before removing its work and socket roots.
+The fixture saves command results. The caller chooses what to run and checks the results.
+Close the fixture before removing its working and socket directories.
 """
 
 import sys

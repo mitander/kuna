@@ -1,37 +1,44 @@
-//! Single-owner coordination of Core metadata and bounded owned disk operations.
+//! [`Engine`] coordinates disk jobs and owns the only mutable access to Core. Both the HTTP
+//! server and the simulator use this internal API. It isn't a supported cache SDK.
 //!
-//! Credits and buffers remain unavailable through preparation, submission, execution and unapplied
-//! completion. Cancellation frees the request, not its physical work. Pending read-open,
-//! publication and eviction operations fence only their own key until rollback or application.
-//! Private descriptor close also fences its key, subject to the ordering in [`Engine::prepare_close`].
-//! A read close retains its pin, not a namespace fence. There is at most one conflict per operation
-//! credit. This workspace API is not a cache SDK. There is no mutable Core escape hatch.
+//! Construct Engine before recovering the store or admitting requests. IDs are local to one Engine.
+//! Keep jobs, completions, identities, private files and pinned reads with the Engine
+//! that created or admitted them.
 //!
-//! Construct [`Engine`] before storage recovery or admission. Prepare an owned [`Job`], offer it
-//! through [`Engine::submit`]. Executors report start before returning the result. Apply that start
-//! with [`Engine::executing`] before passing the completion's [`Receipt`] to [`Engine::finished`].
-//! Workers may physically finish before either notification is applied. Upload setup, publication
-//! and cleanup have distinct payloads with only their valid execution method. Publication owns its
-//! sealed file, while cleanup has no descriptor or file type. See [`Engine::prepare_setup`] for
-//! the complete upload usage model. The operation-specific apply method settles metadata and
-//! returns resources. If the executor declines the offer, retain the returned job for retry or,
-//! where supported, rollback. Close jobs have no rollback path. Validation errors also return the
-//! job but do not make it valid to retry. Dropping a job or completion does not roll back its credit
-//! or settle its charge.
+//! # Running a disk job
 //!
-//! Lifecycle owners carry targeted `#[must_use]` warnings for accidental discard, including after
-//! successful unwrap or `?`. These are warnings, not linear types or proof of eventual settlement.
-//! Binding a value, explicitly dropping it or hiding it in an unannotated wrapper can bypass the
-//! warning. In particular, `Option` does not propagate an inner owner's annotation, so inspect
-//! optional jobs and reads explicitly. Tuple results can warn for annotated elements, but ignoring
-//! an element during destructuring still bypasses that warning. The caller contracts above remain
-//! authoritative. Copyable identities and receipts carry no resource obligation. Payloads and raw
-//! private files are not independently annotated because their job, completion or applied-result
-//! envelope owns the lifecycle boundary.
+//! 1. Prepare a [`Job`]. This claims a credit and any buffer the operation needs.
+//! 2. Offer it to the executor through [`Engine::submit`]. If the executor declines, keep the
+//!    returned job for retry or roll it back if supported. Close jobs can't roll back. A validation
+//!    error also returns the job, but doesn't make it valid to retry.
+//! 3. The executor reports the start before returning the result. Call [`Engine::executing`] before
+//!    passing the completion's [`Receipt`] to [`Engine::finished`]. A worker can finish before
+//!    Engine processes either notification. Never report a lost or ambiguous result as a known
+//!    failure.
+//! 4. Apply the result with the method for that operation. This updates metadata and returns
+//!    resources. Cancelling the request doesn't cancel issued I/O. Dropping a job or completion
+//!    neither frees its credit nor settles its storage charge.
 //!
-//! Keep jobs, completions, identities, private files and pinned reads with the Engine that created
-//! or admitted them. Identities are local to an Engine, not globally unique. Executors supply known
-//! physical outcomes. They must not turn a lost or ambiguous result into an observed failure.
+//! Setup, publication and cleanup each have a distinct payload and execution method. Publication
+//! takes ownership of a sealed file. Cleanup needs no descriptor or file type. See
+//! [`Engine::prepare_setup`] for a complete upload example.
+//!
+//! Preparing a read-open, publication or eviction fences the affected key until rollback or
+//! application. Closing a private file also fences its key under the conditions in
+//! [`Engine::prepare_close`]. Closing a reader retains its pin without fencing the key. Each
+//! operation credit can hold at most one fence.
+//!
+//! # Handling returned resources
+//!
+//! `#[must_use]` warns about accidentally discarding a job, completion or applied result, even
+//! after `unwrap` or `?`. It doesn't guarantee that the caller settles the operation. Binding the
+//! value, dropping it explicitly or putting it in an unannotated wrapper can bypass the warning.
+//! Inspect optional jobs and reads explicitly: `Option` doesn't propagate the inner annotation.
+//! Discarding a tuple can trigger a warning for an element, but ignoring it during destructuring
+//! won't.
+//!
+//! The warning belongs on the type that carries the obligation, not on each payload or raw private
+//! file inside it. Copying an ID or receipt doesn't transfer responsibility for any resource.
 //!
 //! In this example, preparation claims a credit. Rejected submission returns the unissued job
 //! without changing upload progress. Rollback releases the credit and returns the modeled file:

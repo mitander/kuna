@@ -1,4 +1,5 @@
-//! Controlled key-local schedules through production Engine, with independent conflict owners.
+//! Hold an open, publication or eviction in progress and check which keys Engine still lets other
+//! jobs use. Each test tracks the expected fences independently of Engine's inspection records.
 
 use std::io::Write as _;
 

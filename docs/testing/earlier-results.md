@@ -54,11 +54,10 @@ Both stalled builds finished without watchdog assistance. Healthy reuse and subs
 produced 32 hits. The windows excluded startup and final client retirement. Both already exceeded
 the [whole-build allowance](../DESIGN.md#whole-build-outage-allowance).
 
-What if the client stopped trying after a few slow reads? The author of
-[sccache #3025](https://github.com/mozilla/sccache/pull/3025) tested that approach on the same
-four-chain workload on macOS and reported 1.84 s with stalled GETs versus 0.71 s uncached. PUTs
-still succeeded. That comparison leaves open how long a build would wait for a stalled write during
-daemon shutdown.
+The author of [sccache #3025](https://github.com/mozilla/sccache/pull/3025) tried skipping further
+lookups after a few slow reads and reported 1.84 s with stalled GETs versus 0.71 s uncached on the
+same four-chain workload on macOS. PUTs still succeeded. That comparison leaves open how long a
+build would wait for a stalled write during daemon shutdown.
 
 ## Standalone capacity before the separate verifier
 

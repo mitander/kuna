@@ -1,8 +1,10 @@
 //! Transport buffers allocated at startup and resources owned by each request phase.
 //!
-//! An error response can still own an upload or reader. Changing to response state doesn't release
-//! those resources. When the connection closes, the server schedules descriptor closure on workers
-//! before applying pin release or allowing private cleanup. Diagnostic phase tags report state but do not drive the request.
+//! Even an error response can still hold an upload or reader. When the connection closes, the
+//! server schedules workers to close any remaining files. It must apply the close results before
+//! releasing the corresponding pins or allowing private file cleanup.
+//!
+//! Diagnostic phase tags describe the request. They don't control what it does next.
 
 use std::{fs::File, mem, ops::Range};
 

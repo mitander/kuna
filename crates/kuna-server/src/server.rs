@@ -1,8 +1,9 @@
-//! Local TCP/Unix HTTP driver. Engine is the sole metadata and settlement owner.
+//! The HTTP driver serves loopback TCP or Unix sockets. A socket turn transfers at most 64 KiB.
+//! A fixed pool of disk workers handles file I/O without borrowing connection buffers. Only Engine
+//! changes cache metadata.
 //!
-//! Bounded disk workers own filesystem operations. Request phases suspend without borrowing their
-//! buffers and completions route by operation identity, including after disconnect. Socket turns
-//! transfer at most 64 KiB. Neither deadlines nor cancellation settle physical work.
+//! A deadline or cancellation can end a request while its disk job is still running. The driver
+//! uses the operation ID to apply the result through Engine even after the client disconnects.
 
 mod connection;
 mod jobs;
