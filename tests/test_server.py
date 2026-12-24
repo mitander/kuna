@@ -838,7 +838,12 @@ class NativeServerTests(unittest.TestCase):
         recent = object_path("d" * 64)
         self.assertEqual(self.daemon.request("GET", recent), (200, b"D"))
 
+        # Reading B must not refresh its age. Let the close release its pin before eviction.
+        oldest = object_path("b" * 64)
+        self.assertEqual(self.daemon.request("GET", oldest), (200, b"B"))
+        self.daemon.settled_inspection()
         self.assertEqual(self.daemon.request("PUT", object_path("e" * 64), b"E")[0], 201)
+        self.assertEqual(self.daemon.request("GET", oldest), (404, b""))
         self.assertEqual(self.daemon.request("GET", recent), (200, b"D"))
 
     def test_pressure_admission_reclaims_several_values_before_creating_the_upload(self) -> None:

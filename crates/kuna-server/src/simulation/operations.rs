@@ -422,6 +422,16 @@ pub(super) fn publish(
     digest: Digest,
 ) -> Result<(), Error> {
     let upload = state.begin_upload(key, body_bytes)?;
+    publish_reserved(state, upload, body_bytes, digest)
+}
+
+#[cfg(test)]
+fn publish_reserved(
+    state: &mut Engine,
+    upload: UploadId,
+    body_bytes: u64,
+    digest: Digest,
+) -> Result<(), Error> {
     let mut private = setup(state, upload)?;
     let buffer = [0; kuna_engine::TRANSFER_BYTES];
     let mut written_bytes = 0;
@@ -445,10 +455,11 @@ pub(super) fn publish(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::io;
 
     use kuna_core::{Config, Failure};
-    use kuna_engine::{Limits, OperationError, WriteFailure};
+    use kuna_engine::{AdmissionProgress, AdmissionStart, Limits, OperationError, WriteFailure};
 
     use super::*;
     use crate::simulation::{MODEL_CONFIG, MODEL_ENGINE_LIMITS};
@@ -971,6 +982,119 @@ mod tests {
         cleanup(&mut state, entry).unwrap();
         assert_eq!(state.inspect(0).stored_bytes, 0);
         assert_eq!(state.inspect(0).reserved_bytes, 52);
+    }
+
+    #[test]
+    fn sim_retention_follows_publication_order() {
+        const READS: u32 = 5;
+        let values = [('A', 0, 4), ('B', 1, 12), ('C', 2, 20)];
+        for (entries_max, disk_bytes_max) in [(2, 180), (3, 120), (3, 180)] {
+            let config = Config {
+                entries_max,
+                disk_bytes_max,
+                ..MODEL_CONFIG
+            };
+            for word in 0..values.len().pow(READS) {
+                let mut state = Engine::new(config, MODEL_ENGINE_LIMITS).unwrap();
+                let mut prefix = String::new();
+                let mut publications = Vec::new();
+                let mut expected = BTreeSet::new();
+                let mut expected_bytes = 0;
+
+                for place in (0..READS).rev() {
+                    let digit = word / values.len().pow(place) % values.len();
+                    let (name, index, body_bytes) = values[digit];
+                    prefix.push(name);
+                    let case = format!("{entries_max} entries, {disk_bytes_max} bytes, {prefix}");
+
+                    let expected_hit = expected.contains(&name);
+                    let key = key_for(index);
+                    let read = open_model_read(&mut state, key).expect(&case);
+                    assert_eq!(
+                        read.is_some(),
+                        expected_hit,
+                        "{case}: expected hit={expected_hit}"
+                    );
+                    if let Some(read) = read {
+                        close_model_read(&mut state, read).expect(&case);
+                    }
+
+                    if !expected_hit {
+                        publications.push((name, body_bytes));
+                        (expected, expected_bytes) = retained_suffix(config, &publications);
+                        let upload =
+                            reserve_with_eviction(&mut state, key, body_bytes).expect(&case);
+                        publish_reserved(&mut state, upload, body_bytes, digest_for(index))
+                            .expect(&case);
+                    }
+
+                    let actual: BTreeSet<_> = values
+                        .into_iter()
+                        .filter(|&(_, index, _)| state.lookup(key_for(index)).is_some())
+                        .map(|(name, _, _)| name)
+                        .collect();
+                    assert_eq!(actual, expected, "{case}: expected survivors {expected:?}");
+                    let core = state.inspect(0);
+                    assert_eq!(
+                        (core.stored_bytes, core.reserved_bytes),
+                        (expected_bytes, 0),
+                        "{case}: expected {expected_bytes} stored bytes and no reservation"
+                    );
+                    audit_core_records(&state).expect(&case);
+                }
+            }
+        }
+    }
+
+    fn retained_suffix(config: Config, publications: &[(char, u64)]) -> (BTreeSet<char>, u64) {
+        // With no outstanding pins, only a consecutive suffix can survive. Never skip a
+        // publication that doesn't fit to keep a smaller, older one.
+        let mut keys = BTreeSet::new();
+        let mut stored_bytes = 0;
+        for &(name, body_bytes) in publications.iter().rev().take(config.entries_max) {
+            let charge = body_bytes + EXPECTED_ENVELOPE_BYTES;
+            if stored_bytes + charge > config.disk_bytes_max {
+                break;
+            }
+            keys.insert(name);
+            stored_bytes += charge;
+        }
+        (keys, stored_bytes)
+    }
+
+    fn reserve_with_eviction(
+        state: &mut Engine,
+        key: Key,
+        body_bytes: u64,
+    ) -> Result<UploadId, Error> {
+        let owner = match state.begin_admission(key, body_bytes)? {
+            AdmissionStart::Reserved(upload) => return Ok(upload),
+            AdmissionStart::Reclaim(owner) => owner,
+            AdmissionStart::WaitForPressure => {
+                return Err(Error::Check("unexpected competing PUT"));
+            }
+        };
+
+        // One visit per turn, plus a final turn to reserve after the last unlink.
+        for _ in 0..=state.config().entries_max {
+            let job = match state.progress_admission(owner, 1)? {
+                AdmissionProgress::Reserved(upload) => return Ok(upload),
+                AdmissionProgress::Continue => continue,
+                AdmissionProgress::Evict(job) => job,
+            };
+            let job = submit_job(state, job)?;
+            state.executing(job.id())?;
+            let completion = job.evict(|_| true);
+            require(
+                state.finished(completion.receipt())?,
+                "eviction notification",
+            )?;
+            let succeeded = state
+                .apply_eviction(completion)
+                .map_err(|rejected| rejected.into_parts().0)?;
+            require(succeeded, "eviction application")?;
+        }
+        Err(Error::Check("admission did not reserve after a full scan"))
     }
 
     #[test]

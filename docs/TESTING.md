@@ -1,9 +1,10 @@
 # Testing
 
-Use the [check table](#required-checks-for-a-change) to find the commands for your change. Add
-regression tests [where the failure is visible](#what-the-tests-establish). A GET can return the
-right bytes even if the server leaks a descriptor, releases the wrong reader's pin or counts the old
-version as free space too soon.
+Use the [check table](#required-checks-for-a-change) to find the commands for your change. Find
+[which tests check a guarantee](testing/guarantees.md) before adding a regression
+[where the failure is visible](#what-the-tests-establish). A GET can return the right bytes even if
+the server leaks a descriptor, releases the wrong reader's pin or counts the old version as free
+space too soon.
 
 Run checkout commands from the repository root after [setup](DEVELOPMENT.md#setup). If you're
 reading someone else's result, [check what they ran](testing/evidence.md#read-completed-results)
