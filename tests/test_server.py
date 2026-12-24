@@ -24,7 +24,14 @@ from unittest.mock import ANY, Mock, patch
 from ci_replay import publish, restore
 from kuna_tooling.http_wire import ResponseObservation, bounded_connection, request_with_deadline
 from kuna_tooling.resources import FixtureResources
-from kuna_tooling.server import CoreSnapshot, Daemon, binary_path, object_path, unused_port
+from kuna_tooling.server import (
+    CoreSnapshot,
+    Daemon,
+    binary_path,
+    object_path,
+    start_daemon,
+    unused_port,
+)
 
 
 class RequestDeadlineTests(unittest.TestCase):
@@ -367,9 +374,7 @@ class NativeServerTests(unittest.TestCase):
         self.resources = FixtureResources()
         self.addCleanup(self.resources.close)
         self.root = self.resources.directory(prefix="kuna-native-")
-        self.daemon = Daemon(self.root)
-        self.resources.callback(lambda: self.daemon.stop())
-        self.daemon.start()
+        self.daemon = start_daemon(self.resources, self.root)
 
         self.key = hashlib.sha256(b"compiler inputs, not payload").hexdigest()
         self.path = object_path(self.key)
@@ -773,8 +778,7 @@ class NativeServerTests(unittest.TestCase):
 
     def test_impossible_upload_preserves_values_before_pressure_eviction(self) -> None:
         self.daemon.stop()
-        self.daemon = Daemon(self.root, disk_bytes_max=104, entries_max=4)
-        self.daemon.start()
+        self.daemon = start_daemon(self.resources, self.root, disk_bytes_max=104, entries_max=4)
         retained = {
             hashlib.sha256(b"first retained key").hexdigest(): b"aaaa",
             hashlib.sha256(b"second retained key").hexdigest(): b"bbbb",
@@ -826,8 +830,7 @@ class NativeServerTests(unittest.TestCase):
 
     def test_pressure_preserves_a_recent_value_after_replacement(self) -> None:
         self.daemon.stop()
-        self.daemon = Daemon(self.root, disk_bytes_max=196, entries_max=4)
-        self.daemon.start()
+        self.daemon = start_daemon(self.resources, self.root, disk_bytes_max=196, entries_max=4)
 
         # Four one-byte values fit. Replacing A frees its first slot for D.
         for key, body in (("a", b"A"), ("b", b"B"), ("c", b"C"), ("a", b"x"), ("d", b"D")):
@@ -840,8 +843,7 @@ class NativeServerTests(unittest.TestCase):
 
     def test_pressure_admission_reclaims_several_values_before_creating_the_upload(self) -> None:
         self.daemon.stop()
-        self.daemon = Daemon(self.root, disk_bytes_max=524672, entries_max=32)
-        self.daemon.start()
+        self.daemon = start_daemon(self.resources, self.root, disk_bytes_max=524672, entries_max=32)
         retained = {
             hashlib.sha256(f"small-{index}".encode()).hexdigest(): bytes([index]) * 65536
             for index in range(8)
@@ -881,18 +883,19 @@ class NativeServerTests(unittest.TestCase):
             with self.subTest(disk_bytes_max=disk_bytes_max, body_bytes=body_bytes):
                 root = self.root / str(disk_bytes_max)
                 root.mkdir()
-                self.daemon = Daemon(root, disk_bytes_max, entries_max=4)
-                self.daemon.start()
+                daemon = start_daemon(
+                    self.resources, root, disk_bytes_max=disk_bytes_max, entries_max=4
+                )
                 payload = b"x" * body_bytes
-                self.assertEqual(self.daemon.request("PUT", self.path, payload)[0], 201)
-                self.assertEqual(self.daemon.request("GET", self.path), (200, payload))
-                self.assertEqual(self.daemon.snapshot()["stored_bytes"], disk_bytes_max)
-                self.assertEqual(self.daemon.request("PUT", self.path, payload + b"x")[0], 507)
-                self.assertEqual(self.daemon.request("GET", self.path), (200, payload))
-                self.assertEqual(self.daemon.snapshot()["stored_bytes"], disk_bytes_max)
-                self.assertEqual(self.daemon.snapshot()["reserved_bytes"], 0)
+                self.assertEqual(daemon.request("PUT", self.path, payload)[0], 201)
+                self.assertEqual(daemon.request("GET", self.path), (200, payload))
+                self.assertEqual(daemon.snapshot()["stored_bytes"], disk_bytes_max)
+                self.assertEqual(daemon.request("PUT", self.path, payload + b"x")[0], 507)
+                self.assertEqual(daemon.request("GET", self.path), (200, payload))
+                self.assertEqual(daemon.snapshot()["stored_bytes"], disk_bytes_max)
+                self.assertEqual(daemon.snapshot()["reserved_bytes"], 0)
                 self.assertEqual(list(root.glob(".upload-*")), [])
-                self.daemon.stop()
+                daemon.stop()
 
     def test_entry_and_byte_limits_are_independent_and_survive_restart(self) -> None:
         self.daemon.stop()
@@ -904,33 +907,34 @@ class NativeServerTests(unittest.TestCase):
             with self.subTest(label=label):
                 root = self.root / label
                 root.mkdir()
-                self.daemon = Daemon(root, disk_bytes_max, entries_max=entries_max)
-                self.daemon.start()
+                daemon = start_daemon(
+                    self.resources, root, disk_bytes_max=disk_bytes_max, entries_max=entries_max
+                )
                 expected_values: dict[str, bytes] = {}
                 for index in range(operation_count):
                     key = hashlib.sha256(f"configured-{index}".encode()).hexdigest()
                     payload = index.to_bytes(4, "little")
                     expected_values[key] = payload
-                    self.assertEqual(self.daemon.request("PUT", object_path(key), payload)[0], 201)
+                    self.assertEqual(daemon.request("PUT", object_path(key), payload)[0], 201)
 
                 retained_values = {
                     key: value for key, value in expected_values.items() if (root / key).exists()
                 }
                 self.assertEqual(len(retained_values), retained_value_count)
-                self.assertEqual(self.daemon.snapshot()["stored_bytes"], retained_value_count * 52)
-                self.assertEqual(self.daemon.snapshot()["disk_bytes_max"], disk_bytes_max)
+                self.assertEqual(daemon.snapshot()["stored_bytes"], retained_value_count * 52)
+                self.assertEqual(daemon.snapshot()["disk_bytes_max"], disk_bytes_max)
                 if label == "raised":
-                    page = json.loads(self.daemon.request("GET", "/_inspect?slot=496")[1])["core"]
+                    page = json.loads(daemon.request("GET", "/_inspect?slot=496")[1])["core"]
                     self.assertEqual(
                         [entry["slot"] for entry in page["entries"]], list(range(496, 512))
                     )
                     self.assertIsNone(page["next_slot"])
 
-                self.daemon.stop(crash=True)
-                self.daemon.start()
+                daemon.stop(crash=True)
+                daemon.start()
                 for key, value in retained_values.items():
-                    self.assertEqual(self.daemon.request("GET", object_path(key)), (200, value))
-                self.daemon.stop()
+                    self.assertEqual(daemon.request("GET", object_path(key)), (200, value))
+                daemon.stop()
 
     def test_recovery_discards_excess_value_when_byte_budget_shrinks(self) -> None:
         values = {"a" * 64: b"AAAA", "b" * 64: b"BBBB"}
@@ -939,8 +943,7 @@ class NativeServerTests(unittest.TestCase):
         self.assertEqual(self.daemon.snapshot()["stored_bytes"], 104)
 
         self.daemon.stop()
-        self.daemon = Daemon(self.root, disk_bytes_max=52)
-        self.daemon.start()
+        self.daemon = start_daemon(self.resources, self.root, disk_bytes_max=52)
 
         # Directory order isn't promised. Either whole object fits, but not both.
         names = {path.name for path in self.root.iterdir()}
@@ -953,8 +956,7 @@ class NativeServerTests(unittest.TestCase):
         self.assertEqual(self.daemon.snapshot()["stored_bytes"], 52)
 
         self.daemon.stop()
-        self.daemon = Daemon(self.root)
-        self.daemon.start()
+        self.daemon = start_daemon(self.resources, self.root)
         for key, response in expected.items():
             self.assertEqual(self.daemon.request("GET", object_path(key)), response)
         self.assertEqual(self.daemon.snapshot()["stored_bytes"], 52)
@@ -990,8 +992,7 @@ class NativeServerTests(unittest.TestCase):
 
     def test_pressure_remains_bounded(self) -> None:
         self.daemon.stop()
-        self.daemon = Daemon(self.root, disk_bytes_max=1024)
-        self.daemon.start()
+        self.daemon = start_daemon(self.resources, self.root, disk_bytes_max=1024)
         key: str | None = None
         for index in range(24):
             key = hashlib.sha256(str(index).encode()).hexdigest()

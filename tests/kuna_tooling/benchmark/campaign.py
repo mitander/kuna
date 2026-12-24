@@ -10,7 +10,7 @@ from kuna_tooling.benchmark.evidence import verify_benchmark
 from kuna_tooling.benchmark.workload import WorkloadResult, workload
 from kuna_tooling.measurement import measurement_identity, write_json
 from kuna_tooling.resources import FixtureResources
-from kuna_tooling.server import Daemon
+from kuna_tooling.server import start_daemon
 
 TRANSFER_QUOTA_BYTES = 1024 * 1048576
 PRESSURE_QUOTA_BYTES = 16 * 1048576
@@ -80,9 +80,7 @@ def benchmark(evidence: Path) -> list[WorkloadResult | InspectionPairResult]:
             for method in ("PUT", "GET")
         ]
 
-        daemon = Daemon(root, disk_bytes_max=TRANSFER_QUOTA_BYTES)
-        resources.callback(daemon.stop)
-        daemon.start()
+        daemon = start_daemon(resources, root, disk_bytes_max=TRANSFER_QUOTA_BYTES)
         if daemon.process is None:
             raise RuntimeError("benchmark daemon did not start")
 
@@ -120,9 +118,7 @@ def benchmark(evidence: Path) -> list[WorkloadResult | InspectionPairResult]:
     for is_inspection_enabled in (False, True):
         with FixtureResources() as resources:
             root = resources.directory(prefix=f"kuna-bench-inspection-{is_inspection_enabled}-")
-            daemon = Daemon(root, disk_bytes_max=PRESSURE_QUOTA_BYTES)
-            resources.callback(daemon.stop)
-            daemon.start()
+            daemon = start_daemon(resources, root, disk_bytes_max=PRESSURE_QUOTA_BYTES)
             if daemon.process is None:
                 raise RuntimeError("benchmark daemon did not start")
 

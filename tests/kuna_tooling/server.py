@@ -12,6 +12,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, TypedDict, TypeGuard
 
+from kuna_tooling.resources import FixtureResources
+
+_DEFAULT_DISK_BYTES_MAX = 1024 * 1024 * 1024
+
 
 class CoreSnapshot(TypedDict):
     reserved_bytes: int
@@ -88,7 +92,7 @@ class Daemon:
     def __init__(
         self,
         root: Path,
-        disk_bytes_max: int | None = 1024 * 1024 * 1024,
+        disk_bytes_max: int | None = _DEFAULT_DISK_BYTES_MAX,
         *,
         entries_max: int | None = None,
         startup_attempts: int = 100,
@@ -258,3 +262,17 @@ class Daemon:
         if not _is_core_snapshot(core_snapshot):
             raise RuntimeError("inspection core has invalid byte counters")
         return {"core": core_snapshot, "process_id": inspection_record.get("process_id")}
+
+
+def start_daemon(
+    resources: FixtureResources,
+    root: Path,
+    *,
+    disk_bytes_max: int = _DEFAULT_DISK_BYTES_MAX,
+    entries_max: int | None = None,
+) -> Daemon:
+    """Keep this daemon registered even if startup fails after spawning the child."""
+    daemon = Daemon(root, disk_bytes_max=disk_bytes_max, entries_max=entries_max)
+    resources.callback(daemon.stop)
+    daemon.start()
+    return daemon

@@ -129,7 +129,7 @@ class BenchmarkCommandTests(unittest.TestCase):
         cleanup.enter_context(
             patch.dict(os.environ, {"KUNA_BENCH_REPETITIONS": "1", "KUNA_BENCH_STANDALONE": "0"})
         )
-        self.daemon = cleanup.enter_context(patch.object(campaign, "Daemon"))
+        self.daemon = cleanup.enter_context(patch("kuna_tooling.server.Daemon"))
         self.capture = cleanup.enter_context(
             patch.object(
                 campaign,
