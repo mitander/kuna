@@ -16,7 +16,6 @@ use std::{
         unix::fs::{FileExt as _, MetadataExt as _},
     },
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -34,6 +33,7 @@ use crate::{
     },
     inspection::ConnectionPhase,
     protocol,
+    test_directory::TestDirectory,
 };
 
 /// Observes one connection across the real poll. A negative control can omit its read interest,
@@ -95,14 +95,10 @@ impl PollProbe {
     }
 }
 
-static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-struct OwnedDirectory(PathBuf);
-
 struct Fixture {
     connections: [Connection; CONNECTION_COUNT],
     server: Server,
-    directory: OwnedDirectory,
+    directory: TestDirectory,
 }
 
 /// Observes a descriptor without retaining it. An external hard link prevents inode reuse from
@@ -110,12 +106,12 @@ struct Fixture {
 struct DescriptorObservation {
     path: PathBuf,
     identity: (u64, u64),
-    _inode: OwnedDirectory,
+    _inode: TestDirectory,
 }
 
 impl DescriptorObservation {
     fn new(file: &fs::File, named_path: &std::path::Path) -> Self {
-        let inode = OwnedDirectory::new();
+        let inode = TestDirectory::new();
         fs::hard_link(named_path, inode.0.join("observed")).unwrap();
         let path = PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd()));
         let metadata = fs::metadata(&path).unwrap();
@@ -149,30 +145,12 @@ impl DescriptorObservation {
     }
 }
 
-impl OwnedDirectory {
-    fn new() -> Self {
-        let sequence = DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("kuna-native-{}-{sequence}", std::process::id()));
-
-        // Refuse an existing path so cleanup cannot remove another test run's files.
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for OwnedDirectory {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
 impl Fixture {
     fn new(disk_bytes_max: u64) -> Self {
-        Self::in_directory(disk_bytes_max, OwnedDirectory::new())
+        Self::in_directory(disk_bytes_max, TestDirectory::new())
     }
 
-    fn in_directory(disk_bytes_max: u64, directory: OwnedDirectory) -> Self {
+    fn in_directory(disk_bytes_max: u64, directory: TestDirectory) -> Self {
         let storage = Arc::new(Files::open(&directory.0).unwrap());
         let engine = Engine::new(
             Config {
@@ -581,7 +559,7 @@ fn native_controlled_execution_routes_queued_results_after_request_and_upload_sl
 #[test]
 #[ignore = "real filesystem: cargo xtask native"]
 fn native_descriptor_observer_rejects_false_closure_and_wrong_file() {
-    let directory = OwnedDirectory::new();
+    let directory = TestDirectory::new();
     let path = directory.0.join("original");
     let other_path = directory.0.join("other");
     fs::write(&path, b"same").unwrap();
@@ -867,7 +845,7 @@ fn native_on_demand_inspection_captures_all_current_slots_before_responding() {
 #[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
 fn native_store_io_errors_stop_startup_without_claiming_or_discarding_files() {
-    let directory = OwnedDirectory::new();
+    let directory = TestDirectory::new();
     {
         let _fault = faults::install(Faults {
             enumeration_calls_before_failure: Some(0),

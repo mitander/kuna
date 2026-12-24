@@ -5,7 +5,6 @@
 use std::{
     fs,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
     time::{Duration, Instant},
 };
 
@@ -14,23 +13,20 @@ use kuna_engine::{Closing, Job, Limits, OperationError, PrivateFile, Rejected, S
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use super::{work::DiskCompletion, *};
+use crate::test_directory::TestDirectory;
 
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const WAIT_MAX: Duration = Duration::from_secs(5);
 
 struct Store {
-    path: PathBuf,
     files: Option<Arc<Files>>,
+    directory: TestDirectory,
 }
 
 impl Store {
     fn new() -> Self {
-        let sequence = SEQUENCE.fetch_add(1, AtomicOrdering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("kuna-executor-{}-{sequence}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        let files = Some(Arc::new(Files::open(&path).unwrap()));
-        Self { path, files }
+        let directory = TestDirectory::new();
+        let files = Some(Arc::new(Files::open(&directory.0).unwrap()));
+        Self { files, directory }
     }
 
     fn files(&self) -> Arc<Files> {
@@ -38,14 +34,9 @@ impl Store {
     }
 
     fn private(&self, entry: EntryId) -> PathBuf {
-        self.path
+        self.directory
+            .0
             .join(format!(".upload-{}-{}", entry.slot(), entry.generation()))
-    }
-}
-
-impl Drop for Store {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.path).unwrap();
     }
 }
 
@@ -339,7 +330,7 @@ fn native_executor_partial_startup_joins_every_started_worker() {
     let mut executor = Executor::start(&profile, store.files(), Settings::default()).unwrap();
     put(&mut executor, &mut profile, b"profile");
     assert_eq!(
-        &fs::read(store.path.join("probe")).unwrap()[48..],
+        &fs::read(store.directory.0.join("probe")).unwrap()[48..],
         b"profile"
     );
     assert_eq!(
@@ -676,7 +667,7 @@ fn native_executor_partial_write_and_cancelled_generation_settle_then_make_healt
         panic!("unlink result");
     };
     assert!(engine.apply_eviction(completion).unwrap());
-    assert!(!store.path.join("probe").exists());
+    assert!(!store.directory.0.join("probe").exists());
     check_settled(&engine, 0).unwrap();
 
     finish(&mut executor, false);
@@ -886,7 +877,10 @@ fn check_unknown_replacement(inject_panic: bool) {
         _ => panic!("unknown rename became a known result"),
     }
     assert_eq!(executor.failure(), Some(Error::Worker));
-    assert_eq!(fs::metadata(store.path.join("probe")).unwrap().len(), 48);
+    assert_eq!(
+        fs::metadata(store.directory.0.join("probe")).unwrap().len(),
+        48
+    );
     assert_eq!(engine.lookup(Key::Probe), Some(old));
     assert_eq!(
         (
@@ -995,7 +989,10 @@ fn native_executor_last_worker_disconnect_retains_queued_obligations_until_recov
     check_settled(&recovered, 0).unwrap();
     let mut executor = Executor::start(&recovered, store.files(), settings(2, 1)).unwrap();
     put(&mut executor, &mut recovered, b"ok");
-    assert_eq!(&fs::read(store.path.join("probe")).unwrap()[48..], b"ok");
+    assert_eq!(
+        &fs::read(store.directory.0.join("probe")).unwrap()[48..],
+        b"ok"
+    );
     check_settled(&recovered, 50).unwrap();
     finish(&mut executor, false);
 }
@@ -1060,7 +1057,7 @@ fn native_executor_owner_disconnect_keeps_store_locked_until_jobs_and_returns_re
             panic!("injected owner unwind");
         }));
         assert!(unwound.is_err());
-        assert!(Files::open(&store.path).is_err());
+        assert!(Files::open(&store.directory.0).is_err());
         gate.open();
         for handle in handles {
             handle.join().unwrap();
@@ -1068,10 +1065,10 @@ fn native_executor_owner_disconnect_keeps_store_locked_until_jobs_and_returns_re
 
         // When retained, the returned descriptor alone must keep the lock after workers retire.
         if retains_return {
-            assert!(Files::open(&store.path).is_err());
+            assert!(Files::open(&store.directory.0).is_err());
         }
         drop(returned);
-        let recovered_store = Files::open(&store.path).unwrap();
+        let recovered_store = Files::open(&store.directory.0).unwrap();
         assert_eq!(
             (
                 engine.operations().executing,

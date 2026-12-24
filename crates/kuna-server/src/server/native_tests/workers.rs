@@ -935,7 +935,7 @@ fn native_worker_fatal_policy_ends_process_before_owner_unwind() {
         return;
     }
 
-    let directory = OwnedDirectory::new();
+    let directory = TestDirectory::new();
     for mode in ["owner", "worker", "teardown"] {
         let marker = directory.0.join(mode);
         let store = directory.0.join(format!("{mode}-store"));
@@ -981,7 +981,7 @@ fn run_fatal_child(mode: &str) {
     let target = OperationTarget::default();
     let store = PathBuf::from(std::env::var_os("KUNA_NATIVE_FATAL_STORE").unwrap());
     fs::create_dir(&store).unwrap();
-    let fixture = Fixture::in_directory(4096, OwnedDirectory(store));
+    let fixture = Fixture::in_directory(4096, TestDirectory::parent_owned(store));
     let controls = if mode == "teardown" {
         Controls::default()
     } else {

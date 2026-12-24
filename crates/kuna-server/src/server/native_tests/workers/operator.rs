@@ -2,17 +2,12 @@
 
 mod protected;
 
-use std::os::unix::{fs::PermissionsExt as _, net::UnixStream};
+use std::os::unix::net::UnixStream;
 
 use super::*;
 
 /// Binds the fixture's operator listener inside its private store directory.
 pub(super) fn enable(poller: &mut PollFixture) -> PathBuf {
-    fs::set_permissions(
-        &poller.fixture.directory.0,
-        fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
     let path = poller.fixture.directory.0.join("operator.sock");
     poller.fixture.server.operator = Some(crate::server::operator::Operator::bind(&path).unwrap());
     path

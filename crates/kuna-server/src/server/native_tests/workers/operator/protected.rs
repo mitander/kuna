@@ -30,7 +30,7 @@ fn protected_capture(
     socket: &std::path::Path,
     label: &str,
 ) -> serde_json::Value {
-    let directory = OwnedDirectory::new();
+    let directory = TestDirectory::new();
     let output = directory.0.join("capture.json");
     let log = directory.0.join("capture.log");
     let mut child = CaptureChild(

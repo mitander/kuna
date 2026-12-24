@@ -1,10 +1,12 @@
 //! Checksum-pinned contributor tools. Checks use local installs and never download them.
 
 use std::{
-    env, fs,
+    env, fs, io,
     path::{Path, PathBuf},
     process::Command,
 };
+
+use sha2::{Digest, Sha256};
 
 use super::{capture_stdout, run, terminal};
 
@@ -478,9 +480,13 @@ fn download_verified(url: &str, path: &Path, digest: &str) -> Result<(), String>
 }
 
 fn verify_checksum(path: &Path, digest: &str) -> Result<(), String> {
-    let observed = capture_stdout(Command::new("shasum").args(["-a", "256"]).arg(path))
-        .or_else(|_| capture_stdout(Command::new("sha256sum").arg(path)))?;
-    if observed.split_whitespace().next() != Some(digest) {
+    let observed = fs::File::open(path).and_then(checksum).map_err(|error| {
+        format!(
+            "read {}: {error}. Run cargo xtask setup.",
+            terminal::path(path)
+        )
+    })?;
+    if observed != digest {
         return Err(format!(
             "{}: checksum mismatch. Run cargo xtask setup.",
             terminal::path(path)
@@ -489,9 +495,36 @@ fn verify_checksum(path: &Path, digest: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn checksum(mut reader: impl io::Read) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    io::copy(&mut reader, &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_tool_checksum_matches_the_sha256_test_vector() {
+        assert_eq!(
+            checksum(b"abc".as_slice()).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn unit_tool_checksum_distinguishes_mismatch_from_read_failure() {
+        let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let mismatch = verify_checksum(Path::new("Cargo.toml"), empty).unwrap_err();
+        assert_eq!(
+            mismatch,
+            "Cargo.toml: checksum mismatch. Run cargo xtask setup."
+        );
+
+        let error = verify_checksum(Path::new("."), empty).unwrap_err();
+        assert!(error.starts_with("read .: "), "{error}");
+    }
 
     #[test]
     fn unit_formatter_config_only_loads_document_plugins() {

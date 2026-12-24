@@ -2,15 +2,10 @@
 //! at the original deadline.
 
 use std::{
-    fs,
     io::{Read as _, Write as _},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    os::unix::{fs::PermissionsExt as _, net::UnixStream},
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    os::unix::net::UnixStream,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -18,27 +13,12 @@ use kuna_core::Config;
 use kuna_engine::{Engine, Limits};
 
 use super::*;
-use crate::{executor::DiskExecutor, files::Files};
-
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-struct Directory(PathBuf);
-impl Drop for Directory {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
+use crate::{executor::DiskExecutor, files::Files, test_directory::TestDirectory};
 
 #[test]
 #[ignore = "real Unix socket backpressure and owner polling: cargo xtask native"]
 fn native_operator_retires_physically_blocked_output_at_its_absolute_deadline() {
-    let directory = Directory(std::env::temp_dir().join(format!(
-        "kuna-output-{}-{}",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    )));
-    fs::create_dir(&directory.0).unwrap();
-    fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = TestDirectory::new();
     let storage = Arc::new(Files::open(&directory.0).unwrap());
     let engine = Engine::new(Config::standard(1024), Limits::default()).unwrap();
     let executor = DiskExecutor::controlled(Arc::clone(&storage));

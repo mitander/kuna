@@ -17,6 +17,8 @@ mod protocol;
 mod replay;
 mod server;
 mod simulation;
+#[cfg(test)]
+mod test_directory;
 
 #[global_allocator]
 static ALLOCATOR: allocation::Meter = allocation::Meter;

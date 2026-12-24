@@ -127,7 +127,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Head<'_>, Error> {
             return Err(Error::InvalidHeaders);
         }
 
-        let value = trim_header_whitespace(header.value);
+        let value = header.value;
         if header.name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() || value.is_empty() || !value.iter().all(u8::is_ascii_digit)
             {
@@ -224,22 +224,6 @@ pub(super) fn route(path: &str) -> Result<Route, Error> {
     Ok(Route::Object(key))
 }
 
-fn trim_header_whitespace(mut bytes: &[u8]) -> &[u8] {
-    while bytes
-        .first()
-        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
-    {
-        bytes = &bytes[1..];
-    }
-    while bytes
-        .last()
-        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
-    {
-        bytes = &bytes[..bytes.len() - 1];
-    }
-    bytes
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,6 +298,32 @@ mod tests {
         let malformed = b"invalid\r\n\r\n";
         assert_eq!(complete_head_bytes(malformed), Some(malformed.len()));
         assert!(matches!(parse(malformed), Err(Error::InvalidHeaders)));
+    }
+
+    #[test]
+    fn unit_header_spaces_and_tabs_are_optional_only_at_value_edges() {
+        let head = parse(
+            b"PROPFIND / HTTP/1.1\r\nDepth:\t 0 \t\r\nContent-Length: \t12\t \r\nContent-Encoding:\t IdEnTiTy \t\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(head.content_length, Some(12));
+
+        for (field, expected) in [
+            ("Content-Length: \t ", Error::InvalidHeaders),
+            ("Content-Length: 1 2", Error::InvalidHeaders),
+            ("Content-Length: 1\t2", Error::InvalidHeaders),
+            ("Content-Encoding: \t", Error::UnsupportedFraming),
+            ("Content-Encoding: iden tity", Error::UnsupportedFraming),
+            ("Depth: \t ", Error::UnsupportedDepth),
+            ("Depth: 0\t0", Error::UnsupportedDepth),
+        ] {
+            let request = format!("GET /_inspect HTTP/1.1\r\n{field}\r\n\r\n");
+            assert_eq!(
+                parse(request.as_bytes()).unwrap_err(),
+                expected,
+                "{field:?}"
+            );
+        }
     }
 
     #[test]

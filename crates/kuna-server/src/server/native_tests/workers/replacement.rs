@@ -42,7 +42,7 @@ fn native_restart_serves_the_value_named_at_replacement_crash() {
         ("eio-after", "recover-eio-B"),
     ] {
         let expect_abort = !matches!(stage, "before" | "after");
-        let directory = OwnedDirectory::new();
+        let directory = TestDirectory::new();
         let spawn = |mode| {
             Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "server::native_tests::workers::replacement::native_restart_serves_the_value_named_at_replacement_crash", "--ignored", "--nocapture"])
@@ -90,13 +90,14 @@ fn native_restart_serves_the_value_named_at_replacement_crash() {
         // after wait has confirmed that the worker and the lock owner are both gone.
         let status = wait_for_child(spawn(restart), || false);
         assert!(status.success(), "{restart}: {status}");
+        assert!(directory.0.join("store/.kuna").is_file());
     }
 }
 
 fn hold_replacement(stage: &str) {
     let store = PathBuf::from("store");
     fs::create_dir(&store).unwrap();
-    let mut fixture = Fixture::in_directory(4096, OwnedDirectory(store));
+    let mut fixture = Fixture::in_directory(4096, TestDirectory::parent_owned(store));
     let old = fixture.put(b"A");
     let visible = fixture.directory.0.join("a".repeat(64));
 
@@ -222,7 +223,8 @@ fn resume_with_failure(poller: &mut PollFixture, gate: &Gate, expected: crate::e
 
 fn verify_restart(stage: &str, expected: &[u8]) {
     assert_eq!(fs::read(HELD).unwrap(), stage.as_bytes());
-    let mut fixture = Fixture::in_directory(4096, OwnedDirectory(PathBuf::from("store")));
+    let mut fixture =
+        Fixture::in_directory(4096, TestDirectory::parent_owned(PathBuf::from("store")));
     fixture
         .server
         .storage
