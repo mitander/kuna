@@ -1,22 +1,18 @@
 """Check local Markdown links and text diagrams without rendering pages or fetching URLs."""
 
-import html
+import json
 import os
 import re
 import stat
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeGuard
 from urllib.parse import unquote, urlsplit
 
 ARCHIVE_README = Path("xtask/src/package/README.md.in")
-FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-HEADING = re.compile(r"^ {0,3}#{1,6}\s+(.+)")
 ANCHOR = re.compile(r"""<a\s+(?:id|name)=["']([^"']+)["']""")
-# Kuna uses single-line inline links and images. Allow a parenthesized filename or a title.
-LINK = re.compile(r"(?<!\\)\[([^\[\]]*)\]\(\s*(<[^>]+>|(?:[^\s()]|\([^()]*\))+)(?:\s+[^)]*)?\)")
-DEFINITION = re.compile(r"^ {0,3}\[[^\]]+\]:")
-REFERENCE = re.compile(r"(?<!\\)\[[^\[\]]+\]\[[^\[\]]*\]")
 
 DIAGRAM_COLUMNS_MAX = 80
 EVENT_MARKERS = "╰┴╯"
@@ -33,18 +29,15 @@ class Page:
 
 def _slug(heading: str) -> str:
     """Approximate GitHub's heading IDs for the markup used in the guides."""
-    text = LINK.sub(r"\1", heading)
-    text = re.sub(r"<[^>]*>", "", text)
-    text = re.sub(r"(?<!\w)_+(.+?)_+(?!\w)", r"\1", text)
-    text = re.sub(r"\s+#+\s*$", "", text).strip()
-    return re.sub(r"[^\w -]", "", html.unescape(text).lower()).replace(" ", "-")
+    return re.sub(r"[^\w -]", "", heading.strip().lower()).replace(" ", "-")
 
 
-def _diagram_error(rows: list[str], opening: int) -> str | None:
+def _diagram_error(rows: list[str], opening: int, tab_lines: set[int]) -> str | None:
     """Report the first layout error per diagram, not every consequence of a shifted row."""
     timeline = False
     for number, row in enumerate(rows, opening + 1):
-        if "\t" in row:
+        # CommonMark can expand a tab while removing the fence's indentation.
+        if number in tab_lines:
             return f"{number}: diagram: use spaces instead of tabs"
         if len(row) > DIAGRAM_COLUMNS_MAX:
             return f"{number}: diagram: exceeds {DIAGRAM_COLUMNS_MAX} columns"
@@ -116,54 +109,64 @@ def _timeline_error(rows: list[str], opening: int) -> str | None:
     return None
 
 
-def _parse(text: str) -> Page:
+def _is_array(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _parse(text: str, xtask: Path) -> Page:
+    result = subprocess.run(
+        [xtask, "markdown-events"], input=text.encode("utf-8"), stdout=subprocess.PIPE, check=True
+    )
+    records = json.loads(result.stdout)
+    if not _is_array(records):
+        raise ValueError("expected a list of Markdown records")
+
     anchors: set[str] = set()
     headings: set[str] = set()
     links: list[tuple[int, str]] = []
     errors: list[str] = []
-    fence = ""
-    fence_start = 0
-    diagram = False
-    lines = text.splitlines()
-    for number, line in enumerate(lines, 1):
-        marker = FENCE.match(line)
-        if fence:
-            if marker and marker[1].startswith(fence) and not line[marker.end() :].strip():
-                if diagram:
-                    error = _diagram_error(lines[fence_start : number - 1], fence_start)
-                    if error:
-                        errors.append(error)
-                fence = ""
-            continue
-        if marker:
-            fence = marker[1]
-            fence_start = number
-            diagram = line[marker.end() :].split() == ["text", "diagram"]
-            continue
 
-        if heading := HEADING.match(line):
-            base = _slug(heading[1])
+    # CommonMark can treat a destination containing a raw control as ordinary text.
+    if control := re.search(r"[\x00-\x08\x0b-\x1f\x7f]", text):
+        number = text.count("\n", 0, control.start()) + 1
+        errors.append(f"{number}: unexpected control character {control[0]!r}")
+
+    tab_lines = {i for i, row in enumerate(text.split("\n"), 1) if "\t" in row}
+    for record in records:
+        match record:
+            case [str(kind), int(number), str(value)] if type(number) is int and number > 0:
+                pass
+            case _:
+                raise ValueError("invalid Markdown record")
+
+        if kind == "heading":
+            base = _slug(value)
             slug = base
             suffix = 0
             while slug in headings:
                 suffix += 1
                 slug = f"{base}-{suffix}"
             headings.add(slug)
-
-        # Keep the brackets around code labels such as [`Config`](...) visible.
-        line = re.sub(r"(`+)[^`]*?\1", "code", line)
-        anchors.update(ANCHOR.findall(line))
-        if DEFINITION.match(line) or REFERENCE.search(line):
+        elif kind == "html":
+            anchors.update(ANCHOR.findall(value))
+        elif kind == "link":
+            links.append((number, value))
+        elif kind == "reference":
             errors.append(f"{number}: use an inline link instead of a reference")
-        links.extend((number, match[2]) for match in LINK.finditer(line))
+        elif kind == "unclosed":
+            errors.append(f"{number}: unclosed code fence")
+        elif kind == "diagram":
+            rows = value.removesuffix("\n").split("\n")
+            if error := _diagram_error(rows, number, tab_lines):
+                errors.append(error)
+        else:
+            raise ValueError("unknown Markdown record")
 
-    if fence:
-        errors.append(f"{fence_start}: unclosed code fence")
     return Page(anchors | headings, links, errors)
 
 
 def _check_link(root: Path, pages: dict[Path, Page], source: Path, target: str) -> str | None:
-    destination = urlsplit(target.strip("<>"))
+    destination = urlsplit(target)
     if destination.scheme or destination.netloc:
         return None
 
@@ -203,7 +206,7 @@ def _check_link(root: Path, pages: dict[Path, Page], source: Path, target: str) 
     return None
 
 
-def check(root: Path) -> list[str]:
+def check(root: Path, xtask: Path) -> list[str]:
     """Check diagrams as each guide is parsed, then resolve links against all the headings."""
     root = root.resolve()
     docs = root / "docs"
@@ -220,8 +223,8 @@ def check(root: Path) -> list[str]:
                 raise ValueError("expected a regular Markdown file")
             if info.st_size > 2 * 1024 * 1024:
                 raise ValueError("Markdown file exceeds 2 MiB")
-            pages[name] = _parse(source.read_text(encoding="utf-8"))
-        except (OSError, ValueError, RuntimeError) as error:
+            pages[name] = _parse(source.read_text(encoding="utf-8"), xtask)
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
             failures.append(f"{name}: {error}")
 
     for name, page in pages.items():
@@ -237,7 +240,7 @@ def check(root: Path) -> list[str]:
 
 
 def main() -> int:
-    failures = check(Path(__file__).resolve().parents[2])
+    failures = check(Path(__file__).resolve().parents[2], Path(sys.argv[1]))
     # This gate runs with -I and cannot import checkout modules.
     if failures:
         print("failed   Markdown links and diagrams", file=sys.stderr)

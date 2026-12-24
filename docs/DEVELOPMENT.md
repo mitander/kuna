@@ -59,10 +59,14 @@ with Node.js 22+, but not rustfmt, dprint or its plugins.
 `cargo xtask docs-check` checks [caller-facing rustdoc](../STYLE.md#caller-facing-documentation),
 local links and diagrams offline with Python 3.10+ and the pinned Rust toolchain. The
 [Markdown checker](../tests/kuna_tooling/markdown.py) reads root guides, `docs/` and the
-[archive README](../xtask/src/package/README.md.in). Use single-line inline links such as
-`[Capacity](configuration.md#capacity)`. The checker rejects `[text][label]` links and `[label]:`
-definitions rather than skipping their targets. It checks case-sensitive paths and GitHub-style
-heading IDs. Bundled guides can't link to `AGENTS.md`, which releases omit.
+[archive README](../xtask/src/package/README.md.in). It passes each page to
+[xtask's Markdown parser](../xtask/src/markdown.rs), which uses `pulldown-cmark` to distinguish
+links from examples in code spans and blocks, including blocks inside quotes.
+
+Use single-line inline links such as `[Capacity](configuration.md#capacity)`. The checker rejects
+`[text][label]` links, `[label]:` definitions, unclosed fences and raw ASCII control characters
+other than tabs and line endings. It checks case-sensitive paths and GitHub-style heading IDs.
+Bundled guides can't link to `AGENTS.md`, which releases omit.
 
 For [diagrams](../STYLE.md#diagrams-and-tables), label the opening fence `text diagram`. The checker
 reports the first layout error per diagram. It checks the character set, width, arrow spacing, route
@@ -87,8 +91,9 @@ commands as written too, including the terminal and directory instructions.
 `cargo test --workspace` runs units, simulation and tooling. Run only the offline Python suite with
 `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/offline -t tests`, or one module
 with `PYTHONPATH=tests python3 -m unittest offline.test_client_command`. New offline tests use
-standard `unittest` discovery. Executable and socket tests have separate entry points under
-`tests/`.
+standard `unittest` discovery. The Markdown tests build xtask offline with the locked dependencies
+so they exercise the same parser as `docs-check`. Executable and socket tests have separate entry
+points under `tests/`.
 
 ## Native checks
 

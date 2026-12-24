@@ -6,6 +6,7 @@
 //! Client qualification and measurement commands forward to the maintained Python tooling.
 
 mod documentation;
+mod markdown;
 mod package;
 mod terminal;
 mod test_routes;
@@ -91,6 +92,7 @@ fn execute(lane: &str, lane_arguments: Vec<String>) -> Result<(), String> {
         "fmt" => format(FormatMode::Write),
         "fmt-check" => format(FormatMode::Check),
         "docs-check" => check_documentation(),
+        "markdown-events" => markdown::extract(),
         "python-check" => {
             let tools = tools::Tools::local();
             tools.check(tools::PYTHON_TOOLS)?;
@@ -317,7 +319,9 @@ fn format_commands(mode: FormatMode, tools: &tools::Tools) -> Vec<(&'static str,
 fn check_documentation() -> Result<(), String> {
     run(
         "Markdown links and diagrams",
-        Command::new("python3").args(["-IB", "tests/kuna_tooling/markdown.py"]),
+        Command::new("python3")
+            .args(["-IB", "tests/kuna_tooling/markdown.py"])
+            .arg(env::current_exe().map_err(|error| error.to_string())?),
     )?;
     documentation::check(Path::new("."))?;
     run(
