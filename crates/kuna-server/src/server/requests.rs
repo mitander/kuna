@@ -11,9 +11,7 @@ use rustix::event::PollFlags;
 
 use super::{
     Admission, Connection, ConnectionAction, DiskJob, Download, Error, Output, Phase, Request,
-    Server, Upload, UploadProgress,
-    connection::{AdmissionState, PendingRequest},
-    jobs::Continuation,
+    Server, Upload, UploadProgress, connection::AdmissionState, jobs::Continuation,
     nonblocking_read, operation_error, read_rejection, receive, response, send, upload_rejection,
 };
 use crate::{
@@ -25,6 +23,70 @@ use crate::{
 const ADMISSION_SCAN_MAX: usize = 16;
 
 const COLLECTION_BODY_BYTES_MAX: u64 = 1024;
+
+/// The next action on the data listener. PUT borrows only the body bytes already received.
+#[derive(Debug, Eq, PartialEq)]
+enum DataRequest<'a> {
+    NeedMore,
+    Inspect(usize),
+    Collection(&'a str),
+    Get(Key),
+    Put {
+        key: Key,
+        body_bytes: u64,
+        prefix: &'a [u8],
+    },
+}
+
+// The caller passes at most one fixed request prefix. No route here knows about cache state.
+fn classify_data(received: &[u8]) -> Result<DataRequest<'_>, response::Message<'static>> {
+    let Some(head_bytes) = protocol::complete_head_bytes(received) else {
+        return if received.len() == HEADER_BYTES_MAX {
+            Err(response::HEAD_TOO_LARGE)
+        } else {
+            Ok(DataRequest::NeedMore)
+        };
+    };
+    let head = protocol::parse(&received[..head_bytes]).map_err(|_| response::INVALID_REQUEST)?;
+    let route = protocol::route(head.target).map_err(|_| response::NOT_FOUND)?;
+    let prefix = &received[head_bytes..];
+    let body_bytes = head.content_length.unwrap_or(0);
+
+    match route {
+        Route::Inspection(slot) if head.method == Method::Get && body_bytes == 0 => {
+            Ok(DataRequest::Inspect(slot))
+        }
+        Route::Inspection(_) => Err(response::METHOD_NOT_ALLOWED),
+        Route::Collection => {
+            if body_bytes > COLLECTION_BODY_BYTES_MAX {
+                return Err(response::COLLECTION_TOO_LARGE);
+            }
+            let body_bytes = usize::try_from(body_bytes).expect("collection limit fits in usize");
+            if body_bytes > HEADER_BYTES_MAX - head_bytes {
+                return Err(response::HEAD_TOO_LARGE);
+            }
+            if prefix.len() < body_bytes {
+                return Ok(DataRequest::NeedMore);
+            }
+            if head.method != Method::Propfind {
+                return Err(response::METHOD_NOT_ALLOWED);
+            }
+            Ok(DataRequest::Collection(head.target))
+        }
+        Route::Object(key) => match head.method {
+            Method::Put => {
+                let body_bytes = head.content_length.ok_or(response::LENGTH_REQUIRED)?;
+                if prefix.len() as u64 > body_bytes {
+                    return Err(response::INVALID_BODY);
+                }
+                Ok(DataRequest::Put { key, body_bytes, prefix })
+            }
+            Method::Get if body_bytes == 0 => Ok(DataRequest::Get(key)),
+            Method::Get => Err(response::INVALID_BODY),
+            _ => Err(response::METHOD_NOT_ALLOWED),
+        },
+    }
+}
 
 impl Server {
     /// Advances one bounded request turn. Polling owns deadlines, disconnects and final closure.
@@ -56,10 +118,20 @@ impl Server {
 
                 *used_bytes += count;
                 let received = &connection.request_prefix[..*used_bytes];
-                if let Some(head_bytes) = protocol::complete_head_bytes(received) {
-                    return self.handle_request(request, received, head_bytes, buffer);
-                } else if *used_bytes == HEADER_BYTES_MAX {
-                    request.respond(buffer, response::HEAD_TOO_LARGE)?;
+                match classify_data(received) {
+                    Err(message) => request.respond(buffer, message)?,
+                    Ok(DataRequest::NeedMore) => {}
+                    Ok(DataRequest::Inspect(page_start)) => {
+                        return Ok(ConnectionAction::Inspect { page_start });
+                    }
+                    Ok(DataRequest::Collection(target)) => {
+                        let mut output = [0; response::COLLECTION_BYTES_MAX];
+                        request.respond(buffer, response::collection(&mut output, target)?)?;
+                    }
+                    Ok(DataRequest::Get(key)) => self.begin_read(request, buffer, key)?,
+                    Ok(DataRequest::Put { key, body_bytes, prefix }) => {
+                        self.begin_upload(request, buffer, key, body_bytes, prefix)?;
+                    }
                 }
             }
             Phase::Admitting(admission) if self.admission_ready(admission) => {
@@ -86,29 +158,27 @@ impl Server {
             Phase::Upload(Upload { progress, .. }) => {
                 if progress.written_bytes == progress.body_bytes {
                     self.publish_upload(request)?;
-                } else if progress.buffered_bytes > 0 {
-                    let count = progress.buffered_bytes;
-                    self.write_upload_chunk(request, buffer, count)?;
-                } else if !request.suffix.is_empty() {
-                    // Move a prefix into ordinary transfer storage. A rejected write keeps it there.
-                    let count = request.suffix.len().min(TRANSFER_BYTES);
-                    let start = request.suffix.start;
-                    buffer[..count].copy_from_slice(&connection.read_ahead[start..start + count]);
-                    request.suffix.start += count;
-                    self.write_upload_chunk(request, buffer, count)?;
-                } else if events.contains(PollFlags::IN) {
+                    return Ok(ConnectionAction::KeepOpen);
+                }
+
+                let mut count = progress.buffered_bytes;
+                if count == 0 && request.suffix.is_empty() {
+                    if !events.contains(PollFlags::IN) {
+                        return Ok(ConnectionAction::KeepOpen);
+                    }
                     let wanted = usize::try_from(
                         (progress.body_bytes - progress.written_bytes).min(TRANSFER_BYTES as u64),
                     )
                     .expect("receive length is bounded by the usize transfer-buffer capacity");
-                    let Some(count) = receive(&request.socket, &mut buffer[..wanted])? else {
+                    let Some(received) = receive(&request.socket, &mut buffer[..wanted])? else {
                         return Ok(ConnectionAction::KeepOpen);
                     };
-                    if count == 0 {
+                    if received == 0 {
                         return Ok(ConnectionAction::Close);
                     }
-                    self.write_upload_chunk(request, buffer, count)?;
+                    count = received;
                 }
+                self.write_upload_chunk(request, &buffer[..count], &connection.read_ahead)?;
             }
             Phase::Verify(_) => {
                 let read = request.take_read()?;
@@ -126,11 +196,11 @@ impl Server {
                         };
                     }
                 };
-                request.wait(
-                    job.id(),
-                    PendingRequest::Verification { reader, verified_bytes },
+                self.suspend(
+                    request,
+                    DiskJob::Read(job),
+                    Continuation::Verify { reader, verified_bytes },
                 );
-                self.enqueue(DiskJob::Read(job), Continuation::Verify)?;
             }
             Phase::Send(download) => {
                 if !events.contains(PollFlags::OUT) {
@@ -165,11 +235,11 @@ impl Server {
                         };
                     }
                 };
-                request.wait(
-                    job.id(),
-                    PendingRequest::Streaming { reader, streamed_bytes },
+                self.suspend(
+                    request,
+                    DiskJob::Read(job),
+                    Continuation::Stream { reader, streamed_bytes },
                 );
-                self.enqueue(DiskJob::Read(job), Continuation::Stream)?;
             }
             Phase::Response(response) => {
                 if !events.contains(PollFlags::OUT) {
@@ -194,87 +264,6 @@ impl Server {
                     request.suffix.end += count;
                 }
             }
-        }
-        Ok(ConnectionAction::KeepOpen)
-    }
-
-    fn handle_request(
-        &mut self,
-        request: &mut Request,
-        received: &[u8],
-        head_bytes: usize,
-        buffer: &mut [u8],
-    ) -> Result<ConnectionAction, Error> {
-        let head = match protocol::parse(&received[..head_bytes]) {
-            Ok(head) => head,
-            Err(_) => {
-                request.respond(buffer, response::INVALID_REQUEST)?;
-                return Ok(ConnectionAction::KeepOpen);
-            }
-        };
-        let route = match protocol::route(head.target) {
-            Ok(route) => route,
-            Err(_) => {
-                request.respond(buffer, response::NOT_FOUND)?;
-                return Ok(ConnectionAction::KeepOpen);
-            }
-        };
-        let body_bytes = head.content_length.unwrap_or(0);
-
-        match route {
-            Route::Inspection(slot) => {
-                if head.method != Method::Get || body_bytes != 0 {
-                    request.respond(buffer, response::METHOD_NOT_ALLOWED)?;
-                } else {
-                    return Ok(ConnectionAction::Inspect { page_start: slot });
-                }
-            }
-            Route::Collection => {
-                if body_bytes > COLLECTION_BODY_BYTES_MAX {
-                    request.respond(buffer, response::COLLECTION_TOO_LARGE)?;
-                    return Ok(ConnectionAction::KeepOpen);
-                }
-                let body_bytes = usize::try_from(body_bytes)
-                    .expect("validated collection bodies are at most 1024 bytes");
-                if body_bytes > HEADER_BYTES_MAX - head_bytes {
-                    request.respond(buffer, response::HEAD_TOO_LARGE)?;
-                    return Ok(ConnectionAction::KeepOpen);
-                }
-
-                if received.len() - head_bytes < body_bytes {
-                    return Ok(ConnectionAction::KeepOpen);
-                }
-                if head.method != Method::Propfind {
-                    request.respond(buffer, response::METHOD_NOT_ALLOWED)?;
-                    return Ok(ConnectionAction::KeepOpen);
-                }
-
-                let mut output = [0; response::COLLECTION_BYTES_MAX];
-                let message = response::collection(&mut output, head.target)?;
-                request.respond(buffer, message)?;
-            }
-            Route::Object(key) => match head.method {
-                Method::Put => {
-                    let Some(body_bytes) = head.content_length else {
-                        request.respond(buffer, response::LENGTH_REQUIRED)?;
-                        return Ok(ConnectionAction::KeepOpen);
-                    };
-                    let initial = &received[head_bytes..];
-                    if initial.len() as u64 > body_bytes {
-                        request.respond(buffer, response::INVALID_BODY)?;
-                        return Ok(ConnectionAction::KeepOpen);
-                    }
-                    self.begin_upload(request, buffer, key, body_bytes, initial)?
-                }
-                Method::Get => {
-                    if body_bytes != 0 {
-                        request.respond(buffer, response::INVALID_BODY)?;
-                        return Ok(ConnectionAction::KeepOpen);
-                    }
-                    self.begin_read(request, buffer, key)?
-                }
-                _ => request.respond(buffer, response::METHOD_NOT_ALLOWED)?,
-            },
         }
         Ok(ConnectionAction::KeepOpen)
     }
@@ -335,8 +324,12 @@ impl Server {
                     else {
                         return Err(Error::State);
                     };
-                    request.wait(job.id(), PendingRequest::Admission { admission: owner });
-                    return self.enqueue(DiskJob::Evict(job), Continuation::Admission(admission));
+                    self.suspend(
+                        request,
+                        DiskJob::Evict(job),
+                        Continuation::Admission(admission),
+                    );
+                    return Ok(());
                 }
                 Ok(AdmissionProgress::Continue) | Err(OperationError::OperationsFull) => {
                     return Ok(());
@@ -382,8 +375,8 @@ impl Server {
             Err(error) => return Err(operation_error(error)),
         };
 
-        request.wait(job.id(), PendingRequest::Setup { upload: start.id });
-        self.enqueue(DiskJob::Setup(job), Continuation::Setup(start))
+        self.suspend(request, DiskJob::Setup(job), Continuation::Setup(start));
+        Ok(())
     }
 
     /// Prepares a pinned open or waits for a same-key fence. Waiting keeps the slot and deadline
@@ -410,27 +403,30 @@ impl Server {
             Err(error) => return Err(operation_error(error)),
         };
 
-        request.wait(job.id(), PendingRequest::ReadOpen { reader: job.reader() });
-        self.enqueue(DiskJob::Open(job), Continuation::Open)
+        let reader = job.reader();
+        self.suspend(request, DiskJob::Open(job), Continuation::Open(reader));
+        Ok(())
     }
 
-    /// Transfers the private file into a write job. Under pressure, retains the file and its
-    /// buffered prefix with the request.
+    /// Offers the transfer prefix before saved input. Only a prepared job consumes saved bytes.
     pub(super) fn write_upload_chunk(
         &mut self,
         request: &mut Request,
-        buffer: &mut [u8],
-        count_bytes: usize,
+        prefix: &[u8],
+        read_ahead: &[u8],
     ) -> Result<(), Error> {
+        let bytes = if prefix.is_empty() {
+            let saved = &read_ahead[request.suffix.clone()];
+            &saved[..saved.len().min(TRANSFER_BYTES)]
+        } else {
+            prefix
+        };
         let Upload { mut progress, file } = request.take_upload()?;
-        progress.buffered_bytes = count_bytes;
-        let job = match self
-            .engine
-            .prepare_write(progress.id, file, &buffer[..count_bytes])
-        {
+        let job = match self.engine.prepare_write(progress.id, file, bytes) {
             Ok(job) => job,
             Err(rejected) => {
                 let (error, file) = rejected.into_parts();
+                progress.buffered_bytes = prefix.len();
                 request.phase = Phase::Upload(Upload { progress, file });
                 return if pressure(error) {
                     Ok(())
@@ -440,7 +436,12 @@ impl Server {
             }
         };
 
-        self.queue_upload_write(request, job, progress)
+        if prefix.is_empty() {
+            request.suffix.start += bytes.len();
+        }
+        progress.buffered_bytes = bytes.len();
+        self.suspend(request, DiskJob::Write(job), Continuation::Write(progress));
+        Ok(())
     }
 
     /// Prepares publication only after close debt settles. Rejection restores the private owner.
@@ -462,15 +463,12 @@ impl Server {
             }
         };
 
-        request.wait(job.id(), PendingRequest::Publication);
-        self.enqueue(
-            DiskJob::PublishClosed(job),
-            Continuation::Publish {
-                upload: progress.id,
-                entry: progress.entry,
-                written_bytes: progress.written_bytes,
-            },
-        )
+        self.suspend(
+            request,
+            DiskJob::Publish(job),
+            Continuation::Publish { written_bytes: progress.written_bytes },
+        );
+        Ok(())
     }
 }
 
@@ -537,6 +535,98 @@ fn pressure(error: OperationError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_data_prefix_decides_before_any_engine_call() {
+        use DataRequest::*;
+
+        let put = b"PUT /rust-ci/v1/.sccache_check HTTP/1.1\r\nContent-Length: 4\r\n\r\nabcd";
+        let head_bytes = put.len() - 4;
+        for end in 0..head_bytes {
+            assert_eq!(classify_data(&put[..end]), Ok(NeedMore), "PUT at {end}");
+        }
+        for count in 0..=4 {
+            let prefix = &b"abcd"[..count];
+            assert_eq!(
+                classify_data(&put[..head_bytes + count]),
+                Ok(Put { key: Key::Probe, body_bytes: 4, prefix }),
+            );
+        }
+        assert_eq!(
+            classify_data(b"GET /rust-ci/v1/.sccache_check HTTP/1.1\r\n\r\n"),
+            Ok(Get(Key::Probe)),
+        );
+        assert_eq!(
+            classify_data(b"GET /_inspect?slot=7 HTTP/1.1\r\n\r\nx"),
+            Ok(Inspect(7))
+        );
+
+        // The encoder checks the bytes of each named reply. Here the decision is which one.
+        let refusals: &[(&[u8], _)] = &[
+            (b"GET /bad HTTP/1.1\r\n\r\n", response::NOT_FOUND),
+            (
+                b"GET /bad HTTP/1.1\r\nExpect: xxx\r\n\r\n",
+                response::INVALID_REQUEST,
+            ),
+            (
+                b"PUT /rust-ci/v1/.sccache_check HTTP/1.1\r\n\r\n",
+                response::LENGTH_REQUIRED,
+            ),
+            (
+                b"PUT /rust-ci/v1/.sccache_check HTTP/1.1\r\nContent-Length: 0\r\n\r\nx",
+                response::INVALID_BODY,
+            ),
+            (
+                b"GET /_inspect HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+                response::INVALID_REQUEST,
+            ),
+            (
+                b"GET /_inspect?slot=no HTTP/1.1\r\n\r\n",
+                response::NOT_FOUND,
+            ),
+            (
+                b"PUT /_inspect HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+                response::METHOD_NOT_ALLOWED,
+            ),
+            (
+                b"GET /_inspect HTTP/1.1\r\nContent-Length: 1\r\n\r\nx",
+                response::METHOD_NOT_ALLOWED,
+            ),
+            (
+                b"PROPFIND / HTTP/1.1\r\nDepth: 0\r\nContent-Length: 1025\r\n\r\n",
+                response::COLLECTION_TOO_LARGE,
+            ),
+            (&[b'a'; 8192], response::HEAD_TOO_LARGE),
+        ];
+        for &(request, reply) in refusals {
+            assert_eq!(
+                classify_data(request),
+                Err(reply),
+                "{}",
+                String::from_utf8_lossy(request)
+            );
+        }
+    }
+
+    #[test]
+    fn unit_collection_waits_for_the_declared_body_even_when_rejecting_the_method() {
+        let discovery = b"PROPFIND /rust-ci/ HTTP/1.1\r\nDepth: 0\r\nContent-Length: 3\r\n\r\nabc";
+        let create = b"MKCOL / HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc";
+        for request in [discovery.as_slice(), create.as_slice()] {
+            for end in 0..request.len() {
+                assert_eq!(
+                    classify_data(&request[..end]),
+                    Ok(DataRequest::NeedMore),
+                    "at {end}"
+                );
+            }
+        }
+        assert_eq!(
+            classify_data(discovery),
+            Ok(DataRequest::Collection("/rust-ci/"))
+        );
+        assert_eq!(classify_data(create), Err(response::METHOD_NOT_ALLOWED));
+    }
 
     #[test]
     fn unit_deferred_read_stops_at_one_turn_or_the_spare_transfer_space() {

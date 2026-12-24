@@ -62,9 +62,9 @@ difference. The
 [worker tests](../../crates/kuna-server/src/server/native_tests/workers/admission.rs) hold a real
 unlink after the path disappears but don't split notification from application.
 
-**What if eviction fails?** In those worker tests,
-`native_worker_rejected_pressure_victim_rolls_back_without_discarding_a_value` checks all four
-original payloads after rollback.
+**What if eviction fails?** In Engine's admission tests,
+`unit_pressure_rollback_and_stale_cancellation_cannot_release_another_owner` exercises rollback
+before issue. The worker case
 `native_worker_failed_pressure_unlink_preserves_the_value_and_releases_the_attempt` removes A and
 puts a directory in its place to force unlink failure. It checks 507, the retained charge and the
 other three payloads, then restores A itself before a successful retry. It can't show that A's bytes
@@ -86,10 +86,14 @@ survived the failure.
   `test_recovery_discards_excess_value_when_byte_budget_shrinks` accepts either whole survivor
   because recovery doesn't promise a directory order.
 
-**Gap:** the [seeded histories](../../crates/kuna-server/src/simulation/seeded.rs) can count
-`MetadataFull` in `begin_upload` without independently establishing that all entry slots are
-unavailable. `begin_read` can accept `OperationsFull` without checking available credits at that
-decision. A spurious refusal can preserve every byte total.
+**Could a refusal be wrong even when every total balances?** The
+[seeded histories](../../crates/kuna-server/src/simulation/seeded.rs) use
+[modeled owners](../../crates/kuna-server/src/simulation/seeded/oracle.rs) to predict which refusals
+are possible before a direct reservation or read. A skipped scheduler choice isn't a refusal. See
+`sim_cancelled_write_holds_entry_not_upload_slot`: a cancelled write still costs an entry after the
+write returns and after a failed cleanup. Only successful cleanup makes that entry available again.
+In `sim_read_hit_and_miss_need_credit_before_open`, a fence takes precedence over credit exhaustion.
+Once a write returns its credit, both a miss and an unfenced hit must work.
 
 ## Publication and reader lifetime
 
@@ -113,10 +117,11 @@ and exact outcome. A balanced total doesn't identify its owner.
 [Cancellation checkpoints](../../crates/kuna-server/src/simulation/debug.rs) show 58 bytes still
 charged after cancellation, then a different upload at zero progress after the late write.
 `sim_cancelled_write_keeps_cleanup_blocked_through_late_result_and_slot_reuse` in the fixed
-histories also attempts premature cleanup.
-[Worker tests](../../crates/kuna-server/src/server/native_tests/workers.rs) distinguish a rejected
-publication from an accepted one that must settle without replying to a reused connection. A failed
-private unlink keeps the charge.
+histories also attempts premature cleanup. The fixed lifecycle history rolls back an unissued
+publication and prepares it again with the same file.
+[Worker tests](../../crates/kuna-server/src/server/native_tests/workers.rs) check that an accepted
+publication settles without replying to a reused connection. A failed private unlink keeps the
+charge.
 
 **Does cleanup need another client?** The executable's
 `test_cancelled_upload_cleanup_progresses_without_request_traffic` observes private-file removal
@@ -135,10 +140,13 @@ verification, streaming, close rejection and lost results. In the worker tests,
 actual close. Check [the accounting example](../disk-jobs.md#operation-credits-and-buffers) against
 application, not socket retirement.
 
-**Gap:** the [descriptor observer](../../crates/kuna-server/src/server/native_tests.rs) compares
-file identity, but `DescriptorObservation::identity` maps metadata errors to absence. A lookup error
-can look like closure. A different identity proves only that the descriptor number no longer names
-the original file.
+**Did execution close the publication file?** In the
+[native rename case](../../crates/kuna-server/src/server/native_tests.rs),
+`native_rename_drops_its_file_before_delivering_the_still_fenced_result` checks that the original
+descriptor no longer names the file, on success and known failure. Other tests can reuse the number
+immediately. A hard link keeps the original inode from being recycled. Unexpected lookup errors fail
+the check. The test also checks the inode, body and envelope under the expected name while the old
+reader still owns its bytes.
 
 **Corrupt or unavailable?**
 [Native read cases](../../crates/kuna-server/src/server/native_tests/reads.rs) check the envelope,
@@ -153,8 +161,8 @@ establish complete delivery.
   [controlled deadlines](../../crates/kuna-server/src/server/native_tests/deadlines.rs),
   `native_expired_setup_neither_writes_a_prefix_nor_publishes_an_empty_body` checks the next offered
   job, not just the missing 201. The final-write case also checks the old inode.
-- **Submission refused or a credit returns.** The deadline tests check that only a live request
-  retries. In the
+- **A credit returns.** `native_eviction_needs_a_live_turn_when_close_returns_the_last_credit`
+  checks the eviction offer just before, at and after expiry. In the
   [worker uploads](../../crates/kuna-server/src/server/native_tests/workers/upload.rs), a pending
   close gets the returned credit before a buffered write.
 - **All upload workers stall.**
@@ -166,24 +174,29 @@ establish complete delivery.
   [bounded reads](../../crates/kuna-server/src/server/requests.rs) and
   [real peers](../../crates/kuna-server/src/server/native_tests/workers/upload/progress.rs).
   Omitting read interest must strand the quiet PUT until interest returns.
+  `native_put_keeps_saved_bytes_when_close_takes_the_last_credit_twice` checks the saved range and
+  the next write after two failed preparations, then reads the complete file.
 - **A read waits for a fence.**
   [Open and publication](../../crates/kuna-server/src/server/native_tests/namespace.rs) and
   [worker GETs](../../crates/kuna-server/src/server/native_tests/workers.rs) check same-key waiting,
   progress on another key and replies to half-closed clients.
 
-**Limits:** the [driver](../../crates/kuna-server/src/server.rs) checks time again after polling.
-Setting a fixed clock before a turn doesn't distinguish that check from reusing a pre-wait time. A
-refused submission also doesn't cover losing a buffered prefix when preparation itself lacks a
-credit. For either change, observe the first subsequent offer and the exact resulting bytes. These
-controlled schedules aren't measurements of wall-clock service latency.
+**Does a quiet PUT expire during a wait?** In `native_idle_put_expires_across_one_poll` the
+[driver](../../crates/kuna-server/src/server.rs) applies a write before polling. The test clock
+advances from 9,900 to 10,000 ms on return with no ready descriptors. The request must close on that
+turn. This doesn't test a completion arriving during the wait or measure service latency.
 
 ## Worker failure and recovery
 
-- **Known result or unknown outcome?**
-  [Executor cases](../../crates/kuna-server/src/executor/native_tests.rs) cover bounded submission
-  and return capacity, missing and coalesced wakes, broken delivery, panic, ambiguous rename and
-  store lock lifetime. A broken wake can leave a known result in the queue. A missing result isn't
-  permission to release its credit or retry a rename.
+- **Can the executor accept the last job?** In the
+  [executor cases](../../crates/kuna-server/src/executor/native_tests.rs),
+  `native_executor_every_credit_has_input_and_both_returns_before_dequeue` holds the worker, fills
+  both input positions, then lets the worker retire before taking any of the four events. A stopped
+  endpoint returns the exact job. The driver's fatal-policy test requires process termination on
+  that rejection, without owner unwind.
+- **Known result or unknown outcome?** The executor cases cover missing and coalesced wakes, broken
+  delivery, panic, ambiguous rename and store lock lifetime. A broken wake can leave a known result
+  in the queue. A missing result isn't permission to release its credit or retry a rename.
 - **Can the driver finish?**
   [Drain and fatal-policy tests](../../crates/kuna-server/src/server/native_tests/workers.rs)
   distinguish returning I/O, cleanup, closure and join from process termination. Drain assumes fair
@@ -204,16 +217,21 @@ controlled schedules aren't measurements of wall-clock service latency.
 ## Request and response bytes
 
 - [Parser units](../../crates/kuna-server/src/protocol.rs) cover method, target, fanout, header and
-  length boundaries. [Response units](../../crates/kuna-server/src/server/response.rs) check literal
-  status/body pairs, collection output and short buffers.
-  [Executable checks](../../tests/test_server.py) exercise the probe, discovery and malformed
-  requests. `test_rejected_requests_preserve_cached_bytes_and_storage_charges` compares the store
-  and inspection before a healthy retry.
-- `test_upload_charge_exact_fit_and_empty_body_boundaries` exercises actual empty and exact-fit
-  uploads. `test_proxy_body_limit_with_independent_upstream_byte_count` in the
-  [protected suite](../../tests/test_protected_access.py) counts 64 MiB at a controlled upstream and
-  checks refusal one byte above. That upstream isn't Kuna. This isn't a 64 MiB store-and-retrieve
-  test or a latency result. The
+  length boundaries. [Data request units](../../crates/kuna-server/src/server/requests.rs) vary the
+  received prefix and check the selected action or rejection.
+  [Response units](../../crates/kuna-server/src/server/response.rs) independently check encoded
+  bytes, collection output and short buffers.
+- In the [executable suite](../../tests/test_server.py),
+  `test_malformed_framing_oversize_and_traversal` distinguishes an invalid target from a miss by the
+  two 404 bodies. Parsed bodies alone don't prove framing or EOF.
+  `test_rejected_requests_preserve_cached_bytes_and_storage_charges` compares the store and
+  inspection before a healthy retry.
+- `test_upload_charge_exact_fit_and_empty_body_boundaries` exercises empty and exact-fit uploads.
+  `test_maximum_object_round_trip` puts 64 MiB through the executable and checks the length and
+  digest of the streamed GET. The malformed-framing case declares one byte over the limit.
+  `test_proxy_body_limit_with_independent_upstream_byte_count` in the
+  [protected suite](../../tests/test_protected_access.py) tests the gateway with a controlled
+  upstream, not Kuna. Neither measures latency. The
   [qualification workload](artifact-qualification.md#standalone-final-qualification-criteria) has a
   smaller body range.
 - `UnixServingTests` in the executable suite checks Unix serving, permissions and preservation of
@@ -227,7 +245,9 @@ controlled schedules aren't measurements of wall-clock service latency.
 [JSON encoding](../../crates/kuna-server/src/diagnostic.rs) check bounded, nonmutating pages,
 literal fields, redaction and readiness. `test_bounded_buffers_and_redacted_steady_inspection` in
 [the executable suite](../../tests/test_server.py) checks allocation deltas and sensitive markers. A
-page describes applied state. It can't identify the cause of one client's miss.
+page describes applied state. In the [driver](../../crates/kuna-server/src/server/jobs.rs),
+`unit_pending_request_mapping_retains_cancellation_and_progress` checks that four applied bytes and
+three in flight report four, not seven. That mapping can't detect delivery to a reused slot.
 
 [Operator cases](../../crates/kuna-server/src/server/native_tests/workers/operator.rs) hold all data
 slots or operation credits, trickle headers and check slot reuse.
@@ -313,14 +333,16 @@ don't establish a faster build or the
 - [Rust routing](../../xtask/src/test_routes.rs) checks selection and ignore status, not execution.
   [Hosted wiring checks](../../tests/offline/test_qualification_run.py) check the configured jobs
   and aggregate, not branch protection. [Coverage and mutations](diagnostics.md) are diagnostics.
-- [The runner](../../tests/kuna_tooling/run.py) requires command success. Injecting an exception
-  tests reporting, not whether an unchecked nonzero child exit would fail the phase. The
+- [The runner](../../tests/kuna_tooling/run.py) requires command success. In the hosted wiring
+  checks, `test_failure_cannot_complete_and_retains_command_observations` substitutes a child that
+  exits 17 and checks the log, failed phase, overall status and absence of later work. The
   [outer checker](../../tests/kuna_tooling/verify_evidence.py) checks phase and input agreement.
   [Evidence controls](../../tests/offline/test_evidence.py) reject missing or mismatched work.
   [File controls](../../tests/offline/test_evidence_files.py) check bounded reads of stationary
   files.
 - [Resource tests](../../tests/offline/test_resources.py),
   [daemon tests](../../tests/offline/test_server_fixture.py) and
-  [proxy cases](../../tests/test_trace_proxy.py) check failure paths. A stopped listener doesn't
-  establish handler retirement. Check the actual command, cleanup and
+  [proxy cases](../../tests/test_trace_proxy.py) check failure paths. For example, an inspection
+  returning 503 with malformed JSON must fail on status first. A stopped listener doesn't establish
+  handler retirement. Check the actual command, cleanup and
   [retained evidence](evidence.md#read-completed-results) before trusting a run.

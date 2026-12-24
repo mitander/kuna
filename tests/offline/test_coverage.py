@@ -30,7 +30,7 @@ _SIMULATION = (
 )
 _NATIVE = (
     "_RNvNtNtC4kuna6server12native_testss_"
-    "76native_rename_completion_retains_namespace_and_descriptors_until_application"
+    "70native_rename_drops_its_file_before_delivering_the_still_fenced_result"
 )
 _SERVER = "_RNvNtC4kuna6server7execute"
 _PARSER = "_RNvNtC4kuna8protocol5parse"
@@ -412,7 +412,7 @@ class CoverageTests(unittest.TestCase):
             (healthy | {"rust-1": "_Rallocation"}, "no executed functions matching unit_"),
             (healthy | {"rust-2": "_Rallocation"}, "no executed functions matching sim_"),
             (
-                healthy | {"native-3": _NATIVE.replace("76native_", "81unit_native_")},
+                healthy | {"native-3": _NATIVE.replace("70native_", "75unit_native_")},
                 "no executed functions matching native_",
             ),
             (

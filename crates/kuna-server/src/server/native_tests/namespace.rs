@@ -39,14 +39,7 @@ pub(super) fn progress_other_key(fixture: &mut Fixture, held: NamespaceOwner) {
         .engine
         .finished(completion.receipt())
         .unwrap();
-    drop(
-        fixture
-            .server
-            .engine
-            .apply_publication(completion)
-            .unwrap()
-            .private,
-    );
+    assert!(fixture.server.engine.apply_publication(completion).unwrap());
     assert_eq!(fixture.server.engine.lookup(Key::Probe), Some(entry));
     assert_eq!(
         fixture.server.engine.inspect(0).stored_bytes,
@@ -231,14 +224,7 @@ fn native_cancelled_open_orders_same_key_publication_without_blocking_other_keys
             job.publish(|file, entry, value| storage.try_publish(file, entry, value).unwrap())
         })
         .unwrap();
-    assert!(
-        fixture
-            .server
-            .engine
-            .apply_publication(completion)
-            .unwrap()
-            .succeeded
-    );
+    assert!(fixture.server.engine.apply_publication(completion).unwrap());
     let read = fixture.open_read();
     let mut bytes = [0; 4];
     read.file().unwrap().read_exact_at(&mut bytes, 48).unwrap();

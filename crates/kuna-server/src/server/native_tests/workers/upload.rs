@@ -87,6 +87,7 @@ fn sample_poll(poller: &mut PollFixture, slot: usize, omit_read_interest: bool) 
         slot,
         omit_read_interest,
         before_first_wait: None,
+        resume_ms: None,
         requested: PollFlags::empty(),
         last: None,
     });
@@ -119,11 +120,7 @@ fn native_worker_waiting_close_claims_the_setup_credit_before_a_buffered_write()
     let count = AtomicUsize::new(0);
     let mut poller = PollFixture::start_settings(
         fixture,
-        Settings {
-            queue_max: 1,
-            workers_max: 1,
-            ..Settings::default()
-        },
+        Settings { workers_max: 1, ..Settings::default() },
         Controls {
             after_started: Some(Arc::new(move |_| {
                 // Hold the next job regardless of kind: this history tests which job wins the credit.
@@ -217,7 +214,7 @@ fn native_worker_waiting_close_claims_the_setup_credit_before_a_buffered_write()
     descriptor.assert_closed();
     assert_eq!(&fs::read(&path).unwrap()[48..], b"newer");
     let peer = poller.request("GET", b'a', 0, b"");
-    assert!(poller.response(peer).ends_with(b"\r\n\r\nnewer"));
+    assert_download(&poller.response(peer), b"newer");
     poller.until(|p| p.fixture.server.engine.operations().available == 1);
     poller.fixture.assert_charges(0, 53 + 49);
     assert_eq!(poller.fixture.server.engine.readers().count(), 0);
@@ -360,10 +357,7 @@ fn native_upload_progress_does_not_extend_the_request_deadline() {
     let put = poller.request("PUT", b'a', 5, b"fresh");
     assert!(poller.response(put).starts_with(b"HTTP/1.1 201 "));
     let get = poller.request("GET", b'a', 0, b"");
-    assert_eq!(
-        poller.response(get),
-        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfresh"
-    );
+    assert_download(&poller.response(get), b"fresh");
     poller.until(|p| p.settled(53).is_ok());
 }
 
@@ -409,7 +403,7 @@ fn native_worker_pending_write_counts_received_bytes_for_eof_but_only_applied_by
             gate.release();
             assert!(poller.response(peer).starts_with(b"HTTP/1.1 201 "));
             let read = poller.request("GET", b'a', 0, b"");
-            assert!(poller.response(read).ends_with(b"\r\n\r\nabcd"));
+            assert_download(&poller.response(read), b"abcd");
             poller.until(|p| p.settled(52).is_ok());
         } else {
             assert!(poller.response(peer).is_empty());

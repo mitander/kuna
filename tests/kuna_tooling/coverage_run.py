@@ -375,9 +375,7 @@ class CoverageRun:
                 "unit_strict_framing_and_header_boundaries",
                 "sim_interleaved_faults_independent_values_and_ownership",
             ),
-            "native": (
-                "native_rename_completion_retains_namespace_and_descriptors_until_application",
-            ),
+            "native": ("native_rename_drops_its_file_before_delivering_the_still_fenced_result",),
             "python": ("kuna::server::execute", "kuna::protocol::parse"),
         }
         profile_counts: dict[str, int] = {}

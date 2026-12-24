@@ -50,11 +50,9 @@ pub struct Publication<F> {
     private: PrivateFile<F>,
 }
 
-/// Publication resources after execution. The worker may close the returned file before delivery.
-/// This payload cannot execute publication again.
-pub struct Published<F> {
-    private: Option<PrivateFile<F>>,
-}
+/// The worker observed a publication outcome and dropped the private file. The result can
+/// still be a failure. Only application releases the namespace fence.
+pub struct Published;
 
 /// Private unlink needs an entry identity, not a descriptor or file type.
 pub struct Cleanup {
@@ -71,7 +69,7 @@ pub type SetupCompletion<F> = Completion<UploadSetup<F>>;
 pub type PublicationJob<F> = Job<Publication<F>>;
 
 /// A known publication outcome awaiting metadata application.
-pub type PublicationCompletion<F> = Completion<Published<F>>;
+pub type PublicationCompletion = Completion<Published>;
 
 /// An owned private unlink job.
 pub type CleanupJob = Job<Cleanup>;
@@ -90,7 +88,7 @@ pub enum SetupResult<F> {
     },
 }
 
-/// Applied setup or publication resources. Close any returned descriptor before preparing
+/// Applied setup resources. Close any returned descriptor before preparing
 /// removal or replacement of its entry. See [`Engine::prepare_close`].
 /// Dropping this result can close the descriptor but does not settle a remaining storage charge.
 ///
@@ -102,9 +100,8 @@ pub enum SetupResult<F> {
 /// }
 /// ```
 #[must_use = "handle the outcome and retain or explicitly close any returned file before cleanup, dropping it does not settle a remaining charge"]
-pub struct AppliedUpload<F> {
-    /// File created during setup or retained after publication. Absent if the worker already
-    /// closed the publication file.
+pub struct AppliedSetup<F> {
+    /// Any file created during setup, including partial initialization.
     pub private: Option<PrivateFile<F>>,
     /// Observed physical success. Missing/ambiguous outcomes never become applied results.
     pub succeeded: bool,
@@ -136,8 +133,9 @@ impl<F> Job<UploadSetup<F>> {
 }
 
 impl<F> Job<Publication<F>> {
-    /// Executes publication against the owned file and immutable sealed facts.
-    /// Return false only for an observed failure, never for an unknown rename outcome.
+    /// Executes publication against the sealed file and drops it before returning the result.
+    /// Return false only for an observed failure. Use [`Self::try_publish`] if rename can have
+    /// an unknown outcome.
     ///
     /// Submit before execution. Acceptance makes publication noncancellable before another
     /// owner transition can run.
@@ -145,7 +143,7 @@ impl<F> Job<Publication<F>> {
     pub fn publish(
         self,
         publish: impl FnOnce(&mut F, EntryId, Value) -> bool,
-    ) -> PublicationCompletion<F> {
+    ) -> PublicationCompletion {
         self.try_publish(|file, entry, value| {
             Ok::<_, std::convert::Infallible>(publish(file, entry, value))
         })
@@ -159,17 +157,15 @@ impl<F> Job<Publication<F>> {
     pub fn try_publish<E>(
         mut self,
         publish: impl FnOnce(&mut F, EntryId, Value) -> Result<bool, E>,
-    ) -> Result<PublicationCompletion<F>, E> {
+    ) -> Result<PublicationCompletion, E> {
         let succeeded = publish(
             self.payload.private.file_mut(),
             self.payload.entry,
             self.payload.value,
         )?;
+        drop(self.payload.private);
         Ok(Completion {
-            job: Job {
-                id: self.id,
-                payload: Published { private: Some(self.payload.private) },
-            },
+            job: Job { id: self.id, payload: Published },
             outcome: Outcome::Lifecycle(succeeded),
         })
     }
@@ -185,16 +181,6 @@ impl Job<Cleanup> {
             job: self,
             outcome: Outcome::Lifecycle(succeeded),
         }
-    }
-}
-
-impl<F> Completion<Published<F>> {
-    /// Closes publication's descriptor on the executing thread before delivering its known result.
-    /// The original credit, namespace fence and charge remain held until metadata application.
-    /// Setup completions instead retain their descriptor for the next write or explicit closure.
-    pub fn close_publication_file(mut self) -> Self {
-        drop(self.job.payload.private.take());
-        self
     }
 }
 
@@ -232,11 +218,9 @@ impl Engine {
     ///
     /// let job = engine.prepare_publication(upload, private).unwrap();
     /// let completion = issue(&mut engine, job)
-    ///     .publish(|_, _, value| { assert_eq!(value.body_bytes(), 0); false })
-    ///     .close_publication_file();
+    ///     .publish(|_, _, value| { assert_eq!(value.body_bytes(), 0); false });
     /// engine.finished(completion.receipt()).unwrap();
-    /// let applied = engine.apply_publication(completion).unwrap();
-    /// assert!(!applied.succeeded && applied.private.is_none());
+    /// assert!(!engine.apply_publication(completion).unwrap());
     ///
     /// let job = engine.prepare_cleanup(entry).unwrap();
     /// let completion = issue(&mut engine, job).cleanup(|_| true);
@@ -265,18 +249,6 @@ impl Engine {
     /// # fn wrong(engine: &mut Engine, upload: UploadId) {
     /// let job = engine.prepare_setup::<()>(upload).unwrap();
     /// job.cleanup(|_| true);
-    /// # }
-    /// ```
-    ///
-    /// Setup must return even a partly initialized file, not close it as a publication result:
-    ///
-    /// ```compile_fail
-    /// # use kuna_core::UploadId;
-    /// # use kuna_engine::{Engine, SetupResult};
-    /// # fn wrong(engine: &mut Engine, upload: UploadId) {
-    /// let job = engine.prepare_setup::<()>(upload).unwrap();
-    /// let completion = job.setup(|_| SetupResult::Failed { private: None });
-    /// completion.close_publication_file();
     /// # }
     /// ```
     pub fn prepare_setup<F>(&mut self, upload: UploadId) -> Result<SetupJob<F>, OperationError> {
@@ -397,8 +369,8 @@ impl Engine {
 
     /// Prepares unlink after checking that the entry is garbage and has no pending work.
     ///
-    /// The caller must close any descriptor returned by setup, write or publication before
-    /// preparing cleanup.
+    /// Close any file retained after setup, a write or an unissued rollback first.
+    /// Executed publication closes its own file, even on known failure.
     ///
     /// Cleanup has no file type and cannot create a file:
     ///
@@ -472,9 +444,9 @@ impl Engine {
     pub fn apply_setup<F>(
         &mut self,
         completion: SetupCompletion<F>,
-    ) -> Result<AppliedUpload<F>, Rejected<SetupCompletion<F>>> {
+    ) -> Result<AppliedSetup<F>, Rejected<SetupCompletion<F>>> {
         let (payload, succeeded, delivered) = self.settle_upload_work(completion)?;
-        Ok(AppliedUpload {
+        Ok(AppliedSetup {
             private: payload.private,
             succeeded,
             delivered,
@@ -482,21 +454,13 @@ impl Engine {
     }
 
     /// Applies known publication before releasing its credit and namespace fence.
-    /// Close any returned descriptor before cleanup. Unknown outcomes must not reach this method.
-    #[expect(
-        clippy::result_large_err,
-        reason = "Rejection retains the inline completion"
-    )]
-    pub fn apply_publication<F>(
+    /// Returns physical success. Unknown outcomes must not reach this method.
+    pub fn apply_publication(
         &mut self,
-        completion: PublicationCompletion<F>,
-    ) -> Result<AppliedUpload<F>, Rejected<PublicationCompletion<F>>> {
-        let (payload, succeeded, delivered) = self.settle_upload_work(completion)?;
-        Ok(AppliedUpload {
-            private: payload.private,
-            succeeded,
-            delivered,
-        })
+        completion: PublicationCompletion,
+    ) -> Result<bool, Rejected<PublicationCompletion>> {
+        self.settle_upload_work(completion)
+            .map(|(_, succeeded, _)| succeeded)
     }
 
     /// Applies known unlink before releasing its credit. Only success releases the garbage charge.
@@ -533,9 +497,10 @@ impl Engine {
             });
         };
 
-        let delivered = record
-            .upload
-            .is_some_and(|upload| self.core.upload(upload).is_some());
+        let delivered = record.kind == UploadKind::Setup
+            && record
+                .upload
+                .is_some_and(|upload| self.core.upload(upload).is_some());
         let applied = match record.kind {
             UploadKind::Setup if !succeeded && delivered => self
                 .core

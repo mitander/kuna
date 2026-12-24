@@ -21,8 +21,9 @@ available + retired + preparing + queued + executing + awaiting_application = Q
 The server shares eight credits and eight 64 KiB operation buffers across its connections. Engine
 checks `0 < buffers_max <= operations_max <= 16` at startup. Every job needs a credit. Body writes,
 verification and streaming also need a buffer. Setup, open, publication, close and unlink don't. A
-rejected submission returns the exact job in `Preparing`. Rollback restores its resources without
-applying bytes. Receiving a completion alone restores neither credit nor buffer.
+rejected submission through Engine returns the exact job in `Preparing`. Where supported, rollback
+restores its resources without applying bytes. The serving driver treats a rejected handoff as
+[fatal](#reserve-the-return-trip). Receiving a completion alone restores neither credit nor buffer.
 
 During a GET, a verification job takes the descriptor, hash state and buffer. After verification, a
 streaming job returns a chunk. The driver copies it into the connection's output buffer. The extra
@@ -48,16 +49,20 @@ pin for protection.
 
 ## HTTP continuations and passive maintenance
 
-The [driver](../crates/kuna-server/src/server/jobs.rs) keeps the operation ID, cancellation state
-and progress it needs to resume a request. It matches each result against fixed slots by ID. If
-someone else has taken the connection slot, they won't get the old reply. The driver still applies
-the result and arranges to close returned files. Inspection and the eventual reply read progress
-from the same pending record. A short socket write leaves the unsent output intact.
+While a request waits for disk, its phase stores only the operation ID. The
+[driver](../crates/kuna-server/src/server/jobs.rs) uses that exact ID to find the continuation in a
+fixed array. Disconnect gets the cancellation identity there. Inspection sees the same applied
+progress the driver uses to resume the request. A pending publication still reports bytes written
+but has no upload the client can cancel.
 
-A full queue leaves the unissued job with the driver for another nonblocking offer. The driver
-retries PUT work only for a matching request within its original deadline. On
-[cancellation](DESIGN.md#cancellation-and-cleanup) it rolls back unissued work and schedules any
-returned descriptor for closure. Accepted jobs still have to settle.
+The driver consumes the continuation on return. It takes the matching request out of the pending
+phase before trying to encode a reply. If someone else has taken the connection slot, they won't get
+the old reply. The driver still applies the result and arranges to close returned files. A short
+socket write leaves the unsent output intact.
+
+Credit or buffer pressure can delay preparation. The driver checks the original deadline before
+resuming a PUT. On [cancellation](DESIGN.md#cancellation-and-cleanup) it schedules any retained
+descriptor for closure. Accepted jobs still have to settle.
 
 Setup and write results return the private file to the request. The next connection turn decides
 whether to write more bytes or publish. A fully written PUT or a GET waiting to open a file needs no
@@ -103,8 +108,10 @@ doesn't guarantee a timer refresh, extend Kuna's deadline or improve sustained t
 
 The transfer buffer holds the next body bytes to write (the prefix). The read-ahead buffer holds
 later bytes (the suffix). At the allowance or declared length the driver stops polling for input
-during the wait. It writes the prefix first and drains both buffers before ordinary reads resume.
-EOF checks count all received bytes. Inspection and publication count only applied writes.
+during the wait. It offers the prefix first, then borrows the saved range for write preparation.
+Only after Engine copies the bytes into a job does the driver advance the range. If a close takes
+the last credit, those bytes stay in place for the next turn. Ordinary reads wait for both buffers
+to drain. EOF checks count all received bytes. Inspection and publication count only applied writes.
 
 ### A sender one byte short
 
@@ -143,17 +150,23 @@ successful unlink or confirmed absence.
 
 The [native executor](../crates/kuna-server/src/executor.rs) uses bounded `sync_channel`s. Workers
 share a receiver mutex only to dequeue, never through I/O. At startup Engine must have no pending
-work, readers or uploads. Recovered live files are fine. Queue capacity and worker count must each
-be positive and at most Q. The server uses a queue of eight, four workers and 2 MiB of requested
-stack per worker (permitted range 64 KiB to 8 MiB).
+work, readers or uploads. Recovered live files are fine. There are Q input positions and between one
+and Q workers. The server uses a queue of eight, four workers and 2 MiB of requested stack per
+worker (permitted range 64 KiB to 8 MiB).
 
 ### Reserve the return trip
 
 If workers had to wait for room to report a result while the owner waited for them to exit, shutdown
 could deadlock. Before `try_send`, reserve **two** return slots: one for `Started`, one for
-`Completed` or `Unknown`. A full input queue or insufficient return capacity returns the unissued
-job with no filesystem effect. A full return channel despite the reservation is a fatal protocol
-error.
+`Completed` or `Unknown`. One Engine supplies every job, including maintenance and close. A prepared
+job holds a credit, so at most Q−1 other jobs can occupy input positions or reserve returns. Even if
+no worker dequeues anything, there is room for the job and both notices in the Q input and 2Q return
+positions.
+
+The executor still checks both bounds and returns an unissued job on rejection. In the serving
+driver that means a broken handoff, not ordinary pressure. It aborts before unwinding the job,
+without retrying or promising to drain other results. A full return channel despite a reservation is
+also fatal. [Recovery](DESIGN.md#storage-ownership-and-recovery) checks the files left on disk.
 
 Receiving a notification frees transport capacity, not the Engine credit. `Started` precedes the
 terminal result for that job. The worker may already be finished before either event is applied.

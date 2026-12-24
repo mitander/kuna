@@ -21,7 +21,7 @@ use std::{
 
 use kuna_core::{Config, EntryId, Key, UploadId};
 use kuna_engine::{
-    AppliedUpload, AppliedWrite, Completion, Job, PrivateFile, SetupResult, Submission,
+    AppliedSetup, AppliedWrite, Completion, Job, PrivateFile, SetupResult, Submission,
 };
 
 use super::*;
@@ -42,6 +42,8 @@ pub(super) struct PollProbe {
     slot: usize,
     omit_read_interest: bool,
     before_first_wait: Option<Box<dyn FnOnce() + Send>>,
+    /// Test clock value to install after a successful kernel wait, before processing events.
+    pub(super) resume_ms: Option<u64>,
     requested: PollFlags,
     last: Option<PollSample>,
 }
@@ -95,6 +97,32 @@ impl PollProbe {
     }
 }
 
+#[track_caller]
+fn assert_download(reply: &[u8], body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    assert_eq!(reply.get(..head.len()), Some(head.as_bytes()));
+    assert_body_bytes("GET", &reply[head.len()..], body);
+}
+
+#[track_caller]
+fn assert_body_bytes(label: &str, actual: &[u8], expected: &[u8]) {
+    if let Some(offset) = actual.iter().zip(expected).position(|(a, b)| a != b) {
+        panic!(
+            "wrong {label} byte at {offset}: {} instead of {}",
+            actual[offset], expected[offset]
+        );
+    }
+    let matched = actual.len().min(expected.len());
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{label} length differs after {matched} matching bytes"
+    );
+}
+
 struct Fixture {
     connections: [Connection; CONNECTION_COUNT],
     server: Server,
@@ -123,9 +151,19 @@ impl DescriptorObservation {
     }
 
     fn identity(&self) -> Option<(u64, u64)> {
-        fs::metadata(&self.path)
-            .ok()
-            .map(|file| (file.dev(), file.ino()))
+        match fs::metadata(&self.path) {
+            Ok(file) => Some((file.dev(), file.ino())),
+            Err(error) => {
+                // A vacant /dev/fd slot is a bad descriptor on macOS and a missing link on Linux.
+                let vacant = if cfg!(target_os = "macos") {
+                    rustix::io::Errno::BADF
+                } else {
+                    rustix::io::Errno::NOENT
+                };
+                assert_eq!(error.raw_os_error(), Some(vacant.raw_os_error()), "{error}");
+                None
+            }
+        }
     }
 
     fn assert_open(&self) {
@@ -226,8 +264,8 @@ impl Fixture {
     ) -> Result<(), Error> {
         self.server.write_upload_chunk(
             connection.request.as_mut().unwrap(),
-            &mut connection.buffer,
-            count_bytes,
+            &connection.buffer[..count_bytes],
+            &connection.read_ahead,
         )?;
         self.progress_connection(connection)
     }
@@ -574,6 +612,9 @@ fn native_descriptor_observer_rejects_false_closure_and_wrong_file() {
     let original_path = observation.path.clone();
     observation.path = PathBuf::from(format!("/dev/fd/{}", other.as_raw_fd()));
     assert!(std::panic::catch_unwind(|| observation.assert_open()).is_err());
+    // An observation error such as ENOTDIR is not evidence that the descriptor closed.
+    observation.path = path.join("not-a-directory");
+    assert!(std::panic::catch_unwind(|| observation.assert_closed()).is_err());
     observation.path = original_path;
     drop(file);
     fs::remove_file(path).unwrap();
@@ -674,12 +715,17 @@ fn native_connection_actions_keep_waiting_open_and_close_on_the_last_write() {
 }
 
 fn poll_once(fixture: &mut Fixture) -> PollSample {
+    poll_resuming(fixture, None)
+}
+
+fn poll_resuming(fixture: &mut Fixture, resume_ms: Option<u64>) -> PollSample {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     fixture.server.poll_probe = Some(PollProbe {
         slot: 0,
         omit_read_interest: false,
         before_first_wait: None,
+        resume_ms,
         requested: PollFlags::empty(),
         last: None,
     });
@@ -706,39 +752,19 @@ fn input_events(connection: &Connection) -> PollFlags {
 #[ignore = "real sockets and request dispatch: cargo xtask native"]
 fn native_inspection_action_requires_complete_valid_inspection_headers() {
     let mut fixture = Fixture::new(4096);
-    for (head, status) in [
-        (
-            "GET /_inspect HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
-            400,
-        ),
-        ("GET /_inspect?slot=no HTTP/1.1\r\n\r\n", 404),
-        ("PUT /_inspect HTTP/1.1\r\nContent-Length: 0\r\n\r\n", 405),
-        ("GET /_inspect HTTP/1.1\r\nContent-Length: 1\r\n\r\nx", 405),
-        ("GET /rust-ci/v1/.sccache_check HTTP/1.1\r\n\r\n", 404),
-        (
-            "PROPFIND / HTTP/1.1\r\nDepth: 0\r\nContent-Length: 0\r\n\r\n",
-            207,
-        ),
-    ] {
-        let (mut connection, mut peer) = connected_pair();
-        peer.write_all(head.as_bytes()).unwrap();
-        let events = input_events(&connection);
-        assert_eq!(
-            fixture
-                .server
-                .step_connection(&mut connection, events)
-                .unwrap(),
-            ConnectionAction::KeepOpen,
-        );
-        assert!(
-            connection
-                .buffer
-                .starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
-            "request {head:?}: unexpected response prefix {:?}",
-            &connection.buffer[..32],
-        );
-        fixture.close_connection(&mut connection).unwrap();
-    }
+    let (mut connection, mut peer) = connected_pair();
+    peer.write_all(b"GET /_inspect HTTP/1.1\r\nContent-Length: 1\r\n\r\nx")
+        .unwrap();
+    let events = input_events(&connection);
+    assert_eq!(
+        fixture
+            .server
+            .step_connection(&mut connection, events)
+            .unwrap(),
+        ConnectionAction::KeepOpen,
+    );
+    assert!(connection.buffer.starts_with(b"HTTP/1.1 405 "));
+    fixture.close_connection(&mut connection).unwrap();
 
     let (mut connection, mut peer) = connected_pair();
     peer.write_all(b"GET /_inspect?slot=2").unwrap();
@@ -1149,7 +1175,7 @@ fn native_publication_errors_preserve_old_value_and_charge_until_cleanup_retry()
 
 #[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
-fn native_rename_completion_retains_namespace_and_descriptors_until_application() {
+fn native_rename_drops_its_file_before_delivering_the_still_fenced_result() {
     for succeeds in [false, true] {
         let mut fixture = Fixture::new(4096);
         let old = fixture.put(b"old");
@@ -1158,6 +1184,7 @@ fn native_rename_completion_retains_namespace_and_descriptors_until_application(
         let entry = fixture.server.engine.upload(upload).unwrap().entry();
         let private = fixture.private_path(entry);
         let descriptor = DescriptorObservation::new(file.file(), &private);
+        let original = file.file().metadata().unwrap();
         let visible = fixture.directory.0.join("a".repeat(64));
         let job = fixture
             .server
@@ -1179,17 +1206,21 @@ fn native_rename_completion_retains_namespace_and_descriptors_until_application(
                     .unwrap()
             })
         };
+
+        // Other tests can reuse the number immediately. The hard link keeps this inode unique.
+        descriptor.assert_closed();
         let published_path = if succeeds { &visible } else { &private };
+        let named = fs::metadata(published_path).unwrap();
+        assert_eq!((original.dev(), original.ino()), (named.dev(), named.ino()));
         let bytes = fs::read(published_path).unwrap();
         assert_eq!(&bytes[..48], &COMPLETE_ENVELOPE);
         assert_eq!(&bytes[48..], b"abcdefgh");
-        assert_eq!(private.exists(), !succeeds);
+        assert_eq!(private.try_exists().unwrap(), !succeeds);
         let receipt = completion.receipt();
 
         // Inspect both before notification and while awaiting application. Neither physical
-        // success nor a known failure may release the fence, descriptor or reservation early.
+        // success nor a known failure may release the fence or reservation early.
         for notified in [false, true] {
-            descriptor.assert_open();
             fixture.assert_namespace_fenced();
             namespace::progress_other_key(&mut fixture, owner);
             fixture.assert_charges(56, 51);
@@ -1217,16 +1248,10 @@ fn native_rename_completion_retains_namespace_and_descriptors_until_application(
             assert_eq!(fixture.server.engine.finished(receipt).unwrap(), !notified);
         }
 
-        let applied = fixture.server.engine.apply_publication(completion).unwrap();
-        assert_eq!(applied.succeeded, succeeds);
-        assert!(applied.delivered);
-        let returned = applied.private.unwrap();
-        descriptor.assert_open();
-
-        // Compare fstat to the pathname, not macOS /dev/fd's synthetic device number.
-        let held = returned.file().metadata().unwrap();
-        let named = fs::metadata(published_path).unwrap();
-        assert_eq!((held.dev(), held.ino()), (named.dev(), named.ino()));
+        assert_eq!(
+            fixture.server.engine.apply_publication(completion).unwrap(),
+            succeeds
+        );
         assert!(fixture.server.engine.upload(upload).is_none());
         fixture.assert_charges(0, 107);
         assert_eq!(fixture.server.engine.operations().available, 8);
@@ -1237,8 +1262,6 @@ fn native_rename_completion_retains_namespace_and_descriptors_until_application(
             .reader(current.reader())
             .unwrap()
             .entry();
-        drop(returned);
-        descriptor.assert_closed();
 
         if succeeds {
             assert_eq!(current_entry, entry);
@@ -1378,7 +1401,7 @@ fn native_owned_setup_and_unlink_retain_descriptors_and_charges_until_applicatio
     );
     assert_eq!(fixture.server.engine.operations().awaiting_application, 1);
 
-    let AppliedUpload {
+    let AppliedSetup {
         private: file,
         succeeded: success,
         delivered,

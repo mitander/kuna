@@ -12,7 +12,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{DiskJob, Error, Event, Executor, Issued, Pressure, Settings};
+use super::{DiskJob, Error, Event, Executor, Issued, Settings};
 use crate::files::Files;
 
 /// Native transport or controlled physical execution. This wrapper exists only in test builds.
@@ -107,15 +107,14 @@ impl DiskExecutor {
         clippy::result_large_err,
         reason = "Rejection returns the exact unissued job"
     )]
-    pub(crate) fn try_submit(&mut self, job: DiskJob) -> Result<(), (Pressure, DiskJob)> {
+    pub(crate) fn try_submit(&mut self, job: DiskJob) -> Result<(), DiskJob> {
         match &mut self.backend {
             Backend::Native(executor) => executor.try_submit(job),
             Backend::Controlled(executor) => {
-                if executor.stopped {
-                    return Err((Pressure::Stopped, job));
-                }
-                if executor.returns_reserved + 2 > 2 * kuna_engine::OPERATIONS_MAX {
-                    return Err((Pressure::Full, job));
+                if executor.stopped
+                    || executor.returns_reserved + 2 > 2 * kuna_engine::OPERATIONS_MAX
+                {
+                    return Err(job);
                 }
                 executor.returns_reserved += 2;
                 executor

@@ -89,8 +89,9 @@ Find `sim_lifecycle_fences_physical_namespace_until_application_and_preserves_pi
 the successful result, the test expects the old index entry, a busy key and a charge for both files.
 Only `apply_publication` can change the visible version. The
 [native counterpart](../../crates/kuna-server/src/server/native_tests.rs),
-`native_rename_completion_retains_namespace_and_descriptors_until_application`, also checks the
-actual files and inodes.
+`native_rename_drops_its_file_before_delivering_the_still_fenced_result`, checks that execution
+closed the descriptor on success and known failure. It compares the original inode with the visible
+file on success or the private file on failure.
 
 Use production jobs and completions, not a second coordinator. Generated histories must reach the
 declared faults and overlaps during exploration, with healthy work between fault-heavy intervals.
@@ -104,6 +105,14 @@ After each event, calculate what should be visible from the test history. Don't 
 accounting or eviction policy into the oracle. A balanced total can hide a pin on the wrong
 generation. Hold the job or completion and check _who owns what_ as well as the sums. Snapshots
 describe those semantics, not private struct layout.
+
+Check refusals too. Before a direct upload attempt the
+[model](../../crates/kuna-server/src/simulation/seeded/oracle.rs) counts live files, distinct
+retired versions still pinned, private entries and garbage. Only noncancelled uploads occupy upload
+slots. A conflict takes precedence over resource limits. If several limits bind, the reported cause
+must be one of them. With no blocker the reservation must succeed. For reads, check namespace fences
+first, then operation credits, then visibility. These checks don't predict what eviction could
+reclaim.
 
 Cancellation stops delivery to the client. It doesn't apply pending I/O. A read close must retain
 its pin and retired charge until close application. A known cleanup failure can release a credit

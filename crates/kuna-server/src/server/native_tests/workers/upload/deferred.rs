@@ -77,11 +77,7 @@ fn native_deferred_wait_tracks_started_id_not_queue_age_or_replacement_job() {
     });
     let mut poller = PollFixture::start_settings(
         Fixture::new(4096),
-        Settings {
-            workers_max: 1,
-            queue_max: 1,
-            ..Settings::default()
-        },
+        Settings { workers_max: 1, ..Settings::default() },
         Controls {
             before_dequeue: Some(Arc::new(move || before.hold())),
             after_started: Some(Arc::new(move |id| {
@@ -101,7 +97,7 @@ fn native_deferred_wait_tracks_started_id_not_queue_age_or_replacement_job() {
     target_b.select_key(&mut poller, OperationKind::Setup, object(b'b'));
     poller.fixture.server.fixed_now_ms = Some(2000);
     let b = poller.request("PUT", b'b', 1, b"b");
-    poller.until(|p| p.fixture.server.engine.operations().preparing == 1);
+    poller.until(|p| p.fixture.server.engine.operations().queued == 2);
     poller.fixture.server.fixed_now_ms = Some(4000);
     let server = &poller.fixture.server;
     assert!(!server.uploads_stalled_at(server.now_ms()));
@@ -251,15 +247,14 @@ fn native_deferred_puts_share_no_credits_and_keep_one_window_through_setup() {
     );
     resumed.release();
     setup.release();
-    assert!(poller.response(get).ends_with(b"\r\n\r\nseed"));
+    assert_download(&poller.response(get), b"seed");
     for peer in [b, c, empty] {
         assert!(poller.response(peer).starts_with(b"HTTP/1.1 201 "));
     }
     poller.until(|p| p.connections[2].request.is_none());
     assert_created(&mut d);
     let get = poller.request("GET", b'd', 0, b"");
-    let reply = poller.response(get);
-    assert!(reply.starts_with(b"HTTP/1.1 200 ") && reply.ends_with(&body));
+    assert_download(&poller.response(get), &body);
     let path = poller.fixture.directory.0.join("d".repeat(64));
     assert_eq!(fs::read(path).unwrap()[48..], body);
     poller.until(|p| {
@@ -408,10 +403,7 @@ fn native_deferred_queued_eof_preserves_the_live_victim_without_offering_disk_wo
     assert_eq!(fs::metadata(&victim).unwrap().ino(), inode);
     assert_eq!(fs::read(victim).unwrap(), original);
     let get = poller.request("GET", b'a', 0, b"");
-    let reply = poller.response(get);
-    assert!(reply.starts_with(b"HTTP/1.1 200 "));
-    let head = protocol::complete_head_bytes(&reply).unwrap();
-    assert_eq!(&reply[head..], seed);
+    assert_download(&poller.response(get), &seed);
     poller.until(|p| p.settled(4193).is_ok());
 }
 
@@ -449,7 +441,7 @@ fn native_deferred_read_ahead_stops_when_only_reclamation_blocks_admission() {
         assert!(poller.response(peer).starts_with(b"HTTP/1.1 201 "));
     }
     let get = poller.request("GET", b'd', 0, b"");
-    assert!(poller.response(get).ends_with(b"\r\n\r\nabcdefg"));
+    assert_download(&poller.response(get), b"abcdefg");
     poller.until(|p| p.settled(159).is_ok());
 }
 
@@ -500,7 +492,7 @@ fn native_deferred_put_preserves_buffered_body_through_reclamation_or_expires_wi
             assert_created(&mut peer);
             assert!(!victim.try_exists().unwrap());
             let get = poller.request("GET", b'd', 0, b"");
-            assert!(poller.response(get).ends_with(b"\r\n\r\nabcdefg"));
+            assert_download(&poller.response(get), b"abcdefg");
             poller.until(|p| p.settled(104).is_ok());
         }
     }

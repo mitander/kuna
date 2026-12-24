@@ -125,16 +125,6 @@ pub struct Receipt {
 ///     job.cleanup(|_| true);
 /// }
 /// ```
-///
-/// Even closing a publication descriptor leaves its completion awaiting application:
-///
-/// ```compile_fail
-/// #![deny(unused_must_use)]
-/// use kuna_engine::PublicationCompletion;
-/// fn discard(completion: PublicationCompletion<()>) {
-///     completion.close_publication_file();
-/// }
-/// ```
 #[must_use = "notify and apply the completion through its Engine, dropping it does not settle the operation"]
 pub struct Completion<P> {
     /// Issued operation and any resources it still owns.

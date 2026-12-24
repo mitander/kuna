@@ -3,7 +3,7 @@
 //! Expectations come from the history's semantic intent, never the executor's resource inventory
 //! or Engine's observed counters. Checking a snapshot cannot authorize or settle physical work.
 
-use kuna_core::inspection::CoreSnapshot;
+use kuna_core::{Failure, inspection::CoreSnapshot};
 use kuna_engine::{
     Engine,
     inspection::{AdmissionView, EngineSnapshot, NamespaceOwner, OperationKind, OperationPhase},
@@ -15,20 +15,71 @@ use super::{
     PendingIo, Phase, SEEDED_ENGINE_LIMITS, SIGNATURE_PRIME, key_for, require, value_digest,
 };
 
+#[derive(Default)]
+struct Occupied {
+    entries: usize,
+    uploads: usize,
+    reserved_bytes: u64,
+    stored_bytes: u64,
+}
+
 impl Model {
+    fn occupied(&self) -> Occupied {
+        let mut used = Occupied::default();
+        for value in self.live.iter().flatten() {
+            used.entries += 1;
+            used.stored_bytes += value.body_bytes + EXPECTED_ENVELOPE_BYTES;
+        }
+        for request in self.pending.iter().flatten() {
+            used.entries += 1;
+            let charge = request.value.body_bytes + EXPECTED_ENVELOPE_BYTES;
+            if request.phase == Phase::Cancelled {
+                used.stored_bytes += charge;
+            } else {
+                used.uploads += 1;
+                used.reserved_bytes += charge;
+            }
+        }
+        for (index, reader) in self.pinned.iter().enumerate() {
+            let Some(pin) = reader else { continue };
+            // Two readers can share one retired entry. A linked version was counted above.
+            let is_linked = self.live[usize::from(pin.key_index)]
+                .is_some_and(|value| value.version == pin.value.version);
+            let is_counted = self.pinned[..index].iter().flatten().any(|other| {
+                other.key_index == pin.key_index && other.value.version == pin.value.version
+            });
+            if !is_linked && !is_counted {
+                used.entries += 1;
+                used.stored_bytes += pin.value.body_bytes + EXPECTED_ENVELOPE_BYTES;
+            }
+        }
+        used
+    }
+
+    /// Direct reservations must respect conflicts first. Several limits can then bind at once.
+    pub(super) fn upload_blockers(&self, key_index: u8, body_bytes: u64) -> [Option<Failure>; 3] {
+        let has_writer = self
+            .pending
+            .iter()
+            .flatten()
+            .any(|request| request.phase != Phase::Cancelled && request.key_index == key_index);
+        if self.admission.is_some() || self.is_fenced(usize::from(key_index)) || has_writer {
+            return [Some(Failure::Busy), None, None];
+        }
+        let used = self.occupied();
+        let total = used.stored_bytes + used.reserved_bytes + body_bytes + EXPECTED_ENVELOPE_BYTES;
+        [
+            (total > MODEL_CONFIG.disk_bytes_max).then_some(Failure::Capacity),
+            (used.entries == MODEL_CONFIG.entries_max).then_some(Failure::MetadataFull),
+            (used.uploads == MODEL_CONFIG.uploads_max).then_some(Failure::UploadsFull),
+        ]
+    }
+
     /// Verifies modeled values and charges, folding expected live digests into the run signature.
     pub(super) fn check(&self, state: &Engine, signature: &mut u64) -> Result<(), Error> {
-        let mut reserved_bytes = 0;
-        let mut stored_bytes = 0;
-
+        let used = self.occupied();
         require(
-            state.uploads().count()
-                == self
-                    .pending
-                    .iter()
-                    .flatten()
-                    .filter(|request| request.phase != Phase::Cancelled)
-                    .count(),
+            state.uploads().count() == used.uploads,
             "upload/model bijection",
         )?;
         for request in self.pending.iter().flatten() {
@@ -52,15 +103,10 @@ impl Model {
                     state.upload(request.upload).is_none(),
                     "cancelled request retains upload slot",
                 )?;
-                stored_bytes += request.value.body_bytes + EXPECTED_ENVELOPE_BYTES;
             } else {
                 let upload = state
                     .upload(request.upload)
                     .ok_or(Error::Check("missing upload owner"))?;
-                let value = state
-                    .entry(request.entry)
-                    .ok_or(Error::Check("missing private entry"))?
-                    .value();
                 let expected_phase = match request.phase {
                     Phase::Writing => kuna_core::UploadState::Receiving,
                     Phase::Sealed => kuna_core::UploadState::Ready,
@@ -73,12 +119,6 @@ impl Model {
                         && upload.state() == expected_phase,
                     "private operation correspondence",
                 )?;
-                require(
-                    value.body_bytes() == request.value.body_bytes
-                        && value.key() == key_for(request.key_index),
-                    "private value correspondence",
-                )?;
-                reserved_bytes += request.value.body_bytes + EXPECTED_ENVELOPE_BYTES;
             }
         }
 
@@ -100,7 +140,6 @@ impl Model {
                         && observed.body_bytes() == value.body_bytes,
                     "lookup value",
                 )?;
-                stored_bytes += value.body_bytes + EXPECTED_ENVELOPE_BYTES;
                 expected_digest
             } else {
                 [0; 32]
@@ -111,10 +150,7 @@ impl Model {
             }
         }
 
-        for (index, reader) in self.pinned.iter().enumerate() {
-            let Some(pin) = reader else {
-                continue;
-            };
+        for pin in self.pinned.iter().flatten() {
             let actual = state
                 .reader(pin.reader)
                 .ok_or(Error::Check("missing pinned reader"))?;
@@ -129,24 +165,17 @@ impl Model {
                     && value.body_bytes() == pin.value.body_bytes,
                 "pinned value",
             )?;
-
-            let is_still_linked = self.live[pin.key_index as usize]
-                .is_some_and(|value| value.version == pin.value.version);
-            let is_already_counted = self.pinned[..index]
-                .iter()
-                .flatten()
-                .any(|other| other.value.version == pin.value.version);
-            if !is_still_linked && !is_already_counted {
-                stored_bytes += pin.value.body_bytes + EXPECTED_ENVELOPE_BYTES;
-            }
         }
 
         let capture = state.inspect(0);
         require(
-            reserved_bytes == capture.reserved_bytes,
+            used.reserved_bytes == capture.reserved_bytes,
             "model reservation sum",
         )?;
-        require(stored_bytes == capture.stored_bytes, "model storage sum")
+        require(
+            used.stored_bytes == capture.stored_bytes,
+            "model storage sum",
+        )
     }
 
     /// Checks that each modeled job has exactly one matching operation record, with its expected

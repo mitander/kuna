@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
@@ -194,6 +195,14 @@ class QualificationRunTests(unittest.TestCase):
                     self.assertNotIn("SCCACHE_BINARY", call.kwargs["env"])
 
     def test_failure_cannot_complete_and_retains_command_observations(self) -> None:
+        run_child = subprocess.run
+        fail = [
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            "import sys; print('independent failure marker', file=sys.stderr); sys.exit(17)",
+        ]
         failures: tuple[tuple[Suite, str], ...] = (
             ("client", "ci"),
             ("client", "client-identity"),
@@ -216,13 +225,14 @@ class QualificationRunTests(unittest.TestCase):
                     *,
                     stdout: BinaryIO,
                     stderr: BinaryIO,
+                    check: bool = False,
                     run: QualificationRun = run,
                     failure_case: str = failure_case,
                     **options: object,
                 ) -> subprocess.CompletedProcess[bytes]:
                     if run.summary["phases"][-1]["name"] == failure_case:
-                        stderr.write(b"independent failure marker\n")
-                        raise subprocess.CalledProcessError(17, arguments)
+                        # Substitute the workload, not the runner's decision to check its exit.
+                        return run_child(fail, stdout=stdout, stderr=stderr, check=check)
                     return self.simulate_command(arguments, stdout=stdout, **options)
 
                 with (
@@ -255,7 +265,8 @@ class QualificationRunTests(unittest.TestCase):
                     verify.assert_called_once()
                 else:
                     verify.assert_not_called()
-                    self.assertEqual(records(summary["phases"])[-1]["name"], failure_case)
+                    last = records(summary["phases"])[-1]
+                    self.assertEqual((last["name"], last["status"]), (failure_case, "failed"))
                     self.assertEqual(
                         (artifacts / f"{failure_case}.log").read_bytes(),
                         b"independent failure marker\n",

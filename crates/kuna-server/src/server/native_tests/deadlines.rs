@@ -153,102 +153,111 @@ fn native_expired_setup_neither_writes_a_prefix_nor_publishes_an_empty_body() {
 
 #[test]
 #[ignore = "controlled executor with real files and sockets: cargo xtask native"]
-fn native_rejected_put_jobs_retry_only_for_a_live_request() {
-    for (reject_setup, body) in [(true, b"B".as_slice()), (false, b"B"), (false, b"")] {
-        for expired in [true, false] {
-            let mut fixture = Fixture::new(4096);
-            fixture.server.fixed_now_ms = Some(0);
-            let old = fixture.put(b"A");
-            let read = fixture.open_read();
-            if reject_setup {
-                fixture.server.executor.stop();
-            }
-            let mut peer = start_put(&mut fixture, body);
-            if !reject_setup {
-                apply_events(&mut fixture);
-                fixture.server.executor.stop();
-                fixture
-                    .server
-                    .step_connection(&mut fixture.connections[0], PollFlags::empty())
-                    .unwrap();
-            }
-            assert_eq!(fixture.server.engine.operations().preparing, 1);
-            assert!(fixture.server.executor.join_if_drained().unwrap());
-
-            // Restore capacity before an unrelated close and the pre-poll retry scan.
-            fixture.server.executor = DiskExecutor::controlled(Arc::clone(&fixture.server.storage));
-            if expired {
-                fixture.server.fixed_now_ms = Some(REQUEST_LIFETIME_MS);
-                expect_only_close(&mut fixture);
-            }
-            fixture.server.retire(Closing::Read(read)).unwrap();
+fn native_eviction_needs_a_live_turn_when_close_returns_the_last_credit() {
+    for now in [9_999, 10_000, 10_001] {
+        let mut fixture = Fixture::new(49);
+        fixture.server.engine = Engine::new(
+            fixture.server.engine.config(),
+            Limits { operations_max: 1, buffers_max: 1 },
+        )
+        .unwrap();
+        fixture.server.fixed_now_ms = Some(0);
+        let old = fixture.put(b"A");
+        let read = fixture.open_read();
+        fixture.server.retire(Closing::Read(read)).unwrap();
+        let (mut connection, mut peer) = connected_pair();
+        fixture
+            .server
+            .begin_upload(
+                connection.request.as_mut().unwrap(),
+                &mut connection.buffer,
+                Key::Probe,
+                1,
+                b"B",
+            )
+            .unwrap();
+        fixture
+            .server
+            .step_connection(&mut connection, PollFlags::empty())
+            .unwrap();
+        fixture.connections[0] = connection;
+        assert!(fixture.server.engine.admission_owner().is_some());
+        assert_eq!(fixture.server.engine.operations().available, 0);
+        fixture.server.executor.execute_next();
+        fixture.server.fixed_now_ms = Some(now);
+        poll_once(&mut fixture);
+        let name = fixture.directory.0.join("a".repeat(64));
+        assert_eq!(&fs::read(&name).unwrap()[48..], b"A");
+        assert_eq!(fixture.server.engine.lookup(key()), Some(old));
+        if now == 9_999 {
+            assert_eq!(fixture.server.engine.operations().queued, 1);
+            fixture.server.fixed_now_ms = Some(10_000);
             poll_once(&mut fixture);
-            let visible = fixture.directory.0.join("a".repeat(64));
-            if expired {
-                assert!(fixture.connections[0].request.is_none());
-                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-                assert_eq!(fixture.server.engine.lookup(key()), Some(old));
-                assert_eq!(&fs::read(visible).unwrap()[48..], b"A");
-                fixture.server.executor.observe_offer = None;
-                fixture.cleanup_step().unwrap();
-                fixture.assert_charges(0, 49);
-            } else {
-                if reject_setup {
-                    poll_once(&mut fixture);
-                }
-                assert!(fixture.connections[0].buffer.starts_with(b"HTTP/1.1 201 "));
-                assert_eq!(&fs::read(visible).unwrap()[48..], body);
-                fixture.assert_charges(0, 48 + body.len() as u64);
-            }
-            let operations = fixture.server.engine.operations();
-            assert_eq!((operations.available, operations.buffers_available), (8, 8));
-            assert!(operations.namespace_owners.iter().all(Option::is_none));
-            assert!(fixture.server.engine.uploads().next().is_none());
+            assert!(fixture.server.engine.admission_owner().is_some());
+            fixture.server.executor.execute_next();
+            assert!(!name.exists());
+            fixture.assert_charges(0, 49);
+            apply_events(&mut fixture);
+            assert!(fixture.server.engine.lookup(key()).is_none());
+            fixture.assert_charges(0, 0);
+        } else {
+            assert_eq!(fixture.server.engine.operations().queued, 0);
+            fixture.assert_charges(0, 49);
         }
+        assert!(fixture.connections[0].request.is_none());
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert!(fixture.server.engine.admission_owner().is_none());
+        assert_eq!(fixture.server.engine.operations().available, 1);
     }
 }
 
 #[test]
 #[ignore = "controlled executor with real files and sockets: cargo xtask native"]
-fn native_expired_rejected_eviction_preserves_the_pressure_victim() {
-    let mut fixture = Fixture::new(49);
+fn native_idle_put_expires_across_one_poll() {
+    let mut fixture = Fixture::new(4096);
     fixture.server.fixed_now_ms = Some(0);
-    let old = fixture.put(b"A");
     let (mut connection, mut peer) = connected_pair();
-    fixture.server.executor.stop();
     fixture
         .server
         .begin_upload(
             connection.request.as_mut().unwrap(),
             &mut connection.buffer,
-            Key::Probe,
-            1,
-            b"B",
+            key(),
+            8,
+            b"abcd",
         )
         .unwrap();
+    fixture.connections[0] = connection;
+    fixture.server.executor.execute_next();
+    apply_events(&mut fixture);
+    let entry = fixture.server.engine.uploads().next().unwrap().entry();
     fixture
         .server
-        .step_connection(&mut connection, PollFlags::empty())
+        .step_connection(&mut fixture.connections[0], PollFlags::empty())
         .unwrap();
-    fixture.connections[0] = connection;
-    assert_eq!(fixture.server.engine.operations().preparing, 1);
-    assert!(fixture.server.executor.join_if_drained().unwrap());
+    fixture.server.executor.execute_next();
+    assert_eq!(
+        &fs::read(fixture.private_path(entry)).unwrap()[48..],
+        b"abcd"
+    );
 
-    fixture.server.executor = DiskExecutor::controlled(Arc::clone(&fixture.server.storage));
-    fixture.server.fixed_now_ms = Some(REQUEST_LIFETIME_MS);
-    fixture.server.executor.observe_offer =
-        Some(Box::new(|_, _| panic!("expired eviction retried")));
-    poll_once(&mut fixture);
+    // The turn applies the write before waiting. Only the clock changes during the wait.
+    fixture.server.fixed_now_ms = Some(9_900);
+    expect_only_close(&mut fixture);
+    let sample = poll_resuming(&mut fixture, Some(10_000));
+    assert_eq!(sample.ready, 0);
+    assert_eq!(sample.timeout, Timespec { tv_sec: 0, tv_nsec: 100_000_000 });
     assert!(fixture.connections[0].request.is_none());
     assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-    assert_eq!(fixture.server.engine.lookup(key()), Some(old));
-    assert_eq!(
-        &fs::read(fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
-        b"A"
-    );
-    fixture.assert_charges(0, 49);
-    assert!(fixture.server.engine.admission_owner().is_none());
-    assert_eq!(fixture.server.engine.operations().available, 8);
+    fixture.assert_charges(0, 56);
+
+    fixture.server.executor.observe_offer = None;
+    fixture.server.executor.execute_next();
+    apply_events(&mut fixture);
+    fixture.cleanup_step().unwrap();
+    fixture.server.executor.execute_next();
+    apply_events(&mut fixture);
+    fixture.assert_charges(0, 0);
 }
 
 fn assert_immediate(sample: PollSample) {
@@ -390,10 +399,7 @@ fn native_quiet_put_and_waiting_get_resume_on_the_first_unfenced_poll() {
     assert!(fixture.connections[0].request.is_none());
     let mut reply = Vec::new();
     peer.read_to_end(&mut reply).unwrap();
-    assert_eq!(
-        reply,
-        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nBB"
-    );
+    assert_download(&reply, b"BB");
     fixture.server.executor.execute_next();
     apply_events(&mut fixture);
     fixture.assert_charges(0, 50);

@@ -289,14 +289,7 @@ fn native_corrupt_cleanup_waits_for_unapplied_rename() {
     fixture.assert_charges(52, 51);
     assert_eq!(&fs::read(&path).unwrap()[48..], b"next");
 
-    drop(
-        fixture
-            .server
-            .engine
-            .apply_publication(renamed)
-            .unwrap()
-            .private,
-    );
+    assert!(fixture.server.engine.apply_publication(renamed).unwrap());
     fixture.cleanup_step().unwrap();
     assert!(fixture.server.engine.entry(old).is_none());
     fixture.assert_charges(0, 52);

@@ -141,8 +141,7 @@ fn sim_cancelled_open_orders_same_key_publication_while_another_publication_appl
     assert!(check_conflicts(&forged, &owners).is_err());
 
     state.finished(publication_result_b.receipt()).unwrap();
-    let applied_b = state.apply_publication(publication_result_b).unwrap();
-    drop(applied_b.private);
+    assert!(state.apply_publication(publication_result_b).unwrap());
     check_conflicts(&state.operations(), &[NamespaceOwner::ReadOpen(open_id)]).unwrap();
     assert_eq!(
         (

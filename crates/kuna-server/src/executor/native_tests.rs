@@ -89,12 +89,8 @@ fn engine(operations_max: usize) -> Engine {
     .unwrap()
 }
 
-fn settings(queue_max: usize, workers_max: usize) -> Settings {
-    Settings {
-        queue_max,
-        workers_max,
-        ..Settings::default()
-    }
+fn settings(workers_max: usize) -> Settings {
+    Settings { workers_max, ..Settings::default() }
 }
 
 fn submit<P>(
@@ -106,7 +102,7 @@ fn submit<P>(
 ) -> Result<OperationId, Rejected<Job<P>>> {
     engine.submit(job, |job| match executor.try_submit(wrap(job)) {
         Ok(()) => Submission::Accepted,
-        Err((_, job)) => Submission::Rejected(unwrap(job)),
+        Err(job) => Submission::Rejected(unwrap(job)),
     })
 }
 
@@ -118,7 +114,7 @@ fn setup_job(job: DiskJob) -> kuna_engine::SetupJob<fs::File> {
 }
 
 fn publication_job(job: DiskJob) -> kuna_engine::PublicationJob<fs::File> {
-    let DiskJob::PublishClosed(job) = job else {
+    let DiskJob::Publish(job) = job else {
         panic!("returned a different job kind");
     };
     job
@@ -177,7 +173,7 @@ fn record_next_completion(executor: &mut Executor, engine: &mut Engine) -> Retur
 fn applied_setup(
     executor: &mut Executor,
     engine: &mut Engine,
-) -> kuna_engine::AppliedUpload<fs::File> {
+) -> kuna_engine::AppliedSetup<fs::File> {
     let returned = record_next_completion(executor, engine);
     let (DiskCompletion::Setup(completion), _store) = returned.into_parts() else {
         panic!("expected setup completion");
@@ -267,31 +263,20 @@ fn put(executor: &mut Executor, engine: &mut Engine, body: &[u8]) -> EntryId {
     assert!(applied.delivered);
     assert_eq!(applied.outcome.failure(), None);
     let job = engine.prepare_publication(upload, applied.private).unwrap();
-    submit(
-        engine,
-        executor,
-        job,
-        DiskJob::PublishClosed,
-        publication_job,
-    )
-    .unwrap();
+    submit(engine, executor, job, DiskJob::Publish, publication_job).unwrap();
     let (DiskCompletion::Publication(completion), _store) =
         record_next_completion(executor, engine).into_parts()
     else {
         panic!("expected publication completion");
     };
-    let applied = engine.apply_publication(completion).unwrap();
-    assert!(applied.succeeded);
-    assert!(applied.private.is_none());
+    assert!(engine.apply_publication(completion).unwrap());
     engine.lookup(Key::Probe).unwrap()
 }
 
 #[test]
-fn unit_executor_settings_bound_queue_workers_and_stack_before_startup() {
+fn unit_executor_settings_bound_workers_and_stack_before_startup() {
     assert_eq!(Settings::default().validate(8), Ok(()));
     for candidate in [
-        Settings { queue_max: 0, ..Settings::default() },
-        Settings { queue_max: 9, ..Settings::default() },
         Settings { workers_max: 0, ..Settings::default() },
         Settings { workers_max: 9, ..Settings::default() },
         Settings { stack_bytes: 0, ..Settings::default() },
@@ -317,7 +302,7 @@ fn native_executor_partial_startup_joins_every_started_worker() {
             ..Controls::default()
         };
         assert_eq!(
-            Executor::start_inner(&engine, store.files(), settings(4, 4), controls).err(),
+            Executor::start_inner(&engine, store.files(), settings(4), controls).err(),
             Some(Error::Startup)
         );
 
@@ -349,7 +334,7 @@ fn native_executor_idle_exit_notifies_and_records_broken_wake() {
     for broken_wake in [false, true] {
         let store = Store::new();
         let engine = engine(2);
-        let mut executor = Executor::start(&engine, store.files(), settings(2, 1)).unwrap();
+        let mut executor = Executor::start(&engine, store.files(), settings(1)).unwrap();
         if broken_wake {
             executor
                 .wake
@@ -400,7 +385,7 @@ fn native_executor_outer_unwind_notifies_without_fabricating_job_outcome() {
         ..Controls::default()
     };
     let mut executor =
-        Executor::start_inner(&engine, store.files(), settings(2, 1), controls).unwrap();
+        Executor::start_inner(&engine, store.files(), settings(1), controls).unwrap();
     gate.wait();
     let upload = engine.begin_upload(Key::Probe, 0).unwrap();
     let entry = engine.upload(upload).unwrap().entry();
@@ -438,23 +423,16 @@ fn native_executor_outer_unwind_notifies_without_fabricating_job_outcome() {
 
 #[test]
 #[ignore = "actual threads, files and wake sockets: cargo xtask native"]
-fn native_executor_rejection_returns_job_and_reserved_returns_survive_owner_backpressure() {
+fn native_executor_every_credit_has_input_and_both_returns_before_dequeue() {
     let store = Store::new();
     let mut engine = engine(2);
     let dequeue = Gate::new();
-    let started = Gate::new();
-    let (physical, physical_done) = mpsc::sync_channel(2);
     let controls = Controls {
         before_dequeue: Some(Arc::clone(&dequeue.hook)),
-        after_started: Some(Arc::new({
-            let hook = Arc::clone(&started.hook);
-            move |_| hook()
-        })),
-        after_execute: Some(Arc::new(move |id| physical.send(id).unwrap())),
         ..Controls::default()
     };
     let mut executor =
-        Executor::start_inner(&engine, store.files(), settings(1, 1), controls).unwrap();
+        Executor::start_inner(&engine, store.files(), settings(1), controls).unwrap();
 
     dequeue.wait();
     let first = engine.begin_upload(Key::Probe, 0).unwrap();
@@ -464,33 +442,16 @@ fn native_executor_rejection_returns_job_and_reserved_returns_survive_owner_back
     let first_entry = engine.upload(first).unwrap().entry();
     let second_entry = engine.upload(second).unwrap().entry();
     let job = engine.prepare_setup(first).unwrap();
-    let first_id = submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job).unwrap();
-
+    let first = submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job);
+    let reserved = executor.returns_reserved;
     let job = engine.prepare_setup(second).unwrap();
-    let rejected_id = job.id();
-    let (error, job) = submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job)
-        .unwrap_err()
-        .into_parts();
-    assert_eq!(error, OperationError::Submission);
-    assert_eq!(job.id(), rejected_id);
-    assert!(!store.private(second_entry).exists());
-    engine.rollback_setup(job).unwrap();
-    assert_eq!(engine.operations().available, 1);
-    assert_eq!(executor.returns_reserved, 2);
+    let second = submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job);
+    let before_dequeue = (engine.operations().queued, executor.returns_reserved);
 
-    dequeue.open();
-    started.wait();
-    let job = engine.prepare_setup(second).unwrap();
-    let second_id = submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job).unwrap();
-    assert_eq!(executor.returns_reserved, 4);
-    started.open();
-    assert_eq!(physical_done.recv_timeout(WAIT_MAX).unwrap(), first_id);
-    assert_eq!(physical_done.recv_timeout(WAIT_MAX).unwrap(), second_id);
-    assert!(store.private(first_entry).exists() && store.private(second_entry).exists());
-
-    // Retire the worker before consuming anything. This proves both terminal records were sent,
-    // not merely that both effects finished just before the second return was enqueued.
+    // Retire the worker before checking either offer or consuming any events. Even a failed
+    // second offer must not race store teardown against the first job.
     executor.stop();
+    dequeue.open();
     let deadline = Instant::now() + WAIT_MAX;
     while !executor.workers[0].is_finished() {
         assert!(
@@ -499,6 +460,10 @@ fn native_executor_rejection_returns_job_and_reserved_returns_survive_owner_back
         );
         thread::yield_now();
     }
+    let ids = [first.unwrap(), second.unwrap()];
+    assert_eq!(reserved, 2);
+    assert_eq!(before_dequeue, (2, 4));
+    assert!(store.private(first_entry).exists() && store.private(second_entry).exists());
     assert_eq!(executor.failure(), None);
     assert_eq!(executor.returns_reserved, 4);
     assert_eq!(
@@ -507,11 +472,41 @@ fn native_executor_rejection_returns_job_and_reserved_returns_survive_owner_back
     );
     assert!(!executor.join_if_drained().unwrap());
 
-    let first_result = applied_setup(&mut executor, &mut engine);
-    drop(first_result.private);
-    let second_result = applied_setup(&mut executor, &mut engine);
-    drop(second_result.private);
+    for id in ids {
+        let returned = record_next_completion(&mut executor, &mut engine);
+        assert_eq!(returned.id(), id);
+        let (DiskCompletion::Setup(completion), _store) = returned.into_parts() else {
+            panic!("expected setup completion");
+        };
+        assert!(engine.apply_setup(completion).unwrap().private.is_some());
+    }
     assert_eq!(executor.returns_reserved, 0);
+    assert_eq!(engine.operations().available, 2);
+    finish(&mut executor, false);
+}
+
+#[test]
+#[ignore = "actual threads, files and wake sockets: cargo xtask native"]
+fn native_executor_stopped_endpoint_returns_the_exact_unissued_job() {
+    let store = Store::new();
+    let mut engine = engine(2);
+    let mut executor = Executor::start(&engine, store.files(), settings(1)).unwrap();
+    executor.stop();
+    let upload = engine.begin_upload(Key::Probe, 0).unwrap();
+    let entry = engine.upload(upload).unwrap().entry();
+    let job = engine.prepare_setup(upload).unwrap();
+    let id = job.id();
+    let (error, job) = submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job)
+        .unwrap_err()
+        .into_parts();
+    assert_eq!(error, OperationError::Submission);
+    assert_eq!(job.id(), id);
+    assert!(!store.private(entry).exists());
+    assert_eq!(
+        (executor.returns_reserved, engine.operations().preparing),
+        (0, 1)
+    );
+    engine.rollback_setup(job).unwrap();
     assert_eq!(engine.operations().available, 2);
     finish(&mut executor, false);
 }
@@ -530,7 +525,7 @@ fn native_executor_partial_write_and_cancelled_generation_settle_then_make_healt
         ..Controls::default()
     };
     let mut executor =
-        Executor::start_inner(&engine, store.files(), settings(2, 1), controls).unwrap();
+        Executor::start_inner(&engine, store.files(), settings(1), controls).unwrap();
 
     let upload = engine.begin_upload(Key::Probe, 4).unwrap();
     let entry = engine.upload(upload).unwrap().entry();
@@ -683,7 +678,7 @@ fn native_executor_missing_and_coalesced_wakes_do_not_hide_owned_results() {
             Executor::start_inner(
                 &engine,
                 store.files(),
-                settings(2, 1),
+                settings(1),
                 Controls {
                     suppress_wake: true,
                     ..Controls::default()
@@ -691,7 +686,7 @@ fn native_executor_missing_and_coalesced_wakes_do_not_hide_owned_results() {
             )
             .unwrap()
         } else {
-            Executor::start(&engine, store.files(), settings(2, 1)).unwrap()
+            Executor::start(&engine, store.files(), settings(1)).unwrap()
         };
         if !suppress {
             let mut writer = &executor.wake.writer;
@@ -729,7 +724,7 @@ fn native_executor_missing_and_coalesced_wakes_do_not_hide_owned_results() {
 fn native_executor_broken_wake_stops_admission_but_retains_known_results() {
     let store = Store::new();
     let mut engine = engine(2);
-    let mut executor = Executor::start(&engine, store.files(), settings(2, 1)).unwrap();
+    let mut executor = Executor::start(&engine, store.files(), settings(1)).unwrap();
 
     // Break the writer itself. Read-side shutdown alone did not make peer writes fail on macOS.
     executor
@@ -782,7 +777,7 @@ fn native_executor_failed_publication_wake_preserves_matching_success() {
         ..Controls::default()
     };
     let mut executor =
-        Executor::start_controlled(&engine, store.files(), settings(2, 1), controls).unwrap();
+        Executor::start_controlled(&engine, store.files(), settings(1), controls).unwrap();
     let upload = engine.begin_upload(Key::Probe, 0).unwrap();
     let entry = engine.upload(upload).unwrap().entry();
     let private = setup(&mut executor, &mut engine, upload);
@@ -791,7 +786,7 @@ fn native_executor_failed_publication_wake_preserves_matching_success() {
         &mut engine,
         &mut executor,
         job,
-        DiskJob::PublishClosed,
+        DiskJob::Publish,
         publication_job,
     )
     .unwrap();
@@ -812,7 +807,7 @@ fn native_executor_failed_publication_wake_preserves_matching_success() {
     let (DiskCompletion::Publication(completion), _store) = returned.into_parts() else {
         panic!("expected publication completion");
     };
-    assert!(engine.apply_publication(completion).unwrap().succeeded);
+    assert!(engine.apply_publication(completion).unwrap());
     assert_eq!(engine.lookup(Key::Probe), Some(entry));
     finish(&mut executor, true);
 }
@@ -847,7 +842,7 @@ fn check_unknown_replacement(inject_panic: bool) {
         ..Controls::default()
     };
     let mut executor =
-        Executor::start_inner(&engine, store.files(), settings(2, 1), controls).unwrap();
+        Executor::start_inner(&engine, store.files(), settings(1), controls).unwrap();
     let old = put(&mut executor, &mut engine, b"old");
     let upload = engine.begin_upload(Key::Probe, 0).unwrap();
     let private = setup(&mut executor, &mut engine, upload);
@@ -861,7 +856,7 @@ fn check_unknown_replacement(inject_panic: bool) {
         &mut engine,
         &mut executor,
         job,
-        DiskJob::PublishClosed,
+        DiskJob::Publish,
         publication_job,
     )
     .unwrap();
@@ -925,7 +920,7 @@ fn native_executor_last_worker_disconnect_retains_queued_obligations_until_recov
         ..Controls::default()
     };
     let mut executor =
-        Executor::start_inner(&engine, store.files(), settings(2, 1), controls).unwrap();
+        Executor::start_inner(&engine, store.files(), settings(1), controls).unwrap();
     let first = engine.begin_upload(Key::Probe, 0).unwrap();
     let first_entry = engine.upload(first).unwrap().entry();
     let job = engine.prepare_setup(first).unwrap();
@@ -987,7 +982,7 @@ fn native_executor_last_worker_disconnect_retains_queued_obligations_until_recov
     store.files().recover(&mut recovered).unwrap();
     assert!(!store.private(first_entry).exists());
     check_settled(&recovered, 0).unwrap();
-    let mut executor = Executor::start(&recovered, store.files(), settings(2, 1)).unwrap();
+    let mut executor = Executor::start(&recovered, store.files(), settings(1)).unwrap();
     put(&mut executor, &mut recovered, b"ok");
     assert_eq!(
         &fs::read(store.directory.0.join("probe")).unwrap()[48..],
@@ -1012,7 +1007,7 @@ fn native_executor_owner_disconnect_keeps_store_locked_until_jobs_and_returns_re
             ..Controls::default()
         };
         let mut executor =
-            Executor::start_inner(&engine, store.files(), settings(2, 2), controls).unwrap();
+            Executor::start_inner(&engine, store.files(), settings(2), controls).unwrap();
         let first = engine.begin_upload(Key::Probe, 0).unwrap();
         let job = engine.prepare_setup(first).unwrap();
         let first_id = submit(&mut engine, &mut executor, job, DiskJob::Setup, setup_job).unwrap();

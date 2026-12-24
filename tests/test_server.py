@@ -22,7 +22,12 @@ from pathlib import Path
 from unittest.mock import ANY, Mock, patch
 
 from ci_replay import publish, restore
-from kuna_tooling.http_wire import ResponseObservation, bounded_connection, request_with_deadline
+from kuna_tooling.http_wire import (
+    ResponseObservation,
+    bounded_connection,
+    request_connection,
+    request_with_deadline,
+)
 from kuna_tooling.resources import FixtureResources
 from kuna_tooling.server import (
     CoreSnapshot,
@@ -712,10 +717,12 @@ class NativeServerTests(unittest.TestCase):
 
     def test_probe_round_trip_and_read_only_discovery(self) -> None:
         probe = "/rust-ci/v1/.sccache_check"
+        self.assertEqual(self.daemon.request("GET", probe), (404, b""))
         self.assertEqual(self.daemon.request("PUT", probe, b"Hello, World!")[0], 201)
         self.assertEqual(self.daemon.request("GET", probe), (200, b"Hello, World!"))
 
         with self.daemon.expect_unchanged_core():
+            self.assertEqual(self.daemon.request("PROPFIND", "/", b"", {"Depth": "0"})[0], 207)
             status, body = self.daemon.request(
                 "PROPFIND", "/rust-ci/v1/", b"<allprop/>", {"Depth": "0"}
             )
@@ -740,12 +747,36 @@ class NativeServerTests(unittest.TestCase):
             b"PROPFIND / HTTP/1.1\r\nDepth: infinity\r\n\r\n",
         ]
         for request in requests:
-            self.assertEqual(self.daemon.request_raw(request)[0], 400)
+            self.assertEqual(self.daemon.request_raw(request), (400, b"invalid request\n"))
 
-        self.assertEqual(self.daemon.request("GET", "/../../etc/passwd")[0], 404)
+        self.assertEqual(self.daemon.request("GET", "/../../etc/passwd"), (404, b"not found\n"))
+        self.assertEqual(self.daemon.request("GET", self.path), (404, b""))
         oversized = f"PUT {self.path} HTTP/1.1\r\nContent-Length: 67108865\r\n\r\n".encode()
-        self.assertEqual(self.daemon.request_raw(oversized)[0], 413)
+        self.assertEqual(self.daemon.request_raw(oversized), (413, b"upload rejected\n"))
         self.assertEqual(self.daemon.snapshot()["reserved_bytes"], 0)
+
+    def test_maximum_object_round_trip(self) -> None:
+        # Distinguish dropped or reordered chunks without keeping two 64 MiB buffers.
+        expected = hashlib.sha256()
+        upload = http.client.HTTPConnection("127.0.0.1", self.daemon.port, timeout=15)
+        try:
+            upload.putrequest("PUT", self.path)
+            upload.putheader("Content-Length", "67108864")
+            upload.endheaders()
+            for index in range(64):
+                chunk = bytes([index]) * (1024 * 1024)
+                expected.update(chunk)
+                upload.send(chunk)
+            with upload.getresponse() as response:
+                self.assertEqual((response.status, response.read()), (201, b""))
+        finally:
+            upload.close()
+
+        download = http.client.HTTPConnection("127.0.0.1", self.daemon.port, timeout=15)
+        self.assertEqual(
+            request_connection(download, "GET", self.path, None),
+            ResponseObservation(200, 67108864, expected.digest()),
+        )
 
     def test_rejected_requests_preserve_cached_bytes_and_storage_charges(self) -> None:
         self.assertEqual(self.daemon.request("PUT", self.path, b"retained")[0], 201)

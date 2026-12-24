@@ -355,10 +355,9 @@ fn native_worker_fenced_get_serves_open_and_half_closed_clients_and_retires_wait
         }
         gate.release();
 
-        let expected = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nold";
-        assert_eq!(poller.response(first), expected);
+        assert_download(&poller.response(first), b"old");
         if let Some(peer) = surviving {
-            assert_eq!(poller.response(peer), expected);
+            assert_download(&poller.response(peer), b"old");
         }
         poller.until(|poller| {
             poller.connections.iter().all(|c| c.request.is_none()) && poller.settled(51).is_ok()
@@ -389,9 +388,7 @@ fn native_worker_held_setup_allows_other_http_then_disconnect_settles_without_tr
     let b = poller.request("PUT", b'b', 7, b"healthy");
     assert!(poller.response(b).starts_with(b"HTTP/1.1 201 "));
     let b = poller.request("GET", b'b', 0, b"");
-    let response = poller.response(b);
-    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    assert!(response.ends_with(b"\r\n\r\nhealthy"));
+    assert_download(&poller.response(b), b"healthy");
     assert!(!*gate.released.lock().unwrap());
 
     drop(a);
@@ -409,7 +406,7 @@ fn native_worker_held_setup_allows_other_http_then_disconnect_settles_without_tr
     let a = poller.request("PUT", b'a', 6, b"suffix");
     assert!(poller.response(a).starts_with(b"HTTP/1.1 201 "));
     let a = poller.request("GET", b'a', 0, b"");
-    assert!(poller.response(a).ends_with(b"\r\n\r\nsuffix"));
+    assert_download(&poller.response(a), b"suffix");
     poller.until(|poller| poller.settled(109).is_ok());
 }
 
@@ -491,98 +488,8 @@ fn native_worker_late_setup_cannot_deliver_into_a_reused_connection_and_upload_s
     c.write_all(b"0123456789abcde").unwrap();
     assert!(poller.response(c).starts_with(b"HTTP/1.1 201 "));
     let c = poller.request("GET", b'c', 0, b"");
-    assert!(
-        poller
-            .response(c)
-            .ends_with(b"\r\n\r\nfresh0123456789abcde")
-    );
+    assert_download(&poller.response(c), b"fresh0123456789abcde");
     poller.until(|poller| poller.settled(68).is_ok());
-}
-
-#[test]
-#[ignore = "real worker submission pressure: cargo xtask native"]
-fn native_worker_rejected_publication_remains_cancellable_without_replacing_old_bytes() {
-    let mut fixture = Fixture::new(4096);
-    let old = fixture.put(b"old");
-    let gate = Arc::new(Gate::default());
-    let held = Arc::clone(&gate);
-    let mut poller = PollFixture::start_settings(
-        fixture,
-        Settings {
-            queue_max: 1,
-            workers_max: 1,
-            ..Settings::default()
-        },
-        Controls {
-            before_dequeue: Some(Arc::new(move || held.hold())),
-            ..Controls::default()
-        },
-    );
-    let _release = Release(Arc::clone(&gate));
-    poller.until(|_| gate.entered());
-
-    // Controlled setup/body execution prepares the target. The actual native submission queue is
-    // held full so publication, unlike its private bytes, cannot have been issued.
-    let (upload, file) = poller.fixture.written_upload(b"new");
-    let entry = poller.fixture.server.engine.upload(upload).unwrap().entry();
-    let other = poller
-        .fixture
-        .server
-        .engine
-        .begin_upload(Key::Probe, 1)
-        .unwrap();
-    let other_entry = poller.fixture.server.engine.upload(other).unwrap().entry();
-    let job = poller.fixture.server.engine.prepare_setup(other).unwrap();
-    poller.fixture.server.engine.cancel_upload(other).unwrap();
-    poller
-        .fixture
-        .server
-        .enqueue(
-            DiskJob::Setup(job),
-            Continuation::Setup(UploadProgress {
-                id: other,
-                entry: other_entry,
-                body_bytes: 1,
-                written_bytes: 0,
-                buffered_bytes: 0,
-            }),
-        )
-        .unwrap();
-    let (mut connection, _peer) = connected_pair();
-    connection.request.as_mut().unwrap().phase = Phase::Upload(Upload {
-        progress: UploadProgress {
-            id: upload,
-            entry,
-            body_bytes: 3,
-            written_bytes: 3,
-            buffered_bytes: 0,
-        },
-        file,
-    });
-    poller
-        .fixture
-        .server
-        .publish_upload(connection.request.as_mut().unwrap())
-        .unwrap();
-    assert_eq!(poller.fixture.server.engine.operations().preparing, 1);
-    assert_eq!(
-        poller.fixture.server.engine.upload(upload).unwrap().state(),
-        kuna_core::UploadState::Ready
-    );
-    poller
-        .fixture
-        .server
-        .close_connection(&mut connection)
-        .unwrap();
-    assert!(poller.fixture.server.engine.upload(upload).is_none());
-    assert_eq!(poller.fixture.server.engine.lookup(key()), Some(old));
-    gate.release();
-    poller.until(|poller| poller.settled(51).is_ok());
-    assert_eq!(poller.fixture.server.engine.lookup(key()), Some(old));
-    assert_eq!(
-        &fs::read(poller.fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
-        b"old"
-    );
 }
 
 #[test]
@@ -664,9 +571,7 @@ fn native_worker_late_publication_settles_without_responding_to_the_reused_slot(
     // The reused slot still cannot open the new name until the old operation is applied.
     poller.fixture.assert_charges(53, 51);
     gate.release();
-    let response = poller.response(replacement);
-    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    assert!(response.ends_with(b"\r\n\r\nfresh"));
+    assert_download(&poller.response(replacement), b"fresh");
     poller.until(|p| p.settled(53).is_ok());
     assert_eq!(poller.fixture.server.engine.lookup(key()), Some(entry));
 }
@@ -726,7 +631,7 @@ fn native_worker_partial_failure_passive_unlink_retry_and_negative_cleanup_contr
     poller.until(|poller| poller.settled(55).is_ok());
     assert!(!private.exists());
     let b = poller.request("GET", b'b', 0, b"");
-    assert!(poller.response(b).ends_with(b"\r\n\r\nhealthy"));
+    assert_download(&poller.response(b), b"healthy");
 }
 
 #[test]
@@ -760,10 +665,7 @@ fn native_worker_envelope_io_failure_allows_fresh_read_of_unchanged_value() {
 
     *injected.lock().unwrap() = Faults::default();
     let peer = poller.request("GET", b'a', 0, b"");
-    assert_eq!(
-        poller.response(peer),
-        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nold"
-    );
+    assert_download(&poller.response(peer), b"old");
     poller.until(|poller| poller.settled(51).is_ok());
     assert_eq!(poller.fixture.server.engine.lookup(key()), Some(entry));
     assert_eq!(fs::read(&path).unwrap(), before);
@@ -822,7 +724,7 @@ fn native_worker_close_holds_pin_and_credit_before_and_after_physical_closure() 
         target.id.get().is_none(),
         "selected the other reader's close"
     );
-    assert!(poller.response(a).ends_with(b"\r\n\r\nold"));
+    assert_download(&poller.response(a), b"old");
     poller.until(|p| before.entered() && p.fixture.server.engine.reader(other_reader).is_none());
     descriptor.assert_open();
     assert_eq!(poller.fixture.server.engine.readers().count(), 1);
@@ -936,7 +838,7 @@ fn native_worker_fatal_policy_ends_process_before_owner_unwind() {
     }
 
     let directory = TestDirectory::new();
-    for mode in ["owner", "worker", "teardown"] {
+    for mode in ["owner", "worker", "teardown", "stopped"] {
         let marker = directory.0.join(mode);
         let store = directory.0.join(format!("{mode}-store"));
         let child = Command::new(std::env::current_exe().unwrap())
@@ -998,6 +900,16 @@ fn run_fatal_child(mode: &str) {
     };
     let mut poller = PollFixture::start(fixture, controls);
 
+    if mode == "stopped" {
+        let server = &mut poller.fixture.server;
+        let upload = server.engine.begin_upload(key(), 0).unwrap();
+        let entry = server.engine.cancel_upload(upload).unwrap();
+        let job = server.engine.prepare_cleanup(entry).unwrap();
+        server.executor.stop();
+        fs::write(&marker, b"filesystem owner reached").unwrap();
+        server.enqueue(DiskJob::Cleanup(job), Continuation::Cleanup);
+        std::process::exit(19);
+    }
     if mode == "teardown" {
         let engine = &mut poller.fixture.server.engine;
         let upload = engine.begin_upload(key(), 0).unwrap();

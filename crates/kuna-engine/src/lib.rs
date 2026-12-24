@@ -20,7 +20,8 @@
 //!    neither frees its credit nor settles its storage charge.
 //!
 //! Setup, publication and cleanup each have a distinct payload and execution method. Publication
-//! takes ownership of a sealed file. Cleanup needs no descriptor or file type. See
+//! takes a sealed file. Rollback returns it unissued, but execution drops it before returning
+//! either known outcome. Cleanup needs no descriptor or file type. See
 //! [`Engine::prepare_setup`] for a complete upload example.
 //!
 //! Preparing a read-open, publication or eviction fences the affected key until rollback or
@@ -81,7 +82,7 @@ pub use self::{
     close::{CloseCompletion, CloseJob, Closing},
     eviction::{EvictionCompletion, EvictionJob, EvictionOperation},
     lifecycle::{
-        AppliedUpload, Cleanup, CleanupCompletion, CleanupJob, Publication, PublicationCompletion,
+        AppliedSetup, Cleanup, CleanupCompletion, CleanupJob, Publication, PublicationCompletion,
         PublicationJob, Published, SetupCompletion, SetupJob, SetupResult, UploadSetup,
     },
     operation::{Completion, Job, Receipt, Rejected, Submission},

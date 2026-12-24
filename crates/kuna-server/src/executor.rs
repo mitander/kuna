@@ -48,13 +48,11 @@ pub(super) type DiskExecutor = Executor;
 const STACK_BYTES_MIN: usize = 64 * 1024;
 const STACK_BYTES_MAX: usize = 8 * 1024 * 1024;
 
-/// Startup qualification settings, not supported capacity promises. Queue capacity and worker
-/// count must each be nonzero and at most the Engine operation-slot count. The requested stack
+/// Startup qualification settings. One waiting position per Engine operation. Worker count
+/// must be nonzero and at most the Engine operation-slot count. The requested stack
 /// size is per worker and must be between 64 KiB and 8 MiB inclusive.
 #[derive(Clone, Copy)]
 pub(super) struct Settings {
-    /// Maximum number of jobs waiting for a worker.
-    pub(super) queue_max: usize,
     /// Number of worker threads to start.
     pub(super) workers_max: usize,
     /// Requested stack size per worker, in bytes.
@@ -64,7 +62,6 @@ pub(super) struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            queue_max: 8,
             workers_max: 4,
             stack_bytes: 2 * 1024 * 1024,
         }
@@ -73,9 +70,7 @@ impl Default for Settings {
 
 impl Settings {
     fn validate(self, operations_max: usize) -> Result<(), Error> {
-        if self.queue_max == 0
-            || self.queue_max > operations_max
-            || self.workers_max == 0
+        if self.workers_max == 0
             || self.workers_max > operations_max
             || !(STACK_BYTES_MIN..=STACK_BYTES_MAX).contains(&self.stack_bytes)
             || self.workers_max.checked_mul(self.stack_bytes).is_none()
@@ -90,7 +85,7 @@ impl Settings {
 /// Static startup/protocol errors. No OS messages or store paths escape through these tags.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Error {
-    /// Invalid worker, queue or stack bounds, or Engine still owns operations, a pressure
+    /// Invalid worker or stack bounds, or Engine still owns operations, a pressure
     /// admission, uploads or readers.
     Settings,
     /// Worker handle storage could not be reserved.
@@ -105,15 +100,6 @@ pub(super) enum Error {
     Wake,
     /// A worker failed or could not be joined successfully.
     Worker,
-}
-
-/// Rejection returns the exact unissued job for Engine retry or rollback.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Pressure {
-    /// Input or return capacity is exhausted. The driver can retry the returned job.
-    Full,
-    /// The executor is not accepting offers. Retain the returned job for rollback or shutdown.
-    Stopped,
 }
 
 /// Delivered events for one job follow Started then Completed or Unknown. Jobs may interleave.
@@ -239,28 +225,21 @@ impl Executor {
         clippy::result_large_err,
         reason = "Rejection returns the inline unissued job"
     )]
-    pub(super) fn try_submit(&mut self, job: DiskJob) -> Result<(), (Pressure, DiskJob)> {
+    pub(super) fn try_submit(&mut self, job: DiskJob) -> Result<(), DiskJob> {
         let Some(sender) = &self.jobs else {
-            return Err((Pressure::Stopped, job));
+            return Err(job);
         };
-        if self.failure().is_some() {
-            return Err((Pressure::Stopped, job));
-        }
-        if self.returns_reserved + 2 > self.returns_max {
-            return Err((Pressure::Full, job));
+        if self.failure().is_some() || self.returns_reserved + 2 > self.returns_max {
+            return Err(job);
         }
 
         self.returns_reserved += 2;
         let issued = Issued { job, store: Arc::clone(&self.store) };
         match sender.try_send(issued) {
             Ok(()) => Ok(()),
-            Err(error) => {
+            Err(TrySendError::Full(issued) | TrySendError::Disconnected(issued)) => {
                 self.returns_reserved -= 2;
-                let (pressure, issued) = match error {
-                    TrySendError::Full(issued) => (Pressure::Full, issued),
-                    TrySendError::Disconnected(issued) => (Pressure::Stopped, issued),
-                };
-                Err((pressure, issued.job))
+                Err(issued.job)
             }
         }
     }
@@ -381,7 +360,10 @@ impl Executor {
         workers
             .try_reserve_exact(settings.workers_max)
             .map_err(|_| Error::Allocation)?;
-        let (sender, receiver) = mpsc::sync_channel(settings.queue_max);
+
+        // A prepared job already owns one of the credits. No more than Q-1 other jobs
+        // can occupy the input, even with no worker progress.
+        let (sender, receiver) = mpsc::sync_channel(operations_max);
         let jobs = Arc::new(Mutex::new(receiver));
         let (events, outcomes) = mpsc::sync_channel(returns_max);
         let (wake_reader, writer) = UnixStream::pair().map_err(|_| Error::Startup)?;
@@ -517,8 +499,8 @@ impl Worker {
             };
 
             #[cfg(test)]
-            let break_wake = self.controls.break_publication_wake
-                && matches!(issued.job, DiskJob::PublishClosed(_));
+            let break_wake =
+                self.controls.break_publication_wake && matches!(issued.job, DiskJob::Publish(_));
             let id = issued.job.id();
             if !self.send(Event::Started(id)) {
                 break;

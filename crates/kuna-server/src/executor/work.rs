@@ -17,8 +17,8 @@ pub(crate) enum DiskJob {
     Setup(SetupJob<File>),
     /// Write an owned body prefix to the private descriptor.
     Write(WriteJob<File>),
-    /// Publish a sealed file and close the returned descriptor on the worker.
-    PublishClosed(PublicationJob<File>),
+    /// Publish a sealed file and close its descriptor on the worker.
+    Publish(PublicationJob<File>),
     /// Unlink an abandoned private file.
     Cleanup(CleanupJob),
     /// Open a pinned value and check its envelope against metadata. Later reads verify the body.
@@ -36,7 +36,7 @@ pub(crate) enum DiskCompletion {
     /// Known setup result with any created descriptor.
     Setup(SetupCompletion<File>),
     /// Known publication result after the worker closed its descriptor.
-    Publication(PublicationCompletion<File>),
+    Publication(PublicationCompletion),
     /// Known result of removing an abandoned private file.
     Cleanup(CleanupCompletion),
     /// Private descriptor and observed write progress.
@@ -60,7 +60,7 @@ pub(crate) struct Returned {
 
 impl DiskJob {
     /// Offers the concrete payload through Engine. Rejection preserves Preparing ownership and
-    /// returns the exact job, allowing a bounded driver continuation rather than blocking.
+    /// returns the exact job. The serving driver cannot continue on a broken handoff.
     #[expect(
         clippy::result_large_err,
         reason = "Rejection returns the inline unissued job"
@@ -80,7 +80,7 @@ impl DiskJob {
                 engine
                     .submit($job, |job| match executor.try_submit(Self::$variant(job)) {
                         Ok(()) => kuna_engine::Submission::Accepted,
-                        Err((_, Self::$variant(job))) => kuna_engine::Submission::Rejected(job),
+                        Err(Self::$variant(job)) => kuna_engine::Submission::Rejected(job),
                         Err(_) => unreachable!("executor returns the unchanged offered job"),
                     })
                     .map_err(|rejected| {
@@ -92,7 +92,7 @@ impl DiskJob {
         match self {
             Self::Setup(job) => offer!(job, Setup),
             Self::Write(job) => offer!(job, Write),
-            Self::PublishClosed(job) => offer!(job, PublishClosed),
+            Self::Publish(job) => offer!(job, Publish),
             Self::Cleanup(job) => offer!(job, Cleanup),
             Self::Open(job) => offer!(job, Open),
             Self::Read(job) => offer!(job, Read),
@@ -105,7 +105,7 @@ impl DiskJob {
     pub(crate) fn id(&self) -> OperationId {
         match self {
             Self::Setup(job) => job.id(),
-            Self::PublishClosed(job) => job.id(),
+            Self::Publish(job) => job.id(),
             Self::Cleanup(job) => job.id(),
             Self::Write(job) => job.id(),
             Self::Open(job) | Self::Read(job) => job.id(),
@@ -131,11 +131,9 @@ impl DiskJob {
                 }
             })),
             Self::Write(job) => DiskCompletion::Write(job.execute(files::write_private)),
-            Self::PublishClosed(job) => {
-                let published =
-                    job.try_publish(|file, entry, value| store.try_publish(file, entry, value))?;
-                DiskCompletion::Publication(published.close_publication_file())
-            }
+            Self::Publish(job) => DiskCompletion::Publication(
+                job.try_publish(|file, entry, value| store.try_publish(file, entry, value))?,
+            ),
             Self::Cleanup(job) => {
                 DiskCompletion::Cleanup(job.cleanup(|entry| store.remove_private(entry).is_ok()))
             }

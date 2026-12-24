@@ -215,7 +215,7 @@ struct UploadExecution {
     private: Option<PrivateFile<ModelFile>>,
     write: Option<WriteJob<ModelFile>>,
     publication: Option<PublicationJob<ModelFile>>,
-    completion: Option<PublicationCompletion<ModelFile>>,
+    completion: Option<PublicationCompletion>,
 }
 
 #[derive(Default)]
@@ -506,33 +506,38 @@ impl History {
         };
         let key_index =
             u8::try_from(selection.key_index).expect("selected key indices are below eight");
-        let admitted = self
+        self.try_upload(index, key_index, value)
+    }
+
+    fn try_upload(&mut self, index: usize, key_index: u8, value: Value) -> Result<bool, Error> {
+        let blockers = self.model.upload_blockers(key_index, value.body_bytes);
+        match self
             .execution
             .state
-            .begin_upload(key_for(key_index), value.body_bytes);
-        if self.model.admission.is_some() {
-            require(admitted == Err(Failure::Busy), "upload bypassed pressure")?;
-            return Ok(false);
-        }
-        if self.model.is_fenced(selection.key_index) {
-            require(
-                admitted == Err(Failure::Busy),
-                "admission crossed publication fence",
-            )?;
-            self.result.semantic_coverage.fenced_admission += 1;
-            return Ok(false);
-        }
-        match admitted {
+            .begin_upload(key_for(key_index), value.body_bytes)
+        {
             Ok(upload) => {
+                require(
+                    blockers.iter().all(Option::is_none),
+                    "reservation bypassed blocker",
+                )?;
                 self.setup_upload(index, upload, key_index, value)?;
                 Ok(true)
             }
-            Err(Failure::MetadataFull) => {
-                self.result.semantic_coverage.metadata_exhaustion += 1;
+            Err(cause) => {
+                require(
+                    blockers.contains(&Some(cause)),
+                    "unjustified upload refusal",
+                )?;
+                if cause == Failure::MetadataFull {
+                    self.result.semantic_coverage.metadata_exhaustion += 1;
+                } else if self.model.admission.is_none()
+                    && self.model.is_fenced(usize::from(key_index))
+                {
+                    self.result.semantic_coverage.fenced_admission += 1;
+                }
                 Ok(false)
             }
-            Err(Failure::Busy | Failure::Capacity | Failure::UploadsFull) => Ok(false),
-            Err(failure) => Err(failure.into()),
         }
     }
 
@@ -634,16 +639,14 @@ impl History {
         let mut physical_result = Ok(());
         let mut physical_entry = None;
         let mut physical_bytes = None;
-        let completion = job
-            .publish(|file, entry, value| {
-                physical_entry = Some(entry);
-                physical_bytes = Some(file.get_ref().len() as u64);
-                if succeeded {
-                    physical_result = self.execution.publish(value);
-                }
-                succeeded
-            })
-            .close_publication_file();
+        let completion = job.publish(|file, entry, value| {
+            physical_entry = Some(entry);
+            physical_bytes = Some(file.get_ref().len() as u64);
+            if succeeded {
+                physical_result = self.execution.publish(value);
+            }
+            succeeded
+        });
         require(
             physical_entry == Some(request.entry),
             "publication physical entry",
@@ -722,11 +725,7 @@ impl History {
             .state
             .apply_publication(completion)
             .map_err(|rejected| rejected.into_parts().0)?;
-        require(
-            applied.succeeded == succeeded && applied.delivered,
-            "publication outcome",
-        )?;
-        require(applied.private.is_none(), "publication descriptor closure")?;
+        require(applied == succeeded, "publication outcome")?;
         require(
             !self.execution.state.finished(receipt)?,
             "obsolete publication notification",
@@ -960,6 +959,7 @@ impl History {
         }
         let key_index =
             u8::try_from(selection.key_index).expect("selected key indices are below eight");
+        let has_credit = self.model.has_credit();
         let prepared = self
             .execution
             .state
@@ -974,11 +974,14 @@ impl History {
             }
             return Ok(false);
         }
-        let job = match prepared {
-            Ok(job) => job,
-            Err(OperationError::OperationsFull) => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
+        if !has_credit {
+            require(
+                matches!(prepared, Err(OperationError::OperationsFull)),
+                "read bypassed credit exhaustion",
+            )?;
+            return Ok(false);
+        }
+        let job = prepared?;
         require(
             self.model.live[selection.key_index].is_some() == job.is_some(),
             "read visibility",
@@ -1513,6 +1516,83 @@ mod tests {
     use super::*;
     use crate::simulation::operations::{close_model_read, open_model_read, publish};
     use kuna_engine::inspection::NamespaceOwner;
+
+    #[test]
+    fn sim_cancelled_write_holds_entry_not_upload_slot() -> Result<(), Error> {
+        let mut history = History::new(1, 100)?;
+        assert!(history.try_upload(0, 2, Value { version: 3, body_bytes: 10 })?);
+        assert!(history.issue_write(0)?);
+        assert!(history.cancel_upload(0)?);
+        history.check()?;
+
+        // The two 80-byte values and 58 bytes of garbage leave one entry and both upload slots.
+        assert!(history.try_upload(1, 3, Value { version: 4, body_bytes: 4 })?);
+        let next = Value { version: 5, body_bytes: 4 };
+        let check_full = |history: &mut History| -> Result<(), Error> {
+            let refusals = history.result.semantic_coverage.metadata_exhaustion;
+            assert!(!history.try_upload(2, 4, next)?);
+            assert_eq!(
+                history.result.semantic_coverage.metadata_exhaustion,
+                refusals + 1
+            );
+            let snapshot = history.execution.state.inspect(0);
+            assert_eq!((snapshot.stored_bytes, snapshot.reserved_bytes), (218, 52));
+            history.check()
+        };
+        check_full(&mut history)?;
+        history.complete_write(0, history.model.pending[0].unwrap(), 10)?;
+        check_full(&mut history)?;
+        assert!(history.reap_garbage(0, false)?);
+        check_full(&mut history)?;
+        assert!(history.reap_garbage(0, true)?);
+        assert!(history.try_upload(2, 4, next)?);
+        history.check()?;
+        history.settle()?;
+        Ok(())
+    }
+
+    #[test]
+    fn sim_read_hit_and_miss_need_credit_before_open() -> Result<(), Error> {
+        let mut history = History::new(1, 100)?;
+        let choose = |key| Selection {
+            event_index: 0,
+            key_index: key,
+            read_index: 1,
+            upload_index: 0,
+            operation: Operation::BeginRead,
+            is_healthy_window: true,
+        };
+        let first = Selection { read_index: 0, ..choose(0) };
+        assert!(history.begin_read(&first)?);
+        assert!(history.end_read(&first)?);
+        for (index, key) in [0, 3].into_iter().enumerate() {
+            let value = Value { version: 3 + index as u64, body_bytes: 4 };
+            assert!(history.try_upload(index, key, value)?);
+            assert!(history.issue_write(index)?);
+        }
+        history.complete_write(0, history.model.pending[0].unwrap(), 4)?;
+        assert!(history.seal_upload(0)?);
+        assert!(history.start_publication(0)?);
+        history.check()?;
+
+        // Close, publication and write hold all three credits. The fence on 0 takes precedence.
+        assert!(history.model.is_fenced(0));
+        assert!(!history.model.has_credit());
+        for key in [0, 1, 5] {
+            assert!(!history.begin_read(&choose(key))?);
+            history.check()?;
+        }
+        history.complete_write(1, history.model.pending[1].unwrap(), 4)?;
+        assert!(history.model.has_credit());
+        assert!(!history.begin_read(&choose(0))?);
+        assert!(history.begin_read(&choose(5))?);
+        assert!(history.model.pinned[1].is_none());
+        assert!(history.begin_read(&choose(1))?);
+        assert!(history.model.pinned[1].is_some());
+        history.check()?;
+        history.settle()?;
+        Ok(())
+    }
 
     #[test]
     fn sim_oracle_rejects_wrong_values_and_unowned_pins() {
@@ -2089,18 +2169,24 @@ mod tests {
         eprintln!("passed   close pressure recovery  reached={reached}  settled={reached}");
     }
 
+    const FAULT_WINDOW_END: u32 = WORKLOAD_WINDOW_EVENTS + FAULT_WINDOW_EVENTS;
+
+    fn at_fault_window_end(seed: u64) -> Result<History, Error> {
+        let mut history = History::new(seed, FAULT_WINDOW_END)?;
+        let mut random = Random(seed);
+        for event in 0..FAULT_WINDOW_END {
+            history.advance(&mut random, event)?;
+        }
+        Ok(history)
+    }
+
     #[test]
     fn sim_generated_settlement_rejects_missing_close_application() {
         let mut reached = 0;
         let mut rejected = 0;
-        let event_count = WORKLOAD_WINDOW_EVENTS + FAULT_WINDOW_EVENTS;
         for seed in 0..32 {
-            reproduction::before(seed, event_count, || -> Result<(), Error> {
-                let mut history = History::new(seed, event_count)?;
-                let mut random = Random(seed);
-                for event in 0..event_count {
-                    history.advance(&mut random, event)?;
-                }
+            reproduction::before(seed, FAULT_WINDOW_END, || -> Result<(), Error> {
+                let mut history = at_fault_window_end(seed)?;
                 if history.model.pinned.iter().any(Option::is_some) {
                     reached += 1;
                     history.suppress_close_application = true;
@@ -2137,15 +2223,9 @@ mod tests {
         let mut reached = 0;
         let mut rejected = 0;
 
-        // Observe the existing fault-window boundary, not a hand-authored cancellation schedule.
-        let event_count = WORKLOAD_WINDOW_EVENTS + FAULT_WINDOW_EVENTS;
         for seed in 0..32 {
-            reproduction::before(seed, event_count, || -> Result<(), Error> {
-                let mut history = History::new(seed, event_count)?;
-                let mut random = Random(seed);
-                for event in 0..event_count {
-                    history.advance(&mut random, event)?;
-                }
+            reproduction::before(seed, FAULT_WINDOW_END, || -> Result<(), Error> {
+                let mut history = at_fault_window_end(seed)?;
                 if history.model.pending.iter().flatten().any(|request| {
                     request.phase == Phase::Cancelled && request.pending_io.is_none()
                 }) {

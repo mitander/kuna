@@ -19,9 +19,7 @@ fn seed(fixture: &mut Fixture) {
                 job.publish(|file, entry, value| storage.try_publish(file, entry, value).unwrap())
             })
             .unwrap();
-        let applied = fixture.server.engine.apply_publication(completion).unwrap();
-        assert!(applied.succeeded);
-        drop(applied.private);
+        assert!(fixture.server.engine.apply_publication(completion).unwrap());
     }
 }
 
@@ -96,7 +94,7 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
 
         // The admission lease excludes newcomers, not readers or already reserved uploads.
         let read = poller.request("GET", b'd', 0, b"");
-        assert!(poller.response(read).ends_with(b"\r\n\r\nd"));
+        assert_download(&poller.response(read), b"d");
         sender.write_all(&[b'e'; 46]).unwrap();
         sender.set_nonblocking(true).unwrap();
         assert!(poller.response(sender).starts_with(b"HTTP/1.1 201 "));
@@ -171,7 +169,7 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
         if let Some(incoming) = incoming {
             assert!(poller.response(incoming).starts_with(b"HTTP/1.1 201 "));
             let read = poller.request("GET", b'f', 0, b"");
-            assert!(poller.response(read).ends_with(&payload));
+            assert_download(&poller.response(read), &payload);
             assert_eq!(
                 fs::read(poller.fixture.directory.0.join("f".repeat(64))).unwrap()[48..],
                 payload
@@ -209,77 +207,6 @@ fn native_worker_pressure_admission_retains_capacity_and_cancellation_until_unli
 }
 
 #[test]
-#[ignore = "real pressure submission rejection: cargo xtask native"]
-fn native_worker_rejected_pressure_victim_rolls_back_without_discarding_a_value() {
-    let mut fixture = Fixture::new(196);
-    seed(&mut fixture);
-    let held = Arc::new(Gate::default());
-    let gate = Arc::clone(&held);
-    let mut poller = PollFixture::start_settings(
-        fixture,
-        Settings {
-            queue_max: 1,
-            workers_max: 1,
-            ..Settings::default()
-        },
-        Controls {
-            before_dequeue: Some(Arc::new(move || gate.hold())),
-            ..Controls::default()
-        },
-    );
-    let _release = Release(Arc::clone(&held));
-    poller.until(|_| held.entered());
-    let job = poller
-        .fixture
-        .server
-        .engine
-        .prepare_read(object(b'a'))
-        .unwrap()
-        .unwrap();
-    poller
-        .fixture
-        .server
-        .enqueue(DiskJob::Open(job), Continuation::Open)
-        .unwrap();
-    let (mut connection, _peer) = connected_pair();
-    poller
-        .fixture
-        .server
-        .begin_upload(
-            connection.request.as_mut().unwrap(),
-            &mut connection.buffer,
-            object(b'f'),
-            98,
-            b"part",
-        )
-        .unwrap();
-    poller
-        .fixture
-        .server
-        .step_connection(&mut connection, PollFlags::empty())
-        .unwrap();
-    assert_eq!(poller.fixture.server.engine.operations().preparing, 1);
-    assert_eq!(poller.fixture.server.engine.operations().queued, 1);
-    assert!(poller.fixture.server.engine.admission_owner().is_some());
-    poller
-        .fixture
-        .server
-        .close_connection(&mut connection)
-        .unwrap();
-    assert!(poller.fixture.server.engine.admission_owner().is_none());
-    assert_eq!(poller.fixture.server.engine.operations().preparing, 0);
-    for byte in b'a'..=b'd' {
-        let path = (byte as char).to_string().repeat(64);
-        assert_eq!(
-            fs::read(poller.fixture.directory.0.join(path)).unwrap()[48..],
-            [byte]
-        );
-    }
-    held.release();
-    poller.until(|poller| poller.settled(196).is_ok());
-}
-
-#[test]
 #[ignore = "real failed pressure unlink and retry: cargo xtask native"]
 fn native_worker_failed_pressure_unlink_preserves_the_value_and_releases_the_attempt() {
     let mut fixture = Fixture::new(196);
@@ -306,6 +233,6 @@ fn native_worker_failed_pressure_unlink_preserves_the_value_and_releases_the_att
     let incoming = poller.request("PUT", b'f', 98, &[b'f'; 98]);
     assert!(poller.response(incoming).starts_with(b"HTTP/1.1 201 "));
     let read = poller.request("GET", b'f', 0, b"");
-    assert!(poller.response(read).ends_with(&[b'f'; 98]));
+    assert_download(&poller.response(read), &[b'f'; 98]);
     poller.until(|poller| poller.settled(195).is_ok());
 }

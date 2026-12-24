@@ -123,9 +123,7 @@ fn native_stalled_write_unblocks_the_sender_then_restores_backpressure() {
     peer.set_nonblocking(false).unwrap();
     assert_created(&mut peer);
     let get = poller.request("GET", b'a', 0, b"");
-    let reply = poller.response(get);
-    assert!(reply.starts_with(b"HTTP/1.1 200 "));
-    assert!(reply.ends_with(&body));
+    assert_download(&poller.response(get), &body);
     poller.until(|p| p.settled(body.len() as u64 + 48).is_ok());
 }
 
@@ -158,6 +156,141 @@ fn upload_progress(connection: &Connection) -> Option<UploadProgress> {
     match &connection.request.as_ref()?.phase {
         Phase::Upload(upload) => Some(upload.progress),
         _ => None,
+    }
+}
+
+#[test]
+#[ignore = "real saved input and private files under one-credit pressure: cargo xtask native"]
+fn native_put_keeps_saved_bytes_when_close_takes_the_last_credit_twice() {
+    for saved in [65_537, 65_543, 262_143, 262_144] {
+        let mut fixture = Fixture::new(512 * 1024);
+        fixture.server.engine = Engine::new(
+            fixture.server.engine.config(),
+            Limits { operations_max: 1, buffers_max: 1 },
+        )
+        .unwrap();
+        fixture.server.fixed_now_ms = Some(0);
+        fixture.put(b"A");
+        let reader = fixture.open_read();
+        let second_reader = fixture.open_read();
+
+        let mut body = b"abc".to_vec();
+        body.extend((0_u8..251).cycle().take(saved));
+        body.extend_from_slice(b"YZ");
+        let (mut request, mut peer) = unix_request();
+        let slot = &mut fixture.connections[0];
+        fixture
+            .server
+            .begin_upload(
+                &mut request,
+                &mut slot.buffer,
+                key(),
+                body.len() as u64,
+                b"abc",
+            )
+            .unwrap();
+        slot.request = Some(request);
+        fixture.server.executor.execute_next();
+        poll_once(&mut fixture);
+        let private = fixture.private_path(fixture.server.engine.uploads().next().unwrap().entry());
+
+        // The write of abc owns the only credit. Leave two more bytes in the peer.
+        fixture.server.fixed_now_ms = Some(1500);
+        for chunk in body[3..3 + saved].chunks(4096) {
+            peer.write_all(chunk).unwrap();
+            assert!(poll_once(&mut fixture).events.contains(PollFlags::IN));
+        }
+        peer.write_all(b"YZ").unwrap();
+        fixture.server.retire(Closing::Read(reader)).unwrap();
+        assert!(fixture.server.has_close_debt());
+        fixture.server.executor.execute_next();
+        poll_once(&mut fixture);
+        let close = fixture.server.engine.operations().operations[0].unwrap();
+        assert_eq!(close.kind, Some(OperationKind::Close));
+        let slot = &fixture.connections[0];
+        let request = slot.request.as_ref().unwrap();
+        let progress = upload_progress(slot).unwrap();
+        assert_eq!(progress.written_bytes, 3);
+        let mut queued = [0; 2];
+        assert_eq!(request.socket.peek(&mut queued).unwrap(), 2);
+        let received = [
+            &fs::read(&private).unwrap()[48..],
+            &slot.buffer[..progress.buffered_bytes],
+            &slot.read_ahead[request.suffix.clone()],
+            &queued,
+        ]
+        .concat();
+        assert_body_bytes("saved PUT", &received, &body);
+
+        assert_eq!(
+            (progress.buffered_bytes, request.suffix.clone()),
+            (0, 0..saved),
+            "saved {saved} bytes"
+        );
+        fixture.server.executor.execute_next();
+        let retry = poll_once(&mut fixture);
+        assert!(
+            retry.requested.is_empty() && retry.timeout.tv_nsec == 0,
+            "{retry:?}"
+        );
+        let write = fixture.server.engine.operations().operations[0].unwrap();
+        assert_eq!(
+            (write.kind, write.offset_bytes, write.count_bytes),
+            (None, 3, 65_536)
+        );
+
+        // Moving the prefix out of read-ahead must not buy another window.
+        fixture.server.fixed_now_ms = Some(3200);
+        let delayed = poll_once(&mut fixture);
+        let extra = (262_144 - saved).min(2);
+        assert_eq!(delayed.requested.contains(PollFlags::IN), extra > 0);
+        let request = fixture.connections[0].request.as_ref().unwrap();
+        assert_eq!(request.suffix, 65_536..saved + extra);
+        fixture.server.executor.execute_next();
+        let written = fs::read(private).unwrap();
+        assert_body_bytes("private PUT", &written[48..], &body[..3 + 65_536]);
+
+        // Force another refusal after a nonzero saved offset, even with no new peer data.
+        fixture.server.retire(Closing::Read(second_reader)).unwrap();
+        poll_once(&mut fixture);
+        assert_eq!(
+            fixture.server.engine.operations().operations[0]
+                .unwrap()
+                .kind,
+            Some(OperationKind::Close)
+        );
+        let stalled = poll_once(&mut fixture);
+        assert!(stalled.requested.is_empty() && stalled.timeout.tv_nsec > 0);
+        let slot = &fixture.connections[0];
+        assert_eq!(slot.request.as_ref().unwrap().suffix, 65_536..saved + extra);
+        assert_eq!(upload_progress(slot).unwrap().buffered_bytes, 0);
+        fixture.server.executor.execute_next();
+        poll_once(&mut fixture);
+        let write = fixture.server.engine.operations().operations[0].unwrap();
+        assert_eq!(
+            (write.kind, write.offset_bytes, write.count_bytes),
+            (None, 65_539, (saved + extra - 65_536).min(65_536))
+        );
+        fixture.server.executor.execute_next();
+
+        // Three remaining chunks, peer tail, publication and reply.
+        for _ in 0..6 {
+            poll_once(&mut fixture);
+            if fixture.connections[0].request.is_none() {
+                break;
+            }
+            if fixture.server.engine.operations().queued == 1 {
+                fixture.server.executor.execute_next();
+            }
+        }
+        assert!(fixture.connections[0].request.is_none());
+        assert_created(&mut peer);
+        let published = fs::read(fixture.directory.0.join("a".repeat(64))).unwrap();
+        assert_body_bytes("published PUT", &published[48..], &body);
+        fixture.assert_charges(0, 48 + body.len() as u64);
+        let ops = fixture.server.engine.operations();
+        assert_eq!((ops.available, ops.buffers_available), (1, 1));
+        assert!(fixture.server.engine.readers().next().is_none());
     }
 }
 
@@ -336,10 +469,7 @@ fn settle_disconnected_puts(queued_tail: bool) {
     let put = poller.request("PUT", b'a', 5, b"fresh");
     assert_eq!(poller.response(put), CREATED);
     let get = poller.request("GET", b'a', 0, b"");
-    assert_eq!(
-        poller.response(get),
-        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfresh"
-    );
+    assert_download(&poller.response(get), b"fresh");
     poller.until(|p| p.settled(53).is_ok());
 }
 
@@ -476,6 +606,7 @@ fn exercise(schedule: Schedule) {
         slot: 0,
         omit_read_interest: schedule == Schedule::OmitReadInterest,
         before_first_wait: Some(Box::new(move || gate.release())),
+        resume_ms: None,
         requested: PollFlags::empty(),
         last: None,
     });

@@ -1,21 +1,24 @@
 //! The driver matches disk results by operation ID. A connection slot can already belong to a
 //! different request by the time a worker finishes.
 //!
-//! The driver retries unissued jobs in bounded turns and applies results even after a disconnect.
+//! The driver applies results even after a disconnect.
 //! If a close has to wait for an Engine credit, the driver keeps the descriptor as close debt.
 
 use std::{fs::File, ops::Range};
 
-use kuna_engine::{Closing, Engine, OPERATIONS_MAX, OperationError, OperationId, WriteJob};
+use kuna_core::ReaderId;
+use kuna_engine::{Closing, OPERATIONS_MAX, OperationError, OperationId};
 
 use super::{
-    Admission, CONNECTION_COUNT, Connection, ConnectionView, DiskExecutor, DiskJob, Download,
-    EntryState, Error, Output, Phase, ReadFailure, Request, Response, Server, Upload,
-    UploadProgress,
-    connection::{self, AdmissionState, PendingRequest},
+    Admission, CONNECTION_COUNT, Connection, ConnectionView, DiskJob, Download, EntryState, Error,
+    Output, Phase, ReadFailure, Request, Response, Server, Upload, UploadProgress,
+    connection::{self, AdmissionState, Owner},
     fatal_invariant, operation_error, read_error, response,
 };
-use crate::executor::{Event, Returned, work::DiskCompletion};
+use crate::{
+    executor::{Event, Returned, work::DiskCompletion},
+    inspection::ConnectionPhase,
+};
 
 const UPLOAD_STALL_MS: u64 = 2_000;
 
@@ -23,11 +26,9 @@ const UPLOAD_STALL_MS: u64 = 2_000;
 /// Only the job transfers to the executor on acceptance.
 pub(super) struct Pending {
     id: OperationId,
-    // Read-ahead delay includes the wait for submission. Stall detection counts only time
-    // since the driver applied Started.
+    // Read-ahead includes queue time. Stall detection counts only time since Started.
     enqueued_ms: u64,
     started_ms: Option<u64>,
-    job: Option<DiskJob>,
     continuation: Continuation,
 }
 
@@ -38,19 +39,20 @@ pub(super) enum Continuation {
     Setup(UploadProgress),
     /// Apply body progress and route the returned private owner.
     Write(UploadProgress),
-    /// Before acceptance, `upload` lets the driver cancel after rollback. `entry` identifies
-    /// any file returned for closure. `written_bytes` preserves progress for inspection.
-    Publish {
-        upload: kuna_core::UploadId,
-        entry: kuna_core::EntryId,
-        written_bytes: u64,
-    },
+    /// Applied progress for inspection and the eventual reply.
+    Publish { written_bytes: u64 },
     /// Apply a pinned open before starting verification.
-    Open,
+    Open(ReaderId),
     /// Apply hash progress before deciding whether the read can stream.
-    Verify,
+    Verify {
+        reader: ReaderId,
+        verified_bytes: u64,
+    },
     /// Restore a pinned descriptor and deliver any produced body bytes.
-    Stream,
+    Stream {
+        reader: ReaderId,
+        streamed_bytes: u64,
+    },
     /// Apply the selected victim outcome before resuming reclamation.
     Admission(Admission),
     /// Settle removal of abandoned private storage or a confirmed corrupt value.
@@ -59,75 +61,73 @@ pub(super) enum Continuation {
     Close,
 }
 
-impl Pending {
-    fn is_put(&self) -> bool {
-        matches!(
-            self.continuation,
-            Continuation::Setup(_)
-                | Continuation::Write(_)
-                | Continuation::Publish { .. }
-                | Continuation::Admission(_)
-        )
-    }
-
-    fn submit(&mut self, engine: &mut Engine, executor: &mut DiskExecutor) -> Result<(), Error> {
-        let job = self.job.take().ok_or(Error::State)?;
-        if let Err((error, job)) = job.submit(engine, executor) {
-            self.job = Some(job);
-            if error != OperationError::Submission {
-                return Err(Error::State);
+impl Continuation {
+    fn waiter(&self) -> (ConnectionPhase, Owner, u64) {
+        match self {
+            Self::Setup(progress) => (ConnectionPhase::Headers, Owner::Reservation(progress.id), 0),
+            Self::Write(progress) => (
+                ConnectionPhase::Upload,
+                Owner::Reservation(progress.id),
+                progress.written_bytes,
+            ),
+            Self::Publish { written_bytes } => {
+                (ConnectionPhase::Upload, Owner::None, *written_bytes)
             }
+            Self::Open(reader) => (ConnectionPhase::Headers, Owner::Reader(*reader), 0),
+            Self::Verify { reader, verified_bytes } => (
+                ConnectionPhase::Verify,
+                Owner::Reader(*reader),
+                *verified_bytes,
+            ),
+            Self::Stream { reader, streamed_bytes } => (
+                ConnectionPhase::Send,
+                Owner::Reader(*reader),
+                *streamed_bytes,
+            ),
+            Self::Admission(admission) => (
+                ConnectionPhase::Headers,
+                Owner::Admission(admission.pressure().unwrap_or_else(|| fatal_invariant())),
+                0,
+            ),
+            Self::Cleanup | Self::Close => fatal_invariant(),
         }
-        Ok(())
     }
 }
 
 impl Server {
-    /// Pairs the request's cancellable upload and acknowledged offset with the prepared write.
-    /// The driver keeps the full progress record and must settle the job even after disconnect.
-    pub(super) fn queue_upload_write(
+    /// A socket waits on the exact accepted operation. It retains no independent progress or owner.
+    pub(super) fn suspend(
         &mut self,
         request: &mut Request,
-        job: WriteJob<File>,
-        progress: UploadProgress,
-    ) -> Result<(), Error> {
-        request.wait(
-            job.id(),
-            PendingRequest::Write {
-                upload: progress.id,
-                written_bytes: progress.written_bytes,
-            },
-        );
-        self.enqueue(DiskJob::Write(job), Continuation::Write(progress))
-    }
-
-    /// Takes a prepared job and its continuation, then attempts nonblocking submission. A full
-    /// queue leaves the job here for retry; even an error does not return ownership to the caller.
-    pub(super) fn enqueue(
-        &mut self,
         job: DiskJob,
         continuation: Continuation,
-    ) -> Result<(), Error> {
-        let pending = Pending {
-            id: job.id(),
-            enqueued_ms: self.now_ms(),
-            started_ms: None,
-            job: Some(job),
-            continuation,
-        };
+    ) {
+        let operation = self.enqueue(job, continuation);
+        request.phase = Phase::Pending { operation };
+    }
+
+    /// One position per credit. A refused offer means lost coordination, not live pressure.
+    pub(super) fn enqueue(&mut self, job: DiskJob, continuation: Continuation) -> OperationId {
+        let enqueued_ms = self.now_ms();
         let slot = self
             .pending
             .iter_mut()
             .find(|slot| slot.is_none())
             .unwrap_or_else(|| fatal_invariant());
 
-        // This turn authorizes only this job, not another request's rejected upload.
-        slot.insert(pending)
-            .submit(&mut self.engine, &mut self.executor)
+        // Abort before unwinding the unissued job. Never acknowledge or retry a lost executor.
+        let id = checked(job.submit(&mut self.engine, &mut self.executor));
+        *slot = Some(Pending {
+            id,
+            enqueued_ms,
+            started_ms: None,
+            continuation,
+        });
+        id
     }
 
     /// Applies at most `2 * OPERATIONS_MAX` notifications, including results for disconnected
-    /// requests. Schedules closes before retrying other queued submissions.
+    /// requests. Schedules closes when credits return.
     /// A coordination failure is not an ordinary request error or proof of settlement.
     pub(super) fn progress_jobs(
         &mut self,
@@ -167,12 +167,17 @@ impl Server {
                             .as_ref()
                             .is_some_and(|request| request.pending_operation() == Some(id))
                     });
-                    let current = connection_index.and_then(|index| {
+                    let current = connection_index.map(|index| {
                         let connection = &mut connections[index];
-                        connection
+                        let request = connection
                             .request
                             .as_mut()
-                            .map(|request| (request, connection.buffer.as_mut()))
+                            .unwrap_or_else(|| fatal_invariant());
+
+                        // The continuation is no longer in the array. Even if encoding fails,
+                        // disconnect must not look up the consumed operation for cancellation.
+                        request.phase = Phase::Headers { used_bytes: 0 };
+                        (request, connection.buffer.as_mut())
                     });
 
                     if let Err(failure) = self.apply_return(pending.continuation, returned, current)
@@ -190,7 +195,6 @@ impl Server {
         }
 
         self.schedule_closes()?;
-        self.retry_pending(connections)?;
         if self.executor.failure().is_some() {
             return Err(Error::State);
         }
@@ -249,35 +253,6 @@ impl Server {
         }
     }
 
-    fn retry_pending(&mut self, connections: &[Connection; CONNECTION_COUNT]) -> Result<(), Error> {
-        for index in 0..self.pending.len() {
-            let Some(pending) = &self.pending[index] else {
-                continue;
-            };
-            if pending.job.is_none() {
-                continue;
-            }
-
-            // Returns can free queue space before the poll loop checks deadlines. Leave expired
-            // work unissued for close_connection to roll back, even on the final queue check.
-            if pending.is_put() {
-                let request = connections
-                    .iter()
-                    .filter_map(|connection| connection.request.as_ref())
-                    .find(|request| request.pending_operation() == Some(pending.id))
-                    .ok_or(Error::State)?;
-                if self.now_ms() >= request.deadline_ms {
-                    continue;
-                }
-            }
-            self.pending[index]
-                .as_mut()
-                .unwrap_or_else(|| fatal_invariant())
-                .submit(&mut self.engine, &mut self.executor)?;
-        }
-        Ok(())
-    }
-
     fn apply_return(
         &mut self,
         continuation: Continuation,
@@ -300,7 +275,6 @@ impl Server {
                     if let Some(file) = applied.private {
                         self.retire(Closing::Private(progress.entry, file))?;
                     }
-                    request.phase = Phase::Headers { used_bytes: 0 };
                     if was_created {
                         return Err(Error::Io);
                     }
@@ -337,16 +311,9 @@ impl Server {
 
                 Ok(())
             }
-            (
-                Continuation::Publish { entry, written_bytes, .. },
-                DiskCompletion::Publication(completion),
-            ) => {
-                let applied = checked(self.engine.apply_publication(completion));
-                if let Some(file) = applied.private {
-                    self.retire(Closing::Private(entry, file))?;
-                }
-
-                let message = if applied.succeeded {
+            (Continuation::Publish { written_bytes }, DiskCompletion::Publication(completion)) => {
+                let succeeded = checked(self.engine.apply_publication(completion));
+                let message = if succeeded {
                     response::UPLOAD_CREATED
                 } else {
                     self.record_io_failure(Error::Io);
@@ -360,7 +327,9 @@ impl Server {
                 Ok(())
             }
             (
-                kind @ (Continuation::Open | Continuation::Verify | Continuation::Stream),
+                kind @ (Continuation::Open(_)
+                | Continuation::Verify { .. }
+                | Continuation::Stream { .. }),
                 DiskCompletion::Read(completion),
             ) => {
                 let mut current = current;
@@ -374,7 +343,7 @@ impl Server {
                 };
 
                 let failure = applied.outcome.failure();
-                if matches!(kind, Continuation::Stream) {
+                if matches!(kind, Continuation::Stream { .. }) {
                     request.phase = Phase::Send(Download {
                         read,
                         output: Output {
@@ -416,7 +385,6 @@ impl Server {
                 }
                 if let Some((request, buffer)) = current {
                     if !succeeded {
-                        request.phase = Phase::Headers { used_bytes: 0 };
                         return request.respond(buffer, response::UPLOAD_REJECTED);
                     }
 
@@ -467,7 +435,9 @@ impl Server {
                 continue;
             };
             match self.engine.prepare_close(closing) {
-                Ok(Some(job)) => self.enqueue(DiskJob::Close(job), Continuation::Close)?,
+                Ok(Some(job)) => {
+                    self.enqueue(DiskJob::Close(job), Continuation::Close);
+                }
                 Ok(None) => {}
                 Err(rejected) => {
                     let (error, closing) = rejected.into_parts();
@@ -500,61 +470,27 @@ impl Server {
         Ok(())
     }
 
-    /// Rolls back rejected PUT work before the request cancels its reservation or admission.
-    /// Only publication keeps its cancellation identity here. Accepted jobs must still settle.
-    pub(super) fn cancel_unissued_upload(&mut self, id: OperationId) -> Result<(), Error> {
-        let Some(slot) = self.pending.iter_mut().find(|slot| {
-            slot.as_ref().is_some_and(|pending| {
-                pending.id == id && pending.job.is_some() && pending.is_put()
-            })
-        }) else {
-            return Ok(());
-        };
-        let Pending { job, continuation, .. } = slot.take().unwrap_or_else(|| fatal_invariant());
-        match (job, continuation) {
-            (Some(DiskJob::Setup(job)), Continuation::Setup(_)) => {
-                checked(self.engine.rollback_setup(job))
-            }
-            (Some(DiskJob::Write(job)), Continuation::Write(progress)) => {
-                let file = checked(self.engine.rollback_write(job));
-                return self.retire(Closing::Private(progress.entry, file));
-            }
-            (Some(DiskJob::PublishClosed(job)), Continuation::Publish { upload, entry, .. }) => {
-                let file = checked(self.engine.rollback_publication(job));
-                self.retire(Closing::Private(entry, file))?;
-                self.engine.cancel_upload(upload)?;
-                return Ok(());
-            }
-            (Some(DiskJob::Evict(job)), Continuation::Admission(_)) => {
-                checked(self.engine.rollback_eviction(job))
-            }
-            _ => fatal_invariant(),
-        }
-        self.schedule_closes()
+    /// Resolves cancellation and inspection through the exact live operation.
+    pub(super) fn waiter(&self, id: OperationId) -> (ConnectionPhase, Owner, u64) {
+        self.pending_by_id(id).continuation.waiter()
     }
 
-    /// Projects the connection's applied facts. A suspended publication must still have a
-    /// driver continuation under the same operation identity.
+    /// Projects the connection's applied facts.
     pub(super) fn connection_view(
         &self,
         slot: usize,
         connection: &Connection,
     ) -> Option<ConnectionView> {
         let request = connection.request.as_ref()?;
-        Some(request.view(slot, |id| match self.pending_by_id(id) {
-            Some(Pending {
-                continuation: Continuation::Publish { written_bytes, .. },
-                ..
-            }) => *written_bytes,
-            _ => fatal_invariant(),
-        }))
+        Some(request.view(slot, |id| self.waiter(id)))
     }
 
-    fn pending_by_id(&self, id: OperationId) -> Option<&Pending> {
+    fn pending_by_id(&self, id: OperationId) -> &Pending {
         self.pending
             .iter()
             .flatten()
             .find(|pending| pending.id == id)
+            .unwrap_or_else(|| fatal_invariant())
     }
 
     /// Every worker must still have a setup or write that was already stalled at `at_ms`.
@@ -593,8 +529,8 @@ impl Server {
                 admission.remaining_input(suffix),
                 self.worker_wait_since_ms(admission)?,
             ),
-            Phase::Pending { operation, .. } => {
-                let pending = self.pending_by_id(*operation)?;
+            Phase::Pending { operation } => {
+                let pending = self.pending_by_id(*operation);
                 let progress = match &pending.continuation {
                     Continuation::Setup(progress) | Continuation::Write(progress) => progress,
                     _ => return None,
@@ -623,16 +559,13 @@ impl Server {
         let Some(id) = request.pending_operation() else {
             return false;
         };
-        self.pending_by_id(id)
-            .is_some_and(|pending| match &pending.continuation {
-                Continuation::Setup(progress) | Continuation::Write(progress) => {
-                    progress.remaining_input(&request.suffix) > 0
-                }
-                Continuation::Admission(admission) => {
-                    admission.remaining_input(&request.suffix) > 0
-                }
-                _ => false,
-            })
+        match &self.pending_by_id(id).continuation {
+            Continuation::Setup(progress) | Continuation::Write(progress) => {
+                progress.remaining_input(&request.suffix) > 0
+            }
+            Continuation::Admission(admission) => admission.remaining_input(&request.suffix) > 0,
+            _ => false,
+        }
     }
 
     /// Reports close owners still held by the driver before close preparation. Issued closes are
@@ -649,4 +582,98 @@ fn checked<T, E>(result: Result<T, E>) -> T {
         Ok(value) => value,
         Err(_retained) => fatal_invariant(),
     }
+}
+
+#[test]
+fn unit_pending_request_mapping_retains_cancellation_and_progress() {
+    use kuna_core::{Config, Key};
+    use kuna_engine::{AdmissionStart, Engine, Limits};
+
+    let mut engine = Engine::new(Config::standard(1024), Limits::default()).unwrap();
+    let upload = engine.begin_upload(Key::Probe, 10).unwrap();
+    let progress = UploadProgress {
+        id: upload,
+        entry: engine.upload(upload).unwrap().entry(),
+        body_bytes: 10,
+        written_bytes: 0,
+        buffered_bytes: 0,
+    };
+    let key = Key::object(&[b'a'; 64]).unwrap();
+    engine.recover_value(key, 10, [1; 32]).unwrap();
+    let open = engine.prepare_read::<()>(key).unwrap().unwrap();
+    let reader = open.reader();
+    let mut admission_engine = Engine::new(Config::standard(58), Limits::default()).unwrap();
+    admission_engine.recover_value(key, 10, [1; 32]).unwrap();
+    let AdmissionStart::Reclaim(admission) =
+        admission_engine.begin_admission(Key::Probe, 10).unwrap()
+    else {
+        panic!("expected pressure");
+    };
+    let cases = [
+        (
+            Continuation::Setup(progress),
+            ConnectionPhase::Headers,
+            0,
+            Owner::Reservation(upload),
+        ),
+        (
+            Continuation::Write(UploadProgress {
+                written_bytes: 4,
+                buffered_bytes: 3,
+                ..progress
+            }),
+            ConnectionPhase::Upload,
+            4,
+            Owner::Reservation(upload),
+        ),
+        (
+            Continuation::Publish { written_bytes: 10 },
+            ConnectionPhase::Upload,
+            10,
+            Owner::None,
+        ),
+        (
+            Continuation::Open(reader),
+            ConnectionPhase::Headers,
+            0,
+            Owner::Reader(reader),
+        ),
+        (
+            Continuation::Verify { reader, verified_bytes: 6 },
+            ConnectionPhase::Verify,
+            6,
+            Owner::Reader(reader),
+        ),
+        (
+            Continuation::Stream { reader, streamed_bytes: 8 },
+            ConnectionPhase::Send,
+            8,
+            Owner::Reader(reader),
+        ),
+        (
+            Continuation::Admission(Admission {
+                key: Key::Probe,
+                body_bytes: 10,
+                initial_bytes: 0,
+                state: AdmissionState::Reclaiming(admission),
+            }),
+            ConnectionPhase::Headers,
+            0,
+            Owner::Admission(admission),
+        ),
+    ];
+
+    for (continuation, tag, progress, owner) in cases {
+        let (phase, actual, bytes) = continuation.waiter();
+        assert_eq!((phase, bytes), (tag, progress));
+        match (actual, owner) {
+            (Owner::None, Owner::None) => {}
+            (Owner::Reservation(a), Owner::Reservation(b)) => assert_eq!(a, b),
+            (Owner::Reader(a), Owner::Reader(b)) => assert_eq!(a, b),
+            (Owner::Admission(a), Owner::Admission(b)) => assert_eq!(a, b),
+            _ => panic!("incorrect cancellation owner"),
+        }
+    }
+    assert!(engine.rollback_read(open).unwrap().is_none());
+    admission_engine.cancel_admission(admission).unwrap();
 }

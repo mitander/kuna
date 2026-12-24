@@ -43,8 +43,7 @@ pub(super) struct Request {
     pub(super) socket: Socket,
     /// Absolute expiration in milliseconds since server startup.
     pub(super) deadline_ms: u64,
-    /// Unread range in the slot's read-ahead buffer. Copying bytes to transfer storage advances
-    /// the start before the driver prepares a disk write.
+    /// Unissued bytes in read-ahead. Preparation consumes them only when the job owns the copy.
     pub(super) suffix: Range<usize>,
     /// Exclusive end for delayed reads. Moving bytes to transfer storage doesn't refund them.
     pub(super) suffix_limit: usize,
@@ -53,7 +52,7 @@ pub(super) struct Request {
 }
 
 /// State and resources for each request phase, separate from diagnostic tags.
-/// Pending phases retain cancellation identities while the driver owns the operation continuation.
+/// The driver owns the operation continuation, including cancellation identities.
 /// The used prefix bytes include any body bytes buffered with the head.
 pub(super) enum Phase {
     /// Read the head into the request-prefix buffer before routing.
@@ -66,80 +65,14 @@ pub(super) enum Phase {
     CreatingUpload(UploadProgress),
     /// Receive or write body bytes with the private descriptor locally owned.
     Upload(Upload),
-    /// Wait for the driver to submit the job or apply its result.
-    Pending {
-        operation: OperationId,
-        request: PendingRequest,
-    },
+    /// Wait for the driver to apply this exact operation's result.
+    Pending { operation: OperationId },
     /// Hold the pin for verification or error handling. A failed open can leave it without a file.
     Verify(PinnedRead<File>),
     /// Send verified data and retain the descriptor for subsequent chunks.
     Send(Download),
     /// Send a buffered reply while retaining any resources needed for cleanup.
     Response(Response),
-}
-
-/// Operation-specific cancellation and diagnostic facts, separate from the driver's disk owner.
-/// Publication leaves progress and rollback ownership with the driver's pending record.
-pub(super) enum PendingRequest {
-    /// Private-file creation can still be cancelled by upload identity.
-    Setup { upload: UploadId },
-    /// Body write in flight. The copied progress excludes this write.
-    Write {
-        upload: UploadId,
-        written_bytes: u64,
-    },
-    /// Publication can roll back until the executor accepts it. After that, disconnect only
-    /// suppresses the reply.
-    Publication,
-    /// File open in flight. The reader identity remains available for cancellation.
-    ReadOpen { reader: ReaderId },
-    /// Verification chunk in flight. Progress excludes the outstanding chunk.
-    Verification {
-        reader: ReaderId,
-        verified_bytes: u64,
-    },
-    /// Streaming chunk in flight. Progress excludes the outstanding chunk.
-    Streaming {
-        reader: ReaderId,
-        streamed_bytes: u64,
-    },
-    /// Victim unlink in flight under a cancellable pressure-admission identity.
-    Admission { admission: AdmissionId },
-}
-
-impl PendingRequest {
-    fn owner(&self) -> Owner {
-        match *self {
-            Self::Setup { upload } | Self::Write { upload, .. } => Owner::Reservation(upload),
-            Self::ReadOpen { reader }
-            | Self::Verification { reader, .. }
-            | Self::Streaming { reader, .. } => Owner::Reader(reader),
-            Self::Admission { admission } => Owner::Admission(admission),
-            Self::Publication => Owner::None,
-        }
-    }
-
-    fn tag(&self) -> ConnectionPhase {
-        match self {
-            Self::Setup { .. } | Self::ReadOpen { .. } | Self::Admission { .. } => {
-                ConnectionPhase::Headers
-            }
-            Self::Write { .. } | Self::Publication => ConnectionPhase::Upload,
-            Self::Verification { .. } => ConnectionPhase::Verify,
-            Self::Streaming { .. } => ConnectionPhase::Send,
-        }
-    }
-
-    fn transferred_bytes(&self) -> Option<u64> {
-        match *self {
-            Self::Write { written_bytes, .. } => Some(written_bytes),
-            Self::Verification { verified_bytes, .. } => Some(verified_bytes),
-            Self::Streaming { streamed_bytes, .. } => Some(streamed_bytes),
-            Self::Setup { .. } | Self::ReadOpen { .. } | Self::Admission { .. } => Some(0),
-            Self::Publication => None,
-        }
-    }
 }
 
 /// Admission continuation. Engine owns the pressure lease and its bounded reclamation budget.
@@ -190,7 +123,7 @@ pub(super) struct UploadProgress {
     pub(super) body_bytes: u64,
     /// Body bytes already acknowledged by write application.
     pub(super) written_bytes: u64,
-    /// Transfer prefix awaiting preparation or write application, excluding the unissued suffix.
+    /// Transfer prefix or prepared write length, excluding the unissued suffix.
     pub(super) buffered_bytes: usize,
 }
 
@@ -297,18 +230,11 @@ impl Request {
         }
     }
 
-    /// Replaces the current phase. Transfer any owned resources to the job or continuation first.
-    /// The pending phase retains cancellation identities, not descriptors. Publication uses no
-    /// cancellable upload owner.
-    pub(super) fn wait(&mut self, operation: OperationId, request: PendingRequest) {
-        self.phase = Phase::Pending { operation, request };
-    }
-
     /// Identifies the driver continuation this request is waiting for. The driver still owns
     /// settlement if the request stops waiting or disconnects.
     pub(super) fn pending_operation(&self) -> Option<OperationId> {
         match self.phase {
-            Phase::Pending { operation, .. } => Some(operation),
+            Phase::Pending { operation } => Some(operation),
             _ => None,
         }
     }
@@ -376,54 +302,49 @@ impl Request {
         }
     }
 
-    /// Copies redacted request facts, resolving pending publication progress through its owner.
+    /// Copies redacted request facts, resolving pending progress through its owner.
     pub(super) fn view(
         &self,
         slot: usize,
-        publication_written_bytes: impl FnOnce(OperationId) -> u64,
+        waiter: impl FnOnce(OperationId) -> (ConnectionPhase, Owner, u64),
     ) -> ConnectionView {
-        let (phase, upload, reader) = match &self.phase {
-            Phase::Headers { .. } | Phase::OpeningRead(_) => (ConnectionPhase::Headers, None, None),
-            Phase::Admitting(_) => (ConnectionPhase::Headers, None, None),
-            Phase::CreatingUpload(upload) => (ConnectionPhase::Headers, Some(upload.id), None),
-            Phase::Upload(upload) => (ConnectionPhase::Upload, Some(upload.progress.id), None),
-            Phase::Pending { request, .. } => {
-                let (upload, reader) = request.owner().identities();
-                (request.tag(), upload, reader)
-            }
-            Phase::Verify(read) => (ConnectionPhase::Verify, None, Some(read.reader())),
-            Phase::Send(download) => (ConnectionPhase::Send, None, Some(download.read.reader())),
-            Phase::Response(response) => {
-                let (upload, reader) = match &response.retained {
-                    Owner::None | Owner::Admission(_) => (None, None),
-                    Owner::Reservation(upload) => (Some(*upload), None),
-                    Owner::Upload(upload) => (Some(upload.progress.id), None),
-                    Owner::Reader(reader) => (None, Some(*reader)),
-                    Owner::Read(read) => (None, Some(read.reader())),
-                };
-                (ConnectionPhase::Response, upload, reader)
-            }
-        };
-
-        let transferred_bytes = self.phase.transferred_bytes().unwrap_or_else(|| {
-            let Some(operation) = self.pending_operation() else {
-                fatal_invariant();
-            };
-            publication_written_bytes(operation)
-        });
-        ConnectionView {
+        let view = |phase, upload, reader, transferred_bytes| ConnectionView {
             slot,
             phase,
             upload,
             reader,
             transferred_bytes,
             deadline_ms: self.deadline_ms,
-        }
+        };
+        let (phase, upload, reader) = match &self.phase {
+            Phase::Headers { .. } | Phase::OpeningRead(_) => (ConnectionPhase::Headers, None, None),
+            Phase::Admitting(_) => (ConnectionPhase::Headers, None, None),
+            Phase::CreatingUpload(upload) => (ConnectionPhase::Headers, Some(upload.id), None),
+            Phase::Upload(upload) => (ConnectionPhase::Upload, Some(upload.progress.id), None),
+            Phase::Pending { operation } => {
+                let (phase, owner, transferred_bytes) = waiter(*operation);
+                let (upload, reader) = owner.identities();
+                return view(phase, upload, reader, transferred_bytes);
+            }
+            Phase::Verify(read) => (ConnectionPhase::Verify, None, Some(read.reader())),
+            Phase::Send(download) => (ConnectionPhase::Send, None, Some(download.read.reader())),
+            Phase::Response(response) => {
+                let (upload, reader) = response.retained.identities();
+                (ConnectionPhase::Response, upload, reader)
+            }
+        };
+
+        let transferred_bytes = self
+            .phase
+            .transferred_bytes()
+            .unwrap_or_else(|| fatal_invariant());
+        view(phase, upload, reader, transferred_bytes)
     }
 }
 
 impl Phase {
-    /// Takes resources out of a phase without closing files or applying Core transitions.
+    /// Takes local resources without closing files or applying Core transitions. Resolve a pending
+    /// operation through the driver instead.
     /// The server must schedule private closure before permitting cleanup and settle read closure
     /// before releasing its pin.
     pub(super) fn into_owner(self) -> Owner {
@@ -434,20 +355,19 @@ impl Phase {
             }
             Self::CreatingUpload(upload) => Owner::Reservation(upload.id),
             Self::Upload(upload) => Owner::Upload(upload),
-            Self::Pending { request, .. } => request.owner(),
+            Self::Pending { .. } => fatal_invariant(),
             Self::Verify(read) => Owner::Read(read),
             Self::Send(download) => Owner::Read(download.read),
             Self::Response(response) => response.retained,
         }
     }
 
-    /// Reports request-local progress. Returns `None` for pending publication, whose progress
-    /// lives in the driver.
+    /// Reports request-local progress. Pending progress lives in the driver.
     fn transferred_bytes(&self) -> Option<u64> {
         match self {
             Self::Headers { .. } | Self::OpeningRead(_) | Self::Admitting(_) => Some(0),
             Self::CreatingUpload(upload) => Some(upload.written_bytes),
-            Self::Pending { request, .. } => request.transferred_bytes(),
+            Self::Pending { .. } => None,
             Self::Upload(upload) => Some(upload.progress.written_bytes),
             Self::Verify(read) => Some(read.verified_bytes()),
             Self::Send(download) => Some(download.read.streamed_bytes()),
@@ -485,9 +405,48 @@ impl Response {
 #[cfg(test)]
 mod tests {
     use kuna_core::Config;
-    use kuna_engine::{AdmissionStart, Engine, Limits};
+    use kuna_engine::{Engine, Limits};
 
     use super::*;
+
+    #[test]
+    fn unit_only_unread_put_bytes_require_more_input() {
+        let mut engine = Engine::new(Config::standard(1024), Limits::default()).unwrap();
+        for length in 0..=8 {
+            let body = &b"abcdefgh"[..length];
+            let body_bytes = length as u64;
+            let id = engine.begin_upload(Key::Probe, body_bytes).unwrap();
+            let entry = engine.upload(id).unwrap().entry();
+            // Every split into applied | transfer prefix | saved | still in the peer.
+            for applied in 0..=length {
+                for prefix_end in applied..=length {
+                    let buffered_bytes = body[applied..prefix_end].len();
+                    let progress = UploadProgress {
+                        id,
+                        entry,
+                        body_bytes,
+                        written_bytes: applied as u64,
+                        buffered_bytes,
+                    };
+                    for received in prefix_end..=length {
+                        let suffix = applied..applied + body[prefix_end..received].len();
+                        let unread = body[received..].len() as u64;
+                        assert_eq!(progress.remaining_input(&suffix), unread);
+                        if applied == 0 {
+                            let admission = Admission {
+                                key: Key::Probe,
+                                body_bytes,
+                                initial_bytes: buffered_bytes,
+                                state: AdmissionState::Waiting,
+                            };
+                            assert_eq!(admission.remaining_input(&suffix), unread);
+                        }
+                    }
+                }
+            }
+            engine.cancel_upload(id).unwrap();
+        }
+    }
 
     #[test]
     fn unit_read_ahead_waits_for_each_job_but_spends_one_allowance_per_request() {
@@ -522,84 +481,5 @@ mod tests {
         upload.written_bytes = 400_000 - 260_000 - 3;
         assert_eq!(range(upload, &suffix, 1500), Some(260_000..260_003));
         assert_eq!(range(upload, &(65_536..260_003), 1500), None);
-    }
-
-    #[test]
-    fn unit_pending_request_mapping_retains_cancellation_and_progress() {
-        let mut engine = Engine::new(Config::standard(1024), Limits::default()).unwrap();
-        let upload = engine.begin_upload(Key::Probe, 10).unwrap();
-        let key = Key::object(&[b'a'; 64]).unwrap();
-        engine.recover_value(key, 10, [1; 32]).unwrap();
-        let open = engine.prepare_read::<()>(key).unwrap().unwrap();
-        let reader = open.reader();
-        let mut admission_engine = Engine::new(Config::standard(58), Limits::default()).unwrap();
-        admission_engine.recover_value(key, 10, [1; 32]).unwrap();
-        let AdmissionStart::Reclaim(admission) =
-            admission_engine.begin_admission(Key::Probe, 10).unwrap()
-        else {
-            panic!("the full store must start reclamation");
-        };
-        let cases = [
-            (
-                PendingRequest::Setup { upload },
-                ConnectionPhase::Headers,
-                Some(0),
-                Owner::Reservation(upload),
-            ),
-            (
-                PendingRequest::Write { upload, written_bytes: 4 },
-                ConnectionPhase::Upload,
-                Some(4),
-                Owner::Reservation(upload),
-            ),
-            (
-                PendingRequest::Publication,
-                ConnectionPhase::Upload,
-                None,
-                Owner::None,
-            ),
-            (
-                PendingRequest::ReadOpen { reader },
-                ConnectionPhase::Headers,
-                Some(0),
-                Owner::Reader(reader),
-            ),
-            (
-                PendingRequest::Verification { reader, verified_bytes: 6 },
-                ConnectionPhase::Verify,
-                Some(6),
-                Owner::Reader(reader),
-            ),
-            (
-                PendingRequest::Streaming { reader, streamed_bytes: 8 },
-                ConnectionPhase::Send,
-                Some(8),
-                Owner::Reader(reader),
-            ),
-            (
-                PendingRequest::Admission { admission },
-                ConnectionPhase::Headers,
-                Some(0),
-                Owner::Admission(admission),
-            ),
-        ];
-        for (request, tag, transferred_bytes, owner) in cases {
-            assert_eq!(request.tag(), tag);
-            let phase = Phase::Pending { operation: open.id(), request };
-            assert_eq!(phase.transferred_bytes(), transferred_bytes);
-            match (phase.into_owner(), owner) {
-                (Owner::None, Owner::None) => {}
-                (Owner::Reservation(actual), Owner::Reservation(expected)) => {
-                    assert_eq!(actual, expected);
-                }
-                (Owner::Reader(actual), Owner::Reader(expected)) => assert_eq!(actual, expected),
-                (Owner::Admission(actual), Owner::Admission(expected)) => {
-                    assert_eq!(actual, expected)
-                }
-                _ => panic!("incorrect cancellation owner"),
-            }
-        }
-        assert!(engine.rollback_read(open).unwrap().is_none());
-        admission_engine.cancel_admission(admission).unwrap();
     }
 }

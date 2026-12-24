@@ -17,7 +17,7 @@ pub(super) const COLLECTION_BYTES_MAX: usize = 1024;
 
 /// A complete buffered response without socket state or request resources.
 /// Private fields keep status, body and content type defined by this module.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Message<'a> {
     status: u16,
     body: &'a [u8],
@@ -247,34 +247,18 @@ mod tests {
             (PUBLICATION_FAILED, 507, b"publication failed\n"),
             (UPLOAD_CREATED, 201, b""),
         ];
-        let mut buffer = [0; 256];
-        for &(message, status, body) in cases {
-            let used_bytes = message.encode(&mut buffer).unwrap();
-            let mut headers = [httparse::EMPTY_HEADER; 4];
-            let mut parsed = httparse::Response::new(&mut headers);
-            let httparse::Status::Complete(head_bytes) =
-                parsed.parse(&buffer[..used_bytes]).unwrap()
-            else {
-                panic!("encoded response must have a complete HTTP head");
-            };
-            let content_length = parsed
-                .headers
-                .iter()
-                .find(|header| header.name == "Content-Length")
-                .unwrap()
-                .value;
-            let content_type = parsed
-                .headers
-                .iter()
-                .find(|header| header.name == "Content-Type")
-                .unwrap()
-                .value;
 
-            assert_eq!(parsed.code, Some(status));
-            assert_eq!(parsed.reason, Some("Result"));
-            assert_eq!(&buffer[head_bytes..used_bytes], body);
-            assert_eq!(content_length, body.len().to_string().as_bytes());
-            assert_eq!(content_type, b"text/plain");
+        for &(message, status, body) in cases {
+            let mut expected = format!(
+                "HTTP/1.1 {status} Result\r\nContent-Length: {}\r\n\
+                 Content-Type: text/plain\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            expected.extend_from_slice(body);
+            let mut buffer = [0; 256];
+            let used = message.encode(&mut buffer).unwrap();
+            assert_eq!(&buffer[..used], expected);
         }
     }
 

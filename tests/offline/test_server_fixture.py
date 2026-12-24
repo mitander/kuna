@@ -280,49 +280,30 @@ class InspectionValidationTests(unittest.TestCase):
 
         self.assertEqual(daemon.snapshot(), core)
 
-    def test_core_snapshot_rejects_invalid_byte_counters(self) -> None:
+    def test_core_snapshot_rejects_at_the_first_invalid_boundary(self) -> None:
+        def reject(
+            status: int, body: bytes, reason: str, error: type[Exception] = RuntimeError
+        ) -> None:
+            with self.subTest(status=status, body=body):
+                daemon = Daemon(Path("unused"))
+                daemon.request = Mock(return_value=(status, body))
+                with self.assertRaisesRegex(error, reason):
+                    daemon.snapshot()
+
+        for status in (404, 503):
+            reject(status, b"not JSON", f"inspection returned {status}")
+        reject(200, b'{"core":', "", json.JSONDecodeError)
+        for body in (b"null", b"[]", b"{}", b'{"other":{}}'):
+            reject(200, body, "missing its core snapshot")
+
         core = {"reserved_bytes": 0, "stored_bytes": 51, "disk_bytes_max": 1024}
         invalid_cores: list[object] = [None, {}]
         invalid_values: tuple[object, ...] = (None, True, False, 1.5, "51", [], {})
         for field in core:
             invalid_cores.append({name: value for name, value in core.items() if name != field})
-            for invalid_value in invalid_values:
-                invalid_cores.append({**core, field: invalid_value})
-
+            invalid_cores.extend({**core, field: value} for value in invalid_values)
         for invalid_core in invalid_cores:
-            with self.subTest(core=invalid_core):
-                daemon = Daemon(Path("unused"))
-                daemon.request = Mock(
-                    return_value=(200, json.dumps({"core": invalid_core}).encode())
-                )
-                with self.assertRaisesRegex(RuntimeError, "invalid byte counters"):
-                    daemon.snapshot()
-
-    def test_core_snapshot_rejects_missing_or_nonobject_inspection(self) -> None:
-        inspections: tuple[object, ...] = (None, [], {}, {"other": {}})
-        for inspection in inspections:
-            with self.subTest(inspection=inspection):
-                daemon = Daemon(Path("unused"))
-                daemon.request = Mock(return_value=(200, json.dumps(inspection).encode()))
-
-                with self.assertRaisesRegex(RuntimeError, "missing its core snapshot"):
-                    daemon.snapshot()
-
-    def test_core_snapshot_preserves_malformed_json_failure(self) -> None:
-        daemon = Daemon(Path("unused"))
-        daemon.request = Mock(return_value=(200, b'{"core":'))
-
-        with self.assertRaises(json.JSONDecodeError):
-            daemon.snapshot()
-
-    def test_core_snapshot_rejects_http_failure_before_decoding(self) -> None:
-        for status in (404, 503):
-            with self.subTest(status=status):
-                daemon = Daemon(Path("unused"))
-                daemon.request = Mock(return_value=(status, b"not JSON"))
-
-                with self.assertRaisesRegex(RuntimeError, f"inspection returned {status}"):
-                    daemon.snapshot()
+            reject(200, json.dumps({"core": invalid_core}).encode(), "invalid byte counters")
 
 
 if __name__ == "__main__":

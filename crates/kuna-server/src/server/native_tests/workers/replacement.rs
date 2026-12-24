@@ -236,13 +236,7 @@ fn verify_restart(stage: &str, expected: &[u8]) {
     assert_eq!(poller.settled(48 + expected.len() as u64), Ok(()));
     let check_get = |poller: &mut PollFixture, body: &[u8]| {
         let get = poller.request("GET", b'a', 0, b"");
-        let mut response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        response.extend_from_slice(body);
-        assert_eq!(poller.response(get), response);
+        assert_download(&poller.response(get), body);
     };
     check_get(&mut poller, expected);
 

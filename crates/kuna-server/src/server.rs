@@ -265,6 +265,9 @@ impl Server {
                 #[cfg(test)]
                 if let Some(probe) = &mut self.poll_probe {
                     probe.record(&poll_fds, timeout, _ready);
+                    if let Some(resume) = probe.resume_ms.take() {
+                        self.fixed_now_ms = Some(resume);
+                    }
                 }
             }
             Err(rustix::io::Errno::INTR) => return Ok(()),
@@ -362,13 +365,16 @@ impl Server {
         let Some(request) = connection.request.take() else {
             return Ok(());
         };
-        if let Some(operation) = request.pending_operation() {
-            self.cancel_unissued_upload(operation)?;
-        }
 
-        // Pending publication has no request-owned cleanup: unissued work was rolled back above,
-        // while the driver continuation still owes settlement for accepted work.
-        match request.phase.into_owner() {
+        // An accepted publication has no cancellation owner. Only its reply can be suppressed.
+        let owner = match request.pending_operation() {
+            Some(id) => {
+                let (_, owner, _) = self.waiter(id);
+                owner
+            }
+            None => request.phase.into_owner(),
+        };
+        match owner {
             Owner::None => {}
             Owner::Admission(admission) => self
                 .engine
@@ -401,7 +407,9 @@ impl Server {
             }
             if entry.state() == EntryState::Corrupt {
                 match self.engine.prepare_corrupt_eviction(entry.id()) {
-                    Ok(Some(job)) => self.enqueue(DiskJob::Evict(job), Continuation::Cleanup)?,
+                    Ok(Some(job)) => {
+                        self.enqueue(DiskJob::Evict(job), Continuation::Cleanup);
+                    }
                     Ok(None)
                     | Err(OperationError::OperationsFull | OperationError::Core(Failure::Busy)) => {
                     }
@@ -417,7 +425,7 @@ impl Server {
                 Err(OperationError::OperationsFull) => continue,
                 Err(error) => return Err(operation_error(error)),
             };
-            self.enqueue(DiskJob::Cleanup(job), Continuation::Cleanup)?;
+            self.enqueue(DiskJob::Cleanup(job), Continuation::Cleanup);
         }
         Ok(())
     }

@@ -6,7 +6,7 @@ use std::io::{self, Write as _};
 
 use kuna_core::{Digest, EntryId, EntryState, Key, UploadId};
 use kuna_engine::{
-    AppliedUpload, AppliedWrite, CleanupCompletion, Engine, Job, Limits, PrivateFile,
+    AppliedSetup, AppliedWrite, CleanupCompletion, Engine, Job, Limits, PrivateFile,
     PublicationCompletion, SetupCompletion, SetupResult, Submission, WriteJob,
     inspection::EngineSnapshot,
 };
@@ -272,11 +272,10 @@ pub(super) fn submit_job<P>(state: &mut Engine, job: Job<P>) -> Result<Job<P>, E
 }
 
 /// Notifies and applies a modeled rename outcome, then verifies that the receipt is stale.
-/// The caller owns any private file returned by application.
 pub(super) fn apply_publication(
     state: &mut Engine,
-    completion: PublicationCompletion<ModelFile>,
-) -> Result<AppliedUpload<ModelFile>, Error> {
+    completion: PublicationCompletion,
+) -> Result<bool, Error> {
     let receipt = completion.receipt();
     require(state.finished(receipt)?, "lifecycle notification accepted")?;
 
@@ -293,7 +292,7 @@ pub(super) fn apply_publication(
 fn apply_setup(
     state: &mut Engine,
     completion: SetupCompletion<ModelFile>,
-) -> Result<AppliedUpload<ModelFile>, Error> {
+) -> Result<AppliedSetup<ModelFile>, Error> {
     let receipt = completion.receipt();
     require(state.finished(receipt)?, "setup notification accepted")?;
 
@@ -367,8 +366,10 @@ pub(super) fn finish_publication(
     let job = submit_job(state, job)?;
     state.executing(job.id())?;
     let completion = job.publish(|_, _, _| true);
-    drop(apply_publication(state, completion)?.private);
-    Ok(())
+    require(
+        apply_publication(state, completion)?,
+        "successful modeled rename",
+    )
 }
 
 /// Applies an open with an empty modeled descriptor on a hit. The caller must settle the pin.
@@ -733,10 +734,7 @@ mod tests {
                 (52, 51)
             );
 
-            let AppliedUpload { private, succeeded: observed_success, .. } =
-                state.apply_publication(completion).unwrap();
-            assert_eq!(observed_success, succeeds);
-            drop(private);
+            assert_eq!(state.apply_publication(completion).unwrap(), succeeds);
             assert!(!state.finished(receipt).unwrap());
             check_owned_credits(&state.operations(), [0; 4], [0; 4]).unwrap();
 
@@ -972,7 +970,7 @@ mod tests {
         assert!(state.finished(receipt).unwrap());
         check_owned_credits(&state.operations(), [0; 4], [0, 0, 0, 1]).unwrap();
         assert_eq!(state.inspect(0).stored_bytes, 56);
-        let AppliedUpload { private: file, succeeded, delivered } =
+        let AppliedSetup { private: file, succeeded, delivered } =
             state.apply_setup(completion).unwrap();
         assert!(!succeeded && !delivered);
         assert_eq!(file.as_ref().unwrap().file().get_ref(), &vec![7; 7]);
@@ -1177,18 +1175,15 @@ mod tests {
         let job = state.prepare_publication(upload, private).unwrap();
         let job = submit_job(&mut state, job).unwrap();
         state.executing(job.id()).unwrap();
-        let completion = job
-            .publish(|file, _, value| {
-                assert_eq!(file.get_ref(), body);
-                named = (value.key(), value.body_bytes(), value.digest());
-                true
-            })
-            .close_publication_file();
+        let completion = job.publish(|file, _, value| {
+            assert_eq!(file.get_ref(), body);
+            named = (value.key(), value.body_bytes(), value.digest());
+            true
+        });
         assert_eq!(visible(&state), old);
         assert_eq!(visible(&restart(named)), next, "after rename");
 
-        let applied = apply_publication(&mut state, completion).unwrap();
-        assert!(applied.succeeded);
+        assert!(apply_publication(&mut state, completion).unwrap());
         assert_eq!(visible(&state), next);
         assert_eq!(visible(&restart(named)), next, "after metadata application");
     }

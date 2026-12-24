@@ -62,10 +62,10 @@ impl Engine {
     /// Pending read or private work rejects the exact owner. On pressure, retain it and retry
     /// without permitting private cleanup in the meantime.
     ///
-    /// A private close uses the entry to identify its key until application. Close any descriptor
-    /// returned by publication before preparing other work that could remove or replace that
-    /// entry. Preparing the close does not stop work on a different entry that was already issued
-    /// or prepared for the same key.
+    /// A private close uses the entry to identify its key until application. Close the file from
+    /// a cancelled upload before preparing cleanup, including after unissued publication rollback.
+    /// Preparing the close does not stop work on a different entry that was already issued or
+    /// prepared for the same key.
     ///
     /// This modeled read keeps its pin until the close completion is applied:
     ///

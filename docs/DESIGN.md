@@ -34,14 +34,9 @@ and repaired it. The build recovered because the _client_ caught the error.
 The server can prevent a partial upload from reaching readers without knowing the archive format. It
 writes each upload to a private file and checks the byte count against the declared length.
 
-Sealing the upload doesn't commit the replacement. The driver can still cancel until the executor
-accepts the publication job. After acceptance the coordinator needs the outcome, even if the client
+Sealing the upload doesn't commit the replacement. A PUT can still expire while it waits for a
+credit. Once the executor accepts publication the coordinator needs the outcome, even if the client
 has disconnected.
-
-```text diagram
-seal → prepare → submit → refused  → retry or roll back
-                        → accepted → wait for the outcome
-```
 
 1. **Reserve.** Check the path, framing and length. Claim an upload slot, a new entry and space for
    the entire body plus a 48-byte envelope. Nothing has been written to the private file yet. Two
@@ -53,12 +48,15 @@ seal → prepare → submit → refused  → retry or roll back
    received over HTTP.
 3. **Seal and submit.** Once exactly the declared body has been written, seal the upload with its
    digest. The key and declared length haven't changed. Preparing publication blocks conflicting
-   work on the key. If the executor refuses the job, the driver gets it back unissued. Once the
-   executor accepts it, `cancel_upload` refuses cancellation. The rename can still fail.
-4. **Publish.** A worker writes the final envelope, renames the file over the object's name and
-   closes the descriptor. The coordinator applies the result before allowing another open,
-   publication or eviction for that key. The server sends 201 only after the coordinator applies a
-   successful result. By then the client may have disconnected.
+   work on the key. A prepared job already has
+   [room in the queue](disk-jobs.md#reserve-the-return-trip). The driver offers it once. A failed
+   handoff stops the process. After acceptance, `cancel_upload` refuses cancellation. The rename can
+   still fail.
+4. **Publish.** A worker writes the final envelope and attempts to rename the file over the object's
+   name. It closes the descriptor before returning either success or known failure. The completion
+   carries no file. The coordinator applies the result before allowing another open, publication or
+   eviction for that key. The server sends 201 only after the coordinator applies a successful
+   result. By then the client may have disconnected.
 
 ### Follow a PUT in the source
 
@@ -68,7 +66,7 @@ To see why losing a reply doesn't undo a replacement, follow the last write back
    private file to [`Engine::prepare_publication`](../crates/kuna-engine/src/lifecycle.rs). Find
    [`Engine::submit`](../crates/kuna-engine/src/operation.rs) for the point where acceptance makes
    publication noncancellable.
-2. The worker runs [`DiskJob::PublishClosed`](../crates/kuna-server/src/executor/work.rs).
+2. The worker runs [`DiskJob::Publish`](../crates/kuna-server/src/executor/work.rs).
    [`Files::try_publish`](../crates/kuna-server/src/files.rs) attempts the rename and classifies the
    result. The worker doesn't change the index.
 3. In [`apply_return`](../crates/kuna-server/src/server/jobs.rs), look at the order of the
@@ -78,17 +76,16 @@ To see why losing a reply doesn't undo a replacement, follow the last write back
    [`Core::published`](../crates/kuna-core/src/transitions.rs) to retire the old entry and make the
    new one live.
 
-The [worker tests](../crates/kuna-server/src/server/native_tests/workers.rs) exercise both sides of
-acceptance. Search for `native_worker_rejected_publication` and `native_worker_late_publication`. In
-the second case another client has already taken the connection slot. It mustn't receive the old
-client's 201.
+In the [worker tests](../crates/kuna-server/src/server/native_tests/workers.rs), search for
+`native_worker_late_publication`. Another client has already taken the connection slot. It mustn't
+receive the old client's 201.
 
 ### Cancellation and cleanup
 
 Finishing the last private write doesn't authorize publication. The driver applies the result, then
 checks the request deadline before offering publication. The same check applies after setup for an
-empty PUT and before retrying a rejected offer. If the deadline has passed, the driver cancels the
-upload instead. Once the executor accepts publication, even an expired request can't undo it.
+empty PUT. If the deadline has passed, the driver cancels the upload instead. Once the executor
+accepts publication, even an expired request can't undo it.
 
 Closing the client socket isn't a cancellation request. Once the driver has the full body, it can
 still submit publication before the deadline even if the client has disconnected.
@@ -104,11 +101,11 @@ if the worker has written only part of the body.
 Engine records the upload generation and offset when it prepares a write. A late result can't
 advance a new upload in the same slot, but the worker can still hold the old file open.
 
-The driver can roll back an unissued publication. Once accepted, a known success turns the
-reservation into stored bytes and a known failure leaves garbage. Cleanup can reclaim garbage only
-after outstanding work settles, descriptors close and private unlink succeeds or confirms absence.
-Failed unlink retains the entry slot and charge for retry. Dropping a Rust `File` by itself
-establishes none of that except closure.
+Engine can roll back an unissued publication and return its live file. Executing the job instead
+closes the file. Applying success turns the reservation into stored bytes. Applying a known failure
+leaves garbage. Cleanup can reclaim garbage only after outstanding work settles, descriptors close
+and private unlink succeeds or confirms absence. Failed unlink retains the entry slot and charge for
+retry. Dropping a Rust `File` by itself establishes none of that except closure.
 
 An envelope write can fail before the worker attempts rename. The old name is then untouched. On
 local storage with
@@ -241,8 +238,8 @@ cancellation flag inline. It reserves the whole upload as soon as it fits, **aft
 necessary unlinks. No reservation or private file exists during reclamation. The original ten-second
 deadline holds throughout.
 
-Eviction isn't transactional. Cancellation rolls back an unissued victim. An issued unlink retains
-its credit, fence and admission claim until application.
+Eviction isn't transactional. Engine can roll back an unissued victim. An issued unlink retains its
+credit, fence and admission claim until application.
 
 In this [admission test](../crates/kuna-engine/src/admission/tests.rs), six files of 49 bytes each
 fill a 294-byte store. A PUT needs 98 bytes including its envelope. A second PUT needs just 49. Even
@@ -504,6 +501,12 @@ HTTP syntax. Kuna requires CRLF and rejects duplicate or nonnumeric lengths, Tra
 nonidentity Content-Encoding, expectations and unsupported discovery depth. Every response closes
 the connection. There's no HEAD, DELETE, listing or conditional write API.
 
+The [data listener](../crates/kuna-server/src/server/requests.rs) decides what to do from the
+bounded request prefix before consulting Engine. A PUT can start with just the head. A collection
+request waits for the declared body, even for an unsupported method. Invalid targets get a 404 with
+`not found` and a newline. A valid key with no value gets an empty 404. The separate operator
+listener accepts only its inspection profile.
+
 [`server/response.rs`](../crates/kuna-server/src/server/response.rs) encodes headers and the final
 CRLF for buffered and streamed responses. Indentation in the
 [collection XML](../crates/kuna-server/src/server/response/collection.xml) counts toward
@@ -546,13 +549,13 @@ M_heap_pools = E * sizeof(Entry) + U * sizeof(Upload) + R * sizeof(Read)
 `Config::pool_bytes` checks layouts and the Core ceiling before allocation. U and R stay at 16. The
 server and fixed connection records are stack-owned. Each connection retains separate
 request-prefix, transfer and read-ahead buffers. One `usize` per request tracks the read-ahead limit
-across compaction. Body bytes from the prefix or read-ahead buffer pass through the transfer buffer
-into job-owned storage. No job borrows reusable connection storage. A socket turn transfers at most
-64 KiB. Pending jobs return control to polling.
+across compaction. Engine copies the next bytes directly from the transfer buffer or the saved
+read-ahead range into job-owned storage. No job borrows reusable connection storage. A socket turn
+transfers at most 64 KiB. Pending jobs return control to polling.
 
 The driver has at most 16 inline pending continuations and 32 descriptor-retirement records (16
 connections plus up to 16 operation returns). Engine's pressure-admission intent is inline too. The
-submission transport needs `queue_max * size_of::<Issued>()` and the return transport
+submission transport needs `Q * size_of::<Issued>()` and the return transport
 `2 * Q * size_of::<Event>()`, plus channel bookkeeping, shared references and at most 16 join
 handles. Startup reserves handle storage fallibly before spawning. Standard-library allocation can
 still abort on OOM. The pinned standard library can lazily allocate one cached wait context per
