@@ -12,7 +12,7 @@ use std::{
     io::{Read as _, Write as _},
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
     os::{
-        fd::AsRawFd as _,
+        fd::{AsFd, AsRawFd as _},
         unix::fs::{FileExt as _, MetadataExt as _},
     },
     path::PathBuf,
@@ -129,6 +129,26 @@ struct Fixture {
     directory: TestDirectory,
 }
 
+fn descriptor_path(fd: &impl AsFd) -> PathBuf {
+    PathBuf::from(format!("/dev/fd/{}", fd.as_fd().as_raw_fd()))
+}
+
+fn descriptor_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    match fs::metadata(path) {
+        Ok(file) => Some((file.dev(), file.ino())),
+        Err(error) => {
+            // A vacant /dev/fd slot is a bad descriptor on macOS and a missing link on Linux.
+            let vacant = if cfg!(target_os = "macos") {
+                rustix::io::Errno::BADF
+            } else {
+                rustix::io::Errno::NOENT
+            };
+            assert_eq!(error.raw_os_error(), Some(vacant.raw_os_error()), "{error}");
+            None
+        }
+    }
+}
+
 /// Observes a descriptor without retaining it. An external hard link prevents inode reuse from
 /// disguising a leaked or closed descriptor, including after replacement or private unlink.
 struct DescriptorObservation {
@@ -141,34 +161,17 @@ impl DescriptorObservation {
     fn new(file: &fs::File, named_path: &std::path::Path) -> Self {
         let inode = TestDirectory::new();
         fs::hard_link(named_path, inode.0.join("observed")).unwrap();
-        let path = PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd()));
-        let metadata = fs::metadata(&path).unwrap();
+        let path = descriptor_path(file);
         Self {
+            identity: descriptor_identity(&path).unwrap(),
             path,
-            identity: (metadata.dev(), metadata.ino()),
             _inode: inode,
-        }
-    }
-
-    fn identity(&self) -> Option<(u64, u64)> {
-        match fs::metadata(&self.path) {
-            Ok(file) => Some((file.dev(), file.ino())),
-            Err(error) => {
-                // A vacant /dev/fd slot is a bad descriptor on macOS and a missing link on Linux.
-                let vacant = if cfg!(target_os = "macos") {
-                    rustix::io::Errno::BADF
-                } else {
-                    rustix::io::Errno::NOENT
-                };
-                assert_eq!(error.raw_os_error(), Some(vacant.raw_os_error()), "{error}");
-                None
-            }
         }
     }
 
     fn assert_open(&self) {
         assert_eq!(
-            self.identity(),
+            descriptor_identity(&self.path),
             Some(self.identity),
             "original descriptor must remain open"
         );
@@ -176,7 +179,7 @@ impl DescriptorObservation {
 
     fn assert_closed(&self) {
         assert_ne!(
-            self.identity(),
+            descriptor_identity(&self.path),
             Some(self.identity),
             "original descriptor must be closed"
         );
@@ -610,7 +613,7 @@ fn native_descriptor_observer_rejects_false_closure_and_wrong_file() {
 
     // Existence, length and bytes all agree. Only descriptor identity exposes this substitution.
     let original_path = observation.path.clone();
-    observation.path = PathBuf::from(format!("/dev/fd/{}", other.as_raw_fd()));
+    observation.path = descriptor_path(&other);
     assert!(std::panic::catch_unwind(|| observation.assert_open()).is_err());
     // An observation error such as ENOTDIR is not evidence that the descriptor closed.
     observation.path = path.join("not-a-directory");

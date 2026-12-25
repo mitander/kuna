@@ -252,9 +252,10 @@ three in flight report four, not seven. That mapping can't detect delivery to a 
 [Operator cases](../../crates/kuna-server/src/server/native_tests/workers/operator.rs) hold all data
 slots or operation credits, trickle headers and check slot reuse.
 [Blocked output](../../crates/kuna-server/src/server/operator/native_tests.rs) needs a real socket.
-`native_operator_trickled_headers_do_not_renew_the_acceptance_deadline` checks slot release and then
-expects immediate EOF on a nonblocking peer. It doesn't isolate the exact expiry turn from when the
-peer can observe closure. The
+`native_operator_trickled_headers_do_not_renew_the_acceptance_deadline` advances a test clock while
+checking that the server consumes real input through 999 ms after acceptance. At 1,000 ms the same
+poll turn must release the slot and close the original descriptor. The Unix peer must then read EOF
+without another server turn. The two-second guard bounds the test, not service latency. The
 [protected diagnosis](../../crates/kuna-server/src/server/native_tests/workers/operator/protected.rs)
 is opt-in, not part of `native`.
 

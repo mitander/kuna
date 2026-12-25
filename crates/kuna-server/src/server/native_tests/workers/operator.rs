@@ -335,49 +335,89 @@ fn native_operator_trickled_headers_do_not_renew_the_acceptance_deadline() {
     let mut poller = PollFixture::new(Controls::default());
     let path = enable(&mut poller);
     let mut peer = UnixStream::connect(&path).unwrap();
-    peer.write_all(b"GET /").unwrap();
     peer.set_nonblocking(true).unwrap();
-    poller.until(|p| {
-        p.fixture
-            .server
-            .operator
-            .as_ref()
-            .unwrap()
-            .view()
-            .connections_used
-            == 1
-    });
     let before = poller.fixture.server.engine.inspect(0);
-    let started = Instant::now();
-    let mut trickled_bytes = 0;
-    loop {
-        poller.turn();
-        if poller
-            .fixture
-            .server
-            .operator
-            .as_ref()
-            .unwrap()
-            .view()
-            .connections_used
-            == 0
-        {
-            break;
-        }
-        peer.write_all(b"x").unwrap();
-        trickled_bytes += 1;
-        poller.turn();
+    let deadline = Instant::now() + Duration::from_secs(2);
+
+    let accepted_ms = 4_000;
+    poller.fixture.server.fixed_now_ms = Some(accepted_ms);
+    poller.turn();
+    let operator = poller.fixture.server.operator.as_ref().unwrap();
+    assert_eq!(operator.view().connections_used, 1, "operator acceptance");
+
+    // The listener is first, followed by the slot for our only peer. Check the kernel queue
+    // on both sides of each read so a successful write alone can't count as consumed input.
+    let socket = descriptor_path(&operator.poll_fds()[1]);
+    let original = descriptor_identity(&socket).unwrap();
+    let still_owned = || descriptor_identity(&socket) == Some(original);
+    let check_input = |poller: &PollFixture, queued_bytes| {
+        let server = &poller.fixture.server;
+        let elapsed_ms = server.now_ms() - accepted_ms;
+        let operator = server.operator.as_ref().unwrap();
+        let used = operator.view().connections_used;
+        let owned = still_owned();
         assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "trickle renewed the lifetime"
+            used == 1 && owned,
+            "early release at {elapsed_ms} ms: slots={used}, original descriptor owned={owned}"
         );
+        assert_eq!(
+            rustix::io::ioctl_fionread(&operator.poll_fds()[1]),
+            Ok(queued_bytes),
+            "queued input at {elapsed_ms} ms, original descriptor owned={owned}"
+        );
+    };
+
+    for (elapsed_ms, fragment) in
+        [(1, b"GET /".as_slice()), (200, b"x"), (400, b"x"), (600, b"x"), (800, b"x"), (999, b"x")]
+    {
+        poller.fixture.server.fixed_now_ms = Some(accepted_ms + elapsed_ms);
+        let idle = sample_poll(&mut poller, 0, false);
+        check_input(&poller, 0);
+        assert!(
+            idle.ready == 0 && idle.timeout.tv_nsec > 0,
+            "expected idle turn at {elapsed_ms} ms: {idle:?}, original descriptor owned={}",
+            still_owned()
+        );
+
+        peer.write_all(fragment).unwrap();
+        check_input(&poller, fragment.len() as u64);
+        poller.turn();
+        check_input(&poller, 0);
     }
+
+    poller.fixture.server.fixed_now_ms = Some(accepted_ms + 1_000);
+    poller.turn();
+    let operator = poller.fixture.server.operator.as_ref().unwrap();
+    let used = operator.view().connections_used;
+    let owned = still_owned();
     assert!(
-        trickled_bytes >= 5,
-        "must observe continued input across idle poll turns"
+        used == 0 && !owned,
+        "expiry at 1000 ms: slots={used}, original descriptor owned={owned}"
     );
-    assert!(started.elapsed() < Duration::from_secs(2));
-    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+
+    // Only the peer may wait for EOF. Never give the server another turn to close the socket.
+    loop {
+        let read = peer.read(&mut [0]);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "peer EOF exceeded 2 s: {read:?}, original descriptor owned={owned}"
+        );
+        match read {
+            Ok(0) => break,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            other => panic!("expected peer EOF, got {other:?}, original descriptor owned={owned}"),
+        }
+        let timeout = Timespec::try_from(remaining).unwrap();
+        let mut fds = [PollFd::new(&peer, PollFlags::IN)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(error) => {
+                panic!("peer EOF poll failed: {error}, original descriptor owned={owned}")
+            }
+        }
+    }
+
     assert_eq!(poller.fixture.server.engine.inspect(0), before);
     assert_eq!(capture(&mut poller, &path)["readiness"], "ready");
 }

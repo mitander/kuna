@@ -252,6 +252,20 @@ impl PollFixture {
     }
 }
 
+fn sample_poll(poller: &mut PollFixture, slot: usize, omit_read_interest: bool) -> PollSample {
+    poller.fixture.server.poll_probe = Some(PollProbe {
+        slot,
+        omit_read_interest,
+        before_first_wait: None,
+        resume_ms: None,
+        requested: PollFlags::empty(),
+        last: None,
+    });
+    poller.turn();
+    let probe = poller.fixture.server.poll_probe.take().unwrap();
+    probe.last.expect("interrupted poll: no readiness sample")
+}
+
 impl Drop for PollFixture {
     fn drop(&mut self) {
         // Tests release every gate before here. Joining is an observation, not a cancellation API.
