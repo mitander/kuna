@@ -164,6 +164,7 @@ class BenchmarkCommandTests(unittest.TestCase):
 
         # All 15 non-pressure windows share one daemon and one total allocation budget.
         self.assertEqual(self.workloads.call_count, 15)
+        self.assertEqual(self.capture.call_count, 2)
         self.daemon.return_value.stop.assert_called_once()
         self.assertEqual(
             json.loads((self.root / "bench-initial-capture-False.json").read_text()), initial
@@ -180,6 +181,7 @@ class BenchmarkCommandTests(unittest.TestCase):
         ) -> None:
             self.assertEqual(self.daemon.return_value.start.call_count, 3)
             self.assertEqual(self.daemon.return_value.stop.call_count, 3)
+            self.assertEqual(len({call.args[0] for call in self.daemon.call_args_list}), 3)
             self.assertFalse((self.root / "run/benchmark-completed.json").exists())
             verify_benchmark(repetitions, configuration)
             accepted.append(len(repetitions))
@@ -323,95 +325,72 @@ class BenchmarkCommandTests(unittest.TestCase):
         self.daemon.call_args.args[0].rmdir()
         self.assertFalse((self.root / "retirement/benchmark-completed.json").exists())
 
-
-class BenchmarkWindowTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.controls = {
+    def test_acceptance_requires_complete_ordered_windows_and_matching_observations(self) -> None:
+        controls = {
             "repetitions": 1,
             "response_hashing": True,
             "transfer_quota_bytes": 1073741824,
             "pressure_quota_bytes": 16777216,
         }
-        transfers = [
-            _observed_window(0, 0, size, concurrency, operations, method)
-            for size, operations in ((4096, 64), (1048576, 32), (8388608, 16))
-            for concurrency in (1, 8)
-            for method in ("PUT", "GET")
-        ]
-        self.hot = {
-            method: _observed_window(0, 0, 65536, 8, 128, method, key_count=16)
-            for method in ("PUT", "GET")
-        }
-        self.cold = _observed_window(0, 0, 1048576, 1, 16, "GET", cold_pages_root=Path())
-        self.inspection = {
-            enabled: {
-                **_observed_window(
-                    0, 0, 65536, 8, 384, "PUT", pressure=True, include_inspection=enabled
-                ),
-                "comparison": "inspection_pair",
-                "initial_store": "empty",
-            }
-            for enabled in (False, True)
-        }
-        self.windows = [*transfers, *self.hot.values(), self.cold, *self.inspection.values()]
-        verify_benchmark([self.windows], self.controls)
+        windows = campaign.benchmark(self.root)
+        verify_benchmark([windows], controls)
+        *transfers, hot_put, hot_get, cold, plain, inspected = windows
+        self.assertEqual(len(transfers), 12)
+        self.assertEqual(hot_put["workload"]["repeated_put_attempts"], 112)
 
-    def test_bad_observations_fail_acceptance(self) -> None:
-        transfer = self.windows[0]
-        transfer_workload = object_record(transfer["workload"])
-        hot_put_workload = object_record(self.hot["PUT"]["workload"])
-        self.assertEqual(hot_put_workload["repeated_put_attempts"], 112)
-        cold = self.cold
-        cold_workload = object_record(cold["workload"])
-        inspection = self.inspection
+        first, second, *rest = windows
+        for change, altered, error in (
+            ("missing", windows[:-1], "incomplete benchmark windows"),
+            ("extra", [*windows, inspected], "incomplete benchmark windows"),
+            ("swapped", [second, first, *rest], "workload differs"),
+            ("duplicate", [first, first, *rest], "workload differs"),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, error):
+                verify_benchmark([altered], controls)
 
-        cases: tuple[tuple[dict[str, object], str, dict[str, object]], ...] = (
-            (transfer, "outcome accounting", {"admitted": {"confirmed": 0, "unknown": 0}}),
-            (transfer, "workload differs", {"operations": 0}),
-            (transfer_workload, "cardinality/size/reuse", {"expected_digest_bytes": 0}),
-            (hot_put_workload, "cardinality/size/reuse", {"repeated_put_attempts": 0}),
-            (cold_workload, "cold-page advice", {"page_advice_files": 0}),
-            (cold_workload, "invalid observation count", {"page_advice_files": True}),
+        cases: tuple[tuple[Mapping[str, object], str, dict[str, object]], ...] = (
+            (first, "outcome accounting", {"admitted": {"confirmed": 0, "unknown": 0}}),
+            (first, "workload differs", {"operations": 0}),
+            (first["workload"], "cardinality/size/reuse", {"expected_digest_bytes": 0}),
+            (hot_put["workload"], "cardinality/size/reuse", {"repeated_put_attempts": 0}),
+            (cold["workload"], "cold-page advice", {"page_advice_files": 0}),
+            (cold["workload"], "invalid observation count", {"page_advice_files": True}),
             (cold, "invalid observation count", {"concurrency": True}),
-            (inspection[True], "workload differs", {"inspection": 1}),
-            (inspection[False], "matched inspection pair", {"comparison": "pressure"}),
-            (inspection[True], "matched inspection pair", {"initial_store": "retained"}),
-            (
-                inspection[True],
-                "inspection-on count",
-                {"inspection_count": 383, "inspection_p99_ms": 1.0},
-            ),
-            (
-                inspection[True],
-                "inspection-on count",
-                {"inspection_count": 0, "inspection_p99_ms": None},
-            ),
-            (
-                inspection[False],
-                "inspection-off count",
-                {"inspection_count": 1, "inspection_p99_ms": 1.0},
-            ),
+            (inspected, "workload differs", {"inspection": 1}),
+            (plain, "matched inspection pair", {"comparison": "pressure"}),
+            (inspected, "matched inspection pair", {"initial_store": "retained"}),
+            (inspected, "inspection-on count", {"inspection_count": 0, "inspection_p99_ms": None}),
+            (plain, "inspection-off count", {"inspection_count": 1, "inspection_p99_ms": 1.0}),
         )
         for target, error, fields in cases:
             with (
                 self.subTest(fields=fields),
-                patch.dict(target, fields),
+                patch.dict(object_record(target), fields),
                 self.assertRaisesRegex(ValueError, error),
             ):
-                verify_benchmark([self.windows], self.controls)
+                verify_benchmark([windows], controls)
 
-    def test_hot_set_requires_reuse_of_sixteen_distinct_paths(self) -> None:
-        for method, window in self.hot.items():
-            unique_only = _observed_window(0, 0, 65536, 8, 128, method, key_count=128)
-            for keys, observation in ((128, unique_only), (1, self._collapsed_hot_set(method))):
+        for window in (hot_put, hot_get):
+            method, operations = window["method"], window["operations"]
+            distinct = _observed_window(0, 0, 65536, 8, operations, method)
+            collapsed = self._collapsed_hot_set(method, operations)
+            for keys, observation in ((operations, distinct), (1, collapsed)):
                 with (
                     self.subTest(method=method, keys=keys),
-                    patch.dict(window, observation),
+                    patch.dict(object_record(window), observation),
                     self.assertRaisesRegex(ValueError, "cardinality/size/reuse"),
                 ):
-                    verify_benchmark([self.windows], self.controls)
+                    verify_benchmark([windows], controls)
 
-    def _collapsed_hot_set(self, method: str) -> WorkloadResult:
+    def test_collapsed_requests_count_timed_paths_not_prepared_values(self) -> None:
+        for method in ("PUT", "GET"):
+            with self.subTest(method=method):
+                observed = self._collapsed_hot_set(method, 16)["workload"]
+                self.assertEqual(observed["unique_keys"], 1)
+                self.assertEqual(observed["reused_operations"], 15)
+                self.assertEqual(observed["repeated_put_attempts"], 15 if method == "PUT" else 0)
+
+    def _collapsed_hot_set(self, method: str, operations: int) -> WorkloadResult:
         timed_path: str | None = None
         requests: list[tuple[str, str]] = []
         payload_digests: dict[str, bytes] = {}
@@ -438,20 +417,14 @@ class BenchmarkWindowTests(unittest.TestCase):
             patch("kuna_tooling.benchmark.workload.request", receive),
             patch("kuna_tooling.benchmark.workload.process_usage", return_value={"cpu_seconds": 0}),
         ):
-            result = workload(0, 0, 65536, 8, 128, method, key_count=16)
+            result = workload(0, 0, 65536, 8, operations, method, key_count=16)
 
-        self.assertEqual(result["successful"], 128)
+        self.assertEqual(result["successful"], operations)
         timed_requests = [path for verb, path in requests if verb == method]
-        self.assertEqual(len(timed_requests), 128)
+        self.assertEqual(len(timed_requests), operations)
         self.assertEqual(len(set(timed_requests)), 1)
         self.assertEqual(len(payload_digests), 16 if method == "GET" else 1)
         return result
-
-    def test_incomplete_or_reordered_windows_fail_acceptance(self) -> None:
-        with self.assertRaisesRegex(ValueError, "incomplete benchmark windows"):
-            verify_benchmark([self.windows[:-1]], self.controls)
-        with self.assertRaisesRegex(ValueError, "workload differs"):
-            verify_benchmark([list(reversed(self.windows))], self.controls)
 
 
 class InspectionValidationTests(unittest.TestCase):

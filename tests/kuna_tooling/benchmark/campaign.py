@@ -95,16 +95,19 @@ def benchmark(evidence: Path) -> list[WorkloadResult | InspectionPairResult]:
                 raise RuntimeError("benchmark did not make expected healthy progress")
             results.append(result)
 
-        for method in ("PUT", "GET"):
-            result = workload(daemon.port, daemon.process.pid, 65536, 8, 128, method, key_count=16)
-            if result["successful"] != 128:
+        for method, operation_count in (("PUT", 128), ("GET", 128)):
+            result = workload(
+                daemon.port, daemon.process.pid, 65536, 8, operation_count, method, key_count=16
+            )
+            if result["successful"] != operation_count:
                 raise RuntimeError("reuse benchmark did not make healthy progress")
             results.append(result)
 
+        cold_reads = 16
         result = workload(
-            daemon.port, daemon.process.pid, 1048576, 1, 16, "GET", cold_pages_root=root
+            daemon.port, daemon.process.pid, 1048576, 1, cold_reads, "GET", cold_pages_root=root
         )
-        if result["successful"] != 16:
+        if result["successful"] != cold_reads:
             raise RuntimeError("cold-advised benchmark did not make healthy progress")
         results.append(result)
 
