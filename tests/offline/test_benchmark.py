@@ -359,6 +359,8 @@ class BenchmarkWindowTests(unittest.TestCase):
     def test_bad_observations_fail_acceptance(self) -> None:
         transfer = self.windows[0]
         transfer_workload = object_record(transfer["workload"])
+        hot_put_workload = object_record(self.hot["PUT"]["workload"])
+        self.assertEqual(hot_put_workload["repeated_put_attempts"], 112)
         cold = self.cold
         cold_workload = object_record(cold["workload"])
         inspection = self.inspection
@@ -367,6 +369,7 @@ class BenchmarkWindowTests(unittest.TestCase):
             (transfer, "outcome accounting", {"admitted": {"confirmed": 0, "unknown": 0}}),
             (transfer, "workload differs", {"operations": 0}),
             (transfer_workload, "cardinality/size/reuse", {"expected_digest_bytes": 0}),
+            (hot_put_workload, "cardinality/size/reuse", {"repeated_put_attempts": 0}),
             (cold_workload, "cold-page advice", {"page_advice_files": 0}),
             (cold_workload, "invalid observation count", {"page_advice_files": True}),
             (cold, "invalid observation count", {"concurrency": True}),
@@ -700,7 +703,7 @@ class BenchmarkObserverTests(unittest.TestCase):
         self.assertEqual(result["successful_mib_per_second"], 0)
 
     def test_reuse_reports_independent_cardinality_and_payload_cost(self) -> None:
-        for method in ("GET", "PUT"):
+        for method, first_put_keys, repeated_puts in (("GET", 0, 0), ("PUT", 2, 4)):
             with self.subTest(method=method):
                 self.requests.clear()
                 self.values.clear()
@@ -712,6 +715,8 @@ class BenchmarkObserverTests(unittest.TestCase):
                 self.assertEqual(result["admitted"], {"confirmed": 6, "unknown": 0})
                 self.assertEqual(result["workload"]["unique_keys"], 2)
                 self.assertEqual(result["workload"]["reused_operations"], 4)
+                self.assertEqual(result["workload"]["first_offered_put_keys"], first_put_keys)
+                self.assertEqual(result["workload"]["repeated_put_attempts"], repeated_puts)
                 self.assertEqual(result["workload"]["retained_payload_bytes"], 128)
                 self.assertEqual(len(self.values), 2)
 

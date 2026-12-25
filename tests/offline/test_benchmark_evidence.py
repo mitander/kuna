@@ -75,6 +75,7 @@ class BenchmarkOutcomeTests(unittest.TestCase):
         for status, outcome, accepted in (
             ("500", "rejection", False),
             ("500", "error", True),
+            ("500", "miss", False),
             ("503", "rejection", True),
             ("503", "error", False),
             ("507", "rejection", True),
