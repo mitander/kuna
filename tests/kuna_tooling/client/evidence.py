@@ -7,6 +7,7 @@ raw observations for diagnosis, not for a second pass over saved reports.
 
 import re
 from collections.abc import Mapping, Sequence
+from typing import NamedTuple
 
 from kuna_tooling.evidence_json import count, digest, object_record, require, text
 from kuna_tooling.server import object_path
@@ -41,26 +42,25 @@ def _statistics(result: Mapping[str, object]) -> dict[str, object]:
     return object_record(envelope["stats"])
 
 
-def _counts(statistics: Mapping[str, object], counter: str) -> dict[str, object]:
+def _total(statistics: Mapping[str, object], counter: str) -> int:
     group = object_record(statistics[counter])
-    return object_record(group["counts"])
+    return sum(count(value) for value in object_record(group["counts"]).values())
 
 
-def _hits(result: Mapping[str, object]) -> int:
-    values = _counts(_statistics(result), "cache_hits")
-    return sum(count(value) for value in values.values())
+class _CacheCounts(NamedTuple):
+    hits: int
+    misses: int
+    writes: int
+    write_errors: int
 
 
-def _verify_cached_build_counts(result: Mapping[str, object], expected_hits: int) -> None:
+def _cache_counts(result: Mapping[str, object]) -> _CacheCounts:
     statistics = _statistics(result)
-    hit_count = _hits(result)
-    miss_count = sum(count(value) for value in _counts(statistics, "cache_misses").values())
-    require(
-        hit_count + miss_count == 33
-        and hit_count == expected_hits
-        and count(statistics["cache_write_errors"]) == 0
-        and count(statistics["cache_writes"]) == miss_count,
-        "client hit/write control differs",
+    return _CacheCounts(
+        _total(statistics, "cache_hits"),
+        _total(statistics, "cache_misses"),
+        count(statistics["cache_writes"]),
+        count(statistics["cache_write_errors"]),
     )
 
 
@@ -74,8 +74,9 @@ def verify_writer(records: Sequence[Mapping[str, object]]) -> None:
         require_output(record, uncached_reference)
 
     for cached_build in records[1:]:
-        expected_hits = 33 if cached_build["name"] in ("warm", "crash-restart") else 0
-        _verify_cached_build_counts(cached_build, expected_hits)
+        warm = cached_build["name"] in ("warm", "crash-restart")
+        expected = _CacheCounts(33, 0, 0, 0) if warm else _CacheCounts(0, 33, 33, 0)
+        require(_cache_counts(cached_build) == expected, "client hit/write control differs")
 
 
 def verify_workers(layouts: Sequence[Mapping[str, object]]) -> None:
@@ -143,20 +144,12 @@ def verify_faults(
             "probe output differs from its uncached control",
         )
 
-    for name, expected_hits, expected_writes, expected_errors in (
-        ("interrupted", 0, 0, 1),
-        ("repaired", 0, 1, 0),
-        ("probe-warm", 1, 0, 0),
+    for name, expected in (
+        ("interrupted", _CacheCounts(0, 1, 0, 1)),
+        ("repaired", _CacheCounts(0, 1, 1, 0)),
+        ("probe-warm", _CacheCounts(1, 0, 0, 0)),
     ):
-        statistics = _statistics(probes[name])
-        require(
-            _hits(probes[name]) == expected_hits
-            and sum(count(value) for value in _counts(statistics, "cache_misses").values())
-            == 1 - expected_hits
-            and count(statistics["cache_writes"]) == expected_writes
-            and count(statistics["cache_write_errors"]) == expected_errors,
-            "missing interruption/repair control",
-        )
+        require(_cache_counts(probes[name]) == expected, "missing interruption/repair control")
 
     invalid = probes["invalid-source"]
     require(
@@ -166,7 +159,7 @@ def verify_faults(
             name.endswith((".rlib", ".rmeta"))
             for name in object_record(invalid["artifact_manifest"])
         )
-        and _hits(invalid) == 0
+        and _total(_statistics(invalid), "cache_hits") == 0
         and b"E0425" in invalid_log,
         "invalid source control differs",
     )
@@ -287,7 +280,7 @@ def verify_startup(traces: Sequence[Sequence[Mapping[str, object]]]) -> None:
 
 def verify_reader(
     records: Sequence[Mapping[str, object]], writer_reference: Mapping[str, object]
-) -> None:
+) -> dict[str, int]:
     require(
         [record["name"] for record in records]
         == ["reader-warm", "reader-miss-control", "reader-miss"],
@@ -298,15 +291,19 @@ def verify_reader(
     require_output(uncached_miss_reference, uncached_miss_reference)
     require_output(miss, uncached_miss_reference)
 
-    warm_statistics = _statistics(warm)
-    miss_statistics = _statistics(miss)
+    reused = _cache_counts(warm)
+    cold = _cache_counts(miss)
     require(
-        _hits(warm) == 33
-        and count(warm_statistics["cache_writes"]) == 0
-        and count(warm_statistics["cache_write_errors"]) == 0
-        and _hits(miss) == 0
-        and sum(count(value) for value in _counts(miss_statistics, "cache_misses").values()) == 33
-        and count(miss_statistics["cache_writes"]) == 0
-        and count(miss_statistics["cache_write_errors"]) == 33,
+        reused == _CacheCounts(33, 0, 0, 0) and cold == _CacheCounts(0, 33, 0, 33),
         "reader output or read-only counters differ",
     )
+    return {
+        "warm_hits": reused.hits,
+        "warm_misses": reused.misses,
+        "warm_cache_writes": reused.writes,
+        "warm_cache_write_errors": reused.write_errors,
+        "miss_hits": cold.hits,
+        "misses": cold.misses,
+        "cache_writes": cold.writes,
+        "cache_write_errors": cold.write_errors,
+    }

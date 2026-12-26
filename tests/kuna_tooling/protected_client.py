@@ -126,18 +126,14 @@ def run(evidence: Path) -> None:
 
         # READ_ONLY misses report local put_raw refusals, not writer success.
         # The shared observer keeps that exception out of strict writer acceptance.
-        verify_reader(reader_fixture.results, writer_reference)
+        reader_counts = verify_reader(reader_fixture.results, writer_reference)
         if store_snapshot(writer_suite.daemon.root) != writer_store_before:
             raise RuntimeError("read-only client changed independently observed stored values")
         write_json(
             evidence / "reader-store-observation.json",
             {
                 "unchanged": True,
-                "warm_hits": 33,
-                "miss_hits": 0,
-                "misses": 33,
-                "cache_writes": 0,
-                "cache_write_errors": 33,
+                **reader_counts,
                 "write_error_scope": "sccache 0.18 local READ_ONLY refusals before network writes",
             },
         )

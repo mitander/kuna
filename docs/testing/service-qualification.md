@@ -83,10 +83,11 @@ exact-archive run against the
 [fixed criteria](artifact-qualification.md#standalone-final-qualification-criteria). Keep its recipe
 and results with the tested archive. An earlier archive's result does not qualify a new one.
 
-The check reads the stored bytes independently of the authenticated PUT/GET. It tests that the
-operator can't read or write artifacts and that cache and anonymous requests can't inspect the
-service. It also checks requests on the wrong listener, attempts to bypass the proxy via the
-filesystem or sockets, and the actual process IDs and listeners.
+After each denied PUT, the check compares the stored file names and hashes before the authorized
+writer can overwrite the target. It reads the published bytes independently of the authenticated
+PUT/GET. It tests that the operator can't read or write artifacts and that cache and anonymous
+requests can't inspect the service. It also checks requests on the wrong listener, attempts to
+bypass the proxy via the filesystem or sockets, and the actual process IDs and listeners.
 
 It then drives systemd: restart an empty store, inspect under full data slots, rotate the operator
 credential, and interrupt and recover a populated store. Invalid settings, wrong ownership, a
@@ -388,8 +389,9 @@ KUNA_OPERATOR_DIAGNOSIS_RESULTS=.build/operator-diagnosis \
 ```
 
 `native` explicitly excludes this opt-in case, which fails if nginx is missing. The fixture holds
-known pin, cleanup and execution-capacity causes and independently checks files, charges and healthy
-settlement. Diagnose saved captures A/B/C with the
+known pin, cleanup and execution-capacity causes, then inspects during drain while a worker still
+owns a setup job. Each complete authenticated response must arrive in under two seconds. The fixture
+checks files, charges and settlement independently. Diagnose saved captures A/B/C/D with the
 [operator procedure](../protected-access.md#diagnose-storage-and-resource-pressure) before reading
 the injected causes. Record which resource is held and what you'd do next. If a page isn't enough to
 tell, say which observation is missing. Distinguish a diagnosis made blind from an explanation by

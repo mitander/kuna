@@ -18,6 +18,8 @@ from kuna_tooling.cli import main
 from kuna_tooling.evidence_json import array, object_record, records, text
 from kuna_tooling.run import QualificationRun, RunSummary, Suite
 
+from offline.evidence_fixture import COMMON_PHASES, SUITE_PHASES
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -67,31 +69,7 @@ class QualificationRunTests(unittest.TestCase):
         self.assertEqual(run.summary["status"], "failed")
 
     def test_prepare_once_and_check_before_passing_the_selected_work(self) -> None:
-        common_phase_names = [
-            "setup",
-            "ci",
-            "native",
-            "replay",
-            "replay-again",
-            "versions",
-        ]
-        cases: tuple[tuple[Suite | None, list[str]], ...] = (
-            (None, []),
-            ("client", ["client-clone", "client-identity", "client-prepare", "client-journey"]),
-            ("bench", ["benchmark"]),
-            ("transport", ["protected-transport"]),
-            (
-                "protected",
-                [
-                    "protected-transport",
-                    "client-clone",
-                    "client-identity",
-                    "client-prepare",
-                    "protected-client",
-                ],
-            ),
-        )
-        for suite, suite_phase_names in cases:
+        for suite, suite_phase_names in SUITE_PHASES.items():
             with self.subTest(suite=suite):
                 artifacts = self.artifacts / str(suite)
                 artifacts.mkdir()
@@ -121,7 +99,7 @@ class QualificationRunTests(unittest.TestCase):
                 summary = object_record(json.loads((artifacts / "summary.json").read_text()))
                 self.assertEqual(
                     [record["name"] for record in records(summary["phases"])],
-                    common_phase_names + suite_phase_names,
+                    [*COMMON_PHASES, *suite_phase_names],
                 )
                 explore = [str(artifacts / "kuna"), "explore", "--seed", "7", "--events", "1000"]
                 for output, expected_command in (
@@ -142,7 +120,7 @@ class QualificationRunTests(unittest.TestCase):
                 )
                 self.assertEqual((artifacts / "kuna").read_bytes(), b"tested executable")
 
-                selected = commands.call_args_list[len(common_phase_names) :]
+                selected = commands.call_args_list[len(COMMON_PHASES) :]
                 self.assertEqual(len(selected), len(suite_phase_names))
                 for call in selected:
                     self.assertEqual(call.kwargs["env"]["KUNA_BINARY"], str(artifacts / "kuna"))

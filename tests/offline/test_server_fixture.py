@@ -62,16 +62,6 @@ class DaemonLifecycleTests(unittest.TestCase):
         self.assertIsNone(self.daemon.process)
         self.assertIsNone(self.daemon.log)
 
-    def test_server_defaults_omit_the_positional_byte_limit(self) -> None:
-        daemon = Daemon(Path("unused"), disk_bytes_max=None)
-        self.addCleanup(daemon.stop)
-        self.spawn.side_effect = OSError("stop at spawn")
-        with self.assertRaisesRegex(OSError, "stop at spawn"):
-            daemon.start()
-        self.spawn.assert_called_once_with(
-            ["/fixture/kuna", "unused", "12345"], stdout=self.log, stderr=subprocess.STDOUT
-        )
-
     def test_startup_requires_valid_owned_inspection_without_retrying_invalid_responses(
         self,
     ) -> None:
@@ -151,20 +141,24 @@ class DaemonLifecycleTests(unittest.TestCase):
         self.assertIs(self.daemon.log, self.log)
         self.assertFalse(self.log.closed)
 
-    def test_spawn_failure_keeps_log_until_caller_cleanup(self) -> None:
+    def test_spawn_with_server_defaults_omits_the_limit_and_keeps_the_log_on_failure(self) -> None:
+        daemon = Daemon(Path("unused"), disk_bytes_max=None)
+        self.addCleanup(daemon.stop)
         self.spawn.side_effect = OSError("spawn failed")
 
         with self.assertRaisesRegex(OSError, "spawn failed"):
-            self.daemon.start()
+            daemon.start()
 
-        self.assertIsNone(self.daemon.process)
-        self.assertIs(self.daemon.log, self.log)
+        self.spawn.assert_called_once_with(
+            ["/fixture/kuna", "unused", "12345"], stdout=self.log, stderr=subprocess.STDOUT
+        )
+        self.assertIsNone(daemon.process)
+        self.assertIs(daemon.log, self.log)
         self.assertFalse(self.log.closed)
 
-        self.daemon.stop()
-
+        daemon.stop()
         self.assertTrue(self.log.closed)
-        self.assertIsNone(self.daemon.log)
+        self.assertIsNone(daemon.log)
 
     def test_stop_reaps_before_releasing_process_and_log(self) -> None:
         self.daemon.process = self.process

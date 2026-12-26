@@ -15,6 +15,7 @@ from typing import BinaryIO
 from unittest.mock import call, create_autospec, patch
 
 from test_installed_package import (
+    PAYLOAD,
     TARGET,
     UNITS,
     InstalledTrial,
@@ -585,53 +586,68 @@ class InstalledPackageTests(unittest.TestCase):
                     {"kuna.service": {"state": state, "retirement_error": "RuntimeError"}},
                 )
 
-    def test_operator_credential_negatives_cannot_pass_as_route_checks(self) -> None:
-        for incorrect_method, incorrect_role in (
-            ("GET", None),
-            ("GET", "reader"),
-            ("GET", "writer"),
-            ("GET", "operator"),
-            ("PUT", "operator"),
-        ):
-            with self.subTest(role=incorrect_role, method=incorrect_method):
-                trial = InstalledTrial(Path("/unused/archive"), "0" * 64, Path("/unused/results"))
+    def test_installed_access_rejects_wrong_grants_and_publication_despite_denial(self) -> None:
+        denied = (
+            ("GET", TARGET, None, False),
+            ("PUT", TARGET, "reader", False),
+            ("GET", TARGET, "operator", False),
+            ("PUT", TARGET, "operator", False),
+            ("GET", "/_inspect", None, True),
+            ("GET", "/_inspect", "reader", True),
+            ("GET", "/_inspect", "writer", True),
+        )
+
+        def challenge(route: tuple[str, str, str | None, bool], *, publish: bool = False) -> None:
+            with (
+                self.subTest(route=route, publish=publish),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                store = Path(directory)
+                trial = InstalledTrial(store / "archive", "0" * 64, store / "results")
+                challenged = False
 
                 def request(
                     method: str,
                     path: str,
                     *,
-                    role: str | None = None,
+                    role: str | None,
                     operator: bool = False,
                     body: bytes | None = None,
-                    incorrectly_allowed_role: str | None = incorrect_role,
-                    incorrectly_allowed_method: str = incorrect_method,
                 ) -> tuple[int, bytes]:
-                    allowed = (method, role) == (
-                        incorrectly_allowed_method,
-                        incorrectly_allowed_role,
-                    )
-                    if operator and path == "/_inspect":
-                        return (200 if role == "operator" or allowed else 401), b"{}"
-                    if path == TARGET and not operator:
-                        if role == "writer" or (allowed and role == "operator"):
+                    nonlocal challenged
+                    actual = (method, path, role, operator)
+                    if challenged or actual not in denied:
+                        self.fail(f"unexpected request before rejection of {route}: {actual}")
+                    if actual == route:
+                        challenged = True
+                        if not publish:
                             return (201 if method == "PUT" else 200), b""
-                        return 401, b""
-                    return 404, b""
+                        if not body or body == PAYLOAD:
+                            self.fail("denied PUT needs a distinct body")
+                        (store / ("a" * 64)).write_bytes(body)
+                    return 401, b""
 
                 with (
+                    patch("test_installed_package.STORE", store),
                     patch.object(trial, "start"),
                     patch.object(trial, "request", side_effect=request),
-                    patch.object(trial, "check_value"),
-                    patch(
-                        "test_installed_package.access.permissions",
-                        side_effect=AssertionError("missed operator refusal"),
-                    ),
-                    self.assertRaisesRegex(
-                        RuntimeError,
-                        f"role/route differs: {incorrect_method} .* {incorrect_role} operator={incorrect_role != 'operator'}",
-                    ),
+                    patch.object(trial, "check_process_boundary", side_effect=AssertionError),
+                    self.assertRaises(RuntimeError) as failure,
                 ):
                     trial.check_access()
+                self.assertTrue(challenged)
+                method, path, role, operator = route
+                expected = (
+                    f"denied {role} PUT changed storage"
+                    if publish
+                    else f"role/route differs: {method} {path} {role} operator={operator}"
+                )
+                self.assertEqual(str(failure.exception), expected)
+
+        for route in denied:
+            challenge(route)
+            if route[0] == "PUT":
+                challenge(route, publish=True)
 
 
 if __name__ == "__main__":

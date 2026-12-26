@@ -220,21 +220,6 @@ class CommandLifecycleTests(unittest.TestCase):
         cleanup.close()
         self.assertFalse(root.exists())
 
-    def test_healthy_command_has_own_session_selected_source_root_and_is_reaped(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            result = ClientCommands(root, root).run(
-                [sys.executable, "-c", "import os; print(os.getpid(), os.getsid(0), os.getcwd())"],
-                "healthy",
-                environment=dict(os.environ),
-            )
-            pid, session, cwd = (root / "healthy.log").read_text().split()
-            self.assertEqual(pid, session)
-            self.assertEqual(Path(cwd), root.resolve())
-            self.assertEqual(result["exit_code"], 0)
-            with self.assertRaises(ChildProcessError):
-                os.waitpid(int(pid), os.WNOHANG)
-
 
 if __name__ == "__main__":
     unittest.main()

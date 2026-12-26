@@ -26,9 +26,9 @@ impl Drop for CaptureChild {
 use super::*;
 
 fn protected_capture(
-    poller: &mut PollFixture,
     socket: &std::path::Path,
     label: &str,
+    mut while_waiting: impl FnMut(),
 ) -> serde_json::Value {
     let directory = TestDirectory::new();
     let output = directory.0.join("capture.json");
@@ -60,7 +60,7 @@ fn protected_capture(
                 fs::read_to_string(log).unwrap()
             );
         }
-        poller.turn();
+        while_waiting();
     };
     assert!(
         status.success(),
@@ -120,7 +120,7 @@ fn protected_operator_diagnosis() {
             b"healthy"
         );
 
-        let view = protected_capture(&mut poller, &path, "A");
+        let view = protected_capture(&path, "A", || poller.turn());
         assert_eq!(view["core"]["stored_bytes"], 106);
         assert_eq!(view["core"]["disk_bytes_max"], 106);
         assert!(
@@ -165,7 +165,7 @@ fn protected_operator_diagnosis() {
             .unwrap();
         assert_eq!(&fs::read(&private).unwrap()[48..], b"a");
 
-        let view = protected_capture(&mut poller, &path, "B");
+        let view = protected_capture(&path, "B", || poller.turn());
         assert_eq!(view["core"]["stored_bytes"], 51);
         assert!(view["io_failure_count"].as_u64().unwrap() >= 2);
         assert!(
@@ -216,7 +216,7 @@ fn protected_operator_diagnosis() {
         }
         poller.until(|p| p.fixture.server.engine.operations().available == 0);
 
-        let view = protected_capture(&mut poller, &path, "C");
+        let view = protected_capture(&path, "C", || poller.turn());
         assert_eq!(view["readiness"], "saturated");
         assert_eq!(view["engine"]["available"], 0);
         assert_eq!(view["engine"]["queued"], 8);
@@ -229,4 +229,9 @@ fn protected_operator_diagnosis() {
         gate.release();
         poller.until(|p| p.settled(0).is_ok());
     }
+
+    // Drain owns the operator loop on its own thread while a setup job is held.
+    check_drain(|path| {
+        protected_capture(path, "D", || std::thread::sleep(Duration::from_millis(5)))
+    });
 }

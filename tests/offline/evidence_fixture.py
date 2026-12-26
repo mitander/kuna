@@ -8,6 +8,18 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from kuna_tooling.evidence_json import object_record
+from kuna_tooling.run import Suite
+
+# Test both dispatch and acceptance against the same independently specified phases.
+COMMON_PHASES = ("setup", "ci", "native", "replay", "replay-again", "versions")
+_PREPARE = ("client-clone", "client-identity", "client-prepare")
+SUITE_PHASES: dict[Suite | None, tuple[str, ...]] = {
+    None: (),
+    "client": (*_PREPARE, "client-journey"),
+    "bench": ("benchmark",),
+    "transport": ("protected-transport",),
+    "protected": ("protected-transport", *_PREPARE, "protected-client"),
+}
 
 
 def sha256(data: bytes) -> str:

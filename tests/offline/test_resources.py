@@ -39,35 +39,44 @@ class FixtureResourceTests(unittest.TestCase):
         self.addCleanup(reap_child)
         return process
 
-    def test_unresolved_retirement_keeps_roots_and_attempts_other_cleanup(self) -> None:
+    def test_unresolved_retirement_keeps_the_root_and_repeats_redaction_on_retry(self) -> None:
         process = self._start_child()
         resources = FixtureResources()
+        root = resources.directory(prefix="client-", parent=self.root)
+        shutdown_path = root / "shutdown-path"
+        shutdown_path.write_bytes(b"owned endpoint")
         events: list[str] = []
+        should_fail = True
 
-        def unresolved() -> None:
-            events.append("unresolved")
-            raise RuntimeError("retirement unresolved")
+        def retire() -> None:
+            events.append("retire")
+            self.assertEqual(shutdown_path.read_bytes(), b"owned endpoint")
+            if should_fail:
+                raise RuntimeError("retirement unresolved")
+            process.terminate()
+            process.wait(timeout=5)
 
-        root: Path | None = None
         with (
             redirect_stderr(io.StringIO()) as errors,
             self.assertRaisesRegex(RuntimeError, "retirement unresolved"),
+            resources,
         ):
-            with resources:
-                root = resources.directory(prefix="client-", parent=self.root)
-                (root / "shutdown-path").write_bytes(b"owned endpoint")
-                resources.callback(lambda: events.append("independent"))
-                resources.callback(unresolved)
+            resources.callback(lambda: events.append("redact"))
+            resources.callback(retire)
 
-        if root is None:
-            self.fail("client workspace was not created")
         self.assertIn(str(root), errors.getvalue())
-        self.assertEqual(events, ["unresolved", "independent"])
+        self.assertEqual(events, ["retire", "redact"])
         self.assertIsNone(process.poll())
-        self.assertEqual((root / "shutdown-path").read_bytes(), b"owned endpoint")
+        self.assertEqual(shutdown_path.read_bytes(), b"owned endpoint")
         with self.assertRaisesRegex(RuntimeError, "cannot be reused"), resources:
             self.fail("an unresolved resource scope was reused")
         self.assertTrue(root.is_dir())
+
+        should_fail = False
+        resources.close()
+        self.assertEqual(events, ["retire", "redact", "retire", "redact"])
+        self.assertIsNotNone(process.returncode)
+        self.assertFalse(root.exists())
 
     def test_closed_stderr_preserves_cleanup_error_and_retained_root(self) -> None:
         resources = FixtureResources()
@@ -120,32 +129,6 @@ class FixtureResourceTests(unittest.TestCase):
 
         self.assertEqual(events, ["second", "first"])
         self.assertTrue(all(not root.exists() for root in roots))
-
-    def test_retry_repeats_final_redaction_after_previously_unresolved_work(self) -> None:
-        resources = FixtureResources()
-        root = resources.directory(prefix="retry-", parent=self.root)
-        should_fail_retirement = True
-        events: list[str] = []
-
-        def retire() -> None:
-            events.append("retire")
-            if should_fail_retirement:
-                raise RuntimeError("still running")
-
-        resources.callback(lambda: events.append("redact"))
-        resources.callback(retire)
-        with (
-            redirect_stderr(io.StringIO()) as errors,
-            self.assertRaisesRegex(RuntimeError, "still running"),
-        ):
-            resources.close()
-        self.assertIn(str(root), errors.getvalue())
-        self.assertTrue(root.is_dir())
-
-        should_fail_retirement = False
-        resources.close()
-        self.assertEqual(events, ["retire", "redact", "retire", "redact"])
-        self.assertFalse(root.exists())
 
     def test_failed_root_removal_still_removes_independent_roots_and_can_retry(self) -> None:
         resources = FixtureResources()

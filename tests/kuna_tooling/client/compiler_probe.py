@@ -7,10 +7,9 @@ session environment to arrange faults after startup without the probe choosing w
 
 import hashlib
 import shutil
-from typing import Literal, overload
 
 from kuna_tooling.client.fixture import ClientFixture
-from kuna_tooling.client.records import CachedProbeResult, ProbeResult
+from kuna_tooling.client.records import ProbeResult
 from kuna_tooling.measurement import write_json
 
 PROBE_SOURCE = "pub fn cached_value() -> u32 { 42 }\n"
@@ -37,36 +36,6 @@ class CompilerProbe:
         finally:
             source.write_text(PROBE_SOURCE)
 
-    @overload
-    def run(
-        self,
-        name: str,
-        *,
-        cached: Literal[True] = True,
-        environment: dict[str, str] | None = None,
-        expect_success: bool = True,
-    ) -> CachedProbeResult: ...
-
-    @overload
-    def run(
-        self,
-        name: str,
-        *,
-        cached: Literal[False],
-        environment: dict[str, str] | None = None,
-        expect_success: bool = True,
-    ) -> ProbeResult: ...
-
-    @overload
-    def run(
-        self,
-        name: str,
-        *,
-        cached: bool,
-        environment: dict[str, str] | None = None,
-        expect_success: bool = True,
-    ) -> ProbeResult: ...
-
     def run(
         self,
         name: str,
@@ -74,7 +43,7 @@ class CompilerProbe:
         cached: bool = True,
         environment: dict[str, str] | None = None,
         expect_success: bool = True,
-    ) -> ProbeResult | CachedProbeResult:
+    ) -> ProbeResult:
         fixture = self.fixture
         output_root = fixture.work / "probe-output"
         if output_root.exists():

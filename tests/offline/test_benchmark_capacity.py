@@ -8,6 +8,7 @@ import threading
 import unittest
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import TypeVar
@@ -66,7 +67,9 @@ class ImmediateWorkers:
 
 
 class HeldWorkers:
-    def __init__(self) -> None:
+    def __init__(self, failures: tuple[int, ...]) -> None:
+        self.failures = failures
+        self.completed = 0
         self.held_completions: list[tuple[Future[Operation], Operation]] = []
 
     def __enter__(self) -> "HeldWorkers":
@@ -81,7 +84,11 @@ class HeldWorkers:
 
     def complete_first(self) -> None:
         future, observation = self.held_completions.pop(0)
-        future.set_result(observation)
+        if self.completed in self.failures:
+            future.set_exception(RuntimeError("synthetic-worker-text"))
+        else:
+            future.set_result(observation)
+        self.completed += 1
 
     def __exit__(self, *_exception: object) -> None:
         while self.held_completions:
@@ -177,12 +184,6 @@ class CapacityPlanTests(unittest.TestCase):
             },
         )
 
-    def test_offers_and_retention_name_the_declared_publications(self) -> None:
-        pressures: tuple[Pressure, ...] = ("byte", "entry")
-        for pressure in pressures:
-            with self.subTest(pressure=pressure):
-                check_plan(pressure, workload(pressure))
-
     def test_entry_plan_requires_the_declared_keys_versions_sizes_and_lengths(self) -> None:
         seed, plan, retained = workload("entry")
         method, first = plan[0]
@@ -224,29 +225,68 @@ class CapacityPlanTests(unittest.TestCase):
             capacity(Path(root))
         operation.assert_not_called()
 
-    def test_plan_is_saved_before_offers_and_includes_both_windows(self) -> None:
-        pressures: tuple[Pressure, ...] = ("byte", "entry")
+    def test_saved_windows_preserve_the_declared_publications_and_schedule(self) -> None:
+        population_counts: dict[Pressure, int] = {"byte": 127, "entry": 256}
+        plans: dict[Pressure, Workload] = {p: workload(p) for p in population_counts}
+        for pressure, count in population_counts.items():
+            seed, offers, retained = plans[pressure]
+            self.assertEqual((len(seed), len(offers), len(retained)), (count, 1200, 16))
+            check_plan(pressure, plans[pressure])
+        self._check_saved_windows(plans)
+
+    def test_saved_plan_preserves_small_bodies_and_versions_beyond_the_trial(self) -> None:
+        first, second = Value(3, 5, 1), Value(7, 4, 2)
+        self._check_saved_windows({"entry": ([first], [("GET", first), ("PUT", second)], [second])})
+
+    def _check_saved_windows(self, plans: dict[Pressure, Workload]) -> None:
         with tempfile.TemporaryDirectory() as root:
             output = Path(root) / "workload.json"
-            digest = save_workload_plan(
-                output, {pressure: workload(pressure) for pressure in pressures}
-            )
+            digest = save_workload_plan(output, deepcopy(plans))
             blob = output.read_bytes()
         self.assertEqual(digest, hashlib.sha256(blob).hexdigest())
-        decoded = json.loads(blob)
-        for pressure, population_count in (("byte", 127), ("entry", 256)):
-            window = decoded["windows"][pressure]
-            self.assertEqual(len(window["population"]), population_count)
-            self.assertEqual(len(window["retention"]), 16)
+        windows = json.loads(blob)["windows"]
+        for pressure, (seed, offers, retained) in plans.items():
+            window = windows[pressure]
             self.assertEqual(
                 [(row["sequence"], row["scheduled_seconds"]) for row in window["steady"]],
-                [(i, i / 2) for i in range(1200)],
+                [(i, i / 2) for i in range(len(offers))],
             )
+            for phase, requests in (
+                ("population", [("PUT", value) for value in seed]),
+                ("steady", offers),
+                ("retention", [("GET", value) for value in retained]),
+            ):
+                with self.subTest(pressure=pressure, phase=phase):
+                    for row, (method, value) in zip(window[phase], requests, strict=True):
+                        key = hashlib.sha256(f"standalone-v1/{value.index}".encode()).hexdigest()
+                        self.assertEqual(
+                            (row["method"], row["key"], row["body_bytes"], row["version"]),
+                            (method, key, value.size_bytes, value.version),
+                        )
 
     def test_no_observations_cannot_pass_as_completed_service(self) -> None:
         _, plan, _ = workload("entry")
         with self.assertRaisesRegex(ValueError, "missing required work"):
             check_service(plan, [])
+
+    def test_service_p99_uses_the_fourth_slowest_put_and_eighth_slowest_get(self) -> None:
+        _, plan, _ = workload("entry")
+        for method, rank_from_end, limit_ms in (("PUT", 4, 2000), ("GET", 8, 4000)):
+            for slow_count in (rank_from_end - 1, rank_from_end, rank_from_end + 1):
+                with self.subTest(method=method, slow_count=slow_count):
+                    results = [timing_observation(item) for item in plan]
+                    slow = [row for row in results if row["method"] == method][:slow_count]
+                    for row in slow:
+                        row["elapsed_ms"] = limit_ms
+                    check_service(plan, results)
+
+                    for row in slow:
+                        row["elapsed_ms"] += 1
+                    if slow_count < rank_from_end:
+                        check_service(plan, results)
+                    else:
+                        with self.assertRaisesRegex(ValueError, f"{method} inventory or latency"):
+                            check_service(plan, results)
 
     def test_observer_uses_the_same_round_boundaries_as_the_consumer(self) -> None:
         _, plan, _ = workload("entry")
@@ -357,6 +397,20 @@ class CapacityPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CPU total"):
             check_resources({**row, "cpu": 28})
 
+    def test_headroom_requires_both_space_and_inodes_at_each_floor(self) -> None:
+        for population, free_bytes, inodes in (
+            (True, 2304 * 2**20, 2000),
+            (False, 1280 * 2**20, 1000),
+        ):
+            row = {**resource_sample(10), "free_bytes": free_bytes, "free_inodes": inodes}
+            check_resources(row, population=population)
+            for field, floor in (("free_bytes", free_bytes), ("free_inodes", inodes)):
+                with (
+                    self.subTest(population=population, field=field),
+                    self.assertRaisesRegex(ValueError, "insufficient filesystem headroom"),
+                ):
+                    check_resources({**row, field: floor - 1}, population=population)
+
     def test_rising_total_cpu_cannot_hide_a_verifier_regression_between_rounds(self) -> None:
         clock = ManualClock()
         observer = ObserverFixture(clock)
@@ -457,11 +511,16 @@ class CapacityPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "wrong or unsuccessful"):
             check_operations(plan, [result] * 16)
 
-    def test_fifth_offer_is_recorded_but_not_submitted_with_four_unfinished_requests(self) -> None:
+    def test_four_busy_workers_retain_every_outcome_and_the_initiating_failure(self) -> None:
         _, plan, _ = workload("entry")
 
-        def run(free_one: bool) -> None:
-            data = HeldWorkers()
+        def check(
+            release_first: bool,
+            failures: tuple[int, ...],
+            submitted: list[float | None],
+            error: str,
+        ) -> None:
+            data = HeldWorkers(failures)
             clock = ManualClock()
             consumer, observer = ConsumerFixture(clock), ObserverFixture(clock)
             record: dict[str, object] = {}
@@ -469,10 +528,9 @@ class CapacityPlanTests(unittest.TestCase):
 
             def advance(seconds: float) -> None:
                 sleep(seconds)
-                if free_one and clock.now == 12 and len(data.held_completions) == 4:
+                if release_first and clock.now == 12:
                     data.complete_first()
 
-            submitted_count = 5 if free_one else 4
             with (
                 patch.object(clock, "sleep", advance),
                 patch("kuna_tooling.benchmark.capacity.steady.time", clock),
@@ -480,29 +538,36 @@ class CapacityPlanTests(unittest.TestCase):
                     "kuna_tooling.benchmark.capacity.steady.ThreadPoolExecutor",
                     side_effect=[ImmediateWorkers(1), data],
                 ),
-                self.assertRaisesRegex(ValueError, f"missed offer {submitted_count}"),
+                self.assertRaisesRegex(ValueError, error),
             ):
                 steady(consumer, observer, "entry", plan, record)
 
+            offers = [object_record(row) for row in array(record["offered"])]
+            self.assertEqual([row["submitted"] for row in offers], submitted)
             self.assertEqual(
                 consumer.started_operations,
-                [(plan[i], 10 + i / 2, 10 + i / 2) for i in range(submitted_count)],
+                [(plan[i], 10 + t, 10 + t) for i, t in enumerate(submitted) if t is not None],
             )
-            offers = [object_record(row) for row in array(record["offered"])]
-            self.assertEqual(
-                [row["submitted"] for row in offers],
-                [i / 2 for i in range(submitted_count)] + [None],
-            )
-            self.assertEqual(
-                ["result" in row for row in offers], [True] * submitted_count + [False]
-            )
+            for i, row in enumerate(offers):
+                if i in failures:
+                    self.assertEqual(row["worker_failure"], "exception")
+                if i in failures or submitted[i] is None:
+                    self.assertNotIn("result", row)
+                else:
+                    self.assertEqual(row["result"], timing_observation(plan[i]))
             self.assertFalse(data.held_completions)
+            self.assertNotIn("synthetic-worker-text", json.dumps(record))
             self.assertNotIn("final", record)
             self.assertIsNone(observer.quiet_deadline_at_seconds)
 
-        for free_one in (False, True):
-            with self.subTest(slot_freed=free_one):
-                run(free_one)
+        for release_first, failures, submitted, error in (
+            (False, (), [0, 0.5, 1, 1.5, None], "missed offer 4"),
+            (True, (), [0, 0.5, 1, 1.5, 2, None], "missed offer 5"),
+            (False, (1,), [0, 0.5, 1, 1.5, None], "missed offer 4"),
+            (True, (0, 1), [0, 0.5, 1, 1.5], "required operation 0 failed"),
+        ):
+            with self.subTest(release_first=release_first, failures=failures):
+                check(release_first, failures, submitted, error)
 
     def test_interrupt_after_thread_start_still_retires_both_kinds_of_executor(self) -> None:
         _, plan, _ = workload("entry")
@@ -623,57 +688,6 @@ class CapacityPlanTests(unittest.TestCase):
             release.set()
             shutdown(wait=True)
             signal.signal(signal.SIGALRM, previous)
-
-    def test_worker_exception_preserves_later_results_and_initiating_failure(self) -> None:
-        _, plan, _ = workload("entry")
-
-        def check(fail_while_polling: bool) -> None:
-            data = HeldWorkers()
-            clock = ManualClock()
-            consumer, observer = ConsumerFixture(clock), ObserverFixture(clock)
-            record: dict[str, object] = {}
-            sleep = clock.sleep
-
-            def advance(seconds: float) -> None:
-                sleep(seconds)
-                if fail_while_polling and len(data.held_completions) == 4:
-                    future, _ = data.held_completions.pop(0)
-                    future.set_exception(RuntimeError("synthetic-worker-text"))
-
-            complete_first = data.complete_first
-
-            def retire_first() -> None:
-                if len(data.held_completions) == 3:
-                    future, _ = data.held_completions.pop(0)
-                    future.set_exception(RuntimeError("synthetic-worker-text"))
-                else:
-                    complete_first()
-
-            message = "required operation 0 failed" if fail_while_polling else "missed offer 4"
-            with (
-                self.subTest(polling=fail_while_polling),
-                patch.object(clock, "sleep", advance),
-                patch.object(data, "complete_first", retire_first),
-                patch("kuna_tooling.benchmark.capacity.steady.time", clock),
-                patch(
-                    "kuna_tooling.benchmark.capacity.steady.ThreadPoolExecutor",
-                    side_effect=[ImmediateWorkers(1), data],
-                ),
-                self.assertRaisesRegex(ValueError, message),
-            ):
-                steady(consumer, observer, "entry", plan, record)
-            offers = [object_record(row) for row in array(record["offered"])]
-            self.assertEqual(len(consumer.started_operations), 4)
-            for i in range(4):
-                if i == 1 or (i == 0 and fail_while_polling):
-                    self.assertEqual(offers[i]["worker_failure"], "exception")
-                else:
-                    self.assertEqual(offers[i]["result"], timing_observation(plan[i]))
-            self.assertFalse(data.held_completions)
-            self.assertNotIn("synthetic-worker-text", json.dumps(record))
-
-        check(False)
-        check(True)
 
     def test_late_replacement_observation_cannot_move_the_offer(self) -> None:
         _, plan, _ = workload("byte")

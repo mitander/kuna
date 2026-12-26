@@ -403,14 +403,6 @@ class NativeServerTests(unittest.TestCase):
             restore(self.daemon, self.path, fetched, producer_sha256)
         self.assertFalse(fetched.exists())
 
-    def test_fixture_inspection_identifies_its_tcp_child(self) -> None:
-        process = self.daemon.process
-        if process is None:
-            self.fail("startup lost its child")
-        status, body = self.daemon.request("GET", "/_inspect")
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["process_id"], process.pid)
-
     def test_publication_replacement_restart_and_corruption(self) -> None:
         self.assertEqual(self.daemon.request("GET", self.path)[0], 404)
         self.assertEqual(self.daemon.request("PUT", self.path, b"old")[0], 201)
@@ -613,7 +605,12 @@ class NativeServerTests(unittest.TestCase):
             self.assertEqual(unknown_upload_path.read_bytes(), b"unrecognized user data")
 
     def test_bounded_buffers_and_redacted_steady_inspection(self) -> None:
+        process = self.daemon.process
+        if process is None:
+            self.fail("startup lost its child")
         initial_inspection = json.loads(self.daemon.settled_inspection())
+        self.assertEqual(initial_inspection["process_id"], process.pid)
+
         payload = b"opaque payload marker" * 8192
 
         for _ in range(8):

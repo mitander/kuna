@@ -28,40 +28,21 @@ class StatisticsSnapshot(TypedDict):
     stats: CacheStatistics
 
 
-class BuildArtifacts(TypedDict):
+class _OptionalStatistics(TypedDict, total=False):
+    stats: StatisticsSnapshot
+
+
+class BuildResult(CommandResult, _OptionalStatistics):
     binary_sha256: str
     artifact_manifest: dict[str, str]
-
-
-class BuildObservation(CommandResult, BuildArtifacts):
     build_jobs: int
     target_state: Literal["fresh"]
     page_cache: str
 
 
-class BuildResult(BuildObservation, total=False):
-    stats: StatisticsSnapshot
-
-
-class CachedBuildResult(BuildObservation):
-    stats: StatisticsSnapshot
-
-
-class ProbeOutput(TypedDict):
+class ProbeResult(CommandResult, _OptionalStatistics):
     artifact_sha256: str | None
     artifact_manifest: dict[str, str]
-
-
-class ProbeObservation(CommandResult, ProbeOutput):
-    pass
-
-
-class ProbeResult(ProbeObservation, total=False):
-    stats: StatisticsSnapshot
-
-
-class CachedProbeResult(ProbeObservation):
-    stats: StatisticsSnapshot
 
 
 def _is_mapping(value: object) -> TypeGuard[dict[object, object]]:

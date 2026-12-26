@@ -588,6 +588,7 @@ class InstalledTrial:
         self.observations["operator_rotation"] = {"old_status": old_status, "new_status": 200}
 
     def check_routes(self, *, read_only: bool) -> None:
+        before = None if read_only else inventory()
         observed_roles: list[dict[str, object]] = []
         for method, path, role, operator, expected_status in (
             ("GET", TARGET, None, False, 401),
@@ -608,12 +609,14 @@ class InstalledTrial:
                 path,
                 role=role,
                 operator=operator,
-                body=PAYLOAD if method == "PUT" else None,
+                body=b"denied write" if method == "PUT" else None,
             )
             access.require(
                 status == expected_status,
                 f"role/route differs: {method} {path} {role} operator={operator}",
             )
+            if method == "PUT":
+                access.require(inventory() == before, f"denied {role} PUT changed storage")
             observed_roles.append(
                 {
                     "method": method,

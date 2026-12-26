@@ -12,12 +12,12 @@ import unittest
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from functools import partial
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from kuna_tooling.client.compiler_probe import CompilerProbe
 from kuna_tooling.client.fixture import ClientFixture
 from kuna_tooling.client.journey import ClientSuite, run
-from kuna_tooling.client.records import ProbeResult
+from kuna_tooling.client.records import CommandResult, ProbeResult
 from kuna_tooling.client.ripgrep import RipgrepWorkload
 from kuna_tooling.protected_client import run as protected_run
 from kuna_tooling.resources import FixtureResources
@@ -41,13 +41,15 @@ class ClientTests(unittest.TestCase):
         cleanup.enter_context(
             patch.dict(os.environ, {"SCCACHE_BINARY": "/fixture/sccache"}, clear=True)
         )
-        self.fixture = ClientFixture(self.root, self.root, cache_endpoint="http://127.0.0.1:12345")
-        self.addCleanup(self.fixture.close)
-        self.session = self.fixture.session
+
+    def _fixture(self, *, cache_endpoint: str = "http://127.0.0.1:12345") -> ClientFixture:
+        fixture = ClientFixture(self.root, self.root, cache_endpoint=cache_endpoint)
+        self.addCleanup(fixture.close)
+        return fixture
 
     def test_saving_an_expected_rejection_is_not_a_qualification_verdict(self) -> None:
         with redirect_stdout(io.StringIO()) as output:
-            self.fixture.save_result(
+            self._fixture().save_result(
                 "unavailable-startup", {"exit_code": 1, "seconds": 1, "argv": ["private"]}
             )
         self.assertEqual(output.getvalue(), "saved    unavailable-startup  exit 1\n")
@@ -74,8 +76,7 @@ class ClientTests(unittest.TestCase):
 
     def test_direct_client_endpoint_bypasses_proxy(self) -> None:
         with patch("socket.socket", side_effect=AssertionError("unexpected port selection")):
-            reader = ClientFixture(self.root, self.root, cache_endpoint="https://127.0.0.1:12345")
-        self.addCleanup(reader.close)
+            reader = self._fixture(cache_endpoint="https://127.0.0.1:12345")
         self.assertEqual(reader.cache_endpoint, "https://127.0.0.1:12345")
 
     def test_probe_import_and_uncached_compilation_do_not_load_workloads(self) -> None:
@@ -93,12 +94,13 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_writer_entry_checks_builds_before_returning_the_uncached_reference(self) -> None:
-        suite = ClientSuite(self.fixture, backend=12345)
+        fixture = self._fixture()
+        suite = ClientSuite(fixture, backend=12345)
         builds = {record["name"]: record for record in writer_builds()}
 
         def observe(name: str, *, cached: bool = True) -> dict[str, object]:
             self.assertEqual(cached, name != "uncached-clean")
-            self.fixture.results.append(builds[name])
+            fixture.results.append(builds[name])
             return builds[name]
 
         with (
@@ -111,7 +113,7 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(suite.run(), builds["uncached-clean"])
             suite.stop_backend()
 
-            self.fixture.results.clear()
+            fixture.results.clear()
             builds["warm"]["binary_sha256"] = "b" * 64
             with self.assertRaisesRegex(ValueError, "uncached control"):
                 suite.run()
@@ -127,7 +129,11 @@ class ClientTests(unittest.TestCase):
             cwd=source,
             check=True,
         )
-        cwd_command = [sys.executable, "-c", "import os; print(os.getcwd())"]
+        command = [
+            sys.executable,
+            "-c",
+            "import os; print(os.getpid(), os.getsid(0), os.getcwd())",
+        ]
 
         def check(
             writer_trace: list[dict[str, object]],
@@ -158,10 +164,16 @@ class ClientTests(unittest.TestCase):
                     self.addCleanup(shutil.rmtree, socket_root, ignore_errors=True)
                     worker_roots.extend((socket_root, worker.source_root))
                     if failure is None:
-                        worker.commands.run(cwd_command, "cwd", environment=environment)
-                        cwd = Path((worker.evidence / "cwd.log").read_text().rstrip("\n"))
+                        result = worker.commands.run(command, "cwd", environment=environment)
+                        log = (worker.evidence / "cwd.log").read_text().rstrip("\n")
+                        pid, session, directory = log.split(" ", 2)
+                        cwd = Path(directory)
+                        self.assertEqual(result["exit_code"], 0)
+                        self.assertEqual(pid, session)
                         self.assertEqual(cwd, worker.source_root)
                         self.assertTrue((cwd / ".git").exists(), f"not a worker checkout: {cwd}")
+                        with self.assertRaises(ChildProcessError):
+                            os.waitpid(int(pid), os.WNOHANG)
 
                 records, reference = writer_fault_history()
                 writer.results.extend(records)
@@ -203,9 +215,10 @@ class ClientTests(unittest.TestCase):
         self.assertIn("retained root:", errors.getvalue())
 
     def test_faults_follow_startup_and_observe_invisibility_and_cleanup_before_repair(self) -> None:
-        suite = ClientSuite(self.fixture, backend=12345)
+        fixture = self._fixture()
+        suite = ClientSuite(fixture, backend=12345)
         proxy = Mock(records=[], interrupt_next_put=None)
-        self.fixture.proxy = proxy
+        fixture.proxy = proxy
         backend = Mock(root=self.root)
         suite.daemon = backend
         backend.request.side_effect = [(404, b""), (200, b"{}")]
@@ -237,9 +250,9 @@ class ClientTests(unittest.TestCase):
                 backend.stop.assert_called_once()
 
         with (
-            patch.object(self.fixture, "start_cache", side_effect=start),
+            patch.object(fixture, "start_cache", side_effect=start),
             patch.object(suite.probe, "run", side_effect=compile_probe),
-            patch.object(self.session, "start", return_value={"exit_code": 1}),
+            patch.object(fixture.session, "start", return_value={"exit_code": 1}),
             patch("builtins.print"),
         ):
             suite.faults()
@@ -304,46 +317,35 @@ class ClientTests(unittest.TestCase):
             self.assertFalse(private.exists())
 
     def test_fixture_attempts_every_cleanup_after_an_independent_failure(self) -> None:
-        events: list[str] = []
-        for failing in ("session", "proxy", "commands"):
-            proxy = Mock()
-            self.fixture.proxy = proxy
-
-            def retire(
-                name: str, *_arguments: object, failing: str = failing, **_options: object
-            ) -> None:
-                events.append(name)
-                if name == failing:
-                    raise RuntimeError(name + " failed")
-
-            try:
-                events.clear()
-                with (
-                    self.subTest(failing=failing),
-                    patch.object(self.session, "stop", side_effect=partial(retire, "session")),
-                    patch.object(
-                        self.fixture.commands, "close", side_effect=partial(retire, "commands")
-                    ),
-                    patch.object(proxy, "stop", side_effect=partial(retire, "proxy")),
-                    self.assertRaisesRegex(RuntimeError, failing + " failed"),
-                ):
-                    self.fixture.close()
-                self.assertEqual(events, ["session", "proxy", "commands"])
-            finally:
-                self.fixture.proxy = None
+        fixture = self._fixture()
+        cleanup = Mock()
+        with (
+            patch.object(fixture.session, "stop", cleanup.session.stop),
+            patch.object(fixture, "proxy", cleanup.proxy),
+            patch.object(fixture.commands, "close", cleanup.commands.close),
+        ):
+            for failing in (cleanup.session.stop, cleanup.proxy.stop, cleanup.commands.close):
+                with self.subTest(failing=failing):
+                    cleanup.reset_mock(side_effect=True)
+                    error = RuntimeError("retirement failed")
+                    failing.side_effect = error
+                    with self.assertRaises(RuntimeError) as raised:
+                        fixture.close()
+                    self.assertIs(raised.exception, error)
+                    self.assertEqual(
+                        cleanup.mock_calls,
+                        [call.session.stop("cleanup"), call.proxy.stop(), call.commands.close()],
+                    )
 
     def test_workload_collects_full_outputs_and_retains_failed_acceptance_statistics(self) -> None:
         with patch.dict(os.environ, RUSTC_WRAPPER="inherited", RUSTC_WORKSPACE_WRAPPER="inherited"):
-            fixture = ClientFixture(
-                self.root, self.root, cache_endpoint=self.fixture.cache_endpoint
-            )
-        self.addCleanup(fixture.close)
+            fixture = self._fixture()
         workload = RipgrepWorkload(fixture)
         executable_bytes = b'#!/bin/sh\nexec grep -F -c "$4" "$5"\n'
 
         def build_command(
             arguments: list[str], name: str, *, environment: dict[str, str], **_options: object
-        ) -> dict[str, object]:
+        ) -> CommandResult:
             self.assertEqual(
                 arguments, ["cargo", "build", "--locked", "--offline", "-j", "4", "--bin", "rg"]
             )
@@ -357,8 +359,12 @@ class ClientTests(unittest.TestCase):
             )
             self.assertEqual(Path(environment["CARGO_TARGET_DIR"]), self.root / "target")
             debug = self.root / "target/debug"
-            (debug / "deps").mkdir(parents=True)
-            (debug / "deps/crate.rlib").write_bytes(b"archive")
+            deps = debug / "deps"
+            deps.mkdir(parents=True)
+            (deps / "crate.rlib").write_bytes(b"archive")
+            (deps / "crate.rmeta").write_bytes(b"metadata")
+            (deps / "crate.d").write_bytes(b"dependencies")
+            (deps / "ignored.so").write_bytes(b"ignored")
             binary = debug / "rg"
             binary.write_bytes(
                 b"#!/bin/sh\necho 1\n" if name == "wrong-count" else executable_bytes
@@ -383,14 +389,18 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(record["binary_sha256"], hashlib.sha256(executable_bytes).hexdigest())
             self.assertEqual(
                 record["artifact_manifest"],
-                {"debug/deps/crate.rlib": hashlib.sha256(b"archive").hexdigest()},
+                {
+                    "debug/deps/crate.rlib": hashlib.sha256(b"archive").hexdigest(),
+                    "debug/deps/crate.rmeta": hashlib.sha256(b"metadata").hexdigest(),
+                    "debug/deps/crate.d": hashlib.sha256(b"dependencies").hexdigest(),
+                },
             )
         retained = json.loads((self.root / "results.json").read_text())
         self.assertEqual(retained[-1]["stats"], {"stats": {"cache_write_errors": 7}})
         self.assertNotIn("client_tree", retained[-1])
 
     def test_invalid_probe_restores_source_even_when_command_fails(self) -> None:
-        probe = CompilerProbe(self.fixture)
+        probe = CompilerProbe(self._fixture())
         with (
             patch.object(probe, "run", side_effect=RuntimeError("command failed")),
             self.assertRaises(RuntimeError),
@@ -509,6 +519,10 @@ class ProtectedClientTests(unittest.TestCase):
 
     def test_completion_follows_reader_verification_and_cleanup(self) -> None:
         self._run()
+        observation = json.loads((self.evidence / "reader-store-observation.json").read_bytes())
+        self.assertEqual((observation["warm_hits"], observation["warm_misses"]), (33, 0))
+        self.assertEqual((observation["miss_hits"], observation["misses"]), (0, 33))
+        self.assertEqual((observation["cache_writes"], observation["cache_write_errors"]), (0, 33))
         self.assertTrue(self.completion.is_file())
         self._assert_cleanup()
 

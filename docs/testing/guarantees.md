@@ -257,7 +257,9 @@ checking that the server consumes real input through 999 ms after acceptance. At
 poll turn must release the slot and close the original descriptor. The Unix peer must then read EOF
 without another server turn. The two-second guard bounds the test, not service latency. The
 [protected diagnosis](../../crates/kuna-server/src/server/native_tests/workers/operator/protected.rs)
-is opt-in, not part of `native`.
+is opt-in, not part of `native`. It checks a complete authenticated response with all eight credits
+held (C) and during drain with a setup job held (D). For all 16 data slots occupied with credits
+free, run `test_saturated_operator_authentication_and_healthy_reuse` in `qualify transport`.
 
 [Seeded checks](../../crates/kuna-server/src/simulation/seeded.rs) compare independent values and
 owners, require named overlaps during exploration and bound settlement.
@@ -278,9 +280,9 @@ exhaustion or a restorable process image.
   sockets and the actual listening processes. They need an authorized isolated environment, not just
   rendered configuration.
 - The [installed trial](../../tests/test_installed_package.py) checks the running binary, settings,
-  roles, saturation, restart, failed starts, same-artifact replacement and removal. **Gap:**
-  `check_routes` checks denied PUT status before `check_access` writes the same payload. The later
-  value alone can't rule out a side effect of the denied PUT.
+  roles, saturation, restart, failed starts, same-artifact replacement and removal. `check_routes`
+  compares file names and digests after each denied PUT, before the writer publishes different
+  bytes. This detects a changed store, not whether a request reached the backend.
 - The [boot observer](../../tests/test_installed_boot.py) checks a new boot, retained contents,
   conflicting endpoints and retirement. Manual restart isn't reboot. Replacing the same artifact
   isn't cross-version rollback.
@@ -304,9 +306,10 @@ including the verifier. [Offline controls](../../tests/offline/test_benchmark_ca
 fifth offer with four outstanding and a final CPU breach. They don't measure service.
 
 The [consumer](../../tests/kuna_tooling/benchmark/capacity/fixture.py) times scheduled operations
-from the slot, including preparation. Auxiliary requests start timing after preparation. For a p99
-change, check the exact sorted rank as well as an over-limit value. Out of 400 PUTs the fourth
-slowest decides, not the slowest.
+from the slot, including preparation. Auxiliary requests start timing after preparation. The offline
+checks vary how many requests exceed the limit by 1 ms. The fourth slowest of 400 PUTs and eighth
+slowest of 800 GETs decide. Separate controls lower free space by one byte or one inode at the
+population and steady floors.
 
 **Diagnostics.** [HTTP measurements](measurements.md#http-workloads) compare closed-loop work.
 [Dispatch](../../tests/kuna_tooling/benchmark/campaign.py) and the
@@ -314,17 +317,17 @@ slowest decides, not the slowest.
 [Offline checks](../../tests/offline/test_benchmark.py) challenge missing work and inspection
 counts. [Outcome tests](../../tests/offline/test_benchmark_evidence.py) distinguish partial pressure
 progress from healthy service. Check the producer and checker separately: a 128-operation PUT window
-over 16 keys must count 112 repeats even when all requests succeed. A
-[paired recovery comparison](../../tests/kuna_tooling/benchmark/recovery.py) asks about startup and
-misses on pre-read files. None of these establishes sustained latency.
+over 16 keys must count 112 repeats even when all requests succeed. None of these establishes
+sustained latency.
 
 **Compiler interoperability.** The [writer journey](../../tests/kuna_tooling/client/journey.py),
 [compiler probe](../../tests/kuna_tooling/client/compiler_probe.py),
 [upload interruption](../../tests/kuna_tooling/trace_proxy.py) and
 [protected client](../../tests/kuna_tooling/protected_client.py) need the released tools. The
 [observer](../../tests/kuna_tooling/client/evidence.py) checks outputs against uncached references,
-startup traffic, hits, repair and read-only behavior. **Gap:** `verify_reader` checks warm hits but
-not independently that warm misses are zero.
+startup traffic, hits, repair and read-only behavior. `verify_reader` rejects even one miss
+alongside 33 warm hits. The protected client saves the checked counts in
+`reader-store-observation.json` after comparing the store across reader retirement.
 [Client evidence tests](../../tests/offline/test_client_evidence.py) aren't compiler runs. Hits
 don't establish a faster build or the
 [whole-build outage allowance](client-qualification.md#whole-build-outage-qualification).
@@ -338,9 +341,10 @@ don't establish a faster build or the
   checks, `test_failure_cannot_complete_and_retains_command_observations` substitutes a child that
   exits 17 and checks the log, failed phase, overall status and absence of later work. The
   [outer checker](../../tests/kuna_tooling/verify_evidence.py) checks phase and input agreement.
-  [Evidence controls](../../tests/offline/test_evidence.py) reject missing or mismatched work.
-  [File controls](../../tests/offline/test_evidence_files.py) check bounded reads of stationary
-  files.
+  [Evidence controls](../../tests/offline/test_evidence.py) reject missing or mismatched work. Both
+  offline tests use [one phase inventory](../../tests/offline/evidence_fixture.py) independent of
+  the runner and checker. [File controls](../../tests/offline/test_evidence_files.py) check bounded
+  reads of stationary files.
 - [Resource tests](../../tests/offline/test_resources.py),
   [daemon tests](../../tests/offline/test_server_fixture.py) and
   [proxy cases](../../tests/test_trace_proxy.py) check failure paths. For example, an inspection

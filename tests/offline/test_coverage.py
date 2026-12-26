@@ -192,6 +192,13 @@ class CoverageTests(unittest.TestCase):
         report = {"meta": {"branch_coverage": True}, "files": files}
         check_python_report(report)
 
+        # A valid JSON report alone cannot certify the HTML reports.
+        run = CoverageRun(self.root, self.output)
+        (self.output / "python").mkdir()
+        (self.output / "python/coverage.json").write_text(json.dumps(report))
+        with patch.object(run, "command"), self.assertRaisesRegex(ValueError, "missing coverage"):
+            run.reports()
+
         with self.assertRaises(ValueError):
             check_python_report({"meta": {"branch_coverage": False}, "files": files})
         files["tests/kuna_tooling/verify_evidence.py"] = {"executed_lines": []}
@@ -252,25 +259,6 @@ class CoverageTests(unittest.TestCase):
         ):
             with self.subTest(included=path):
                 self.assertIsNone(exclusion_pattern.search("/checkout/" + path))
-
-    def test_missing_html_report_fails_collection(self) -> None:
-        run = CoverageRun(self.root, self.output)
-        python_report_dir = self.output / "python"
-        python_report_dir.mkdir()
-        (python_report_dir / "coverage.json").write_text(
-            json.dumps(
-                {
-                    "meta": {"branch_coverage": True},
-                    "files": {
-                        f"tests/kuna_tooling/{name}.py": {"executed_lines": [1]}
-                        for name in ("verify_evidence", "run", "coverage_run")
-                    },
-                }
-            )
-        )
-
-        with patch.object(run, "command"), self.assertRaisesRegex(ValueError, "missing coverage"):
-            run.reports()
 
     def test_coverage_selects_native_and_discovers_root_and_offline_tests(self) -> None:
         run = CoverageRun(self.root, self.output)
@@ -341,34 +329,29 @@ class CoverageTests(unittest.TestCase):
             discovered.stdout.splitlines(), ["test_server", "offline.test_observer"]
         )
 
-    def test_command_failure_keeps_log_and_failed_phase(self) -> None:
-        run = CoverageRun(self.root, self.output)
-        with (
-            redirect_stdout(io.StringIO()) as console,
-            self.assertRaises(subprocess.CalledProcessError),
-        ):
-            run.command(
-                "broken", [sys.executable, "-c", "print('failure detail'); raise SystemExit(7)"]
-            )
+    def test_command_failure_keeps_log_and_exit_even_with_broken_progress(self) -> None:
+        command = [sys.executable, "-c", "print('failure detail'); raise SystemExit(7)"]
+        for progress_error in (None, BrokenPipeError()):
+            with self.subTest(progress_error=progress_error):
+                output = self.output / ("closed" if progress_error else "open")
+                output.mkdir()
+                run = CoverageRun(self.root, output)
+                with (
+                    redirect_stdout(io.StringIO()) as console,
+                    patch.object(console, "flush", side_effect=[None, progress_error]) as flush,
+                    self.assertRaises(subprocess.CalledProcessError) as failure,
+                ):
+                    run.command("broken", command)
 
-        summary = object_record(json.loads((self.output / "summary.json").read_text()))
-        self.assertEqual(summary["status"], "running")
-        self.assertEqual(run.summary["phases"][0]["status"], "failed")
-        self.assertEqual((self.output / "broken.log").read_bytes(), b"failure detail\n")
-        running, failed = console.getvalue().splitlines()
-        self.assertEqual(running, f"running  broken  {self.output / 'broken.log'}")
-        self.assertRegex(failed, r"^failed   broken  \d+\.\d{3}s$")
-
-    def test_closed_progress_pipe_cannot_replace_the_failed_command(self) -> None:
-        run = CoverageRun(self.root, self.output)
-        with (
-            redirect_stdout(io.StringIO()) as console,
-            patch.object(console, "flush", side_effect=[None, BrokenPipeError()]),
-            self.assertRaises(subprocess.CalledProcessError) as failure,
-        ):
-            run.command("broken", [sys.executable, "-c", "raise SystemExit(7)"])
-        self.assertEqual(failure.exception.returncode, 7)
-        self.assertEqual(run.summary["phases"][0]["status"], "failed")
+                self.assertEqual(failure.exception.returncode, 7)
+                self.assertEqual(flush.call_count, 2)
+                summary = object_record(json.loads((output / "summary.json").read_text()))
+                self.assertEqual(summary["status"], "running")
+                self.assertEqual(run.summary["phases"][0]["status"], "failed")
+                self.assertEqual((output / "broken.log").read_bytes(), b"failure detail\n")
+                running, failed = console.getvalue().splitlines()
+                self.assertEqual(running, f"running  broken  {output / 'broken.log'}")
+                self.assertRegex(failed, r"^failed   broken  \d+\.\d{3}s$")
 
     def test_cli_prints_report_locations_separately_from_captured_output(self) -> None:
         def collect(run: CoverageRun) -> None:

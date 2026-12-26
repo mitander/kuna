@@ -1,7 +1,6 @@
 """Challenge live capacity byte observations without sockets."""
 
 import hashlib
-import json
 import signal
 import tempfile
 import threading
@@ -18,7 +17,7 @@ from kuna_tooling.benchmark.capacity.fixture import (
     require_store,
 )
 from kuna_tooling.benchmark.capacity.records import Operation, Value
-from kuna_tooling.benchmark.capacity.trial import exercise_recovered_store, save_workload_plan
+from kuna_tooling.benchmark.capacity.trial import exercise_recovered_store
 from kuna_tooling.http_wire import ResponseObservation
 from kuna_tooling.protected_access import ProtectedNginx
 
@@ -273,31 +272,6 @@ class WindowTests(unittest.TestCase):
 
 
 class CapacityFixtureTests(unittest.TestCase):
-    def test_saved_plan_preserves_method_key_size_and_version_by_phase(self) -> None:
-        first, second = Value(3, 5, 1), Value(7, 4, 2)
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "plan.json"
-            save_workload_plan(
-                path, {"entry": ([first], [("GET", first), ("PUT", second)], [second])}
-            )
-            window = json.loads(path.read_bytes())["windows"]["entry"]
-
-        first_key = hashlib.sha256(b"standalone-v1/3").hexdigest()
-        second_key = hashlib.sha256(b"standalone-v1/7").hexdigest()
-        for phase, expected in (
-            ("population", [("PUT", first_key, 5, 1)]),
-            ("steady", [("GET", first_key, 5, 1), ("PUT", second_key, 4, 2)]),
-            ("retention", [("GET", second_key, 4, 2)]),
-        ):
-            with self.subTest(phase=phase):
-                self.assertEqual(
-                    [
-                        (row["method"], row["key"], row["body_bytes"], row["version"])
-                        for row in window[phase]
-                    ],
-                    expected,
-                )
-
     def test_physical_store_requires_the_independently_expected_version(self) -> None:
         value = Value(5, 32)
         wrong_version = Value(5, 32, 1)

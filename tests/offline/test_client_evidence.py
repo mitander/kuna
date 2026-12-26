@@ -18,11 +18,11 @@ from kuna_tooling.evidence_json import object_record
 from offline.import_isolation import assert_import_isolated
 
 
-def _build_counts(hits: int, errors: int = 0) -> dict[str, object]:
+def _counts(hits: int, misses: int, writes: int, errors: int) -> dict[str, object]:
     return {
         "cache_hits": {"counts": {"Rust": hits}},
-        "cache_misses": {"counts": {"Rust": 33 - hits}},
-        "cache_writes": 33 - hits - errors,
+        "cache_misses": {"counts": {"Rust": misses}},
+        "cache_writes": writes,
         "cache_write_errors": errors,
     }
 
@@ -42,7 +42,7 @@ def build(name: str, *, worker: str = "a", hits: int = 0, errors: int = 0) -> di
             )
             for index in range(count)
         },
-        "stats": {"stats": _build_counts(hits, errors)},
+        "stats": {"stats": _counts(hits, 33 - hits, 33 - hits - errors, errors)},
     }
 
 
@@ -98,14 +98,7 @@ def writer_fault_history() -> tuple[list[dict[str, object]], ProbeResult]:
         probes[name] = {
             "name": name,
             **deepcopy(uncached_reference),
-            "stats": {
-                "stats": {
-                    "cache_hits": {"counts": {"Rust": hits}},
-                    "cache_write_errors": write_errors,
-                    "cache_misses": {"counts": {"Rust": misses}},
-                    "cache_writes": writes,
-                }
-            },
+            "stats": {"stats": _counts(hits, misses, writes, write_errors)},
         }
     probes["invalid-source"].update(
         exit_code=1, artifact_sha256=None, artifact_manifest={"cache_probe.d": "d" * 64}
@@ -203,7 +196,7 @@ class ClientObservationTests(unittest.TestCase):
         for index in range(1, 5):
             for change in (
                 # Separate wrong reuse with balanced totals from missing or extra compilations.
-                _build_counts(hits=1),
+                _counts(hits=1, misses=32, writes=32, errors=0),
                 {"cache_misses": {"counts": {"Rust": 1}}, "cache_writes": 1},
                 {"cache_hits": {"counts": {"Rust": 1}}},
                 {"cache_write_errors": 1},
@@ -421,6 +414,13 @@ class ClientObservationTests(unittest.TestCase):
             trace = [fault, miss, publication, {**warm, **change}]
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "archive"):
                 verify_faults(records, reference, trace, b"E0425")
+
+    def test_full_warm_hits_do_not_excuse_an_extra_reader_miss(self) -> None:
+        records = reader_builds()
+        warm = object_record(object_record(records[0]["stats"])["stats"])
+        warm["cache_misses"] = {"counts": {"Rust": 1}}
+        with self.assertRaisesRegex(ValueError, "read-only counters"):
+            verify_reader(records, build("writer-reference"))
 
     def test_reader_exception_does_not_relax_writers_or_allow_changed_artifacts(self) -> None:
         records = reader_builds()

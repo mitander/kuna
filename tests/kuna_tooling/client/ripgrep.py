@@ -9,10 +9,9 @@ import hashlib
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Literal, overload
 
 from kuna_tooling.client.fixture import ClientFixture
-from kuna_tooling.client.records import BuildResult, CachedBuildResult
+from kuna_tooling.client.records import BuildResult
 
 BUILD_JOBS = 4
 
@@ -56,19 +55,7 @@ class RipgrepWorkload:
             raise RuntimeError(f"{name}: wrong executable output: {result.stdout!r}")
         return hashlib.sha256(executable.read_bytes()).hexdigest()
 
-    @overload
-    def build(
-        self, name: str, *, cached: Literal[True] = True, rustflags: str | None = None
-    ) -> CachedBuildResult: ...
-
-    @overload
-    def build(
-        self, name: str, *, cached: Literal[False], rustflags: str | None = None
-    ) -> BuildResult: ...
-
-    def build(
-        self, name: str, *, cached: bool = True, rustflags: str | None = None
-    ) -> BuildResult | CachedBuildResult:
+    def build(self, name: str, *, cached: bool = True, rustflags: str | None = None) -> BuildResult:
         fixture = self.fixture
         target_root = fixture.work / "target"
         if target_root.exists():

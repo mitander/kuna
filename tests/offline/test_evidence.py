@@ -6,23 +6,22 @@ from copy import deepcopy
 
 import test_protected_access
 from kuna_tooling.evidence_json import array, object_record
+from kuna_tooling.run import Suite
 from kuna_tooling.source import source_manifest
 from kuna_tooling.verify_evidence import verify_assembled_data
 
-from offline.evidence_fixture import EvidenceFixture, sha256
+from offline.evidence_fixture import COMMON_PHASES, SUITE_PHASES, EvidenceFixture, sha256
 from offline.import_isolation import assert_import_isolated
 
 
 class AssembledEvidenceTests(EvidenceFixture):
-    def assembled(self, suite: str | None) -> None:
+    def assembled(self, suite: Suite | None) -> None:
         for suite_name in ("client", "bench", "protected"):
             suite_artifacts = self.artifacts / suite_name
             if suite_artifacts.exists():
                 shutil.rmtree(suite_artifacts)
 
-        phase_names = ["setup", "ci", "native", "replay", "replay-again", "versions"]
         if suite in ("transport", "protected"):
-            phase_names.append("protected-transport")
             cases = test_protected_access.ProtectedAccessTests
             for case in unittest.defaultTestLoader.getTestCaseNames(cases):
                 name = f"ProtectedAccessTests.{case}"
@@ -36,45 +35,28 @@ class AssembledEvidenceTests(EvidenceFixture):
                         "proxy_sha256": sha256(b"nginx"),
                     },
                 )
-        if suite not in (None, "transport"):
-            if suite == "client":
-                phase_names += [
-                    "client-clone",
-                    "client-identity",
-                    "client-prepare",
-                    "client-journey",
-                ]
-                # No replica of client semantics. Its live entry point owns those checks.
-                self.write_identity("client/client-identity.json", {"profile": "pinned client"})
-                self.write_json("client/client-completed.json", {"completed": True})
-            elif suite == "protected":
-                phase_names += [
-                    "client-clone",
-                    "client-identity",
-                    "client-prepare",
-                    "protected-client",
-                ]
-                self.write_identity(
-                    "protected/client/identity.json",
-                    {
-                        "transport": "nginx-tls-unix",
-                        "nginx_sha256": sha256(b"nginx"),
-                        "config_sha256": sha256(self.inputs["config/protected.nginx.conf"]),
-                        "verifier_config_sha256": sha256(self.inputs["config/verifier.conf"]),
-                    },
-                )
-                self.write_json("protected/client/completed.json", {"completed": True})
-            elif suite == "bench":
-                self.write_identity("bench/benchmark-identity.json", {"repetitions": 1})
-                self.write_json(
-                    "bench/benchmark-completed.json", {"completed": True, "repetitions": 1}
-                )
-                phase_names += ["benchmark"]
-            else:
-                self.fail("unknown fixture suite")
+
+        # Only the live entry points check the workload itself.
+        if suite == "client":
+            self.write_identity("client/client-identity.json", {"profile": "pinned client"})
+            self.write_json("client/client-completed.json", {"completed": True})
+        elif suite == "protected":
+            self.write_identity(
+                "protected/client/identity.json",
+                {
+                    "transport": "nginx-tls-unix",
+                    "nginx_sha256": sha256(b"nginx"),
+                    "config_sha256": sha256(self.inputs["config/protected.nginx.conf"]),
+                    "verifier_config_sha256": sha256(self.inputs["config/verifier.conf"]),
+                },
+            )
+            self.write_json("protected/client/completed.json", {"completed": True})
+        elif suite == "bench":
+            self.write_identity("bench/benchmark-identity.json", {"repetitions": 1})
+            self.write_json("bench/benchmark-completed.json", {"completed": True, "repetitions": 1})
 
         phase_records: list[dict[str, object]] = []
-        for phase_name in phase_names:
+        for phase_name in (*COMMON_PHASES, *SUITE_PHASES[suite]):
             log_path = f"{phase_name}.log"
             record: dict[str, object] = {"name": phase_name, "status": "passed", "log": log_path}
             if phase_name in ("replay", "replay-again"):
@@ -114,11 +96,12 @@ class AssembledEvidenceTests(EvidenceFixture):
                 self.assembled(suite)
                 self.verify()
 
-        for suite, diagnostic_path, completion_path in (
+        completions: tuple[tuple[Suite, str, str], ...] = (
             ("client", "results.json", "client-completed.json"),
             ("bench", "bench-repeat-0/benchmark.json", "benchmark-completed.json"),
             ("protected", "client/results.json", "client/completed.json"),
-        ):
+        )
+        for suite, diagnostic_path, completion_path in completions:
             with self.subTest(suite=suite, completion_path=completion_path):
                 self.assembled(suite)
                 self.write_bytes(
@@ -261,6 +244,17 @@ class AssembledEvidenceTests(EvidenceFixture):
         with self.assertRaisesRegex(ValueError, "executable digest differs"):
             self.verify()
 
+    def test_oversized_executable_and_manifest_fail_before_digest_checks(self) -> None:
+        self.assembled(None)
+        for name, limit_mib in (("kuna", 128), ("source-sha256.txt", 4)):
+            path = self.artifacts / name
+            original = path.read_bytes()
+            with path.open("wb") as stream:
+                stream.truncate(limit_mib * 1024**2 + 1)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "exceeds byte bound"):
+                self.verify()
+            path.write_bytes(original)
+
     def test_product_inputs_ignore_nonpackages_but_require_each_packages_source(self) -> None:
         self.assembled(None)
         crates = self.source_root / "crates"
@@ -382,13 +376,14 @@ class AssembledEvidenceTests(EvidenceFixture):
         self.verify()
 
     def test_completion_and_measurement_identity_cannot_be_forged_by_labels(self) -> None:
-        for suite, name, fields in (
+        corruptions: tuple[tuple[Suite, str, dict[str, object]], ...] = (
             ("client", "client-completed.json", {"completed": False}),
             ("client", "client-identity.json", {"configuration_sha256": "0" * 64}),
             ("client", "client-identity.json", {"binary_sha256": "f" * 64}),
             ("bench", "benchmark-completed.json", {"repetitions": 2}),
             ("bench", "benchmark-identity.json", {"binary_sha256": "f" * 64}),
-        ):
+        )
+        for suite, name, fields in corruptions:
             artifact_path = f"{suite}/{name}"
             with self.subTest(artifact_path=artifact_path, fields=fields):
                 self.assembled(suite)

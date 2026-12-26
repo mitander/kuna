@@ -73,13 +73,6 @@ def benchmark(evidence: Path) -> list[WorkloadResult | InspectionPairResult]:
     results: list[WorkloadResult | InspectionPairResult] = []
     with FixtureResources() as resources:
         root = resources.directory(prefix="kuna-bench-transfer-")
-        window_plan = [
-            (size_bytes, concurrency, operation_count, method)
-            for size_bytes, operation_count in ((4096, 64), (1048576, 32), (8388608, 16))
-            for concurrency in (1, 8)
-            for method in ("PUT", "GET")
-        ]
-
         daemon = start_daemon(resources, root, disk_bytes_max=TRANSFER_QUOTA_BYTES)
         if daemon.process is None:
             raise RuntimeError("benchmark daemon did not start")
@@ -87,29 +80,40 @@ def benchmark(evidence: Path) -> list[WorkloadResult | InspectionPairResult]:
         initial_capture = capture(daemon.port)
         write_json(evidence / "bench-initial-capture-False.json", initial_capture)
 
-        for size_bytes, concurrency, operation_count, method in window_plan:
+        port, pid = daemon.port, daemon.process.pid
+
+        def healthy(
+            method: str,
+            size_bytes: int,
+            concurrency: int,
+            operations: int,
+            *,
+            key_count: int | None = None,
+            cold_pages_root: Path | None = None,
+        ) -> None:
             result = workload(
-                daemon.port, daemon.process.pid, size_bytes, concurrency, operation_count, method
+                port,
+                pid,
+                size_bytes,
+                concurrency,
+                operations,
+                method,
+                key_count=key_count,
+                cold_pages_root=cold_pages_root,
             )
-            if result["successful"] != operation_count:
-                raise RuntimeError("benchmark did not make expected healthy progress")
+            if result["successful"] != operations:
+                raise RuntimeError(
+                    f"incomplete healthy window: {method} {size_bytes} bytes at {concurrency}"
+                )
             results.append(result)
 
-        for method, operation_count in (("PUT", 128), ("GET", 128)):
-            result = workload(
-                daemon.port, daemon.process.pid, 65536, 8, operation_count, method, key_count=16
-            )
-            if result["successful"] != operation_count:
-                raise RuntimeError("reuse benchmark did not make healthy progress")
-            results.append(result)
-
-        cold_reads = 16
-        result = workload(
-            daemon.port, daemon.process.pid, 1048576, 1, cold_reads, "GET", cold_pages_root=root
-        )
-        if result["successful"] != cold_reads:
-            raise RuntimeError("cold-advised benchmark did not make healthy progress")
-        results.append(result)
+        for size_bytes, operations in ((4096, 64), (1048576, 32), (8388608, 16)):
+            for concurrency in (1, 8):
+                healthy("PUT", size_bytes, concurrency, operations)
+                healthy("GET", size_bytes, concurrency, operations)
+        healthy("PUT", 65536, 8, 128, key_count=16)
+        healthy("GET", 65536, 8, 128, key_count=16)
+        healthy("GET", 1048576, 1, 16, cold_pages_root=root)
 
         final_capture = capture(daemon.port)
         write_json(evidence / "bench-capture-False.json", final_capture)

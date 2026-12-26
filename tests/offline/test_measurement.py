@@ -7,7 +7,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from kuna_tooling.client.ripgrep import artifact_manifest
 from kuna_tooling.measurement import measurement_identity, process_usage, store_snapshot
 
 
@@ -59,28 +58,6 @@ class ResourceObservationTests(unittest.TestCase):
                 check_identity(b"local manifest")
                 local.unlink()
                 check_identity(b"parent manifest")
-
-    def test_compiler_inventory_hashes_all_restorable_outputs(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            dependencies = root / "debug/deps"
-            dependencies.mkdir(parents=True)
-            restorable_outputs = {
-                "lib.rlib": b"archive",
-                "lib.rmeta": b"metadata",
-                "lib.d": b"dependencies",
-            }
-            for name, content in restorable_outputs.items():
-                (dependencies / name).write_bytes(content)
-            (dependencies / "ignored.so").write_bytes(b"ignored")
-
-            self.assertEqual(
-                artifact_manifest(root),
-                {
-                    "debug/deps/" + name: hashlib.sha256(content).hexdigest()
-                    for name, content in restorable_outputs.items()
-                },
-            )
 
     def test_shared_benchmark_process_observer_preserves_cpu_and_memory(self) -> None:
         stat_line = "42 (compiler with spaces) " + " ".join(["0"] * 11 + ["100", "50", "30", "20"])

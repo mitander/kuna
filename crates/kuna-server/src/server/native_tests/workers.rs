@@ -34,11 +34,15 @@ struct Gate {
 
 impl Gate {
     fn hold(&self) {
+        self.hold_for(WAIT);
+    }
+
+    fn hold_for(&self, timeout: Duration) {
         self.entered.store(true, Ordering::Release);
         let released = self.released.lock().unwrap();
         let (released, _) = self
             .wake
-            .wait_timeout_while(released, WAIT, |released| !*released)
+            .wait_timeout_while(released, timeout, |released| !*released)
             .unwrap();
         assert!(*released, "test must release held native I/O");
     }
@@ -763,10 +767,28 @@ fn native_worker_close_holds_pin_and_credit_before_and_after_physical_closure() 
 #[test]
 #[ignore = "real worker drain and store retention: cargo xtask native"]
 fn native_worker_drain_waits_for_owned_io_then_settles_closes_and_joins() {
+    check_drain(|path| {
+        let mut operator = std::os::unix::net::UnixStream::connect(path).unwrap();
+        operator
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        operator
+            .write_all(b"GET /_inspect HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut bytes = Vec::new();
+        operator.read_to_end(&mut bytes).unwrap();
+        assert!(bytes.starts_with(b"HTTP/1.1 200 "));
+        let head_bytes = protocol::complete_head_bytes(&bytes).unwrap();
+        serde_json::from_slice(&bytes[head_bytes..]).unwrap()
+    });
+}
+
+fn check_drain(inspect: impl FnOnce(&std::path::Path) -> serde_json::Value) {
     let gate = Arc::new(Gate::default());
     let held = Arc::clone(&gate);
     let mut poller = PollFixture::new(Controls {
-        after_started: Some(Arc::new(move |_| held.hold())),
+        // Allow one wait for entry, one for protected inspection and one for helper cleanup.
+        after_started: Some(Arc::new(move |_| held.hold_for(3 * WAIT))),
         ..Controls::default()
     });
     let release = Release(Arc::clone(&gate));
@@ -791,18 +813,7 @@ fn native_worker_drain_waits_for_owned_io_then_settles_closes_and_joins() {
         );
         assert!(matches!(Files::open(&path), Err(files::Error::Io)));
 
-        let mut operator = std::os::unix::net::UnixStream::connect(&operator_path).unwrap();
-        operator
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        operator
-            .write_all(b"GET /_inspect HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .unwrap();
-        let mut bytes = Vec::new();
-        operator.read_to_end(&mut bytes).unwrap();
-        assert!(bytes.starts_with(b"HTTP/1.1 200 "));
-        let head_bytes = protocol::complete_head_bytes(&bytes).unwrap();
-        let view: serde_json::Value = serde_json::from_slice(&bytes[head_bytes..]).unwrap();
+        let view = inspect(&operator_path);
         assert_eq!(view["readiness"], "draining");
         assert_eq!(view["data_admission_open"], false);
         assert_eq!(view["engine"]["available"], 7);

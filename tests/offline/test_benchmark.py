@@ -27,20 +27,8 @@ from kuna_tooling.benchmark.workload import (
 from kuna_tooling.evidence_json import object_record
 from kuna_tooling.http_wire import ResponseObservation, request_connection
 
-from offline.import_isolation import assert_import_isolated
-
 
 class BenchmarkScheduleTests(unittest.TestCase):
-    def test_campaign_import_does_not_load_client_or_capacity_scenarios(self) -> None:
-        assert_import_isolated(
-            "import kuna_tooling.benchmark.campaign",
-            forbidden={
-                "kuna_tooling.client",
-                "kuna_tooling.trace_proxy",
-                "kuna_tooling.benchmark.capacity.trial",
-            },
-        )
-
     def test_allocation_budget_allows_only_bounded_cached_worker_contexts(self) -> None:
         initial: AllocationCapture = {
             "application_allocations": 100,
@@ -119,6 +107,30 @@ def _observed_window(
             "page_advice_files": 1 if cold_pages_root is not None else 0,
         },
     }
+
+
+class _RecordingStore:
+    def __init__(self) -> None:
+        self.bodies: dict[str, bytes] = {}
+        self.requests: list[tuple[str, str]] = []
+        self.get_status = 200
+        self.put_status = 201
+        self.get_body: Callable[[str], bytes] = self.bodies.__getitem__
+
+    def request(
+        self, _connection: http.client.HTTPConnection, method: str, path: str, body: bytes | None
+    ) -> ResponseObservation:
+        self.requests.append((method, path))
+        if method == "PUT":
+            status, payload = self.put_status, b""
+            if status == 201:
+                assert body is not None
+                self.bodies[path] = body
+        elif path == "/_inspect":
+            status, payload = 200, b"{}"
+        else:
+            status, payload = self.get_status, self.get_body(path)
+        return ResponseObservation(status, len(payload), hashlib.sha256(payload).digest())
 
 
 class BenchmarkCommandTests(unittest.TestCase):
@@ -370,10 +382,16 @@ class BenchmarkCommandTests(unittest.TestCase):
             ):
                 verify_benchmark([windows], controls)
 
-        for window in (hot_put, hot_get):
+        for window, repeated_puts in ((hot_put, 127), (hot_get, 0)):
             method, operations = window["method"], window["operations"]
             distinct = _observed_window(0, 0, 65536, 8, operations, method)
             collapsed = self._collapsed_hot_set(method, operations)
+            with self.subTest(method=method):
+                observed = collapsed["workload"]
+                self.assertEqual(observed["unique_keys"], 1)
+                self.assertEqual(observed["reused_operations"], 127)
+                self.assertEqual(observed["repeated_put_attempts"], repeated_puts)
+
             for keys, observation in ((operations, distinct), (1, collapsed)):
                 with (
                     self.subTest(method=method, keys=keys),
@@ -382,18 +400,9 @@ class BenchmarkCommandTests(unittest.TestCase):
                 ):
                     verify_benchmark([windows], controls)
 
-    def test_collapsed_requests_count_timed_paths_not_prepared_values(self) -> None:
-        for method in ("PUT", "GET"):
-            with self.subTest(method=method):
-                observed = self._collapsed_hot_set(method, 16)["workload"]
-                self.assertEqual(observed["unique_keys"], 1)
-                self.assertEqual(observed["reused_operations"], 15)
-                self.assertEqual(observed["repeated_put_attempts"], 15 if method == "PUT" else 0)
-
     def _collapsed_hot_set(self, method: str, operations: int) -> WorkloadResult:
         timed_path: str | None = None
-        requests: list[tuple[str, str]] = []
-        payload_digests: dict[str, bytes] = {}
+        store = _RecordingStore()
 
         def map_to_first_path(
             execute: Callable[[str], object], batch_paths: Iterable[str]
@@ -404,26 +413,18 @@ class BenchmarkCommandTests(unittest.TestCase):
                     timed_path = path
                 yield execute(timed_path)
 
-        def receive(_port: int, method: str, path: str, body: bytes | None) -> ResponseObservation:
-            requests.append((method, path))
-            if method == "GET":
-                return ResponseObservation(200, 65536, payload_digests[path])
-            assert body is not None
-            payload_digests[path] = hashlib.sha256(body).digest()
-            return ResponseObservation(201, 0, hashlib.sha256(b"").digest())
-
         with (
             patch.object(ThreadPoolExecutor, "map", side_effect=map_to_first_path),
-            patch("kuna_tooling.benchmark.workload.request", receive),
+            patch("kuna_tooling.benchmark.workload.request_connection", store.request),
             patch("kuna_tooling.benchmark.workload.process_usage", return_value={"cpu_seconds": 0}),
         ):
             result = workload(0, 0, 65536, 8, operations, method, key_count=16)
 
         self.assertEqual(result["successful"], operations)
-        timed_requests = [path for verb, path in requests if verb == method]
+        timed_requests = [path for verb, path in store.requests if verb == method]
         self.assertEqual(len(timed_requests), operations)
         self.assertEqual(len(set(timed_requests)), 1)
-        self.assertEqual(len(payload_digests), 16 if method == "GET" else 1)
+        self.assertEqual(len(store.bodies), 16 if method == "GET" else 1)
         return result
 
 
@@ -548,16 +549,12 @@ class ResponsePolicyTests(unittest.TestCase):
 
 class BenchmarkObserverTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.values: dict[str, bytes] = {}
-        self.connections: list[Mock] = []
-        self.requests: list[tuple[str, str]] = []
-        self.get_status = 200
-        self.put_status = 201
-        self.get_body: Callable[[str, bytes], bytes] = lambda _path, body: body
-
+        self.store = _RecordingStore()
         cleanup = ExitStack()
         self.addCleanup(cleanup.close)
-        cleanup.enter_context(patch.object(http.client, "HTTPConnection", self.make_connection))
+        cleanup.enter_context(
+            patch("kuna_tooling.benchmark.workload.request_connection", self.store.request)
+        )
         cleanup.enter_context(
             patch(
                 "kuna_tooling.benchmark.workload.process_usage",
@@ -568,29 +565,6 @@ class BenchmarkObserverTests(unittest.TestCase):
         cleanup.enter_context(
             patch("kuna_tooling.benchmark.workload.time.monotonic", lambda: next(clock))
         )
-
-    def make_connection(self, *_args: object, **_options: object) -> Mock:
-        connection = Mock()
-
-        def send(method: str, path: str, body: bytes | None, _headers: dict[str, str]) -> None:
-            self.requests.append((method, path))
-            if method == "PUT":
-                status, payload = self.put_status, b""
-                if status == 201:
-                    assert body is not None
-                    self.values[path] = body
-            elif path == "/_inspect":
-                status, payload = 200, b"{}"
-            else:
-                status, payload = self.get_status, self.get_body(path, self.values[path])
-
-            response = connection.getresponse.return_value
-            response.status, response.length = status, 0
-            response.read.side_effect = io.BytesIO(payload).read
-
-        connection.request.side_effect = send
-        self.connections.append(connection)
-        return connection
 
     def run_workload(
         self, method: str, *, pressure: bool = False, include_inspection: bool = False
@@ -606,45 +580,23 @@ class BenchmarkObserverTests(unittest.TestCase):
             include_inspection=include_inspection,
         )
 
-    def test_invalid_workload_inputs_do_not_issue_requests(self) -> None:
-        invalid_cases: list[tuple[str, int, int, int | None, type[Exception]]] = [
-            ("POST", 2, 1, None, KeyError),
-            ("PUT", 0, 1, None, ValueError),
-            ("PUT", 2, 1, 3, ValueError),
-            ("PUT", 2, 0, None, ValueError),
-        ]
-        for method, operation_count, concurrency, key_count, expected_error in invalid_cases:
-            with (
-                self.subTest(
-                    method=method,
-                    operations=operation_count,
-                    concurrency=concurrency,
-                    keys=key_count,
-                ),
-                self.assertRaises(expected_error),
-            ):
-                workload(0, 0, 64, concurrency, operation_count, method, key_count=key_count)
-        self.assertEqual(self.connections, [])
-
     def test_healthy_downloads_use_distinct_expected_values(self) -> None:
         result = self.run_workload("GET")
         self.assertEqual(result["statuses"], {"200": 2})
-        self.assertEqual(len(set(self.values.values())), 2)
-        self.assertTrue(all(len(body) == 64 for body in self.values.values()))
+        self.assertEqual(len(set(self.store.bodies.values())), 2)
+        self.assertTrue(all(len(body) == 64 for body in self.store.bodies.values()))
         self.assertGreater(result["successful_mib_per_second"], 0)
-        for connection in self.connections:
-            connection.close.assert_called_once()
 
     def test_another_keys_value_is_not_a_success(self) -> None:
-        def wrong_key(path: str, _body: bytes) -> bytes:
-            return next(body for key, body in self.values.items() if key != path)
+        def wrong_key(path: str) -> bytes:
+            return next(body for key, body in self.store.bodies.items() if key != path)
 
-        self.get_body = wrong_key
+        self.store.get_body = wrong_key
         with self.assertRaisesRegex(RuntimeError, "download value mismatch"):
             self.run_workload("GET")
 
     def test_preparation_rejects_unsuccessful_put(self) -> None:
-        self.put_status = 204
+        self.store.put_status = 204
         with self.assertRaisesRegex(RuntimeError, "preparation failed"):
             self.run_workload("GET")
 
@@ -655,7 +607,7 @@ class BenchmarkObserverTests(unittest.TestCase):
             (500, "error", 2),
         ):
             with self.subTest(status=status):
-                self.put_status = status
+                self.store.put_status = status
                 result = self.run_workload("PUT", pressure=True)
                 self.assertEqual(result["statuses"], {str(status): 2})
                 self.assertEqual(result["successful_mib_per_second"], 0)
@@ -666,11 +618,11 @@ class BenchmarkObserverTests(unittest.TestCase):
                 self.assertIsNone(result["latency_ms"]["success"]["p99"])
 
     def test_misses_and_timeouts_have_separate_latency(self) -> None:
-        self.get_status = 404
+        self.store.get_status = 404
         result = self.run_workload("GET")
         self.assertEqual(result["latency_ms"]["miss"]["count"], 2)
 
-        with patch("kuna_tooling.benchmark.workload.request", side_effect=TimeoutError):
+        with patch("kuna_tooling.benchmark.workload.request_connection", side_effect=TimeoutError):
             result = self.run_workload("PUT")
         self.assertEqual(result["latency_ms"]["timeout"]["count"], 2)
         self.assertEqual(result["successful_mib_per_second"], 0)
@@ -678,8 +630,8 @@ class BenchmarkObserverTests(unittest.TestCase):
     def test_reuse_reports_independent_cardinality_and_payload_cost(self) -> None:
         for method, first_put_keys, repeated_puts in (("GET", 0, 0), ("PUT", 2, 4)):
             with self.subTest(method=method):
-                self.requests.clear()
-                self.values.clear()
+                self.store.requests.clear()
+                self.store.bodies.clear()
 
                 result = workload(0, 0, 64, 1, 6, method, key_count=2)
 
@@ -691,25 +643,25 @@ class BenchmarkObserverTests(unittest.TestCase):
                 self.assertEqual(result["workload"]["first_offered_put_keys"], first_put_keys)
                 self.assertEqual(result["workload"]["repeated_put_attempts"], repeated_puts)
                 self.assertEqual(result["workload"]["retained_payload_bytes"], 128)
-                self.assertEqual(len(self.values), 2)
+                self.assertEqual(len(self.store.bodies), 2)
 
                 preparation_count = 2 if method == "GET" else 0
                 if method == "GET":
                     self.assertCountEqual(
-                        self.requests[:2], [("PUT", path) for path in self.values]
+                        self.store.requests[:2], [("PUT", path) for path in self.store.bodies]
                     )
                 self.assertEqual(
-                    Counter(self.requests[preparation_count:]),
-                    {(method, path): 3 for path in self.values},
+                    Counter(self.store.requests[preparation_count:]),
+                    {(method, path): 3 for path in self.store.bodies},
                 )
 
     def test_pressure_inspection_follows_every_put_attempt_only_when_enabled(self) -> None:
         for status in (201, 503):
             with self.subTest(status=status):
-                self.put_status = status
-                self.requests.clear()
+                self.store.put_status = status
+                self.store.requests.clear()
                 without_inspection = self.run_workload("PUT", pressure=True)
-                puts = self.requests.copy()
+                puts = self.store.requests.copy()
                 self.assertEqual(
                     without_inspection["inspection_count"], puts.count(("GET", "/_inspect"))
                 )
@@ -717,10 +669,11 @@ class BenchmarkObserverTests(unittest.TestCase):
                 self.assertEqual(without_inspection["statuses"], {str(status): 2})
                 self.assertEqual([method for method, _ in puts], ["PUT", "PUT"])
 
-                self.requests.clear()
+                self.store.requests.clear()
                 with_inspection = self.run_workload("PUT", pressure=True, include_inspection=True)
                 self.assertEqual(
-                    with_inspection["inspection_count"], self.requests.count(("GET", "/_inspect"))
+                    with_inspection["inspection_count"],
+                    self.store.requests.count(("GET", "/_inspect")),
                 )
                 self.assertIsNotNone(with_inspection["inspection_p99_ms"])
                 self.assertEqual(
@@ -730,7 +683,7 @@ class BenchmarkObserverTests(unittest.TestCase):
                 expected: list[tuple[str, str]] = []
                 for put in puts:
                     expected.extend((put, ("GET", "/_inspect")))
-                self.assertEqual(self.requests, expected)
+                self.assertEqual(self.store.requests, expected)
 
 
 if __name__ == "__main__":

@@ -51,9 +51,13 @@ class MarkdownTests(unittest.TestCase):
         self.readme = self.root / "README.md"
         self.readme.write_text("# Kuna\n")
 
+    def assert_readme(self, source: str, *diagnostics: str) -> None:
+        self.readme.write_text(source)
+        self.assertEqual(self.check(), list(diagnostics))
+
     def test_links_skip_code_and_resolve_github_heading_collisions(self) -> None:
         (self.root / "diagram (1).svg").touch()
-        self.readme.write_text(
+        self.assert_readme(
             """# Start `Kuna`!
 ## Start Kuna-1
 ## Start Kuna
@@ -73,18 +77,15 @@ class MarkdownTests(unittest.TestCase):
 ````
 """
         )
-        self.assertEqual(self.check(), [])
 
     def test_nested_link_labels_and_quoted_code_use_markdown_syntax(self) -> None:
-        self.readme.write_text(
+        self.assert_readme(
             "> ```markdown\n> [Example](ignored.md)\n> ```\n"
             "> [Install [Linux]](missing.md)\n\n"
             "    [Indented example](ignored.md)\n\n"
-            "![Image [old]](missing.png)\n"
-        )
-        self.assertEqual(
-            self.check(),
-            ["README.md:4: missing path: missing.md", "README.md:8: missing path: missing.png"],
+            "![Image [old]](missing.png)\n",
+            "README.md:4: missing path: missing.md",
+            "README.md:8: missing path: missing.png",
         )
 
     def test_quoted_diagrams_keep_source_lines_and_require_explicit_closure(self) -> None:
@@ -105,34 +106,26 @@ class MarkdownTests(unittest.TestCase):
         )
 
     def test_final_quote_prefix_does_not_close_a_fence(self) -> None:
-        self.readme.write_text("> ```md\n> example\n> ")
-        self.assertEqual(self.check(), ["README.md:1: unclosed code fence"])
+        self.assert_readme("> ```md\n> example\n> ", "README.md:1: unclosed code fence")
 
     def test_indented_diagram_cannot_hide_a_tab_in_the_source(self) -> None:
-        self.readme.write_text(" ```text diagram\n\tA → B\n ```\n")
-        self.assertEqual(self.check(), ["README.md:2: diagram: use spaces instead of tabs"])
+        self.assert_readme(
+            " ```text diagram\n\tA → B\n ```\n", "README.md:2: diagram: use spaces instead of tabs"
+        )
 
     def test_unresolved_reference_does_not_consume_an_inline_link(self) -> None:
-        self.readme.write_text("[Guide][Missing](gone.md)\n")
-        self.assertEqual(
-            self.check(),
-            [
-                "README.md:1: use an inline link instead of a reference",
-                "README.md:1: missing path: gone.md",
-            ],
+        self.assert_readme(
+            "[Guide][Missing](gone.md)\n",
+            "README.md:1: use an inline link instead of a reference",
+            "README.md:1: missing path: gone.md",
         )
 
     def test_reference_definitions_and_uses_are_rejected_outside_code(self) -> None:
-        self.readme.write_text(
+        self.assert_readme(
             "[Guide][page] and [page][]\n\n[page]: docs/guide.md\n\n"
-            "> ```markdown\n> [label]: example.md\n> ```\n"
-        )
-        self.assertEqual(
-            self.check(),
-            [
-                "README.md:1: use an inline link instead of a reference",
-                "README.md:3: use an inline link instead of a reference",
-            ],
+            "> ```markdown\n> [label]: example.md\n> ```\n",
+            "README.md:1: use an inline link instead of a reference",
+            "README.md:3: use an inline link instead of a reference",
         )
 
     def test_reports_multiple_missing_paths_and_fragments_with_source_lines(self) -> None:
@@ -187,7 +180,7 @@ A → gate → yes → B
         self.assertEqual(self.check(), [])
 
     def test_short_routes_and_alternatives_preserve_full_route_columns(self) -> None:
-        self.readme.write_text(
+        self.assert_readme(
             """```text diagram
 A → x → y
       → z
@@ -199,9 +192,9 @@ A → x → y
 B → z
 C → x  → y
 ```
-"""
+""",
+            "README.md:10:8: diagram: expected arrow in column 7",
         )
-        self.assertEqual(self.check(), ["README.md:10:8: diagram: expected arrow in column 7"])
 
     def test_shifted_routes_and_events_report_columns_without_skipping_links(self) -> None:
         self.readme.write_text(
@@ -228,12 +221,11 @@ B ┄┄┄╯ → ready
         )
 
     def test_diagram_rules_apply_only_to_marked_fences(self) -> None:
-        self.readme.write_text(
+        self.assert_readme(
             "```text\n\t┌─ inconsistent -> output\n```\n"
             "````markdown\n```text diagram\n←\n```\n````\n"
             "```sh\n# →\n```\n"
         )
-        self.assertEqual(self.check(), [])
 
     def test_diagram_rejects_broken_strokes_and_ambiguous_columns(self) -> None:
         for row, problem in (
@@ -281,13 +273,10 @@ B ┄┄┄╯ → ready
         )
 
     def test_path_spelling_must_match_each_directory_entry(self) -> None:
-        self.readme.write_text("[File](docs/Guide.md)\n[Directory](Docs/guide.md)\n")
-        self.assertEqual(
-            self.check(),
-            [
-                "README.md:1: missing path: docs/Guide.md",
-                "README.md:2: missing path: Docs/guide.md",
-            ],
+        self.assert_readme(
+            "[File](docs/Guide.md)\n[Directory](Docs/guide.md)\n",
+            "README.md:1: missing path: docs/Guide.md",
+            "README.md:2: missing path: Docs/guide.md",
         )
 
     def test_bundled_pages_cannot_link_to_checkout_only_instructions(self) -> None:
