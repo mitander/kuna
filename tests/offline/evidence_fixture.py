@@ -16,7 +16,7 @@ _PREPARE = ("client-clone", "client-identity", "client-prepare")
 SUITE_PHASES: dict[Suite | None, tuple[str, ...]] = {
     None: (),
     "client": (*_PREPARE, "client-journey"),
-    "bench": ("benchmark",),
+    "capacity": ("protected-transport", "capacity"),
     "transport": ("protected-transport",),
     "protected": ("protected-transport", *_PREPARE, "protected-client"),
 }

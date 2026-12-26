@@ -1,7 +1,7 @@
 # Development
 
 To [run Kuna from source](../README.md#start-kuna), you only need the Rust build tools. To change
-it, you'll also need Python for the executable tests, client builds and benchmarks, and Node for
+it, you'll also need Python for the executable tests, client builds and capacity trial, and Node for
 Pyright. The server doesn't need either runtime. The optional
 [installed service checks](gateway.md#installed-boot-and-restart) use the host's Python.
 
@@ -37,7 +37,7 @@ cargo xtask ci
 
 `ci` checks formatting, Python lints and types, all-target Clippy, documentation and Rust test
 selection. It runs unit tests, offline Python tests, bounded simulation and a release build. For
-sockets, clients or benchmarks, see
+sockets, clients or capacity measurements, see
 [required checks by change](TESTING.md#required-checks-for-a-change).
 
 After setup, `fmt` and `fmt-check` don't need Node or Pyright. `python-check` needs Ruff and Pyright
@@ -175,7 +175,7 @@ formatter is needed. See [Style](../STYLE.md#formatting-and-lints) for lint poli
 ## Contributor tooling
 
 Start with [Linux qualification](TESTING.md#run-linux-qualification) for the released client or
-[measurements](testing/measurements.md) for a benchmark. Each new application needs its own
+[measurements](testing/measurements.md) for sustained capacity. Each new application needs its own
 [reference workload](testing/artifact-qualification.md#qualify-a-selected-artifact-client).
 
 To trace a run, start at [`QualificationRun.execute`](../tests/kuna_tooling/run.py). It saves the
@@ -184,9 +184,9 @@ names are relative to the output directory. Read `summary.json` for the recorded
 named log for the command's output.
 
 The [client journey](../tests/kuna_tooling/client/journey.py) and
-[HTTP campaign](../tests/kuna_tooling/benchmark/campaign.py) schedule the builds and requests.
-[Separate checks](testing/evidence.md#keep-acceptance-independent-of-the-workload) specify which
-results to expect. If the driver skips a build, the checker still expects its outputs.
+[capacity scheduler](../tests/kuna_tooling/benchmark/capacity/steady.py) schedule the builds and
+requests. [Separate checks](testing/evidence.md#keep-acceptance-independent-of-the-workload) specify
+which results to expect. If the driver skips a build, the checker still expects its outputs.
 
 ### Print a human-readable report
 

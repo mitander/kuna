@@ -141,7 +141,7 @@ cleanup code keeps retirement and directory removal in separate phases, and its 
 why callbacks must be safe to retry. [`evidence_json.py`](tests/kuna_tooling/evidence_json.py) shows
 how to check a value before returning it with a narrower type. For tests with a shared setup and a
 small variation per case, see
-[`test_benchmark_evidence.py`](tests/offline/test_benchmark_evidence.py).
+[`test_benchmark_capacity_fixture.py`](tests/offline/test_benchmark_capacity_fixture.py).
 
 ## Formatting and lints
 

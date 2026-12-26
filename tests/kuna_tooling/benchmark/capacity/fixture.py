@@ -14,11 +14,9 @@ from pathlib import Path
 from types import FrameType
 from typing import Protocol
 
-from kuna_tooling.benchmark.capacity.put_evidence import PutCapture
 from kuna_tooling.benchmark.capacity.records import Operation, Value, Work
-from kuna_tooling.benchmark.workload import ExpectedValue, response_outcome
 from kuna_tooling.evidence_json import object_record, require
-from kuna_tooling.http_wire import bounded_connection, request_with_deadline
+from kuna_tooling.http_wire import ResponseObservation, bounded_connection, request_with_deadline
 from kuna_tooling.measurement import store_snapshot
 from kuna_tooling.protected_access import ProtectedNginx
 from kuna_tooling.resources import FixtureResources
@@ -132,6 +130,41 @@ def capacity_interrupt_checkpoints() -> Generator[Callable[[], None], None, None
             check_interrupt()
 
 
+PUT_CREATED = ResponseObservation(201, 0, hashlib.sha256(b"").digest())
+
+
+def response_outcome(response: ResponseObservation, expected: ResponseObservation) -> str:
+    if response == expected:
+        return "success"
+    status = response.status
+    if expected.status == 200 and status == 404:
+        return "miss"
+    # A later storage failure can also return 507. Only the exact refusal proves rejection.
+    if status in {409, 413, 503} or (
+        status == 507
+        and response.body_bytes == len(b"upload rejected\n")
+        and response.body_sha256 == hashlib.sha256(b"upload rejected\n").digest()
+    ):
+        return "rejection"
+    return "error"
+
+
+def check_split_put(
+    response: http.client.HTTPResponse, key: str, record: dict[str, object]
+) -> None:
+    # Keep the status even if reading the response fails. Never retain the raw error page.
+    result: dict[str, object] = {"method": "PUT", "key": key, "status": response.status}
+    record["split_put"] = result
+    body = response.read(65537)
+    require(len(body) <= 65536 and response.length in (None, 0), "invalid split PUT response")
+    observed = ResponseObservation(response.status, len(body), hashlib.sha256(body).digest())
+    outcome = response_outcome(observed, PUT_CREATED)
+    result.update(
+        response_bytes=len(body), response_sha256=observed.body_sha256.hex(), outcome=outcome
+    )
+    require(outcome == "success", "multi-victim PUT failed")
+
+
 class Window:
     def __init__(
         self,
@@ -152,7 +185,7 @@ class Window:
 
         method, value = item
         payload = value.payload()
-        expected = ExpectedValue(value.size_bytes, hashlib.sha256(payload).digest())
+        expected_sha256 = hashlib.sha256(payload).digest()
         # Time scheduled work from its slot, including pre-start delay and payload preparation.
         # Auxiliary requests time only the request path.
         latency_origin_at_seconds = (
@@ -182,9 +215,12 @@ class Window:
             status = response.status
             response_bytes = response.body_bytes
             response_sha256 = response.body_sha256.hex()
-            outcome = response_outcome(method, response, expected)
-            if method == "PUT" and outcome == "success" and response.body_bytes:
-                outcome = "error"
+            expected = (
+                PUT_CREATED
+                if method == "PUT"
+                else ResponseObservation(200, value.size_bytes, expected_sha256)
+            )
+            outcome = response_outcome(response, expected)
         except TimeoutError:
             outcome = "timeout"
         except (OSError, http.client.HTTPException, RuntimeError):
@@ -197,7 +233,7 @@ class Window:
             "version": value.version,
             "body_bytes": value.size_bytes,
             "status": status,
-            "request_sha256": expected.body_sha256.hex() if method == "PUT" else None,
+            "request_sha256": expected_sha256.hex() if method == "PUT" else None,
             "response_bytes": response_bytes,
             "response_sha256": response_sha256,
             "outcome": outcome,
@@ -234,9 +270,7 @@ class Window:
 
 
 @contextmanager
-def profile(
-    executable: Path, *, put_diagnostics: dict[str, object] | None = None
-) -> Generator[tuple[Daemon, ProtectedNginx], None, None]:
+def profile(executable: Path) -> Generator[tuple[Daemon, ProtectedNginx], None, None]:
     with FixtureResources() as resources:
         store = resources.directory(prefix="kuna-profile-", parent=Path(".build").resolve())
         sockets = resources.directory(prefix="kuna-profile-sockets-")
@@ -255,27 +289,6 @@ def profile(
         proxy = ProtectedNginx(
             executable, sockets / "data", operator_socket=sockets / "operator", workspace=workspace
         )
-        if put_diagnostics is None:
-            resources.callback(proxy.stop)
-            proxy.start()
-            yield daemon, proxy
-            return
-
-        capture = PutCapture(workspace, put_diagnostics)
-
-        def stop_and_collect() -> None:
-            # Separate callbacks would collect even when nginx could still be writing.
-            try:
-                proxy.stop()
-            except BaseException:
-                put_diagnostics["proxy_capture_error"] = "proxy retirement unconfirmed"
-                raise
-            capture.collect(proxy.sensitive_values())
-
-        resources.callback(stop_and_collect)
-        proxy.start(configure_gateway=capture.configure)
-        try:
-            yield daemon, proxy
-        except Exception:
-            capture.wait_for_failure_log()
-            raise
+        resources.callback(proxy.stop)
+        proxy.start()
+        yield daemon, proxy

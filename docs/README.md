@@ -51,7 +51,7 @@ choose checks and [Style](../STYLE.md) for code and documentation. To trace a gu
 specific assertion, see [which tests check it and what they miss](testing/guarantees.md).
 
 To investigate a failure, [replay a simulation](testing/simulation.md#replay-a-failure),
-[diagnose a PUT timeout](testing/measurements.md#diagnose-a-put-timeout) or
+[interpret a PUT timeout](testing/measurements.md#how-a-storage-stall-produced-two-put-504s) or
 [read a run's evidence](testing/evidence.md#read-completed-results). For a performance claim,
 [choose a workload](testing/measurements.md) and
 [compare useful work at capacity](testing/measurements.md#compare-useful-work-at-capacity). The

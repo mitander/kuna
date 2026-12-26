@@ -77,7 +77,7 @@ fn execute(lane: &str, lane_arguments: Vec<String>) -> Result<(), String> {
     if !lane_arguments.is_empty()
         && !matches!(
             lane,
-            "explore" | "qualify" | "experiment" | "coverage" | "setup" | "mutants" | "package"
+            "explore" | "qualify" | "coverage" | "setup" | "mutants" | "package"
         )
     {
         return Err("This lane does not accept arguments. Run cargo xtask help.".into());
@@ -156,7 +156,7 @@ fn execute(lane: &str, lane_arguments: Vec<String>) -> Result<(), String> {
                     .env("PYTHONDONTWRITEBYTECODE", "1"),
             )
         }
-        "qualify" | "experiment" => run(
+        "qualify" => run(
             lane,
             Command::new("python3")
                 .arg("tests/tooling.py")
@@ -175,8 +175,7 @@ fn execute(lane: &str, lane_arguments: Vec<String>) -> Result<(), String> {
   explore [OPTIONS]
   mutants [--list]
   coverage [--output DIR]
-  qualify [client|transport|protected] --output DIR
-  experiment bench --output DIR
+  qualify [client|transport|protected|capacity] --output DIR
   package [--release-tag TAG] --output NEW_DIR"
             );
             Ok(())

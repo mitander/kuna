@@ -33,12 +33,7 @@ jobs:
           cat "$RUNNER_TEMP/protected-tools/tools.env" >> "$GITHUB_ENV"
       - run: cargo fetch --locked
       - name: Run the complete suite
-        run: |
-          if [[ "$SUITE" == bench ]]; then
-            cargo xtask experiment bench --output "$RUNNER_TEMP/qualification"
-          else
-            cargo xtask qualify "$SUITE" --output "$RUNNER_TEMP/qualification"
-          fi
+        run: cargo xtask qualify "$SUITE" --output "$RUNNER_TEMP/qualification"
       - name: Require the suite report
         id: require-report
         run: test -s "$RUNNER_TEMP/qualification/summary.json"

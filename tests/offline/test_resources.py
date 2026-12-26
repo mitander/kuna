@@ -12,7 +12,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_access_permissions
-from kuna_tooling.benchmark import campaign as http_benchmark
 from kuna_tooling.resources import FixtureResources
 from kuna_tooling.server import Daemon, start_daemon
 
@@ -195,41 +194,6 @@ class FixtureResourceTests(unittest.TestCase):
             fs.rmtree.side_effect = partial(self._remove_after_reaping, [child, peer])
             resources.close()
         self.assertFalse(root.exists())
-
-    def test_benchmark_composition_retains_roots_after_failed_daemon_retirement(self) -> None:
-        daemons: list[Daemon] = []
-
-        def start(daemon: Daemon) -> None:
-            daemons.append(daemon)
-            daemon.process = subprocess.Popen(
-                [sys.executable, "-c", "import time; time.sleep(30)"], cwd=daemon.root
-            )
-
-        try:
-            with (
-                patch("kuna_tooling.server.unused_port", return_value=12345),
-                patch.object(Daemon, "start", start),
-                patch.object(Daemon, "stop", side_effect=RuntimeError("reap failed")),
-                patch(
-                    "kuna_tooling.benchmark.campaign.capture",
-                    side_effect=ValueError("scenario failed"),
-                ),
-                redirect_stderr(io.StringIO()) as errors,
-                self.assertRaisesRegex(RuntimeError, "reap failed"),
-            ):
-                http_benchmark.benchmark(self.root)
-            self.assertEqual(len(daemons), 1)
-            daemon = daemons[0]
-            self.assertIn(str(daemon.root), errors.getvalue())
-            self.assertTrue(daemon.root.is_dir())
-            if daemon.process is None:
-                self.fail("owned child disappeared")
-            self.assertIsNone(daemon.process.poll())
-        finally:
-            for daemon in daemons:
-                daemon.stop(crash=True)
-                # This failed command has ended. Its retained root is now independently settled.
-                shutil.rmtree(daemon.root)
 
     def test_standalone_permission_workspace_requires_observed_child_retirement(self) -> None:
         process = self._start_child()

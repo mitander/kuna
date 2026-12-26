@@ -204,9 +204,10 @@ class CapacityPlanTests(unittest.TestCase):
                 side_effect=[workload("byte"), (seed, plan[:-1], retained)],
             ),
             patch("kuna_tooling.benchmark.capacity.trial.Window.operation") as operation,
-            self.assertRaisesRegex(ValueError, "wrong workload lengths"),
         ):
-            capacity(Path(root))
+            with self.assertRaisesRegex(ValueError, "wrong workload lengths"):
+                capacity(Path(root))
+            self.assertFalse((Path(root) / "capacity-completed.json").exists())
         operation.assert_not_called()
 
     def test_saved_windows_preserve_the_declared_publications_and_schedule(self) -> None:

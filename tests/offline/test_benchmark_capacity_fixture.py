@@ -1,6 +1,8 @@
 """Challenge live capacity byte observations without sockets."""
 
 import hashlib
+import http.client
+import io
 import signal
 import tempfile
 import threading
@@ -14,11 +16,12 @@ from unittest.mock import ANY, Mock, patch
 from kuna_tooling.benchmark.capacity.fixture import (
     Window,
     capacity_interrupt_checkpoints,
+    check_split_put,
     require_store,
 )
 from kuna_tooling.benchmark.capacity.records import Operation, Value
 from kuna_tooling.benchmark.capacity.trial import exercise_recovered_store
-from kuna_tooling.http_wire import ResponseObservation
+from kuna_tooling.http_wire import ResponseObservation, request_connection
 from kuna_tooling.protected_access import ProtectedNginx
 
 
@@ -69,6 +72,55 @@ class InterruptTests(unittest.TestCase):
             set_handler(signal.SIGINT, previous_interrupt)
 
 
+class WireTests(unittest.TestCase):
+    def test_split_put_keeps_the_507_distinction_without_saving_the_body(self) -> None:
+        for body, outcome in ((b"upload rejected\n", "rejection"), (b"storage failed\n", "error")):
+            record: dict[str, object] = {}
+            response = Mock(status=507, length=0)
+            response.read.return_value = body
+            with self.assertRaisesRegex(ValueError, "multi-victim PUT failed"):
+                check_split_put(response, "key", record)
+            self.assertEqual(
+                record["split_put"],
+                {
+                    "method": "PUT",
+                    "key": "key",
+                    "status": 507,
+                    "outcome": outcome,
+                    "response_bytes": len(body),
+                    "response_sha256": hashlib.sha256(body).hexdigest(),
+                },
+            )
+
+    def test_truncated_response_cannot_pass_even_if_expected_bytes_arrived(self) -> None:
+        sock = Mock()
+        sock.makefile.return_value = io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc")
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        connection = Mock()
+        connection.getresponse.return_value = response
+        with self.assertRaises(http.client.IncompleteRead):
+            request_connection(connection, "GET", "/", None)
+        connection.close.assert_called_once()
+
+    def test_request_counts_and_hashes_streamed_bytes(self) -> None:
+        source = io.BytesIO(b"abc")
+
+        def short_read(size: int) -> bytes:
+            self.assertGreater(size, 0)
+            self.assertLessEqual(size, 64 * 1024)
+            return source.read(min(size, 1))
+
+        connection = Mock()
+        response = connection.getresponse.return_value
+        response.status, response.length = 200, 0
+        response.read.side_effect = short_read
+        self.assertEqual(
+            request_connection(connection, "GET", "/", None), wire_response(200, b"abc")
+        )
+        connection.close.assert_called_once()
+
+
 class WindowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.rows: list[Operation] = []
@@ -101,6 +153,14 @@ class WindowTests(unittest.TestCase):
             ("GET", 200, payload, "success"),
             ("PUT", 201, b"", "success"),
             ("PUT", 201, b"unexpected", "error"),
+            ("GET", 206, payload, "error"),
+            ("GET", 404, b"", "miss"),
+            ("PUT", 200, b"", "error"),
+            ("PUT", 404, b"", "error"),
+            ("PUT", 409, b"", "rejection"),
+            ("PUT", 413, b"", "rejection"),
+            ("GET", 503, b"", "rejection"),
+            ("PUT", 504, b"", "error"),
             ("PUT", 507, b"upload rejected\n", "rejection"),
             ("PUT", 507, b"storage failed\n", "error"),
         ):

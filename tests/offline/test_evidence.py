@@ -15,12 +15,12 @@ from offline.evidence_fixture import COMMON_PHASES, SUITE_PHASES, EvidenceFixtur
 
 class AssembledEvidenceTests(EvidenceFixture):
     def assembled(self, suite: Suite | None) -> None:
-        for suite_name in ("client", "bench", "protected"):
+        for suite_name in ("client", "capacity", "protected"):
             suite_artifacts = self.artifacts / suite_name
             if suite_artifacts.exists():
                 shutil.rmtree(suite_artifacts)
 
-        if suite in ("transport", "protected"):
+        if suite in ("transport", "protected", "capacity"):
             cases = test_protected_access.ProtectedAccessTests
             for case in unittest.defaultTestLoader.getTestCaseNames(cases):
                 name = f"ProtectedAccessTests.{case}"
@@ -39,9 +39,10 @@ class AssembledEvidenceTests(EvidenceFixture):
         if suite == "client":
             self.write_identity("client/client-identity.json", {"profile": "pinned client"})
             self.write_json("client/client-completed.json", {"completed": True})
-        elif suite == "protected":
+        elif suite in ("protected", "capacity"):
+            prefix = "protected/client/" if suite == "protected" else "capacity/capacity-"
             self.write_identity(
-                "protected/client/identity.json",
+                prefix + "identity.json",
                 {
                     "transport": "nginx-tls-unix",
                     "nginx_sha256": sha256(b"nginx"),
@@ -49,10 +50,7 @@ class AssembledEvidenceTests(EvidenceFixture):
                     "verifier_config_sha256": sha256(self.inputs["config/verifier.conf"]),
                 },
             )
-            self.write_json("protected/client/completed.json", {"completed": True})
-        elif suite == "bench":
-            self.write_identity("bench/benchmark-identity.json", {"repetitions": 1})
-            self.write_json("bench/benchmark-completed.json", {"completed": True, "repetitions": 1})
+            self.write_json(prefix + "completed.json", {"completed": True})
 
         phase_records: list[dict[str, object]] = []
         for phase_name in (*COMMON_PHASES, *SUITE_PHASES[suite]):
@@ -73,14 +71,14 @@ class AssembledEvidenceTests(EvidenceFixture):
         verify_assembled_data(self.artifacts, self.source_root, self.summary)
 
     def test_selected_work_accepts_complete_identity_and_post_retirement_completion(self) -> None:
-        for suite in (None, "client", "bench", "transport", "protected"):
+        for suite in SUITE_PHASES:
             with self.subTest(suite=suite):
                 self.assembled(suite)
                 self.verify()
 
         completions: tuple[tuple[Suite, str, str], ...] = (
             ("client", "results.json", "client-completed.json"),
-            ("bench", "bench-repeat-0/benchmark.json", "benchmark-completed.json"),
+            ("capacity", "capacity-0-byte.json", "capacity-completed.json"),
             ("protected", "client/results.json", "client/completed.json"),
         )
         for suite, diagnostic_path, completion_path in completions:
@@ -99,15 +97,15 @@ class AssembledEvidenceTests(EvidenceFixture):
     def test_transport_alone_cannot_certify_other_work(self) -> None:
         self.assembled("transport")
         self.verify()
-        for suite in (None, "client", "protected", "bench"):
+        for suite in (None, "client", "protected", "capacity"):
             self.summary["suite"] = suite
             with self.subTest(suite=suite), self.assertRaisesRegex(ValueError, "inventory|unknown"):
                 self.verify()
 
-    def test_both_protected_runs_require_each_transport_case_on_the_same_inputs(self) -> None:
+    def test_protected_runs_require_each_transport_case_on_the_same_inputs(self) -> None:
         case = "test_verifier_loss_fails_closed_before_backend_access"
         path = f"protected/transport/ProtectedAccessTests.{case}.json"
-        for suite in ("transport", "protected"):
+        for suite in ("transport", "protected", "capacity"):
             self.assembled(suite)
             original = self.read_record(path)
             for field in (
@@ -127,9 +125,13 @@ class AssembledEvidenceTests(EvidenceFixture):
             with self.assertRaises(FileNotFoundError):
                 self.verify()
 
-    def test_protected_client_must_use_the_verified_transport_profile(self) -> None:
+    def test_protected_work_must_use_the_verified_transport_profile(self) -> None:
         self.assembled("protected")
-        path = "protected/client/identity.json"
+        self.check_transport_profile("protected/client/identity.json")
+        self.assembled("capacity")
+        self.check_transport_profile("capacity/capacity-identity.json")
+
+    def check_transport_profile(self, path: str) -> None:
         profile = object_record(self.read_record(path)["configuration"])
         for field in ("transport", "nginx_sha256", "config_sha256", "verifier_config_sha256"):
             # Rehash the changed configuration so its own digest still passes.
@@ -189,7 +191,7 @@ class AssembledEvidenceTests(EvidenceFixture):
         client.symlink_to(self.artifacts / "elsewhere", target_is_directory=True)
         with self.assertRaises(OSError):
             self.verify()
-        for suite in ("../elsewhere", ["client", "bench"]):
+        for suite in ("../elsewhere", ["client", "capacity"]):
             self.summary["suite"] = suite
             with self.subTest(suite=suite), self.assertRaisesRegex(ValueError, "unknown suite"):
                 self.verify()
@@ -359,8 +361,8 @@ class AssembledEvidenceTests(EvidenceFixture):
             ("client", "client-completed.json", {"completed": False}),
             ("client", "client-identity.json", {"configuration_sha256": "0" * 64}),
             ("client", "client-identity.json", {"binary_sha256": "f" * 64}),
-            ("bench", "benchmark-completed.json", {"repetitions": 2}),
-            ("bench", "benchmark-identity.json", {"binary_sha256": "f" * 64}),
+            ("capacity", "capacity-completed.json", {"completed": False}),
+            ("capacity", "capacity-identity.json", {"binary_sha256": "f" * 64}),
         )
         for suite, name, fields in corruptions:
             artifact_path = f"{suite}/{name}"

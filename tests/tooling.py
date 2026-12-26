@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Developer entry point for Kuna qualification, experiments and evidence checks."""
+"""Developer entry point for Kuna qualification and coverage."""
 
 import sys
 

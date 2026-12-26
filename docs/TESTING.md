@@ -18,9 +18,9 @@ before drawing conclusions.
 | Mutation selection or command                                   | `ci` and `cargo xtask mutants`                                                                                                                                                                   |
 | File/socket work or cross-cutting runtime behavior              | `ci` and `cargo xtask native`                                                                                                                                                                    |
 | Client recipe, journey, output collection or acceptance         | `ci`, `native` and the complete Linux client journey                                                                                                                                             |
-| Benchmark workload, measurement or acceptance                   | `ci`, `native` and the applicable complete Linux benchmark                                                                                                                                       |
+| Sustained workload, measurement or acceptance                   | `ci`, `native` and the [complete Linux capacity run](testing/measurements.md#run-the-sustained-capacity-trial)                                                                                   |
 | Protected proxy, transport or roles                             | `ci`, `native`, independent review and the [protected checks](testing/service-qualification.md#exercise-protected-tls-and-unix-access)                                                           |
-| Shared fixture execution or cleanup                             | `ci`, `native` and affected client, benchmark or protected runs                                                                                                                                  |
+| Shared fixture execution or cleanup                             | `ci`, `native` and affected client, capacity or protected runs                                                                                                                                   |
 | Exact-artifact behavior                                         | `ci`, `native` and applicable Linux runs on the finished artifact                                                                                                                                |
 | Qualification acceptance                                        | `ci`, `native`, applicable Linux runs on the finished source and [independent read-only review of the oracle, evidence and input boundaries](testing/evidence.md#change-the-acceptance-criteria) |
 | Recovery, publication, access control or hostile-input handling | Applicable checks above, plus independent read-only review                                                                                                                                       |
@@ -33,8 +33,8 @@ identity check for an access-boundary change. For changes to transport selection
 both `transport` and `protected`. Also run `client` when changing shared compiler dispatch or
 acceptance.
 
-Changes to `tests/kuna_tooling/http_wire.py` require both benchmark and protected runs because they
-share that request path. A benchmark workload change alone doesn't require a protected run. Finish
+Changes to `tests/kuna_tooling/http_wire.py` require both capacity and protected runs because they
+share that request path. A capacity workload change alone doesn't require compiler builds. Finish
 with the required checks and review on the source or binary you intend to merge.
 
 For documentation, [check links, diagrams and rustdoc](DEVELOPMENT.md#check-documentation). Check
@@ -44,6 +44,28 @@ expected output. For quick-start or capacity changes, also run the
 values and the replacement's byte charge against the actual file. The executable suite checks
 recovery after restart separately. Before release, follow the operator links in the unpacked
 archive. A valid link can still lead to instructions for the wrong version.
+
+## Decide what to keep
+
+Ask what decision the next run will change before adding a permanent test or tool.
+
+- **Correctness tests** protect a product guarantee. Keep a regression for a reader seeing a partial
+  replacement. Exercise the ordering that exposed it, not every step of the original investigation.
+- **Qualification** answers a recurring question about a real configuration, client or workload. Can
+  the protected service keep up at the declared arrival rate? A fixed schedule, independently
+  expected bytes and a failure on a missed offer matter to that decision.
+- **Investigations** are disposable by default. To find out why a PUT stalled, instrument the wait,
+  record the conditions, findings and limits, then remove the instrumentation. Keep a diagnostic
+  command only if a recurring decision needs it.
+
+Apply the same test to an existing tool before maintaining its fixtures. A test that catches a bug
+in a report tells you the check works. It doesn't tell you whether anyone needs the report.
+
+Keep the scenario easy to follow: exercise the real operation, compare the result with an
+[independent expectation](#independent-expectations), report the failure and
+[retire the fixture](testing/evidence.md#fixture-retirement). Test the tooling separately where it
+could hide a failure, skip required work or leave a resource behind. For example, a child that
+prints a success message and exits nonzero can test the runner without simulating a whole build.
 
 <a id="test-boundaries"></a>
 
@@ -136,6 +158,7 @@ curl, tar, unzip and SHA-256 tools. Choose a new or empty output directory. Sele
 | [`transport`](testing/service-qualification.md#check-transport-and-roles)              | Complete protected TLS/Unix and role checks. No ripgrep checkout, sccache or compiler workload. |
 | [`client`](testing/client-qualification.md#test-compiler-caching-with-sccache)         | Pinned compiler journey without nginx.                                                          |
 | [`protected`](testing/service-qualification.md#exercise-protected-tls-and-unix-access) | Transport first, then pinned writer and reader builds through nginx. Both must pass.            |
+| [`capacity`](testing/measurements.md#run-the-sustained-capacity-trial)                 | Transport first, then the sustained trial on the specified Debian guest. Both must pass.        |
 
 Both compiler suites create `.build/client-fixture`. Give each its own checkout. For a diagnostic
 rerun with an existing fixture,
@@ -150,7 +173,6 @@ cargo xtask qualify client --output .build/linux-results
 The run summary starts with tool setup, after the initial Cargo fetch. Every run includes `ci`,
 `native` and two replays of the retained executable. The runner checks the selected observations
 before reporting completion. There is no implicit `all`.
-[Benchmarks](testing/measurements.md#run-an-experiment) are separate.
 
 Open `summary.json` for the selected phases, source and executable identities, timings and logs.
 Check the actual command result as well as the summary. A saved pass marker can't establish that the
@@ -175,11 +197,9 @@ execution, so it can survive a panic. Early failures may leave only workflow log
 
 ### Linux qualification
 
-The client and protected jobs each run on a fresh, unprivileged Linux runner. Manually dispatching
-Checks also runs the full [HTTP benchmark](testing/measurements.md#run-an-experiment). Pushes and
-pull requests do not run it. Each job uses the event checkout (the merge commit for a pull request),
-records the event SHA, builds its own executable, checks its live observations and includes workflow
-inputs in its source manifest.
+The client and protected jobs each run on a fresh, unprivileged Linux runner. Each job uses the
+event checkout (the merge commit for a pull request), records the event SHA, builds its own
+executable, checks its live observations and includes workflow inputs in its source manifest.
 
 The required protected job runs `qualify protected`, not `qualify transport`. A failed client clone
 or build fails the job even when every transport case passed. Both phases run under one OS user and
@@ -196,12 +216,11 @@ summary links to its job log and available evidence. It shows the source and exe
 phase timings and log filenames. A successful suite command must leave a nonempty `summary.json`.
 The job can still fail during replay or artifact upload. If no report is available, use the job log.
 
-Read the benchmark job's own result when measuring. It is not part of the aggregate. The aggregate
-reports a verdict but does not itself enforce branch protection. Offline wiring tests use Ruby's
-YAML parser and exercise the configured report guard and verdict command with missing and failed
-results. They require Ruby and jq on hosted runners. Before relying on it, verify a successful
-hosted run and a controlled required-job failure that also fails the aggregate. The workflow does
-not run the sustained capacity trial, privileged guests or installed-service checks.
+The aggregate reports a verdict but does not itself enforce branch protection. Offline wiring tests
+use Ruby's YAML parser and exercise the configured report guard and verdict command with missing and
+failed results. They require Ruby and jq on hosted runners. Before relying on it, verify a
+successful hosted run and a controlled required-job failure that also fails the aggregate. The
+workflow does not run the sustained capacity trial, privileged guests or installed-service checks.
 
 Required qualification must finish on the source to merge. A local commit can come first. If the
 source changes, run it again. Linux jobs retain results and failure logs for seven days as
@@ -210,8 +229,7 @@ source changes, run it again. Linux jobs retain results and failure logs for sev
 ## Maintained qualification scope
 
 The [artifact API trial](testing/artifact-qualification.md) checks known bytes at a fixed offered
-load. The [ordinary HTTP benchmark](testing/measurements.md#http-workloads) measures costs without a
-numerical speed threshold. Neither tells you whether a build got faster.
+load. It doesn't tell you whether a build got faster.
 
 The [sccache journey](testing/client-qualification.md) checks restored outputs against uncached
 builds. Its fault probes don't establish the

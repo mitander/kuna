@@ -25,6 +25,7 @@ from kuna_tooling.benchmark.capacity.evidence import (
 from kuna_tooling.benchmark.capacity.fixture import (
     ProtectedRoute,
     Window,
+    check_split_put,
     inspection,
     profile,
     protected_inspection_seconds,
@@ -491,8 +492,6 @@ def multi_victim(
     proxy: ProtectedNginx,
     campaign_deadline_at_seconds: float,
     record: dict[str, object],
-    *,
-    diagnose_puts: bool = False,
 ) -> None:
     # A 4-MiB charge per seed fills both limits. An 8-MiB body needs three victims, not two.
     seed = [Value(20000 + i, 4 * MIB - 48) for i in range(256)]
@@ -515,12 +514,7 @@ def multi_victim(
         conn.send(body[7:])
         with conn.getresponse() as response:
             # This request bypasses Window.operation so the reservation can be inspected mid-PUT.
-            if diagnose_puts:
-                record["split_put"] = {"method": "PUT", "key": value.key, "status": response.status}
-            require(
-                response.status == 201 and response.read(1) == b"" and response.length in (None, 0),
-                "multi-victim PUT failed",
-            )
+            check_split_put(response, value.key, record)
 
     window.batch([("GET", value)], 1)
     quiet(daemon)
@@ -681,7 +675,7 @@ def _guest_profile() -> dict[str, object]:
     return {"memory": memory, "os": release, "filesystem": filesystem_type}
 
 
-def capacity(evidence: Path, *, diagnose_puts: bool = False) -> None:
+def capacity(evidence: Path) -> None:
     pressures: tuple[Pressure, ...] = ("byte", "entry")
     workloads: dict[Pressure, Workload] = {pressure: workload(pressure) for pressure in pressures}
     for pressure, planned in workloads.items():
@@ -696,18 +690,17 @@ def capacity(evidence: Path, *, diagnose_puts: bool = False) -> None:
         "pool_bytes_max": 64 * MIB,
         "rounds": 200,
         "repetitions": 3,
+        "transport": "nginx-tls-unix",
+        "nginx_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
+        "config_sha256": hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
+        "verifier_config_sha256": hashlib.sha256(VERIFIER_CONFIG.read_bytes()).hexdigest(),
     }
-    if diagnose_puts:
-        configuration["put_diagnostics"] = True
     write_json(
         evidence / "capacity-identity.json",
         {
             "workload_sha256": workload_sha256,
             **measurement_identity(evidence, configuration),
             **guest,
-            "nginx_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
-            "template_sha256": hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
-            "verifier_template_sha256": hashlib.sha256(VERIFIER_CONFIG.read_bytes()).hexdigest(),
         },
     )
 
@@ -728,10 +721,7 @@ def capacity(evidence: Path, *, diagnose_puts: bool = False) -> None:
             name = "multi-victim" if repetition is None else f"{repetition}-{pressure}"
             record: dict[str, object] = {}
             try:
-                with profile(executable, put_diagnostics=record if diagnose_puts else None) as (
-                    daemon,
-                    proxy,
-                ):
+                with profile(executable) as (daemon, proxy):
                     record["before_population"] = resources(daemon, proxy, population=True)
                     if daemon.log is None:
                         raise RuntimeError("missing startup log")
@@ -744,13 +734,7 @@ def capacity(evidence: Path, *, diagnose_puts: bool = False) -> None:
                         "wrong effective pool budget",
                     )
                     if name == "multi-victim":
-                        multi_victim(
-                            daemon,
-                            proxy,
-                            campaign_deadline_at_seconds,
-                            record,
-                            diagnose_puts=diagnose_puts,
-                        )
+                        multi_victim(daemon, proxy, campaign_deadline_at_seconds, record)
                     else:
                         trial(
                             daemon,
@@ -761,12 +745,6 @@ def capacity(evidence: Path, *, diagnose_puts: bool = False) -> None:
                             workloads[pressure],
                         )
                 record["retired"] = True
-                if diagnose_puts:
-                    require(
-                        record.get("proxy_capture_retired") is True
-                        and "proxy_capture_error" not in record,
-                        "incomplete nginx PUT diagnostics",
-                    )
                 if repetition is not None:
                     retired_windows.append((repetition, pressure))
             except BaseException as error:
@@ -783,3 +761,5 @@ def capacity(evidence: Path, *, diagnose_puts: bool = False) -> None:
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
+
+    write_json(evidence / "capacity-completed.json", {"completed": True})

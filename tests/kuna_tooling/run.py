@@ -1,7 +1,7 @@
 """Assemble one Linux run. Own preparation, suite isolation and final verification.
 
 Scenarios keep their ordered workloads and process cleanup. Provisioning scripts
-only prepare tools. There is no cached pass or implicit experiment selection.
+only prepare tools. There is no cached pass or implicit suite selection.
 """
 
 import hashlib
@@ -21,7 +21,7 @@ from kuna_tooling.evidence_files import RETAINED_BINARY_BYTES_MAX, EvidenceFiles
 from kuna_tooling.source import source_manifest
 from kuna_tooling.terminal import event
 
-Suite = Literal["client", "transport", "protected", "bench"]
+Suite = Literal["client", "transport", "protected", "capacity"]
 
 
 class ObservationStatus(TypedDict):
@@ -201,7 +201,7 @@ class QualificationRun:
         self.prepare()
 
         suite = self.summary["suite"]
-        if suite in ("transport", "protected"):
+        if suite in ("transport", "protected", "capacity"):
             self.phase(
                 "protected-transport",
                 [sys.executable, str(self.root / "tests/test_protected_access.py"), "-v"],
@@ -231,11 +231,11 @@ class QualificationRun:
                     cwd=profile.source_root,
                     environment=profile.environment,
                 )
-        elif suite == "bench":
+        elif suite == "capacity":
             self.phase(
-                "benchmark",
-                [sys.executable, "-m", "kuna_tooling.benchmark"],
-                evidence=self.artifacts / "bench",
+                "capacity",
+                [sys.executable, "-m", "kuna_tooling.benchmark.capacity"],
+                evidence=self.artifacts / "capacity",
             )
 
         self.verify()

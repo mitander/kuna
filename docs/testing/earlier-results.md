@@ -11,8 +11,8 @@ Before [delayed read-ahead](../disk-jobs.md#why-wait-before-reading-ahead), an i
 nginx ran on Debian 13 with two vCPUs, 2 GiB RAM, no swap and ext4. The client sent four
 4,194,256-byte PUTs at a time. Every ten seconds another process started rewriting a separate 768
 MiB file and called `fdatasync` after the last write. Logs stayed on tmpfs. The
-[current diagnostic mode](measurements.md#diagnose-a-put-timeout) doesn't collect these worker and
-timer traces.
+[sustained trial](measurements.md#how-a-storage-stall-produced-two-put-504s) doesn't collect these
+worker and timer traces or identify which nginx wait expired.
 
 The verifier accepted all four requests in one batch. Two returned 201. For the other two, the
 driver saw queued input while workers were still busy:

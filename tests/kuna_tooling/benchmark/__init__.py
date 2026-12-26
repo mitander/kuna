@@ -1,1 +1,1 @@
-"""HTTP benchmark tooling."""
+"""Protected service measurements."""

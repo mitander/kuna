@@ -36,7 +36,8 @@ loopback listeners.
   for the server and simulator. Exercise its production transitions. Don't widen a test API or build
   another coordinator.
 - **Tests** need independent expectations. If unlink fails, check the file and its charge, not just
-  the return code.
+  the return code. [Decide what to keep](docs/TESTING.md#decide-what-to-keep) before turning an
+  investigation into a permanent tool.
 - **Documentation** changes with the promise, limit or procedure. Update the
   [owning guide](docs/README.md), its summaries and the check that would catch a regression.
   [Style](STYLE.md#documentation-responsibilities) explains where each fact belongs.

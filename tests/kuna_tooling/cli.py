@@ -1,4 +1,4 @@
-"""Run a qualification suite, benchmark the server or measure test coverage on Linux."""
+"""Run a qualification suite or measure test coverage on Linux."""
 
 import argparse
 import os
@@ -70,14 +70,11 @@ def main(arguments: list[str] | None = None) -> int:
     qualify.add_argument(
         "suite",
         nargs="?",
-        choices=("client", "transport", "protected"),
+        choices=("client", "transport", "protected", "capacity"),
         metavar="SUITE",
-        help="client, transport or protected (transport plus compiler). Omit for common checks only.",
+        help="client, transport, protected (transport plus compiler) or capacity (transport plus sustained trial). Omit for common checks only.",
     )
     qualify.add_argument("--output", required=True, type=Path)
-    experiment = commands.add_parser("experiment", help="common checks and one complete experiment")
-    experiment.add_argument("suite", choices=("bench",))
-    experiment.add_argument("--output", required=True, type=Path)
     commands.add_parser("coverage", help="measure tests with isolated builds and retained reports")
 
     args = parser.parse_args(arguments)

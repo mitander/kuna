@@ -237,7 +237,7 @@ One page can't rule out other owners. If `core.next_slot` isn't null, use its va
 local data listener, each probe advances `adapter_event_position`, so read the pages separately.
 
 A probe timeout alone doesn't diagnose disk failure or justify a restart. For a gateway timeout, see
-[what a PUT 504 tells you](testing/measurements.md#diagnose-a-put-timeout).
+[what a PUT 504 tells you](testing/measurements.md#how-a-storage-stall-produced-two-put-504s).
 
 ## Use a prepared Linux archive
 

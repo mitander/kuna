@@ -6,14 +6,17 @@ alone that it produced the right binary.
 
 ## Keep acceptance independent of the workload
 
-The driver schedules builds or requests. A separate checker specifies what must happen. Otherwise a
-bug that silently skips the second build could also remove the second build from the expected
-results.
+Specify what must happen independently of what the driver did. If a driver silently skips the second
+build, a list derived from the completed builds will skip it too.
+
+Independence is about where the expected answer comes from. A scenario can compare a GET with the
+bytes it specified before the PUT. It doesn't need another program to read back a report. For a long
+schedule, a separate checker can make omissions easier to spot. Give it the actual observations and
+an independently specified inventory.
 
 | Check                                                                 | Who checks it                                                                                                                                              |
 | --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Required builds, worker-local outputs, cache hits and startup traffic | [Client observer](../../tests/kuna_tooling/client/evidence.py)                                                                                             |
-| Required repetitions and requests, outcome counts and useful progress | [Benchmark observer](../../tests/kuna_tooling/benchmark/evidence.py)                                                                                       |
 | Sustained offers, response digests and resource limits                | [Capacity observer](../../tests/kuna_tooling/benchmark/capacity/evidence.py)                                                                               |
 | File contents, descriptor lifetime and fault ordering                 | Live scenarios and native observers. Saved counters can't reconstruct an unobserved interval.                                                              |
 | Successful transport cases and cleanup                                | [Live transport tests](../../tests/test_protected_access.py) report success only after fixture retirement.                                                 |
@@ -45,11 +48,12 @@ results. See the [shared resource owner](../../tests/kuna_tooling/resources.py).
 
 Keep the command outcome, source manifest, executable, logs and raw observations together. A killed
 runner may leave `running` in the summary. Every selected phase must pass and every owned process
-must retire. A common-only run qualifies no transport, client or benchmark. A `transport` run ends
-with `protected-transport`. A `protected` run must also complete client preparation and
-`protected-client` against the same retained Kuna executable. The client and transport records must
-agree on the nginx executable and both the gateway and verifier templates. The rendered paths, ports
-and fixture credentials can differ.
+must retire. A common-only run qualifies no transport, client or capacity workload. A `transport`
+run ends with `protected-transport`. A `protected` run must also complete client preparation and
+`protected-client`. A `capacity` run must follow transport with the sustained trial. Both use the
+same retained Kuna executable as their transport phase. The records must agree on the nginx
+executable and both the gateway and verifier templates. The rendered paths, ports and fixture
+credentials can differ.
 
 Completion files are diagnostics, not independently verifiable certificates. Internally consistent
 records can't establish an honest producer or reconstruct missing work. There's no public

@@ -87,6 +87,7 @@ class QualificationRunTests(unittest.TestCase):
             ("client", "verify"),
             ("client", "verify-interrupted"),
             ("transport", "protected-transport"),
+            ("capacity", "capacity"),
             ("protected", "client-clone"),
             ("protected", "protected-client"),
         )
@@ -259,7 +260,7 @@ class QualificationRunTests(unittest.TestCase):
                 "tests/kuna_tooling/client/journey.py",
                 "tests/kuna_tooling/client/evidence.py",
                 "tests/kuna_tooling/client/command.py",
-                "tests/kuna_tooling/benchmark/__main__.py",
+                "tests/kuna_tooling/benchmark/capacity/__main__.py",
                 "tests/kuna_tooling/benchmark/capacity/evidence.py",
                 "tests/kuna_tooling/protected_client.py",
                 "tests/kuna_tooling/verify_evidence.py",

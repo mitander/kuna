@@ -25,11 +25,11 @@ Each `running` line names the phase log. If collection fails, check the last fai
 cargo xtask coverage --output .build/coverage-report
 ```
 
-Collection runs offline, with fixture-owned loopback sockets and no released clients or benchmarks.
-It locks out concurrent coverage runs and rejects source changes during collection. Instrumented
-builds go in `.build/coverage-target` regardless of `CARGO_TARGET_DIR`, so the run won't overwrite
-`.build/binary-path` or produce the binary for qualification. Like `native`, it excludes the opt-in
-nginx diagnosis. Still run ordinary checks on uninstrumented builds.
+Collection runs offline, with fixture-owned loopback sockets and no released clients or sustained
+trial. It locks out concurrent coverage runs and rejects source changes during collection.
+Instrumented builds go in `.build/coverage-target` regardless of `CARGO_TARGET_DIR`, so the run
+won't overwrite `.build/binary-path` or produce the binary for qualification. Like `native`, it
+excludes the opt-in nginx diagnosis. Still run ordinary checks on uninstrumented builds.
 
 ### Read the reports
 

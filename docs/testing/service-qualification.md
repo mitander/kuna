@@ -30,7 +30,7 @@ python3 tests/test_server.py --binary /absolute/path/to/kuna
 ```
 
 Record SHA-256, source identity, compiler, OS and result. A Linux run keeps one executable for
-native, client and benchmark checks. For the
+native checks and the selected workload. For the
 [prepared archive](../DEVELOPMENT.md#prepare-a-linux-archive), verify its outer checksum, extract
 into a new owned staging directory, verify the inner checksums and pass that exact `bin/kuna` to
 this command. Compare its digest with `build.json` and independently compare the archived

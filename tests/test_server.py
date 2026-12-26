@@ -16,12 +16,14 @@ import time
 import unittest
 import xml.etree.ElementTree as xml
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stderr
 from functools import partial
 from pathlib import Path
 from unittest.mock import ANY, Mock, patch
 
 from ci_replay import publish, restore
+from kuna_tooling.evidence_json import count
 from kuna_tooling.http_wire import (
     ResponseObservation,
     bounded_connection,
@@ -613,27 +615,27 @@ class NativeServerTests(unittest.TestCase):
 
         payload = b"opaque payload marker" * 8192
 
-        for _ in range(8):
-            self.assertEqual(self.daemon.request("PUT", self.path, payload)[0], 201)
-            self.assertEqual(self.daemon.request("GET", self.path), (200, payload))
+        def round_trip(index: int) -> None:
+            path = self.path if index == 0 else object_path(f"{index:064x}")
+            for version in range(2):
+                value = bytes([index, version]) + payload
+                self.assertEqual(self.daemon.request("PUT", path, value)[0], 201)
+                self.assertEqual(self.daemon.request("GET", path), (200, value))
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            list(workers.map(round_trip, range(4)))
 
         body = self.daemon.settled_inspection(
             headers={"Authorization": "Basic private-credential-marker"}
         )
         final_inspection = json.loads(body)
         # std's pinned bounded channel lazily creates one thread-local wait context per worker.
-        # These are bounded runtime allocations, not per-operation buffers. The native thread lane
-        # checks ownership separately. Eight upload/read cycles must not allocate per job.
-        self.assertLessEqual(
-            final_inspection["application_allocations"]
-            - initial_inspection["application_allocations"],
-            4,
-        )
-        self.assertLessEqual(
-            final_inspection["application_allocated_bytes"]
-            - initial_inspection["application_allocated_bytes"],
-            4 * 64,
-        )
+        # Charge the allowance once across all concurrent uploads, replacements and reads.
+        for field, limit in (("application_allocations", 4), ("application_allocated_bytes", 256)):
+            before = count(initial_inspection[field])
+            after = count(final_inspection[field])
+            self.assertGreaterEqual(after, before, field)
+            self.assertLessEqual(after - before, limit, field)
         for secret in (
             b"private-credential-marker",
             b"opaque payload marker",

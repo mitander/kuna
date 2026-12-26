@@ -311,14 +311,11 @@ checks vary how many requests exceed the limit by 1 ms. The fourth slowest of 40
 slowest of 800 GETs decide. Separate controls lower free space by one byte or one inode at the
 population and steady floors.
 
-**Diagnostics.** [HTTP measurements](measurements.md#http-workloads) compare closed-loop work.
-[Dispatch](../../tests/kuna_tooling/benchmark/campaign.py) and the
-[required windows](../../tests/kuna_tooling/benchmark/evidence.py) are separate.
-[Offline checks](../../tests/offline/test_benchmark.py) challenge missing work and inspection
-counts. [Outcome tests](../../tests/offline/test_benchmark_evidence.py) distinguish partial pressure
-progress from healthy service. Check the producer and checker separately: a 128-operation PUT window
-over 16 keys must count 112 repeats even when all requests succeed. None of these establishes
-sustained latency.
+[Response controls](../../tests/offline/test_benchmark_capacity_fixture.py) challenge truncated
+responses and same-length wrong values. They also distinguish a rejected PUT from a later storage
+failure with the same 507 status. The [executable suite](../../tests/test_server.py) checks the
+[total allocation allowance](../DESIGN.md#memory-accounting) across concurrent PUTs and GETs.
+Allocation counters don't measure RSS or latency.
 
 **Compiler interoperability.** The [writer journey](../../tests/kuna_tooling/client/journey.py),
 [compiler probe](../../tests/kuna_tooling/client/compiler_probe.py),

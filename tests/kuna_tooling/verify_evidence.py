@@ -10,7 +10,7 @@ from pathlib import Path
 
 from kuna_tooling.evidence_files import EvidenceFiles
 from kuna_tooling.evidence_identity import measurement, verify_run_files
-from kuna_tooling.evidence_json import count, digest, require
+from kuna_tooling.evidence_json import digest, require
 
 # The live runner checks successful cases against this inventory, never against discovery.
 TRANSPORT_CASES = (
@@ -53,26 +53,22 @@ def verify_assembled_data(
         # completion without reinterpreting diagnostic files.
         measurement(files, "client/client-identity.json", binary_sha256, source_manifest_sha256)
         files.completed("client/client-completed.json")
-    elif suite in ("transport", "protected"):
+    elif suite in ("transport", "protected", "capacity"):
         profile = _verify_transport(files, EvidenceFiles(source_root), binary_sha256)
+        if suite == "transport":
+            return
         if suite == "protected":
-            client = measurement(
-                files, "protected/client/identity.json", binary_sha256, source_manifest_sha256
-            )
-            require(
-                all(client.get(field) == value for field, value in profile.items()),
-                "protected client differs from transport profile",
-            )
-            files.completed("protected/client/completed.json")
-    elif suite == "bench":
-        configuration = measurement(
-            files, "bench/benchmark-identity.json", binary_sha256, source_manifest_sha256
-        )
-        completion = files.completed("bench/benchmark-completed.json")
+            identity = "protected/client/identity.json"
+            completion = "protected/client/completed.json"
+        else:
+            identity = "capacity/capacity-identity.json"
+            completion = "capacity/capacity-completed.json"
+        configuration = measurement(files, identity, binary_sha256, source_manifest_sha256)
         require(
-            count(completion["repetitions"]) == count(configuration["repetitions"]),
-            "benchmark repetition count differs",
+            all(configuration.get(field) == value for field, value in profile.items()),
+            f"{suite} differs from transport profile",
         )
+        files.completed(completion)
 
 
 def _verify_transport(
@@ -114,6 +110,6 @@ def _expected_phase_names(suite: object) -> list[str]:
         return [*common, "protected-transport", *prepare, "protected-client"]
     if suite == "client":
         return [*common, *prepare, "client-journey"]
-    if suite == "bench":
-        return [*common, "benchmark"]
+    if suite == "capacity":
+        return [*common, "protected-transport", "capacity"]
     raise ValueError("unknown suite")

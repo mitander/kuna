@@ -14,7 +14,7 @@ class ResourceObservationTests(unittest.TestCase):
     def test_measurement_identity_hashes_selected_binary_manifest_and_configuration(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            evidence = root / "bench"
+            evidence = root / "capacity"
             evidence.mkdir()
             binary = root / "selected-kuna"
             binary.write_bytes(b"selected executable")
@@ -59,7 +59,7 @@ class ResourceObservationTests(unittest.TestCase):
                 local.unlink()
                 check_identity(b"parent manifest")
 
-    def test_shared_benchmark_process_observer_preserves_cpu_and_memory(self) -> None:
+    def test_process_observer_preserves_cpu_and_memory(self) -> None:
         stat_line = "42 (compiler with spaces) " + " ".join(["0"] * 11 + ["100", "50", "30", "20"])
         status_text = "VmRSS: 3 kB\nVmHWM: 7 kB\n"
         with (
