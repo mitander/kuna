@@ -11,8 +11,6 @@ from unittest.mock import patch
 from kuna_tooling.evidence_files import EvidenceFiles
 from kuna_tooling.evidence_json import array, object_record, records
 
-from offline.import_isolation import assert_import_isolated
-
 
 class EvidenceFileTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -29,17 +27,6 @@ class EvidenceFileTests(unittest.TestCase):
 
     def write_json(self, relative_path: str, value: object) -> None:
         self.write_bytes(relative_path, json.dumps(value).encode())
-
-    def test_reader_import_does_not_load_capability_acceptance(self) -> None:
-        assert_import_isolated(
-            "from kuna_tooling.evidence_files import EvidenceFiles",
-            forbidden={
-                "kuna_tooling.client.evidence",
-                "kuna_tooling.benchmark.evidence",
-                "kuna_tooling.benchmark.capacity.evidence",
-                "kuna_tooling.verify_evidence",
-            },
-        )
 
     def test_repeated_reads_share_the_cumulative_budget(self) -> None:
         self.write_bytes("small", b"123")

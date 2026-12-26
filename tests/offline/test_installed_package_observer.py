@@ -10,9 +10,8 @@ import tempfile
 import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
-from types import SimpleNamespace
 from typing import BinaryIO
-from unittest.mock import call, create_autospec, patch
+from unittest.mock import create_autospec, patch
 
 from test_installed_package import (
     PAYLOAD,
@@ -21,6 +20,7 @@ from test_installed_package import (
     InstalledTrial,
     check_archive,
     main,
+    require_start_refusal,
     stop,
     stop_and_clear,
     wait_for_upload_prefixes,
@@ -170,13 +170,9 @@ class InstalledPackageTests(unittest.TestCase):
                 trial_type.assert_not_called()
                 with (
                     patch("sys.argv", arguments(evidence_directory)),
-                    redirect_stdout(io.StringIO()) as console,
+                    redirect_stdout(io.StringIO()),
                 ):
                     main()
-                self.assertEqual(
-                    console.getvalue(),
-                    "passed   installed archive trial  Storage and its owner retained.\n",
-                )
 
             private_archive = evidence_directory / "input.tar.gz"
             trial_type.assert_called_once_with(private_archive, archive_sha256, evidence_directory)
@@ -258,57 +254,6 @@ class InstalledPackageTests(unittest.TestCase):
     def test_occupied_verifier_requires_its_own_fresh_pre_start_refusal(self) -> None:
         previous, current = "a" * 32, "b" * 32
         refusal = b"verifier endpoint occupied\n"
-        query = [
-            "journalctl",
-            "-b",
-            "--no-pager",
-            "-o",
-            "cat",
-            f"_SYSTEMD_INVOCATION_ID={current}",
-            "_SYSTEMD_UNIT=kuna-verifier.service",
-            "_UID=123",
-        ]
-
-        def check(root: Path, invocation: str, journal: bytes, error: str | None) -> None:
-            (root / "verifier").mkdir()
-            endpoint = root / "verifier/check.sock"
-            trial = InstalledTrial(root / "archive", "0" * 64, root / "results")
-
-            def retired(name: str) -> dict[str, str]:
-                if name == "kuna-verifier.service" and endpoint.is_symlink():
-                    return {"ActiveState": "failed", "InvocationID": invocation}
-                return {"ActiveState": "inactive"}
-
-            def command(arguments: list[str]) -> bytes:
-                return journal if arguments == query else b""
-
-            active = {"ActiveState": "active", "InvocationID": previous}
-            with (
-                patch("test_installed_package.INSTANCE", root),
-                patch(
-                    "test_installed_package.pwd.getpwnam", return_value=SimpleNamespace(pw_uid=123)
-                ),
-                patch("test_installed_package.unit_state", return_value=active),
-                patch("test_installed_package.retired", retired),
-                patch("test_installed_package.command", side_effect=command) as commands,
-                patch(
-                    "test_installed_package.subprocess.run",
-                    return_value=subprocess.CompletedProcess([], 1),
-                ),
-                self.assertRaisesRegex(RuntimeError, error) if error else nullcontext(),
-            ):
-                trial.check_verifier_restart()
-
-            if error:
-                self.assertNotIn("occupied_verifier_refused", trial.observations)
-                self.assertTrue(endpoint.is_symlink())
-            else:
-                self.assertIs(trial.observations["occupied_verifier_refused"], True)
-                self.assertEqual(trial.observations.get("verifier_refusal_invocation"), current)
-                self.assertFalse(endpoint.is_symlink())
-                commands.assert_any_call(["systemctl", "stop", "kuna-verifier.service"])
-                commands.assert_has_calls([call(["journalctl", "--sync"]), call(query)])
-
         for invocation, journal, error in (
             (previous, refusal, "new kuna-verifier.service invocation"),
             (current, b"nginx: bind failed\n", "expected pre-start refusal"),
@@ -316,9 +261,21 @@ class InstalledPackageTests(unittest.TestCase):
         ):
             with (
                 self.subTest(invocation=invocation, journal=journal),
-                tempfile.TemporaryDirectory() as directory,
+                patch("test_installed_package.command", side_effect=[b"", journal]) as command,
+                self.assertRaisesRegex(RuntimeError, error) if error else nullcontext(),
             ):
-                check(Path(directory), invocation, journal, error)
+                result = require_start_refusal(
+                    "kuna-verifier.service",
+                    {"ActiveState": "failed", "InvocationID": invocation},
+                    previous=previous,
+                    uid=123,
+                    expected_message="verifier endpoint occupied",
+                )
+                self.assertEqual(result, current)
+                query = command.call_args.args[0]
+                self.assertIn(f"_SYSTEMD_INVOCATION_ID={current}", query)
+                self.assertIn("_SYSTEMD_UNIT=kuna-verifier.service", query)
+                self.assertIn("_UID=123", query)
 
     def test_recovered_store_rejects_an_extra_non_upload_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

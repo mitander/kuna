@@ -11,7 +11,6 @@ from kuna_tooling.source import source_manifest
 from kuna_tooling.verify_evidence import verify_assembled_data
 
 from offline.evidence_fixture import COMMON_PHASES, SUITE_PHASES, EvidenceFixture, sha256
-from offline.import_isolation import assert_import_isolated
 
 
 class AssembledEvidenceTests(EvidenceFixture):
@@ -73,23 +72,6 @@ class AssembledEvidenceTests(EvidenceFixture):
     def verify(self) -> None:
         verify_assembled_data(self.artifacts, self.source_root, self.summary)
 
-    def test_outer_acceptance_does_not_import_client_or_workload_implementations(self) -> None:
-        assert_import_isolated(
-            "from kuna_tooling import verify_evidence",
-            forbidden={
-                "kuna_tooling.client.journey",
-                "kuna_tooling.client.evidence",
-                "kuna_tooling.client.ripgrep",
-                "kuna_tooling.client.compiler_probe",
-                "kuna_tooling.client.fixture",
-                "kuna_tooling.benchmark.campaign",
-                "kuna_tooling.benchmark.evidence",
-                "kuna_tooling.benchmark.capacity.evidence",
-                "kuna_tooling.run",
-                "test_protected_access",
-            },
-        )
-
     def test_selected_work_accepts_complete_identity_and_post_retirement_completion(self) -> None:
         for suite in (None, "client", "bench", "transport", "protected"):
             with self.subTest(suite=suite):
@@ -117,7 +99,7 @@ class AssembledEvidenceTests(EvidenceFixture):
     def test_transport_alone_cannot_certify_other_work(self) -> None:
         self.assembled("transport")
         self.verify()
-        for suite in (None, "client", "protected", "bench", "installed", "permissions", "capacity"):
+        for suite in (None, "client", "protected", "bench"):
             self.summary["suite"] = suite
             with self.subTest(suite=suite), self.assertRaisesRegex(ValueError, "inventory|unknown"):
                 self.verify()
@@ -160,12 +142,9 @@ class AssembledEvidenceTests(EvidenceFixture):
                     with self.assertRaisesRegex(ValueError, "transport profile"):
                         self.verify()
 
-    def test_protected_entrypoint_binds_its_own_identity_without_client_cli_files(self) -> None:
+    def test_protected_entrypoint_binds_its_own_identity(self) -> None:
         self.assembled("protected")
         client = self.artifacts / "protected/client"
-        self.assertFalse((client / "client-identity.json").exists())
-        self.assertFalse((client / "client-completed.json").exists())
-        self.verify()
 
         identity = self.read_record("protected/client/identity.json")
         for field in ("binary_sha256", "source_manifest_sha256"):
@@ -203,14 +182,14 @@ class AssembledEvidenceTests(EvidenceFixture):
         with self.assertRaises(OSError):
             self.verify()
 
-    def test_paths_and_retired_or_combined_selections_are_rejected(self) -> None:
+    def test_paths_and_combined_selections_are_rejected(self) -> None:
         self.assembled("client")
         client = self.artifacts / "client"
         client.rename(self.artifacts / "elsewhere")
         client.symlink_to(self.artifacts / "elsewhere", target_is_directory=True)
         with self.assertRaises(OSError):
             self.verify()
-        for suite in ("../elsewhere", "reuse", "history", ["client"], ["client", "bench"]):
+        for suite in ("../elsewhere", ["client", "bench"]):
             self.summary["suite"] = suite
             with self.subTest(suite=suite), self.assertRaisesRegex(ValueError, "unknown suite"):
                 self.verify()

@@ -12,10 +12,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_access_permissions
-import test_server
 from kuna_tooling.benchmark import campaign as http_benchmark
 from kuna_tooling.resources import FixtureResources
-from kuna_tooling.server import Daemon
+from kuna_tooling.server import Daemon, start_daemon
 
 
 class FixtureResourceTests(unittest.TestCase):
@@ -162,89 +161,40 @@ class FixtureResourceTests(unittest.TestCase):
         self.assertEqual([child.pid for child in children if child.returncode is None], [])
         shutil.rmtree(root)
 
-    def test_native_cases_reap_every_child_before_removing_the_parent(self) -> None:
-        for method, replacements in (
-            ("test_same_key_uploads_conflict_until_publication", 0),
-            ("test_upload_charge_exact_fit_and_empty_body_boundaries", 2),
-            ("test_entry_and_byte_limits_are_independent_and_survive_restart", 3),
-        ):
-            with self.subTest(method=method):
-                self._check_native_cleanup(method, replacements)
-
-    def _check_native_cleanup(self, method: str, replacements: int) -> None:
-        case = test_server.NativeServerTests(method)
-        result = unittest.TestResult()
-        children: list[subprocess.Popen[bytes]] = []
-
-        def start(daemon: Daemon) -> None:
-            if not children:
-                self.addCleanup(case.resources.close)
-            daemon.process = self._start_child()
-            children.append(daemon.process)
-            if len(children) == 2:
-                raise RuntimeError("first replacement failed after spawn")
-
-        with (
-            patch("kuna_tooling.server.unused_port", return_value=12345),
-            patch.object(Daemon, "start", start),
-            patch.object(Daemon, "request", side_effect=RuntimeError("request failed")),
-            patch("kuna_tooling.resources.shutil") as fs,
-        ):
-            fs.rmtree.side_effect = partial(self._remove_after_reaping, children)
-            case.run(result)
-
-        self.assertEqual(len(children), 1 + replacements)
-        self.assertFalse(result.failures, result.failures)
-        self.assertEqual(len(result.errors), replacements or 1)
-        if replacements:
-            self.assertIn("first replacement failed after spawn", result.errors[0][1])
-        self.assertIn("request failed", result.errors[-1][1])
-        fs.rmtree.assert_called_once_with(case.root)
-        self.assertFalse(case.root.exists())
-
-    def test_failed_wait_keeps_the_child_and_store_but_reaps_its_peer(self) -> None:
+    def test_failed_wait_after_spawn_keeps_the_store_but_reaps_the_peer(self) -> None:
         resources = FixtureResources()
+        root = resources.directory(prefix="store-", parent=self.root)
+        peer, child = self._start_child(), self._start_child()
         self.addCleanup(resources.close)
-        case = test_server.NativeServerTests("test_same_key_uploads_conflict_until_publication")
-        result = unittest.TestResult()
-        peer = self._start_child()
-        child = self._start_child()
-        log = tempfile.TemporaryFile()
-        self.addCleanup(log.close)
-
-        def start(daemon: Daemon) -> None:
-            daemon.process = child
-            daemon.log = log
 
         with (
             patch("kuna_tooling.server.unused_port", return_value=12345),
-            patch.object(Daemon, "start", start),
-            patch.object(Daemon, "request", side_effect=ValueError("scenario failed")),
-            patch.object(test_server, "FixtureResources", return_value=resources),
+            patch("kuna_tooling.server.binary_path", return_value=Path("unused")),
+            patch("kuna_tooling.server.subprocess.Popen", return_value=child),
+            patch.object(Daemon, "request", return_value=(503, b"unavailable")),
+        ):
+            other = Daemon(root)
+            other.process = peer
+            resources.callback(other.stop)
+            with self.assertRaisesRegex(RuntimeError, "inspection returned 503"):
+                start_daemon(resources, root)
+
+        with (
             patch.object(child, "terminate"),
             patch.object(child, "wait", side_effect=subprocess.TimeoutExpired("kuna", 10)),
             redirect_stderr(io.StringIO()) as errors,
+            self.assertRaises(subprocess.TimeoutExpired),
         ):
-            other = Daemon(self.root)
-            other.process = peer
-            resources.callback(other.stop)
-            case.run(result)
-
-        self.assertEqual(len(result.errors), 2)
-        self.assertIn("TimeoutExpired", result.errors[1][1])
+            resources.close()
         self.assertIsNotNone(peer.returncode)
-        self.assertIn(str(case.root), errors.getvalue())
-        self.assertTrue(case.root.is_dir())
-        self.assertIs(case.daemon.process, child)
+        self.assertIn(str(root), errors.getvalue())
+        self.assertTrue(root.is_dir())
         self.assertIsNone(child.poll())
-        self.assertIs(case.daemon.log, log)
-        self.assertFalse(log.closed)
 
         with patch("kuna_tooling.resources.shutil") as fs:
             fs.rmtree.side_effect = partial(self._remove_after_reaping, [child, peer])
             resources.close()
-        self.assertTrue(log.closed)
-        self.assertFalse(case.root.exists())
+        self.assertFalse(root.exists())
 
     def test_benchmark_composition_retains_roots_after_failed_daemon_retirement(self) -> None:
         daemons: list[Daemon] = []

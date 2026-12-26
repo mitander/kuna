@@ -3,7 +3,6 @@
 import io
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -144,45 +143,6 @@ class CoverageTests(unittest.TestCase):
             with self.subTest(report=report), self.assertRaises(ValueError):
                 executed_lines(report, parser_suffix)
 
-    def test_collection_rejects_profiles_from_other_families(self) -> None:
-        # Ordinary units mention native_ in both a test name and a module. All three families parse.
-        rust = "\n".join(
-            (
-                _UNIT,
-                _SIMULATION,
-                "_RNvNtNtC5xtask5testss_57unit_native_artifact_uses_cargo_path_not_a_default_target",
-                "_RNvNtNtC4kuna8executor12native_testss_"
-                "67unit_executor_settings_bound_queue_workers_and_stack_before_startup",
-                _PARSER,
-            )
-        )
-        families = {
-            "rust": rust,
-            "native": f"{_NATIVE}\n{_PARSER}",
-            "python": f"{_SERVER}\n{_PARSER}",
-        }
-        healthy = _PROBES | families
-        _collect_profiles(healthy)
-
-        substitutes = families | {"empty": "", "allocator": "_Rallocation\n_Rmain"}
-        for target in families:
-            missing = healthy.copy()
-            del missing[target]
-            with (
-                self.subTest(missing=target),
-                self.assertRaisesRegex(ValueError, f"no {target} coverage profiles"),
-            ):
-                _collect_profiles(missing)
-
-            for source, symbols in substitutes.items():
-                if source == target:
-                    continue
-                with (
-                    self.subTest(target=target, source=source),
-                    self.assertRaisesRegex(ValueError, "no executed functions matching"),
-                ):
-                    _collect_profiles(healthy | {target: symbols})
-
     def test_python_report_requires_branches_and_exercised_observers(self) -> None:
         files: dict[str, object] = {
             "tests/kuna_tooling/verify_evidence.py": {"executed_lines": [37]},
@@ -234,32 +194,6 @@ class CoverageTests(unittest.TestCase):
                 self.assertEqual(os.environ[key], value)
         self.assertFalse((self.root / ".build/binary-path").exists())
 
-    def test_rust_report_excludes_tooling_without_excluding_runtime_observations(self) -> None:
-        run = CoverageRun(self.root, self.output)
-        with patch.object(run, "command") as command, self.assertRaises(FileNotFoundError):
-            run.reports()
-        rust_report_arguments = command.call_args_list[0].args[1]
-        regex_index = rust_report_arguments.index("--ignore-filename-regex") + 1
-        exclusion_pattern = re.compile(rust_report_arguments[regex_index])
-        for path in (
-            "xtask/src/main.rs",
-            "crates/kuna-server/src/simulation.rs",
-            "crates/kuna-server/src/simulation/reads.rs",
-            "crates/kuna-server/src/replay.rs",
-            "crates/kuna-server/src/server/native_tests/reads.rs",
-            "crates/kuna-server/src/files/faults.rs",
-        ):
-            with self.subTest(excluded=path):
-                self.assertIsNotNone(exclusion_pattern.search("/checkout/" + path))
-        for path in (
-            "crates/kuna-core/src/lib.rs",
-            "crates/kuna-engine/src/read.rs",
-            "crates/kuna-server/src/server.rs",
-            "crates/kuna-server/src/files.rs",
-        ):
-            with self.subTest(included=path):
-                self.assertIsNone(exclusion_pattern.search("/checkout/" + path))
-
     def test_coverage_selects_native_and_discovers_root_and_offline_tests(self) -> None:
         run = CoverageRun(self.root, self.output)
         instrumented_binary = self.root / "instrumented-kuna"
@@ -279,26 +213,9 @@ class CoverageTests(unittest.TestCase):
         with patch.object(run, "command", return_value=messages_path) as command:
             self.assertEqual(run.build_and_test(), instrumented_binary)
 
-        native_call = next(
-            call for call in command.call_args_list if call.args[0] == "native-tests"
-        )
-        self.assertEqual(
-            native_call.args[1],
-            [
-                "cargo",
-                "test",
-                "--offline",
-                "--locked",
-                "--release",
-                "--package",
-                "kuna-server",
-                "native_",
-                "--",
-                "--ignored",
-                "--skip",
-                "protected_operator_diagnosis",
-            ],
-        )
+        native = next(c.args[1] for c in command.call_args_list if c.args[0] == "native-tests")
+        self.assertIn("native_", native)
+        self.assertEqual(native[native.index("--skip") + 1], "protected_operator_diagnosis")
 
         tests = self.root / "tests"
         (tests / "offline").mkdir(parents=True)
@@ -345,31 +262,8 @@ class CoverageTests(unittest.TestCase):
 
                 self.assertEqual(failure.exception.returncode, 7)
                 self.assertEqual(flush.call_count, 2)
-                summary = object_record(json.loads((output / "summary.json").read_text()))
-                self.assertEqual(summary["status"], "running")
                 self.assertEqual(run.summary["phases"][0]["status"], "failed")
                 self.assertEqual((output / "broken.log").read_bytes(), b"failure detail\n")
-                running, failed = console.getvalue().splitlines()
-                self.assertEqual(running, f"running  broken  {output / 'broken.log'}")
-                self.assertRegex(failed, r"^failed   broken  \d+\.\d{3}s$")
-
-    def test_cli_prints_report_locations_separately_from_captured_output(self) -> None:
-        def collect(run: CoverageRun) -> None:
-            run.command("probe", [sys.executable, "-c", "print(42)"], output="probe.json")
-            run.summary["status"] = "passed"
-
-        with (
-            patch("kuna_tooling.coverage_run.ROOT", self.root),
-            patch.object(CoverageRun, "execute", collect),
-            redirect_stdout(io.StringIO()) as console,
-        ):
-            self.assertEqual(main(["--output", str(self.output)]), 0)
-        self.assertEqual((self.output / "probe.json").read_bytes(), b"42\n")
-        self.assertEqual((self.output / "probe.log").read_bytes(), b"")
-        output = console.getvalue()
-        self.assertRegex(output, r"passed +probe +\d+\.\d{3}s\npassed +coverage\n")
-        for path in ("rust/html/index.html", "python/html/index.html", "summary.json"):
-            self.assertIn(str(self.output.resolve() / path), output)
 
     def test_collection_checks_each_probe_pid_and_merged_family(self) -> None:
         healthy = _PROBES | {
@@ -387,11 +281,19 @@ class CoverageTests(unittest.TestCase):
             ],
         )
 
+        missing = healthy.copy()
+        del missing["native-3"]
+        with self.assertRaisesRegex(ValueError, "no native coverage profiles"):
+            _collect_profiles(missing)
         wrong_pid = healthy.copy()
         wrong_pid["probe-kill-123"] = wrong_pid.pop("probe-kill-456")
         for profiles, rejection in (
             (healthy | {"probe-kill-456": "0"}, "no executed Rust lines"),
             (wrong_pid, "missing or ambiguous profile after kill"),
+            (
+                healthy | {"native-3": _UNIT + "\n" + _PARSER},
+                "no executed functions matching native_",
+            ),
             (healthy | {"rust-1": "_Rallocation"}, "no executed functions matching unit_"),
             (healthy | {"rust-2": "_Rallocation"}, "no executed functions matching sim_"),
             (

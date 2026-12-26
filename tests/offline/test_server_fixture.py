@@ -1,206 +1,14 @@
-"""Check shared daemon ownership and inspection parsing without opening sockets."""
+"""Check readiness and read barriers with deliberately wrong inspection responses.
 
-import io
+FixtureReadinessTests in test_server exercises failed startup and reaping on real children.
+"""
+
 import json
-import subprocess
 import unittest
-from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 from kuna_tooling.server import Daemon
-
-
-class DaemonLifecycleTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.process = Mock()
-        self.process.pid = 24680
-        self.process.poll.return_value = None
-        self.log = io.BytesIO(b"startup failed\n")
-        self.addCleanup(self.log.close)
-
-        patches = ExitStack()
-        self.addCleanup(patches.close)
-        patches.enter_context(patch("kuna_tooling.server.unused_port", return_value=12345))
-        patches.enter_context(
-            patch("kuna_tooling.server.binary_path", return_value=Path("/fixture/kuna"))
-        )
-        patches.enter_context(
-            patch("kuna_tooling.server.tempfile.TemporaryFile", return_value=self.log)
-        )
-        self.spawn = patches.enter_context(
-            patch("kuna_tooling.server.subprocess.Popen", return_value=self.process)
-        )
-        self.sleep = patches.enter_context(patch("kuna_tooling.server.time.sleep"))
-
-        self.daemon = Daemon(Path("unused"), startup_attempts=2)
-        self.addCleanup(self.daemon.stop, crash=True)
-
-    def test_readiness_poll_budget_is_observer_only(self) -> None:
-        self.assertEqual(Daemon(Path("unused")).startup_attempts, 100)
-        self.daemon.request = Mock(side_effect=ConnectionRefusedError)
-
-        with self.assertRaisesRegex(RuntimeError, "Kuna did not listen"):
-            self.daemon.start()
-
-        self.assertEqual(self.daemon.request.call_count, 2)
-        self.assertEqual(self.sleep.call_count, 2)
-        self.spawn.assert_called_once_with(
-            ["/fixture/kuna", "unused", "12345", "1073741824"],
-            stdout=self.log,
-            stderr=subprocess.STDOUT,
-        )
-        self.assertIs(self.daemon.process, self.process)
-        self.assertIs(self.daemon.log, self.log)
-        self.assertFalse(self.log.closed)
-
-        self.daemon.stop(crash=True)
-
-        self.process.kill.assert_called_once()
-        self.process.wait.assert_called_once_with(timeout=10)
-        self.assertTrue(self.log.closed)
-        self.assertIsNone(self.daemon.process)
-        self.assertIsNone(self.daemon.log)
-
-    def test_startup_requires_valid_owned_inspection_without_retrying_invalid_responses(
-        self,
-    ) -> None:
-        core = {"reserved_bytes": 0, "stored_bytes": 51, "disk_bytes_max": 1024}
-        invalid_inspections: list[object] = [
-            None,
-            [],
-            {},
-            {"process_id": 24680},
-            {"process_id": 24680, "core": None},
-            {"process_id": 24680, "core": {}},
-            {"process_id": 24680, "core": {**core, "stored_bytes": True}},
-            {"core": core},
-        ]
-        for process_id in (None, True, False, 24680.0, "24680", 24681):
-            invalid_inspections.append({"process_id": process_id, "core": core})
-        invalid_responses = [
-            (500, b"broken inspection"),
-            (503, json.dumps({"process_id": 24680, "core": core}).encode()),
-            (200, b'{"core":'),
-            (200, b"\xff"),
-            *((200, json.dumps(value).encode()) for value in invalid_inspections),
-        ]
-
-        for status, response_body in invalid_responses:
-            with self.subTest(status=status, body=response_body), io.BytesIO() as log:
-                daemon = Daemon(Path("unused"), startup_attempts=2)
-                self.addCleanup(daemon.stop, crash=True)
-                daemon.request = Mock(return_value=(status, response_body))
-
-                with (
-                    patch("kuna_tooling.server.tempfile.TemporaryFile", return_value=log),
-                    self.assertRaises((RuntimeError, ValueError)),
-                ):
-                    daemon.start()
-
-                daemon.request.assert_called_once_with("GET", "/_inspect")
-                self.sleep.assert_not_called()
-                self.assertIs(daemon.process, self.process)
-                self.assertIs(daemon.log, log)
-                self.assertFalse(log.closed)
-
-                daemon.stop(crash=True)
-                self.assertIsNone(daemon.process)
-                self.assertTrue(log.closed)
-
-    def test_owned_inspection_succeeds_after_connection_failure(self) -> None:
-        inspection = {
-            "process_id": 24680,
-            "core": {
-                "reserved_bytes": 0,
-                "stored_bytes": 51,
-                "disk_bytes_max": 1024,
-            },
-            "unconsumed": ["future observations"],
-        }
-        self.daemon.request = Mock(
-            side_effect=[ConnectionRefusedError, (200, json.dumps(inspection).encode())]
-        )
-
-        self.daemon.start()
-
-        self.assertEqual(self.daemon.request.call_count, 2)
-        self.sleep.assert_called_once_with(0.01)
-        self.assertIs(self.daemon.process, self.process)
-        self.assertFalse(self.log.closed)
-
-    def test_startup_exit_keeps_diagnostics_until_caller_cleanup(self) -> None:
-        self.process.poll.return_value = 17
-        self.daemon.request = Mock()
-
-        with self.assertRaisesRegex(RuntimeError, "startup failed"):
-            self.daemon.start()
-
-        self.daemon.request.assert_not_called()
-        self.assertIs(self.daemon.process, self.process)
-        self.assertIs(self.daemon.log, self.log)
-        self.assertFalse(self.log.closed)
-
-    def test_spawn_with_server_defaults_omits_the_limit_and_keeps_the_log_on_failure(self) -> None:
-        daemon = Daemon(Path("unused"), disk_bytes_max=None)
-        self.addCleanup(daemon.stop)
-        self.spawn.side_effect = OSError("spawn failed")
-
-        with self.assertRaisesRegex(OSError, "spawn failed"):
-            daemon.start()
-
-        self.spawn.assert_called_once_with(
-            ["/fixture/kuna", "unused", "12345"], stdout=self.log, stderr=subprocess.STDOUT
-        )
-        self.assertIsNone(daemon.process)
-        self.assertIs(daemon.log, self.log)
-        self.assertFalse(self.log.closed)
-
-        daemon.stop()
-        self.assertTrue(self.log.closed)
-        self.assertIsNone(daemon.log)
-
-    def test_stop_reaps_before_releasing_process_and_log(self) -> None:
-        self.daemon.process = self.process
-        self.daemon.log = self.log
-
-        def reap(*, timeout: int) -> int:
-            self.assertEqual(timeout, 10)
-            self.assertIs(self.daemon.process, self.process)
-            self.assertIs(self.daemon.log, self.log)
-            self.assertFalse(self.log.closed)
-            return 0
-
-        self.process.wait.side_effect = reap
-
-        self.daemon.stop()
-
-        self.assertEqual(self.process.method_calls, [call.terminate(), call.wait(timeout=10)])
-        self.assertTrue(self.log.closed)
-        self.assertIsNone(self.daemon.process)
-        self.assertIsNone(self.daemon.log)
-
-    def test_failed_reap_keeps_resources_for_explicit_retry(self) -> None:
-        self.daemon.process = self.process
-        self.daemon.log = self.log
-        self.process.wait.side_effect = [subprocess.TimeoutExpired("kuna", 10), 0]
-
-        with self.assertRaises(subprocess.TimeoutExpired):
-            self.daemon.stop()
-
-        self.assertIs(self.daemon.process, self.process)
-        self.assertIs(self.daemon.log, self.log)
-        self.assertFalse(self.log.closed)
-
-        self.daemon.stop(crash=True)
-
-        self.assertEqual(
-            self.process.method_calls,
-            [call.terminate(), call.wait(timeout=10), call.kill(), call.wait(timeout=10)],
-        )
-        self.assertTrue(self.log.closed)
-        self.assertIsNone(self.daemon.process)
-        self.assertIsNone(self.daemon.log)
 
 
 class InspectionValidationTests(unittest.TestCase):
@@ -208,6 +16,24 @@ class InspectionValidationTests(unittest.TestCase):
         unused_port_patch = patch("kuna_tooling.server.unused_port", return_value=0)
         unused_port_patch.start()
         self.addCleanup(unused_port_patch.stop)
+
+    def test_readiness_rejects_another_process_without_retrying(self) -> None:
+        core = {"reserved_bytes": 0, "stored_bytes": 51, "disk_bytes_max": 1024}
+        for pid in (None, True, 24680.0, "24680", 24681):
+            with (
+                self.subTest(pid=pid),
+                patch("kuna_tooling.server.binary_path", return_value=Path("unused")),
+                patch("kuna_tooling.server.subprocess.Popen") as spawn,
+            ):
+                daemon = Daemon(Path("unused"), startup_attempts=2)
+                self.addCleanup(daemon.stop)
+                spawn.return_value.pid = 24680
+                spawn.return_value.poll.return_value = None
+                response = json.dumps({"process_id": pid, "core": core}).encode()
+                daemon.request = Mock(return_value=(200, response))
+                with self.assertRaisesRegex(RuntimeError, "owned Kuna process"):
+                    daemon.start()
+                daemon.request.assert_called_once_with("GET", "/_inspect")
 
     def _inspection_response(
         self,
@@ -262,18 +88,6 @@ class InspectionValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "truncated"):
             daemon.settled_inspection()
 
-    def test_core_snapshot_preserves_unconsumed_observations(self) -> None:
-        core = {
-            "reserved_bytes": 0,
-            "stored_bytes": 51,
-            "disk_bytes_max": 1024,
-            "entries": [{"slot": 0}],
-        }
-        daemon = Daemon(Path("unused"))
-        daemon.request = Mock(return_value=(200, json.dumps({"core": core}).encode()))
-
-        self.assertEqual(daemon.snapshot(), core)
-
     def test_core_snapshot_rejects_at_the_first_invalid_boundary(self) -> None:
         def reject(
             status: int, body: bytes, reason: str, error: type[Exception] = RuntimeError
@@ -298,7 +112,3 @@ class InspectionValidationTests(unittest.TestCase):
             invalid_cores.extend({**core, field: value} for value in invalid_values)
         for invalid_core in invalid_cores:
             reject(200, json.dumps({"core": invalid_core}).encode(), "invalid byte counters")
-
-
-if __name__ == "__main__":
-    unittest.main()

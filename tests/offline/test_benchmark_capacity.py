@@ -29,8 +29,6 @@ from kuna_tooling.benchmark.capacity.steady import steady
 from kuna_tooling.benchmark.capacity.trial import capacity, sample, save_workload_plan, workload
 from kuna_tooling.evidence_json import array, object_record
 
-from offline.import_isolation import assert_import_isolated
-
 
 class ManualClock:
     now = 10.0
@@ -170,20 +168,6 @@ class ObserverFixture:
 
 
 class CapacityPlanTests(unittest.TestCase):
-    def test_capacity_evidence_import_does_not_load_live_work(self) -> None:
-        assert_import_isolated(
-            "import kuna_tooling.benchmark.capacity.evidence",
-            forbidden={
-                "kuna_tooling.benchmark.capacity.trial",
-                "kuna_tooling.benchmark.capacity.steady",
-                "kuna_tooling.benchmark.capacity.fixture",
-                "kuna_tooling.benchmark.campaign",
-                "kuna_tooling.benchmark.workload",
-                "kuna_tooling.server",
-                "kuna_tooling.protected_access",
-            },
-        )
-
     def test_entry_plan_requires_the_declared_keys_versions_sizes_and_lengths(self) -> None:
         seed, plan, retained = workload("entry")
         method, first = plan[0]

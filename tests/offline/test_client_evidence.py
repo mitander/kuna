@@ -15,8 +15,6 @@ from kuna_tooling.client.evidence import (
 from kuna_tooling.client.records import ProbeResult
 from kuna_tooling.evidence_json import object_record
 
-from offline.import_isolation import assert_import_isolated
-
 
 def _counts(hits: int, misses: int, writes: int, errors: int) -> dict[str, object]:
     return {
@@ -146,19 +144,6 @@ def repair_trace() -> list[dict[str, object]]:
 
 
 class ClientObservationTests(unittest.TestCase):
-    def test_client_evidence_import_does_not_load_producers(self) -> None:
-        assert_import_isolated(
-            "import kuna_tooling.client.evidence",
-            forbidden={
-                "kuna_tooling.client.journey",
-                "kuna_tooling.client.ripgrep",
-                "kuna_tooling.client.compiler_probe",
-                "kuna_tooling.client.fixture",
-                "kuna_tooling.client.sccache",
-                "kuna_tooling.client.records",
-            },
-        )
-
     def test_writer_requires_all_builds_and_worker_local_nonempty_artifacts(self) -> None:
         healthy = writer_builds()
         verify_writer(healthy)

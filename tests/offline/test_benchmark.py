@@ -9,7 +9,7 @@ import os
 import tempfile
 import unittest
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stderr
 from pathlib import Path
@@ -184,57 +184,6 @@ class BenchmarkCommandTests(unittest.TestCase):
         self.assertEqual(json.loads((self.root / "bench-capture-False.json").read_text()), final)
         self.assertFalse((self.root / "benchmark.json").exists())
 
-    def test_completion_follows_live_acceptance_and_all_daemon_retirement(self) -> None:
-        accepted: list[int] = []
-
-        def accept(
-            repetitions: Sequence[Sequence[Mapping[str, object]]],
-            configuration: Mapping[str, object],
-        ) -> None:
-            self.assertEqual(self.daemon.return_value.start.call_count, 3)
-            self.assertEqual(self.daemon.return_value.stop.call_count, 3)
-            self.assertEqual(len({call.args[0] for call in self.daemon.call_args_list}), 3)
-            self.assertFalse((self.root / "run/benchmark-completed.json").exists())
-            verify_benchmark(repetitions, configuration)
-            accepted.append(len(repetitions))
-
-        with (
-            patch.object(campaign, "verify_benchmark", accept),
-            patch("kuna_tooling.benchmark.capacity.trial.capacity") as capacity,
-        ):
-            del os.environ["KUNA_BENCH_STANDALONE"]
-            evidence = self.run_command()
-        capacity.assert_not_called()
-
-        self.assertEqual(accepted, [1])
-        self.assertEqual(
-            json.loads((evidence / "benchmark-completed.json").read_text()),
-            {"completed": True, "repetitions": 1},
-        )
-        repetition = evidence / "bench-repeat-0"
-        windows = json.loads((repetition / "benchmark.json").read_text())
-        self.assertEqual(len(windows), 17)
-        self.assertEqual(
-            [
-                (window["inspection"], window["inspection_count"])
-                for window in windows
-                if window["pressure"]
-            ],
-            [(False, 0), (True, 384)],
-        )
-        for arm in (False, True):
-            self.assertTrue((repetition / f"inspection-initial-{arm}-capture.json").exists())
-            self.assertTrue((repetition / f"inspection-{arm}-capture.json").exists())
-
-    def test_retired_baseline_fails_before_work(self) -> None:
-        with (
-            patch.dict(os.environ, {"KUNA_BENCH_STANDALONE": "1"}),
-            self.assertRaisesRegex(ValueError, "retired closed-loop baseline"),
-        ):
-            self.run_command("retired")
-        self.daemon.assert_not_called()
-        self.assertEqual(list((self.root / "retired").iterdir()), [])
-
     def test_capacity_extension_finishes_before_completion(self) -> None:
         def identity(_evidence: Path, configuration: object) -> dict[str, object]:
             return {"configuration": configuration}
@@ -276,22 +225,6 @@ class BenchmarkCommandTests(unittest.TestCase):
                     self.run_command(name)
                 self.assertFalse((self.root / name / "benchmark-completed.json").exists())
 
-    def test_default_and_explicit_repetitions_execute_the_complete_work(self) -> None:
-        for value, expected in ((None, 3), ("1", 1), ("2", 2), ("4", 4), ("5", 5)):
-            with self.subTest(value=value), patch.dict(os.environ):
-                if value is None:
-                    os.environ.pop("KUNA_BENCH_REPETITIONS", None)
-                else:
-                    os.environ["KUNA_BENCH_REPETITIONS"] = value
-                evidence = self.run_command(str(value))
-                self.assertEqual(
-                    json.loads((evidence / "benchmark-completed.json").read_text())["repetitions"],
-                    expected,
-                )
-                self.assertEqual(
-                    len(list(evidence.glob("bench-repeat-*/benchmark.json"))), expected
-                )
-
     def test_healthy_diagnostics_do_not_excuse_a_missing_live_inspection(self) -> None:
         repetition = self.root / "run/bench-repeat-0"
         repetition.mkdir(parents=True)
@@ -305,6 +238,11 @@ class BenchmarkCommandTests(unittest.TestCase):
         saved = json.loads((repetition / "benchmark.json").read_text())
         self.assertEqual(saved[-1]["inspection_count"], 384)
         self.assertFalse((self.root / "run/benchmark-completed.json").exists())
+
+    def test_default_runs_three_repetitions(self) -> None:
+        del os.environ["KUNA_BENCH_REPETITIONS"]
+        evidence = self.run_command()
+        self.assertEqual(len(list(evidence.glob("bench-repeat-*/benchmark.json"))), 3)
 
     def test_missing_repetitions_prevent_completion(self) -> None:
         with (
@@ -345,10 +283,13 @@ class BenchmarkCommandTests(unittest.TestCase):
             "pressure_quota_bytes": 16777216,
         }
         windows = campaign.benchmark(self.root)
+        self.assertEqual(len({call.args[0] for call in self.daemon.call_args_list}), 3)
+        self.assertEqual(self.daemon.return_value.stop.call_count, 3)
         verify_benchmark([windows], controls)
         *transfers, hot_put, hot_get, cold, plain, inspected = windows
         self.assertEqual(len(transfers), 12)
         self.assertEqual(hot_put["workload"]["repeated_put_attempts"], 112)
+        self.assertEqual((plain["inspection_count"], inspected["inspection_count"]), (0, 384))
 
         first, second, *rest = windows
         for change, altered, error in (

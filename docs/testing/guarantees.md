@@ -328,8 +328,10 @@ sustained latency.
 startup traffic, hits, repair and read-only behavior. `verify_reader` rejects even one miss
 alongside 33 warm hits. The protected client saves the checked counts in
 `reader-store-observation.json` after comparing the store across reader retirement.
-[Client evidence tests](../../tests/offline/test_client_evidence.py) aren't compiler runs. Hits
-don't establish a faster build or the
+[Offline client checks](../../tests/offline/test_client.py) challenge command failure, missing
+traffic and changes to the store during reader shutdown. Feed wrong outputs and counts to the
+[observer tests](../../tests/offline/test_client_evidence.py). Run both Linux suites to check the
+actual build sequences and restored files. Hits don't establish a faster build or the
 [whole-build outage allowance](client-qualification.md#whole-build-outage-qualification).
 
 ## Can a check pass without doing the work?

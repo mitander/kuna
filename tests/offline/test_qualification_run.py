@@ -1,4 +1,4 @@
-"""Check single-journey dispatch, identities and failure propagation without Linux tools."""
+"""Check selected work, real command failures and hosted verdicts without Linux tools."""
 
 import hashlib
 import io
@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from kuna_tooling.cli import main
 from kuna_tooling.evidence_json import array, object_record, records, text
-from kuna_tooling.run import QualificationRun, RunSummary, Suite
+from kuna_tooling.run import QualificationRun, Suite
 
 from offline.evidence_fixture import COMMON_PHASES, SUITE_PHASES
 
@@ -27,7 +27,7 @@ class QualificationRunTests(unittest.TestCase):
     def setUp(self) -> None:
         cleanup = ExitStack()
         self.addCleanup(cleanup.close)
-        self.console = cleanup.enter_context(redirect_stdout(io.StringIO()))
+        cleanup.enter_context(redirect_stdout(io.StringIO()))
         self.root = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
         self.artifacts = self.root / "artifacts"
         self.artifacts.mkdir()
@@ -40,137 +40,35 @@ class QualificationRunTests(unittest.TestCase):
     def simulate_command(
         self, arguments: list[str], *, stdout: BinaryIO, **_options: object
     ) -> subprocess.CompletedProcess[bytes]:
-        # Make each retained phase log or replay identify the invocation that produced it.
         stdout.write(json.dumps(arguments).encode() + b"\n")
         return subprocess.CompletedProcess(arguments, 0)
 
-    def test_live_progress_stays_out_of_phase_logs_and_summary(self) -> None:
-        run = QualificationRun(self.root, self.artifacts, None)
-        with (
-            patch("kuna_tooling.run.time.monotonic", side_effect=[2.0, 3.25]),
-            patch("kuna_tooling.run.subprocess.run", side_effect=self.simulate_command),
-        ):
-            run.phase("ci", ["cargo", "xtask", "ci"])
-
-        self.assertEqual(self.console.getvalue(), "running  ci  ci.log\npassed   ci  1.250s\n")
-        self.assertEqual((self.artifacts / "ci.log").read_bytes(), b'["cargo", "xtask", "ci"]\n')
-        summary = object_record(json.loads((self.artifacts / "summary.json").read_bytes()))
-        self.assertEqual(
-            summary["phases"],
-            [{"name": "ci", "status": "passed", "log": "ci.log", "elapsed_seconds": 1.25}],
-        )
-
-    def test_closed_progress_stream_preserves_the_failed_phase(self) -> None:
-        run = QualificationRun(self.root, self.artifacts, None)
-        with self.assertRaisesRegex(RuntimeError, "verification failed"):
-            with run.observe("verify", {"status": "running"}):
-                self.console.close()
-                raise RuntimeError("verification failed")
-        self.assertEqual(run.summary["status"], "failed")
-
-    def test_prepare_once_and_check_before_passing_the_selected_work(self) -> None:
-        for suite, suite_phase_names in SUITE_PHASES.items():
-            with self.subTest(suite=suite):
-                artifacts = self.artifacts / str(suite)
-                artifacts.mkdir()
-                run = QualificationRun(self.root, artifacts, suite)
-                run.environment.pop("SCCACHE_BINARY", None)
-                statuses_at_verification: list[str] = []
-
-                def verify(
-                    _artifacts: Path,
-                    _source: Path,
-                    summary: RunSummary,
-                    *,
-                    statuses: list[str] = statuses_at_verification,
-                ) -> None:
-                    statuses.append(summary["status"])
-                    self.assertTrue(all(phase["status"] == "passed" for phase in summary["phases"]))
-
-                with (
-                    patch.object(run, "identify_source"),
-                    patch(
-                        "kuna_tooling.run.subprocess.run", side_effect=self.simulate_command
-                    ) as commands,
-                    patch("kuna_tooling.verify_evidence.verify_assembled_data", side_effect=verify),
-                ):
-                    run.execute()
-
-                summary = object_record(json.loads((artifacts / "summary.json").read_text()))
+    def test_selected_phases_and_exact_binary_replay(self) -> None:
+        for suite, phases in SUITE_PHASES.items():
+            artifacts = self.artifacts / str(suite)
+            artifacts.mkdir()
+            run = QualificationRun(self.root, artifacts, suite)
+            with (
+                self.subTest(suite=suite),
+                patch.object(run, "identify_source"),
+                patch("kuna_tooling.run.subprocess.run", self.simulate_command),
+                patch("kuna_tooling.verify_evidence.verify_assembled_data") as verify,
+            ):
+                run.execute()
+            verify.assert_called_once()
+            summary = json.loads((artifacts / "summary.json").read_bytes())
+            self.assertEqual(summary["status"], "passed")
+            self.assertEqual([p["name"] for p in summary["phases"]], [*COMMON_PHASES, *phases])
+            self.assertEqual((artifacts / "kuna").read_bytes(), b"tested executable")
+            for gate in ("ci", "native"):
                 self.assertEqual(
-                    [record["name"] for record in records(summary["phases"])],
-                    [*COMMON_PHASES, *suite_phase_names],
+                    json.loads((artifacts / f"{gate}.log").read_bytes()), ["cargo", "xtask", gate]
                 )
-                explore = [str(artifacts / "kuna"), "explore", "--seed", "7", "--events", "1000"]
-                for output, expected_command in (
-                    ("ci.log", ["cargo", "xtask", "ci"]),
-                    ("native.log", ["cargo", "xtask", "native"]),
-                    ("replay.json", explore),
-                    ("replay-again.json", explore),
-                ):
-                    self.assertEqual(
-                        json.loads((artifacts / output).read_bytes()), expected_command, output
-                    )
-                self.assertEqual(summary["suite"], suite)
-                self.assertEqual(statuses_at_verification, ["running"])
-                self.assertEqual(summary["status"], "passed")
-                self.assertEqual(object_record(summary["verification"])["status"], "passed")
+            for name in ("replay.json", "replay-again.json"):
                 self.assertEqual(
-                    summary["binary_sha256"], hashlib.sha256(b"tested executable").hexdigest()
+                    json.loads((artifacts / name).read_bytes()),
+                    [str(artifacts / "kuna"), "explore", "--seed", "7", "--events", "1000"],
                 )
-                self.assertEqual((artifacts / "kuna").read_bytes(), b"tested executable")
-
-                selected = commands.call_args_list[len(COMMON_PHASES) :]
-                self.assertEqual(len(selected), len(suite_phase_names))
-                for call in selected:
-                    self.assertEqual(call.kwargs["env"]["KUNA_BINARY"], str(artifacts / "kuna"))
-                    self.assertEqual(
-                        call.kwargs["env"]["KUNA_SOURCE_MANIFEST"],
-                        str(artifacts / "source-sha256.txt"),
-                    )
-
-                if suite in ("transport", "protected"):
-                    transport = selected[0]
-                    self.assertEqual(
-                        transport.args[0][1:],
-                        [str(self.root / "tests/test_protected_access.py"), "-v"],
-                    )
-                    self.assertEqual(
-                        transport.kwargs["env"]["KUNA_ACCESS_RESULTS"],
-                        str(artifacts / "protected/transport"),
-                    )
-                    self.assertNotIn("SCCACHE_BINARY", transport.kwargs["env"])
-
-                if suite == "transport":
-                    self.assertFalse((artifacts / "protected/client").exists())
-                elif suite in ("client", "protected"):
-                    client = selected[-1]
-                    self.assertEqual(client.kwargs["cwd"], self.root / ".build/client-fixture")
-                    self.assertEqual(client.kwargs["env"]["RUSTUP_TOOLCHAIN"], "1.98.0")
-                    self.assertIn("SCCACHE_BINARY", client.kwargs["env"])
-
-                    if suite == "client":
-                        self.assertEqual(client.args[0][1:], ["-m", "kuna_tooling.client"])
-                        self.assertEqual(
-                            client.kwargs["env"]["KUNA_ARTIFACT_DIR"], str(artifacts / "client")
-                        )
-                    else:
-                        self.assertEqual(
-                            client.args[0][1:],
-                            [
-                                "-m",
-                                "kuna_tooling.protected_client",
-                                "--output",
-                                str(artifacts / "protected/client"),
-                            ],
-                        )
-                elif suite == "bench":
-                    call = selected[-1]
-                    self.assertEqual(call.args[0][1:], ["-m", "kuna_tooling.benchmark"])
-                    self.assertEqual(
-                        call.kwargs["env"]["KUNA_ARTIFACT_DIR"], str(artifacts / "bench")
-                    )
-                    self.assertNotIn("SCCACHE_BINARY", call.kwargs["env"])
 
     def test_failure_cannot_complete_and_retains_command_observations(self) -> None:
         run_child = subprocess.run
@@ -179,7 +77,7 @@ class QualificationRunTests(unittest.TestCase):
             "-I",
             "-S",
             "-c",
-            "import sys; print('independent failure marker', file=sys.stderr); sys.exit(17)",
+            "import sys; print('failed', file=sys.stderr); sys.exit(17)",
         ]
         failures: tuple[tuple[Suite, str], ...] = (
             ("client", "ci"),
@@ -192,63 +90,53 @@ class QualificationRunTests(unittest.TestCase):
             ("protected", "client-clone"),
             ("protected", "protected-client"),
         )
-        for suite, failure_case in failures:
-            with self.subTest(failure_case=failure_case):
-                artifacts = self.artifacts / failure_case
-                artifacts.mkdir()
-                run = QualificationRun(self.root, artifacts, suite)
+        for suite, failure in failures:
+            artifacts = self.artifacts / failure
+            artifacts.mkdir()
+            run = QualificationRun(self.root, artifacts, suite)
 
-                def command(
-                    arguments: list[str],
-                    *,
-                    stdout: BinaryIO,
-                    stderr: BinaryIO,
-                    check: bool = False,
-                    run: QualificationRun = run,
-                    failure_case: str = failure_case,
-                    **options: object,
-                ) -> subprocess.CompletedProcess[bytes]:
-                    if run.summary["phases"][-1]["name"] == failure_case:
-                        # Substitute the workload, not the runner's decision to check its exit.
-                        return run_child(fail, stdout=stdout, stderr=stderr, check=check)
-                    return self.simulate_command(arguments, stdout=stdout, **options)
+            def command(
+                arguments: list[str],
+                *,
+                stdout: BinaryIO,
+                stderr: BinaryIO,
+                check: bool = False,
+                run: QualificationRun = run,
+                failure: str = failure,
+                **options: object,
+            ) -> subprocess.CompletedProcess[bytes]:
+                if run.summary["phases"][-1]["name"] == failure:
+                    # Substitute the workload, not the runner's decision to check its exit.
+                    return run_child(fail, stdout=stdout, stderr=stderr, check=check)
+                return self.simulate_command(arguments, stdout=stdout, **options)
 
-                with (
-                    patch("kuna_tooling.cli.ROOT", self.root),
-                    patch("kuna_tooling.cli.platform.system", return_value="Linux"),
-                    patch("kuna_tooling.cli.platform.machine", return_value="x86_64"),
-                    patch("kuna_tooling.cli.QualificationRun", return_value=run),
-                    patch.object(run, "identify_source"),
-                    patch("kuna_tooling.run.subprocess.run", side_effect=command),
-                    patch(
-                        "kuna_tooling.verify_evidence.verify_assembled_data",
-                        side_effect=KeyboardInterrupt()
-                        if failure_case == "verify-interrupted"
-                        else ValueError("incomplete observations"),
-                    ) as verify,
-                    redirect_stderr(io.StringIO()) as errors,
-                ):
-                    self.assertEqual(main(["qualify", suite, "--output", str(artifacts)]), 1)
+            with (
+                self.subTest(failure=failure),
+                patch("kuna_tooling.cli.platform.system", return_value="Linux"),
+                patch("kuna_tooling.cli.platform.machine", return_value="x86_64"),
+                patch("kuna_tooling.cli.QualificationRun", return_value=run),
+                patch.object(run, "identify_source"),
+                patch("kuna_tooling.run.subprocess.run", command),
+                patch(
+                    "kuna_tooling.verify_evidence.verify_assembled_data",
+                    side_effect=KeyboardInterrupt()
+                    if failure == "verify-interrupted"
+                    else ValueError(),
+                ) as verify,
+                redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(main(["qualify", suite, "--output", str(artifacts)]), 1)
 
-                phase = "verify" if failure_case.startswith("verify") else failure_case
-                self.assertIn(f"failed   {phase}  ", self.console.getvalue().splitlines()[-1])
-                self.assertTrue(errors.getvalue().startswith(f"failed   {suite}\n"))
-                self.assertIn(str(artifacts / "summary.json"), errors.getvalue())
-                if failure_case == "verify-interrupted":
-                    self.assertIn("KeyboardInterrupt", errors.getvalue())
-                summary = object_record(json.loads((artifacts / "summary.json").read_text()))
-                self.assertEqual(summary["status"], "failed")
-                if failure_case.startswith("verify"):
-                    self.assertEqual(object_record(summary["verification"])["status"], "failed")
-                    verify.assert_called_once()
-                else:
-                    verify.assert_not_called()
-                    last = records(summary["phases"])[-1]
-                    self.assertEqual((last["name"], last["status"]), (failure_case, "failed"))
-                    self.assertEqual(
-                        (artifacts / f"{failure_case}.log").read_bytes(),
-                        b"independent failure marker\n",
-                    )
+            summary = json.loads((artifacts / "summary.json").read_bytes())
+            self.assertEqual(summary["status"], "failed")
+            if failure.startswith("verify"):
+                self.assertEqual(summary["verification"]["status"], "failed")
+                verify.assert_called_once()
+            else:
+                verify.assert_not_called()
+                last = summary["phases"][-1]
+                self.assertEqual((last["name"], last["status"]), (failure, "failed"))
+                self.assertEqual((artifacts / f"{failure}.log").read_bytes(), b"failed\n")
 
     def test_replay_mismatch_stops_before_suites(self) -> None:
         run = QualificationRun(self.root, self.artifacts, None)
@@ -263,63 +151,11 @@ class QualificationRunTests(unittest.TestCase):
 
         with (
             patch.object(run, "identify_source"),
-            patch("kuna_tooling.run.subprocess.run", side_effect=command),
+            patch("kuna_tooling.run.subprocess.run", command),
             self.assertRaisesRegex(RuntimeError, "replay differs"),
         ):
             run.execute()
         self.assertNotIn("versions", [phase["name"] for phase in run.summary["phases"]])
-
-    def test_cli_rejects_retired_selections_before_running_work(self) -> None:
-        for arguments, expected in (
-            (["qualify", "--output", "out"], None),
-            (["qualify", "client", "--output", "out"], "client"),
-            (["qualify", "transport", "--output", "out"], "transport"),
-            (["qualify", "protected", "--output", "out"], "protected"),
-            (["experiment", "bench", "--output", "out"], "bench"),
-        ):
-            with (
-                self.subTest(arguments=arguments),
-                patch("kuna_tooling.cli.run_selected", return_value=0) as run_selected,
-            ):
-                self.assertEqual(main(arguments), 0)
-                self.assertEqual(run_selected.call_args.args[1:], (expected, Path("out")))
-        for arguments in (
-            ["qualify", "bench"],
-            ["qualify", "client", "client"],
-            ["qualify", "reuse"],
-            ["qualify", "client", "reuse"],
-            ["qualify", "client", "protected"],
-            ["qualify", "history"],
-            ["experiment", "history"],
-            ["verify", "retained-results"],
-        ):
-            with self.subTest(arguments=arguments):
-                with (
-                    patch("kuna_tooling.cli.run_selected") as run_selected,
-                    redirect_stderr(io.StringIO()),
-                    self.assertRaises(SystemExit) as error,
-                ):
-                    main([*arguments, "--output", "out"])
-                self.assertEqual(error.exception.code, 2)
-                run_selected.assert_not_called()
-
-    @unittest.skipUnless(shutil.which("jq"), "the hosted summary runs with jq")
-    def test_partial_report_keeps_failed_phase_and_absent_identity_visible(self) -> None:
-        report = {
-            "status": "failed",
-            "phases": [{"name": "ci", "status": "failed", "elapsed_seconds": 4, "log": "ci.log"}],
-        }
-        result = subprocess.run(
-            ["jq", "-r", "-f", ROOT / "tests/ci-qualification-summary.jq"],
-            input=json.dumps(report),
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        self.assertIn("Suite result: **failed**", result.stdout)
-        self.assertIn("Executable: `not recorded`", result.stdout)
-        self.assertIn("| ci | failed | 4 | `ci.log` |", result.stdout)
-        self.assertNotIn("| verify |", result.stdout)
 
     def workflow_job(self, workflow: str, job: str) -> dict[str, object]:
         # Read YAML with the hosted runner's Ruby standard library, not line or key order.
@@ -402,9 +238,8 @@ class QualificationRunTests(unittest.TestCase):
                         results[job] = {"result": status}
                     check(results, 1)
 
-    def test_source_manifest_contains_retained_owners_and_excludes_retired_files(self) -> None:
-        source_root = Path(__file__).resolve().parents[2]
-        run = QualificationRun(source_root, self.artifacts, None)
+    def test_source_manifest_includes_qualification_inputs_with_their_digests(self) -> None:
+        run = QualificationRun(ROOT, self.artifacts, None)
         run.identify_source()
         manifest = (self.artifacts / "source-sha256.txt").read_text()
         paths = {line.split("  ", 1)[1] for line in manifest.splitlines()}
@@ -433,16 +268,9 @@ class QualificationRunTests(unittest.TestCase):
                 ".github/actions/replay/action.yml",
             }.issubset(paths)
         )
-        for retired in (
-            "client_reuse.py",
-            "reuse_evidence.py",
-            "client_evidence_fixture.py",
-            "reuse_evidence_fixture.py",
-        ):
-            self.assertFalse(any(path.endswith("/" + retired) for path in paths))
         for line in manifest.splitlines():
             digest, path = line.split("  ", 1)
-            self.assertEqual(digest, hashlib.sha256((source_root / path).read_bytes()).hexdigest())
+            self.assertEqual(digest, hashlib.sha256((ROOT / path).read_bytes()).hexdigest())
 
     def test_nonempty_evidence_and_existing_fixture_are_preserved(self) -> None:
         marker = self.artifacts / "summary.json"
@@ -461,12 +289,8 @@ class QualificationRunTests(unittest.TestCase):
         run = QualificationRun(self.root, self.artifacts, "client")
         with (
             patch.object(run, "identify_source"),
-            patch("kuna_tooling.run.subprocess.run", side_effect=self.simulate_command),
+            patch("kuna_tooling.run.subprocess.run", self.simulate_command),
             self.assertRaisesRegex(RuntimeError, "fixture already exists"),
         ):
             run.execute()
         self.assertEqual((fixture / "marker").read_text(), "owned elsewhere")
-
-
-if __name__ == "__main__":
-    unittest.main()

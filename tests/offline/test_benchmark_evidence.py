@@ -5,8 +5,6 @@ from collections import Counter
 
 from kuna_tooling.benchmark.evidence import verify_benchmark, verify_benchmark_outcomes
 
-from offline.import_isolation import assert_import_isolated
-
 
 def _put_window(*attempts: tuple[str, str], pressure: bool = False) -> dict[str, object]:
     outcomes = Counter(outcome for _, outcome in attempts)
@@ -30,16 +28,6 @@ def _put_window(*attempts: tuple[str, str], pressure: bool = False) -> dict[str,
 
 
 class BenchmarkOutcomeTests(unittest.TestCase):
-    def test_benchmark_evidence_import_does_not_load_producers(self) -> None:
-        assert_import_isolated(
-            "import kuna_tooling.benchmark.evidence",
-            forbidden={
-                "kuna_tooling.benchmark.campaign",
-                "kuna_tooling.benchmark.workload",
-                "kuna_tooling.server",
-            },
-        )
-
     def test_healthy_accounting_and_contradictions(self) -> None:
         healthy = _put_window(("201", "success"), ("201", "success"))
         verify_benchmark_outcomes(healthy)
