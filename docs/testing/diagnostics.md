@@ -1,8 +1,8 @@
 # Coverage and mutation diagnostics
 
-Use coverage to find code that never ran. Use mutation testing when the code ran but you want to
-know whether its assertions would notice a mistake. Neither has a percentage target, and neither
-replaces the [required checks](../TESTING.md#required-checks-for-a-change).
+Use coverage to find code the tests may have missed. Use mutation testing when the code ran but you
+want to know whether its assertions would notice a mistake. Neither has a percentage target, and
+neither replaces the [required checks](../TESTING.md#required-checks-for-a-change).
 
 ## Inspect test coverage
 
@@ -17,49 +17,31 @@ Coverage setup adds LLVM components to the pinned toolchain and installs cargo-l
 coverage.py under `.dev-tools`. Ordinary setup doesn't install them. macOS profiling isn't
 supported.
 
-Each `running` line names the phase log. If collection fails, check the last failed phase and
-`summary.json`. On success, open the printed Rust and Python HTML reports under
-`.build/coverage/run-*`. Each run gets a new directory. To choose another new or empty directory:
+Open the two index pages printed on success. Each run writes to a fresh directory under
+`.build/coverage/`. To choose another new or empty directory:
 
 ```sh
 cargo xtask coverage --output .build/coverage-report
 ```
 
-Collection runs offline, with fixture-owned loopback sockets and no released clients or sustained
-trial. It locks out concurrent coverage runs and rejects source changes during collection.
-Instrumented builds go in `.build/coverage-target` regardless of `CARGO_TARGET_DIR`, so the run
-won't overwrite `.build/binary-path` or produce the binary for qualification. Like `native`, it
-excludes the opt-in nginx diagnosis. Still run ordinary checks on uninstrumented builds.
+Collection runs offline with disposable stores and loopback sockets. Keep the source unchanged while
+it runs. The command uses temporary build and profile directories under `.build/` regardless of
+`CARGO_TARGET_DIR`. It doesn't update `.build/binary-path`. If a command fails, read its terminal
+output and retry in a fresh directory. Don't use partial reports from the failed run.
 
 ### Read the reports
 
-| Report                   | Includes                                                                                                                              | Limits                                                                                                                                                                                   |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `rust/html/index.html`   | Line and region execution in Core, Engine and server from units, simulation, ignored native adapter tests and Python executable tests | No nightly branch or doctest coverage. Excludes xtask, simulation/replay sources, dedicated test files and test-only adapter faults. Inline tests and shared dispatch files still count. |
-| `python/html/index.html` | Statement and branch execution from `tests/offline/` discovery and root-level executable/proxy tests                                  | Excludes the offline test package and root `test_*.py` bodies, but includes unexecuted tooling modules. Python child processes aren't separately traced.                                 |
+- **Rust** (`rust/html/index.html`): cargo-llvm-cov runs release tests for Core, Engine and the
+  server, including simulation and ignored native tests but not `protected_operator_diagnosis`. The
+  line and region report filters out simulation, replay and native test files. Inline tests can
+  still count. It doesn't cover xtask, doctests or Rust code run by Python.
+- **Python** (`python/html/index.html`): coverage.py measures statements and branches during
+  `unittest` discovery under `tests/`. This runs the offline, executable and trace proxy tests. The
+  executable tests use a separate uninstrumented release build. The report omits offline and root
+  `test_*.py` files and doesn't trace child processes.
 
-`summary.json` records status, command logs, timings and source/binary digests. `source-sha256.txt`
-identifies the inputs. Python JSON and parser-counter exports let the runner check collection.
-There's no combined score. Missing data, failed tests or changed source fail the run.
-
-### Check coverage from killed servers
-
-The executable tests terminate servers with SIGTERM and SIGKILL. Flushing profiles only on graceful
-exit would lose results from these runs. Linux instrumented builds use LLVM runtime counter
-relocation to map counters continuously to a file. The production executable needs no profiling
-endpoint.
-
-Two controls upload and fetch literal bytes through the process fixture, then terminate the server.
-The runner independently merges each PID's profile and requires executed lines in the production
-HTTP parser. An all-zero profile file doesn't count. `collection.json` records each PID and its
-parser line count.
-
-The runner also checks the executed functions in each `covered-family-*.log`. The Rust workspace run
-must show a specific unit test and simulation, and the native run must show a specific ignored test.
-All three families use the parser, so the Python run must show both `kuna::server::execute` and
-`kuna::protocol::parse`. If a required function is missing, check the test selection and profile
-names before updating the [collector](../../tests/kuna_tooling/coverage_run.py) for a rename. These
-checks show that each family contributed data, not that every test ran or that storage is durable.
+Neither report proves that every test contributed data. Killed processes can leave no counts.
+Coverage doesn't run nginx, released clients or the sustained trial.
 
 After changing collection or setup, run `ci`, `native` and Linux `coverage` on the finished inputs.
 

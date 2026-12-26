@@ -238,9 +238,9 @@ builds. Its fault probes don't establish the
 
 [Coverage and mutation](testing/diagnostics.md) and the
 [operator diagnosis exercise](testing/service-qualification.md#practice-diagnosing-resource-pressure)
-are opt-in. The manual [Linux coverage workflow](../.github/workflows/coverage.yml) retains
-`coverage-linux-ATTEMPT` for seven days, including `rust/html/index.html`, `python/html/index.html`
-and failure logs. It doesn't request qualification or depend on an external coverage service.
+are opt-in. On success the manual [Linux coverage workflow](../.github/workflows/coverage.yml)
+retains both HTML reports as `coverage-linux-ATTEMPT` for seven days. For failures, read the job
+log. The workflow doesn't request qualification or depend on an external coverage service.
 
 These checks don't establish power-loss durability, behavior on network filesystems, safety with
 hostile local writers or cancellation of a permanently blocked syscall. Same-user protected tests

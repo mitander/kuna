@@ -20,12 +20,10 @@ jobs:
       - run: cargo fetch --locked
       - run: cargo xtask setup coverage
       - run: cargo xtask coverage --output "$RUNNER_TEMP/coverage"
-      - name: Retain coverage reports and failure logs
-        if: always()
+      - name: Retain HTML reports
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-linux-${{ github.run_attempt }}
           path: ${{ runner.temp }}/coverage
           if-no-files-found: error
-          include-hidden-files: true
           retention-days: 7

@@ -8,6 +8,7 @@ import sys
 import time
 from pathlib import Path
 
+from kuna_tooling import coverage_run
 from kuna_tooling.run import QualificationRun, Suite
 from kuna_tooling.source import ROOT
 from kuna_tooling.terminal import CommandParser, event, failure
@@ -58,14 +59,8 @@ def run_selected(parser: argparse.ArgumentParser, suite: Suite | None, output: P
 
 
 def main(arguments: list[str] | None = None) -> int:
-    arguments = sys.argv[1:] if arguments is None else arguments
-    if arguments and arguments[0] == "coverage":
-        from kuna_tooling.coverage_run import main as coverage_main
-
-        return coverage_main(arguments[1:])
-
     parser = CommandParser(description=__doc__)
-    commands = parser.add_subparsers(required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
     qualify = commands.add_parser("qualify", help="common checks and an optional conformance suite")
     qualify.add_argument(
         "suite",
@@ -75,7 +70,12 @@ def main(arguments: list[str] | None = None) -> int:
         help="client, transport, protected (transport plus compiler) or capacity (transport plus sustained trial). Omit for common checks only.",
     )
     qualify.add_argument("--output", required=True, type=Path)
-    commands.add_parser("coverage", help="measure tests with isolated builds and retained reports")
+    coverage = commands.add_parser("coverage", help="generate Rust and Python HTML reports")
+    coverage.add_argument("--output", type=Path, help="new or empty report directory")
 
     args = parser.parse_args(arguments)
+    if args.command == "coverage":
+        if platform.system() != "Linux":
+            parser.error("coverage currently requires Linux")
+        return coverage_run.run(args.output)
     return run_selected(parser, args.suite, args.output)
