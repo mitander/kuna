@@ -94,7 +94,6 @@ class ProtectedNginx:
         self.process: subprocess.Popen[bytes] | None = None
         self.verifier: subprocess.Popen[bytes] | None = None
         self.log: BinaryIO | None = None
-        self._private_logging = False
         self.directory = workspace
 
     def authorization(self, role: str) -> str:
@@ -237,8 +236,6 @@ class ProtectedNginx:
         root = self.directory
         if root is None:
             raise RuntimeError("protected fixture has no private workspace")
-        # The verifier can write to the shared log before we configure the gateway.
-        self._private_logging = configure_gateway is not None
         self.log = tempfile.TemporaryFile()
 
         certificate, key = self._prepare_tls(root)
@@ -314,19 +311,7 @@ class ProtectedNginx:
                 self.log = None
                 log.seek(0)
                 content = log.read()
-            leaked = any(secret.encode() in content for secret in self.sensitive_values())
-            if (
-                not leaked
-                and not self._private_logging
-                and (output := os.environ.get("KUNA_ACCESS_RESULTS"))
-                and self.directory is not None
-            ):
-                destination = Path(output) / "proxy-logs"
-                destination.mkdir(parents=True, exist_ok=True)
-                path = destination / (self.directory.name + ".log")
-                path.write_bytes(content)
-                path.chmod(0o600)
-            if leaked:
+            if any(secret.encode() in content for secret in self.sensitive_values()):
                 failures.append("nginx diagnostics leaked a fixture credential or key")
 
         if self._owns_directory and self.directory is not None:

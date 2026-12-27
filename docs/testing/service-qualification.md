@@ -280,6 +280,10 @@ with the test ID and digests of Kuna, nginx and both templates. A failed case ca
 before its processes retire. Only the live run confirms that every case passed and cleanup
 succeeded.
 
+`protected-transport.log` records the test run, not nginx output. The fixture never copies the
+shared nginx log into results, even on startup failure. After both processes retire, it checks the
+log for fixture credentials and keys. A match fails the run without printing the secret.
+
 Some cases also save `measurements` for timing and byte limits. For example, compare
 `saturated_seconds` with `response_bound_seconds` alongside the occupied slots, available credits
 and reserved bytes. The JSON omits individual requests, retry counts, bcrypt setup times, paged
