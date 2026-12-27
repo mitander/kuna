@@ -368,6 +368,9 @@ local read-only refusals as `cache_write_errors`. The writer must report none.
 `reader-store-observation.json` records the separate check that the populated store still matches
 its snapshot after the reader exits.
 
+The [transport tests](#check-transport-and-roles) check inspection on separate instances. The
+compiler run doesn't check whether its own server answers operator requests after the builds.
+
 ### Check separate local identities
 
 Same-user fixtures cannot establish bypass protection. Use an explicitly authorized disposable

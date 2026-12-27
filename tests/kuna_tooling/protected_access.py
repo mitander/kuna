@@ -87,7 +87,6 @@ class ProtectedNginx:
             role: secrets.token_urlsafe(24) for role in ("reader", "writer", "operator")
         }
         self.hashes: list[str] = []
-        self.hash_seconds: list[float] = []
         self.private_keys: list[str] = []
         self.context: ssl.SSLContext | None = None
         self.ca_certificate: Path | None = None
@@ -167,7 +166,6 @@ class ProtectedNginx:
     def _write_role_files(self, root: Path, htpasswd: str) -> dict[str, Path]:
         role_lines: dict[str, str] = {}
         for role, password in self.passwords.items():
-            started = time.monotonic()
             hashed = subprocess.run(
                 [htpasswd, "-niB", "-C", str(BCRYPT_COST), role],
                 input=(password + "\n").encode(),
@@ -177,7 +175,6 @@ class ProtectedNginx:
             )
             if hashed.returncode:
                 raise RuntimeError("fixture credential hashing failed")
-            self.hash_seconds.append(time.monotonic() - started)
             line = hashed.stdout.decode().strip()
             username, separator, digest = line.partition(":")
             if username != role or not separator or not digest.startswith(("$2y$12$", "$2b$12$")):

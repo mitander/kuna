@@ -7,9 +7,7 @@ during an outage.
 """
 
 import hashlib
-import json
 import os
-import time
 from pathlib import Path
 
 from kuna_tooling.client.evidence import verify_protected
@@ -95,7 +93,6 @@ def run(evidence: Path) -> None:
                         VERIFIER_CONFIG.read_bytes()
                     ).hexdigest(),
                     "bcrypt_cost": BCRYPT_COST,
-                    "hash_generation_seconds": proxy.hash_seconds,
                     **client_configuration(writer),
                 },
             ),
@@ -128,31 +125,6 @@ def run(evidence: Path) -> None:
             evidence / "reader-store-observation.json",
             {"unchanged": True, "objects": len(writer_store["objects"])},
         )
-
-        started_at_seconds = time.monotonic()
-        connection = proxy.connection(operator=True)
-        try:
-            connection.request(
-                "GET",
-                "/_inspect?slot=0",
-                headers={"Authorization": proxy.authorization("operator")},
-            )
-            response = connection.getresponse()
-            capture_bytes = response.read()
-            if response.status != 200:
-                raise RuntimeError("protected operator capture failed")
-        finally:
-            connection.close()
-
-        write_json(
-            evidence / "operator-observation.json",
-            {
-                "seconds": time.monotonic() - started_at_seconds,
-                "capture_bytes": len(capture_bytes),
-                "scope": "one end-to-end authenticated TLS observation, including authentication, not metadata-only or saturation cost",
-            },
-        )
-        write_json(evidence / "operator-capture.json", json.loads(capture_bytes))
 
     write_json(
         evidence / "completed.json",

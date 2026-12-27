@@ -144,7 +144,7 @@ conditions, build jobs and target freshness. Compare repeated, matched measureme
 account for observation cost. Loopback results apply to those recorded conditions. A remote
 deployment needs its own run.
 
-[Client qualification](client-qualification.md) reports command times and HTTP traces, not
+[Client qualification](client-qualification.md) reports command times, not HTTP traces or
 process-tree CPU/RSS. Its build timer covers Cargo/compiler work after sccache starts. It excludes
 target removal, output checks, stats settlement and shutdown. It can't establish uninstrumented
 build performance or the [whole-build allowance](../DESIGN.md#whole-build-outage-allowance).
