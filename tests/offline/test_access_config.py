@@ -337,22 +337,19 @@ class CredentialEvidenceTests(unittest.TestCase):
                 phase_log = (artifacts / "protected-transport.log").read_text()
                 self.assertNotIn(sentinel, result)
                 self.assertNotIn(sentinel, phase_log)
-                observations = json.loads(result)["observations"]
+                record = json.loads(result)
+                self.assertEqual(record["test"], "Synthetic.saturation")
                 if failure:
-                    self.assertEqual(observations, [])
                     self.assertIn(failure, phase_log.splitlines()[-1])
                 else:
-                    (row,) = observations
-                    self.assertNotIn("capture", row)
-                    self.assertEqual(
-                        (
-                            row["data_slots"],
-                            row["credits_available"],
-                            row["reserved_bytes"],
-                            row["operator_connections_max"],
-                        ),
-                        (16, 8, 800, 2),
-                    )
+                    measured = record["measurements"]
+                    self.assertNotIn("capture", measured)
+                    self.assertEqual(measured["data_slots"], 16)
+                    self.assertEqual(measured["credits_available"], 8)
+                    self.assertEqual(measured["reserved_bytes"], 800)
+                    self.assertEqual(measured["operator_connections_max"], 2)
+                    self.assertEqual(measured["response_bound_seconds"], 2)
+                    self.assertLess(measured["saturated_seconds"], 2)
 
     def test_command_failure_does_not_copy_protected_output_into_phase_log(self) -> None:
         root = Path(__file__).resolve().parents[2]

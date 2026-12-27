@@ -15,11 +15,8 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from kuna_tooling.client.command import ClientCommands
-from kuna_tooling.client.records import (
-    CommandResult,
-    StatisticsSnapshot,
-    is_statistics_snapshot,
-)
+from kuna_tooling.client.evidence import cache_counts
+from kuna_tooling.evidence_json import object_record
 
 
 def _process_start_ticks(process: Path) -> int:
@@ -104,6 +101,7 @@ class SccacheSession:
         tls_ca: Path | None = None,
     ) -> None:
         self.commands = commands
+        self.work = work
         self._needs_stop = False
         self.binary = os.environ["SCCACHE_BINARY"]
         if Path(self.binary).stem.lower() != "sccache":
@@ -118,13 +116,19 @@ class SccacheSession:
             if not key.startswith("SCCACHE_")
             and key
             not in {
-                "RUSTC_WRAPPER",
-                "RUSTC_WORKSPACE_WRAPPER",
+                "CARGO_BUILD_RUSTC_WRAPPER",
+                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+                "CARGO_BUILD_RUSTFLAGS",
+                "RUSTC",
+                "CARGO_BUILD_RUSTC",
                 "RUSTFLAGS",
                 "CARGO_ENCODED_RUSTFLAGS",
             }
         }
         self._base_environment.update(
+            # Empty values also disable wrappers set in Cargo configuration files.
+            RUSTC_WRAPPER="",
+            RUSTC_WORKSPACE_WRAPPER="",
             SCCACHE_SERVER_UDS=self._socket_path,
             SCCACHE_CONF=str(work / "sccache.toml"),
             SCCACHE_CACHED_CONF=str(work / "cached-config"),
@@ -150,58 +154,30 @@ class SccacheSession:
             raise ValueError("sccache configuration belongs to session construction")
         return {**self._base_environment, **(overrides or {})}
 
-    def command(
-        self,
-        arguments: list[str],
-        name: str,
-        *,
-        environment: dict[str, str] | None = None,
-        expect_success: bool = True,
-        timeout_seconds: int = 600,
-    ) -> CommandResult:
-        """Run a transient command without transferring ownership of the managed daemon."""
-        return self.commands.run(
-            arguments,
-            name,
-            environment=environment or self.environment(),
-            expect_success=expect_success,
-            timeout_seconds=timeout_seconds,
-        )
-
-    def cache_environment(
-        self, endpoint: str, overrides: Mapping[str, str] | None = None
-    ) -> dict[str, str]:
-        environment = self.environment(overrides)
-        environment.update(
-            SCCACHE_WEBDAV_ENDPOINT=endpoint,
-            SCCACHE_WEBDAV_KEY_PREFIX="rust-ci/v1",
-        )
-        return environment
-
     def start(
         self,
         name: str,
         endpoint: str,
         *,
         overrides: Mapping[str, str] | None = None,
-        expect_success: bool = True,
-    ) -> CommandResult:
+    ) -> dict[str, str]:
         """Own cleanup before issuing startup, including failed or interrupted commands.
 
         A command failure does not prove that its separately managed daemon failed to start.
         The caller must stop this session before removing its roots, even when startup raises.
         """
-        environment = self.cache_environment(endpoint, overrides)
-        self._needs_stop = True
-        startup_result = self.command(
-            [self.binary, "--start-server"],
-            name,
-            environment=environment,
-            expect_success=expect_success,
+        environment = self.environment(overrides)
+        environment.update(
+            SCCACHE_WEBDAV_ENDPOINT=endpoint,
+            SCCACHE_WEBDAV_KEY_PREFIX="rust-ci/v1",
+            # No local disk cache can supply another build's hits.
+            SCCACHE_DIR=str(self.work / "disk-cache" / name),
         )
-        if startup_result["exit_code"] == 0 and not client_processes(self._socket_path):
+        self._needs_stop = True
+        self.commands.run([self.binary, "--start-server"], name + "-start", environment=environment)
+        if not client_processes(self._socket_path):
             raise RuntimeError("cannot observe this fixture's sccache process")
-        return startup_result
+        return environment
 
     def stop(self, phase: str) -> None:
         """Prove physical absence before clearing ownership, retaining it after failures."""
@@ -210,9 +186,10 @@ class SccacheSession:
 
         # Attempt shutdown even when startup could not be observed. A nonzero command
         # can mean no server, but only the independent inventory can settle ownership.
-        self.command(
+        self.commands.run(
             [self.binary, "--stop-server"],
             phase + "-stop",
+            environment=self.environment(),
             timeout_seconds=60,
             expect_success=False,
         )
@@ -224,9 +201,7 @@ class SccacheSession:
             time.sleep(0.01)
         self._needs_stop = False
 
-    def stats(
-        self, name: str, environment: dict[str, str], *, successful_compilation: bool = False
-    ) -> StatisticsSnapshot:
+    def stats(self, name: str, environment: dict[str, str]) -> dict[str, object]:
         # Cache writes finish asynchronously after compiler output reaches the client.
         for _ in range(100):
             stats_command = subprocess.run(
@@ -237,18 +212,12 @@ class SccacheSession:
                 timeout=20,
             )
 
-            snapshot: object = json.loads(stats_command.stdout)
-            if not is_statistics_snapshot(snapshot):
-                raise RuntimeError(f"{name}: invalid sccache statistics")
-
-            cache_counters = snapshot["stats"]
-            cache_miss_count = sum(cache_counters["cache_misses"]["counts"].values())
-            settled_miss_count = (
-                cache_counters["cache_writes"] + cache_counters["cache_write_errors"]
-            )
-            if not successful_compilation:
-                settled_miss_count += cache_counters["compile_fails"]
-            if settled_miss_count >= cache_miss_count:
+            try:
+                snapshot = object_record(json.loads(stats_command.stdout))
+                counts = cache_counts(snapshot)
+            except (KeyError, ValueError) as error:
+                raise RuntimeError(f"{name}: invalid sccache statistics") from error
+            if counts.writes + counts.write_errors >= counts.misses:
                 return snapshot
             time.sleep(0.1)
         raise RuntimeError(f"{name}: cache writes did not settle")

@@ -16,19 +16,18 @@ import sys
 import threading
 import time
 import unittest
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 from kuna_tooling.evidence_json import array, count, object_record, require
 from kuna_tooling.http_wire import bounded_connection, request_with_deadline
-from kuna_tooling.protected_access import BCRYPT_COST, CONFIG, VERIFIER_CONFIG, ProtectedNginx
+from kuna_tooling.protected_access import CONFIG, VERIFIER_CONFIG, ProtectedNginx
 from kuna_tooling.resources import FixtureResources, retire_thread
 from kuna_tooling.server import Daemon, binary_path, object_path
 from kuna_tooling.terminal import event, printable
-from kuna_tooling.trace_proxy import InterruptPut, TraceProxy
 from kuna_tooling.verify_evidence import TRANSPORT_CASES
-from transport_backend_fixture import Mode, Upstream
+from transport_backend_fixture import Mode, Upstream, forward_request
 from verification_fixture import DecisionGate, listener, readable
 
 
@@ -50,7 +49,7 @@ def observe_saturated_operator(
     store: Path,
     sensitive_values: list[str],
     baseline_seconds: float,
-) -> dict[str, object]:
+) -> dict[str, float]:
     deadline = time.monotonic() + 2
     while True:
         started = time.monotonic()
@@ -86,7 +85,6 @@ def observe_saturated_operator(
     require(_inspection_record(body, sensitive_values)["core"] == core, "operator changed core")
     require(uploads() == physical_before, "operator changed private uploads")
     return {
-        "case": "saturated_operator",
         "data_slots": data_slots,
         "credits_available": credits,
         "reserved_bytes": reserved_bytes,
@@ -94,16 +92,14 @@ def observe_saturated_operator(
         "baseline_seconds": baseline_seconds,
         "saturated_seconds": saturated_seconds,
         "response_bound_seconds": 2,
-        "pressure_source": "owned direct Unix data peers",
-        "authoritative_state_unchanged": True,
     }
 
 
-def save_observations(test_id: str, observations: list[dict[str, object]]) -> None:
+def save_observations(test_id: str, measurements: dict[str, float]) -> None:
     if output := os.environ.get("KUNA_ACCESS_RESULTS"):
         directory = Path(output)
         directory.mkdir(parents=True, exist_ok=True)
-        record = {
+        record: dict[str, object] = {
             "test": test_id,
             "config_sha256": hashlib.sha256(CONFIG.read_bytes()).hexdigest(),
             "verifier_config_sha256": hashlib.sha256(VERIFIER_CONFIG.read_bytes()).hexdigest(),
@@ -111,8 +107,9 @@ def save_observations(test_id: str, observations: list[dict[str, object]]) -> No
                 Path(os.environ["NGINX_BINARY"]).read_bytes()
             ).hexdigest(),
             "kuna_sha256": hashlib.sha256(binary_path().read_bytes()).hexdigest(),
-            "observations": observations,
         }
+        if measurements:
+            record["measurements"] = measurements
         # Keep Class.method.json leaf names within portable tar's 100-byte name field.
         leaf = ".".join(test_id.split(".")[-2:])
         (directory / f"{leaf}.json").write_text(json.dumps(record, indent=2) + "\n")
@@ -124,8 +121,8 @@ class ProtectedAccessTests(unittest.TestCase):
         self.resources = FixtureResources()
         self.addCleanup(self.resources.close)
         self.root = self.resources.directory(prefix="kuna-transport-", parent=Path("/tmp"))
-        self.observations: list[dict[str, object]] = []
-        self.addCleanup(save_observations, self.id(), self.observations)
+        self.measurements: dict[str, float] = {}
+        self.addCleanup(save_observations, self.id(), self.measurements)
 
     def daemon(self) -> Daemon:
         store = self.root / "store"
@@ -158,9 +155,6 @@ class ProtectedAccessTests(unittest.TestCase):
         )
         self.resources.callback(proxy.stop)
         proxy.start()
-        self.observations.append(
-            {"bcrypt_cost": BCRYPT_COST, "hash_generation_seconds": proxy.hash_seconds}
-        )
         return proxy
 
     def request(
@@ -220,15 +214,6 @@ class ProtectedAccessTests(unittest.TestCase):
                     operator=operator_listener,
                 )
                 self.assertEqual(status, expected_status)
-                self.observations.append(
-                    {
-                        "method": method,
-                        "route": route,
-                        "role": role,
-                        "operator": operator_listener,
-                        "status": status,
-                    }
-                )
 
         for target in (
             "/%5finspect",
@@ -262,7 +247,6 @@ class ProtectedAccessTests(unittest.TestCase):
             # Kuna may return its framing rejection before the proxy's upstream body write fails.
             # Depending on transport ordering the proxy exposes 400 or 502, never publication.
             self.assertIn(response.status, (400, 502))
-            self.observations.append({"case": "chunked", "status": response.status})
             response.close()
         self.assertEqual(self.request(proxy, "GET", path)[1], b"replacement" * 16384)
         self.assertEqual((daemon.root / ("a" * 64)).read_bytes()[48:], b"replacement" * 16384)
@@ -361,9 +345,6 @@ class ProtectedAccessTests(unittest.TestCase):
             peer.sendall(reply)
             with second.getresponse() as response:
                 self.assertEqual((response.status, response.read()), (201, b""))
-            self.observations.append(
-                {"completed_before_release": True, "body_bytes": len(prefix) + len(suffix)}
-            )
 
     def test_auth_capacity_disconnect_timeout_and_operator_reservation(self) -> None:
         daemon = self.daemon()
@@ -412,6 +393,7 @@ class ProtectedAccessTests(unittest.TestCase):
                     )
             elapsed = time.monotonic() - started
             self.assertLessEqual(elapsed, 2)
+            self.measurements["operator_seconds"] = elapsed
 
             # A completed decision releases its slot even while other checks remain outstanding.
             gate.release(checks[1])
@@ -428,9 +410,6 @@ class ProtectedAccessTests(unittest.TestCase):
             for pending in (checks[0], checks[2], checks[3]):
                 self.assertEqual(pending.recv(1), b"")
             self.assertFalse(readable(gate.server))
-            self.observations.append(
-                {"operator_seconds": elapsed, "cache_slots": 4, "operator_slots": 1}
-            )
 
     def test_verifier_loss_fails_closed_before_backend_access(self) -> None:
         with ExitStack() as stack:
@@ -489,14 +468,7 @@ class ProtectedAccessTests(unittest.TestCase):
         if not upstream.started.wait(1):
             self.assertEqual(upstream.attempts, 0)
         self.assertLessEqual(upstream.received_body_bytes, body_bytes_max)
-        self.observations.append(
-            {
-                "case": "body_limit",
-                "status": status,
-                "offered_bytes": offered_bytes,
-                "upstream_bytes": upstream.received_body_bytes,
-            }
-        )
+        self.measurements["upstream_bytes"] = upstream.received_body_bytes
 
     def test_upstream_headers_keepalive_and_lost_reply_are_not_retried(self) -> None:
         for method in ("GET", "PUT", "PROPFIND", "MKCOL"):
@@ -514,14 +486,6 @@ class ProtectedAccessTests(unittest.TestCase):
             expected_body_bytes = 3 if method == "PUT" else 0
             self.assertEqual(upstream.declared_body_bytes, expected_body_bytes)
             self.assertEqual(upstream.received_body_bytes, expected_body_bytes)
-            self.observations.append(
-                {
-                    "method": method,
-                    "attempts": upstream.attempts,
-                    "status": status,
-                    "authorization_forwarded": False,
-                }
-            )
             proxy.stop()
             upstream.close()
 
@@ -531,7 +495,7 @@ class ProtectedAccessTests(unittest.TestCase):
         self.assertEqual(self.request(proxy, "GET", object_path("c" * 64))[0], 502)
         elapsed_seconds = time.monotonic() - started
         self.assertLessEqual(elapsed_seconds, 5)
-        self.observations.append({"case": "absent", "seconds": elapsed_seconds})
+        self.measurements["absent_seconds"] = elapsed_seconds
 
         upstream = self.upstream("stall_headers")
         proxy = self.proxy(upstream.unix_socket)
@@ -541,15 +505,12 @@ class ProtectedAccessTests(unittest.TestCase):
         self.assertEqual(status, 504)
         self.assertLess(elapsed_seconds, 4)
         self.assertTrue(upstream.cancelled.wait(1))
-        self.observations.append(
-            {"case": "stalled_headers", "seconds": elapsed_seconds, "status": status}
-        )
+        self.measurements["stalled_headers_seconds"] = elapsed_seconds
 
         upstream = self.upstream("short_get")
         proxy = self.proxy(upstream.unix_socket)
         with self.assertRaises((http.client.IncompleteRead, http.client.RemoteDisconnected)):
             self.request(proxy, "GET", object_path("c" * 64))
-        self.observations.append({"case": "short_get", "complete_delivery": False})
 
     def test_partial_downstream_upload_streams_and_cleans_up_without_traffic(self) -> None:
         daemon = self.daemon()
@@ -576,14 +537,6 @@ class ProtectedAccessTests(unittest.TestCase):
         self.assertEqual(list(daemon.root.glob(".upload-*")), [])
         self.assertEqual((daemon.root / ("f" * 64)).read_bytes()[48:], b"old complete value")
         self.assertEqual(self.request(proxy, "GET", path), (200, b"old complete value"))
-        self.observations.append(
-            {
-                "case": "downstream_partial_put",
-                "streamed_before_eof": True,
-                "private_file_removed_without_traffic": True,
-                "old_value_preserved": True,
-            }
-        )
 
     def test_downstream_closure_and_stalled_response_body(self) -> None:
         upstream = self.upstream("echo")
@@ -606,13 +559,6 @@ class ProtectedAccessTests(unittest.TestCase):
                 finally:
                     response.close()
         self.assertEqual(upstream.attempts, 2)
-        self.observations.append(
-            {
-                "case": "downstream_keepalive",
-                "reuse_allowed": False,
-                "upstream_connections": 2,
-            }
-        )
 
         upstream = self.upstream("cancel")
         proxy = self.proxy(upstream.unix_socket)
@@ -622,13 +568,7 @@ class ProtectedAccessTests(unittest.TestCase):
         elapsed_seconds = time.monotonic() - started
         self.assertLess(elapsed_seconds, 4)
         self.assertTrue(upstream.cancelled.wait(1))
-        self.observations.append(
-            {
-                "case": "stalled_response_body",
-                "seconds": elapsed_seconds,
-                "complete_delivery": False,
-            }
-        )
+        self.measurements["stalled_response_body_seconds"] = elapsed_seconds
 
     def test_downstream_disconnect_closes_upstream(self) -> None:
         upstream = self.upstream("cancel")
@@ -643,56 +583,71 @@ class ProtectedAccessTests(unittest.TestCase):
             self.assertTrue(upstream.started.wait(3))
             self.assertIn(b"200", peer.recv(4096))
         started = time.monotonic()
-        cancelled = upstream.cancelled.wait(1)
-        self.assertTrue(cancelled, "downstream closure must propagate upstream")
-        self.observations.append(
-            {
-                "upstream_closed_within_one_second": cancelled,
-                "observation_seconds": time.monotonic() - started,
-            }
-        )
+        self.assertTrue(upstream.cancelled.wait(1), "downstream closure must propagate upstream")
+        self.measurements["upstream_cancel_seconds"] = time.monotonic() - started
 
     def test_interrupted_upload_and_lost_publication_reply_preserve_physical_truth(self) -> None:
         daemon = self.daemon()
-        trace = TraceProxy(
-            0,
-            self.root / "trace.jsonl",
-            unix_socket=self.root / "trace.sock",
-            backend_socket=daemon.unix_socket,
-        )
-        self.resources.callback(trace.stop)
-        trace.start()
-        proxy = self.proxy(trace.unix_socket)
-        path = object_path("e" * 64)
+        key = "e" * 64
+        path = object_path(key)
+        endpoint = self.root / "relay.sock"
+        with ExitStack() as stack:
+            server = listener(stack, endpoint)
+            proxy = self.proxy(endpoint)
 
-        trace.interrupt_next_put = InterruptPut()
-        self.assertEqual(self.request(proxy, "PUT", path, b"incomplete" * 100)[0], 502)
-        deadline = time.monotonic() + 3
-        while list(daemon.root.glob(".upload-*")) and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertEqual(list(daemon.root.glob(".upload-*")), [])
-        self.assertFalse((daemon.root / ("e" * 64)).exists())
+            # These requests fit in the socket buffers. Send first, run the relay on this
+            # thread, then read the client response. Closing the gateway peer drops its reply.
+            @contextmanager
+            def relay(
+                client: http.client.HTTPConnection, body: bytes | None, *, interrupt: bool = False
+            ) -> Generator[tuple[socket.socket, socket.socket], None, None]:
+                method = "GET" if body is None else "PUT"
+                client.request(method, path, body, {"Authorization": proxy.authorization("writer")})
+                with server.accept()[0] as gateway, socket.socket(socket.AF_UNIX) as backend:
+                    gateway.settimeout(2)
+                    backend.settimeout(2)
+                    backend.connect(str(daemon.unix_socket))
+                    forward_request(gateway, backend, path, body, interrupt=interrupt)
+                    yield gateway, backend
 
-        trace.should_drop_next_put_reply = True
-        self.assertEqual(self.request(proxy, "PUT", path, b"published despite lost reply")[0], 502)
-        self.assertEqual(
-            (daemon.root / ("e" * 64)).read_bytes()[48:], b"published despite lost reply"
-        )
-        self.assertEqual(self.request(proxy, "GET", path), (200, b"published despite lost reply"))
-        with trace.lock:
-            puts = [event for event in trace.records if event["method"] == "PUT"]
-            self.assertEqual(len(puts), 2)
-            self.assertEqual(puts[1].get("status"), 201)
-            self.assertEqual(puts[1].get("fault"), "lost_put_reply")
-            self.assertTrue(all(event["auth_scheme"] == "" for event in trace.records))
-        self.observations.append(
-            {
-                "case": "lost_publication_reply",
-                "client_status": 502,
-                "physical_body_verified": True,
-                "put_attempts": 1,
-            }
-        )
+            with closing(proxy.connection()) as client:
+                with relay(client, b"incomplete" * 100, interrupt=True):
+                    deadline = time.monotonic() + 1
+                    while time.monotonic() < deadline:
+                        uploads = [p.read_bytes()[48:] for p in daemon.root.glob(".upload-*")]
+                        if uploads == [b"incomplete" * 50]:
+                            break
+                        time.sleep(0.01)
+                    else:
+                        self.fail("Kuna did not write the expected private prefix")
+                with client.getresponse() as response:
+                    self.assertEqual(response.status, 502)
+            self.assertFalse(readable(server), "interrupted PUT retried")
+            deadline = time.monotonic() + 3
+            while list(daemon.root.glob(".upload-*")) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(list(daemon.root.glob(".upload-*")), [])
+            self.assertFalse((daemon.root / key).exists())
+
+            published = b"published despite lost reply"
+            with closing(proxy.connection()) as client:
+                with relay(client, published) as (_, backend):
+                    with http.client.HTTPResponse(backend) as reply:
+                        reply.begin()
+                        self.assertEqual(reply.status, 201)
+                with client.getresponse() as response:
+                    self.assertEqual(response.status, 502)
+            self.assertFalse(readable(server), "published PUT retried")
+            self.assertEqual((daemon.root / key).read_bytes()[48:], published)
+
+            with closing(proxy.connection()) as client:
+                with relay(client, None) as (gateway, backend), backend.makefile("rb") as stream:
+                    reply_bytes = stream.read(8193)
+                    self.assertLessEqual(len(reply_bytes), 8192)
+                    gateway.sendall(reply_bytes)
+                with client.getresponse() as response:
+                    self.assertEqual((response.status, response.read()), (200, published))
+            self.assertFalse(readable(server), "unexpected gateway retry")
 
     def test_tls_trust_operator_paging_and_credential_stripping(self) -> None:
         daemon = self.daemon()
@@ -718,11 +673,9 @@ class ProtectedAccessTests(unittest.TestCase):
         )
         self.assertEqual(received, (200, len(payload), hashlib.sha256(payload).digest()))
 
-        started = time.monotonic()
         status, body = self.request(
             proxy, "GET", "/_inspect?slot=0", role="operator", operator=True
         )
-        elapsed_seconds = time.monotonic() - started
         self.assertEqual(status, 200)
         capture = _inspection_record(
             body, [str(daemon.root), "c" * 64, payload.decode(), *proxy.sensitive_values()]
@@ -734,13 +687,6 @@ class ProtectedAccessTests(unittest.TestCase):
             self.assertEqual(
                 self.request(proxy, "GET", target, role="operator", operator=True)[0], 404
             )
-        self.observations.append(
-            {
-                "case": "protected_inspection",
-                "observation_seconds": elapsed_seconds,
-                "capture_bytes": len(body),
-            }
-        )
 
         upstream = self.upstream("echo")
         proxy_with_raw_upstream = self.proxy(upstream.unix_socket)
@@ -794,11 +740,10 @@ class ProtectedAccessTests(unittest.TestCase):
             def inspect(role: str | None, operator: bool) -> tuple[int, bytes]:
                 return self.request(proxy, "GET", "/_inspect", role=role, operator=operator)
 
-            self.observations.append(
-                observe_saturated_operator(
-                    inspect, daemon.root, proxy.sensitive_values(), baseline_seconds
-                )
+            saturation = observe_saturated_operator(
+                inspect, daemon.root, proxy.sensitive_values(), baseline_seconds
             )
+            self.measurements.update(saturation)
         finally:
             for peer in data_peers:
                 peer.close()
@@ -856,9 +801,6 @@ class ProtectedAccessTests(unittest.TestCase):
                     self.assertEqual(stream.recv(1), b"")
                 finally:
                     connection.close()
-        self.observations.append(
-            {"case": "explicit_downstream_closure", "responses": len(cases), "peer_eof": True}
-        )
 
     def test_stalled_upstream_writes_close_without_consuming_the_full_body(self) -> None:
         upstream = self.upstream("write_stall")
@@ -902,16 +844,8 @@ class ProtectedAccessTests(unittest.TestCase):
             client_statuses or client_errors, "client must report its transport outcome"
         )
         self.assertTrue(all(status in (502, 504) for status in client_statuses))
-        self.observations.append(
-            {
-                "case": "upstream_write_inactivity",
-                "upstream_close_seconds": upstream.close_seconds,
-                "upstream_read_bytes": upstream.received_body_bytes,
-                "client_statuses": client_statuses,
-                "client_errors": client_errors,
-                "publication": "not established by the client outcome",
-            }
-        )
+        self.measurements["upstream_close_seconds"] = upstream.close_seconds
+        self.measurements["upstream_read_bytes"] = upstream.received_body_bytes
 
     def test_rotation_rejects_previous_credentials_at_the_same_endpoints(self) -> None:
         daemon = self.daemon()

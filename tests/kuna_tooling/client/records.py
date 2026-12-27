@@ -1,6 +1,6 @@
-"""Describe build results, compiler probes and sccache statistics as typed dictionaries."""
+"""Command and compiler observations retained for diagnosis."""
 
-from typing import Literal, TypedDict, TypeGuard
+from typing import TypedDict
 
 
 class CommandResult(TypedDict):
@@ -9,79 +9,11 @@ class CommandResult(TypedDict):
     seconds: float
 
 
-class CompilerCounts(TypedDict):
-    counts: dict[str, int]
-
-
-class CacheStatistics(TypedDict):
-    cache_hits: CompilerCounts
-    cache_misses: CompilerCounts
-    cache_writes: int
-    cache_write_errors: int
-    compile_fails: int
-    non_cacheable_compilations: int
-    requests_not_cacheable: int
-    not_cached: dict[str, int]
-
-
-class StatisticsSnapshot(TypedDict):
-    stats: CacheStatistics
-
-
-class _OptionalStatistics(TypedDict, total=False):
-    stats: StatisticsSnapshot
-
-
-class BuildResult(CommandResult, _OptionalStatistics):
+class BuildResult(CommandResult, total=False):
     binary_sha256: str
     artifact_manifest: dict[str, str]
-    build_jobs: int
-    target_state: Literal["fresh"]
-    page_cache: str
-
-
-class ProbeResult(CommandResult, _OptionalStatistics):
-    artifact_sha256: str | None
-    artifact_manifest: dict[str, str]
-
-
-def _is_mapping(value: object) -> TypeGuard[dict[object, object]]:
-    return isinstance(value, dict)
-
-
-def _is_counter(value: object) -> TypeGuard[int]:
-    return type(value) is int and 0 <= value < 2**63
-
-
-def _is_counter_map(value: object) -> TypeGuard[dict[str, int]]:
-    return _is_mapping(value) and all(
-        isinstance(key, str) and _is_counter(count) for key, count in value.items()
-    )
-
-
-def _is_compiler_counts(value: object) -> TypeGuard[CompilerCounts]:
-    return _is_mapping(value) and _is_counter_map(value.get("counts"))
-
-
-def is_statistics_snapshot(value: object) -> TypeGuard[StatisticsSnapshot]:
-    """Validate consumed sccache counters without discarding other retained fields."""
-    if not _is_mapping(value):
-        return False
-    stats = value.get("stats")
-    if not _is_mapping(stats):
-        return False
-    return (
-        _is_compiler_counts(stats.get("cache_hits"))
-        and _is_compiler_counts(stats.get("cache_misses"))
-        and _is_counter_map(stats.get("not_cached"))
-        and all(
-            _is_counter(stats.get(name))
-            for name in (
-                "cache_writes",
-                "cache_write_errors",
-                "compile_fails",
-                "non_cacheable_compilations",
-                "requests_not_cacheable",
-            )
-        )
-    )
+    wrapper: str
+    username: str | None
+    read_only: bool
+    rustflags: str | None
+    stats: dict[str, object]

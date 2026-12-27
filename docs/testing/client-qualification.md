@@ -1,8 +1,8 @@
 # Client qualification
 
-The Linux client suite builds ripgrep with and without sccache and compares the compiler outputs. A
-smaller compiler probe checks that an interrupted upload leaves the local build intact. Neither test
-establishes [how long a whole build can wait during an outage](#whole-build-outage-qualification).
+Can released sccache restore a clean ripgrep build from Kuna? Both Linux compiler suites require
+actual cache hits and compare the results with an uncached build. Neither measures speed or
+[how long a whole build can wait during an outage](#whole-build-outage-qualification).
 
 ## Released client and fixture
 
@@ -29,49 +29,35 @@ For a first run, follow the
 checkout. With a prepared fixture, you can
 [rerun just the client phase](#rerun-in-a-prepared-checkout).
 
-The writer builds ripgrep on cold and warm stores, then restarts with retained data and with an
-empty cache. A second client joins from its own checkout for the simultaneous startup check. Only
-the writer runs the [compiler probes](#check-failure-and-recovery).
+1. Build without compiler wrappers before starting Kuna. Keep this build's outputs as the reference.
+2. Start Kuna with an empty store. Build through sccache and wait for all 33 eligible compilations
+   to miss and write successfully. Check the store for compiler objects, not just the startup probe.
+3. Rebuild against the same store. Require 33 Rust hits, no misses and no writes or write errors.
+   The [protected suite](service-qualification.md#check-sccache-through-the-protected-gateway) uses
+   a read-only account for this step, then changes the compiler flags to force misses.
 
-Keep command results, the run summary, worker logs, HTTP traces and uncached references together.
-The runner writes `client/client-completed.json` after the checks pass and its processes exit. See
-[reading results](evidence.md#read-completed-results) to interpret the saved records.
+Each build starts with a clean Cargo target. Each cached build gets a fresh sccache process and a
+separate local cache directory. A local rebuild could produce the right bytes without reusing
+anything. That's why the [observer](../../tests/kuna_tooling/client/evidence.py) checks hits as well
+as output.
+[sccache also counts failed lookups as misses](https://github.com/mozilla/sccache/blob/v0.18.0/src/server.rs#L1526-L1541),
+so cache errors, timeouts and forced recaches fail the run.
 
-### Compare outputs and observe startup
+Check `client/results.json` and the command logs alongside the
+[run summary](evidence.md#read-completed-results). Every build must produce an `rg` that counts two
+matching lines in the sample. Compare its SHA-256 and the paths and hashes of all 33 `.rlib`, 33
+`.rmeta` and 34 `.d` files with the applicable uncached build. Even matching inventories fail if
+incomplete. The runner writes `client/client-completed.json` only after checks and cleanup succeed.
 
-Compare the writer's complete compiler-output inventory and executable behavior against its own
-uncached build. Two cached builds can agree because both are missing the same file. Empty or
-incomplete inventories must fail. Warm and retained-cache restart builds must reuse all eligible
-compilations. Healthy writer builds require zero cache-write errors and settled client writes. Those
-counters can't tell you whether the server has finished its disk work.
+### What this doesn't test
 
-Trace both workers' actual startup GETs and PUTs rather than trusting daemon exit status. A 409
-conflict is not publication: require the other worker's successful write of matching bytes in that
-startup pair.
-
-The [client observer](../../tests/kuna_tooling/client/evidence.py) specifies which builds, artifacts
-and HTTP outcomes it expects independently of the driver. When changing the workload, update the
-scenario and the expectations together. Check the order of faults and physical effects while they
-happen.
-
-### Check failure and recovery
-
-The [compiler probe](../../tests/kuna_tooling/client/compiler_probe.py) deliberately interrupts a
-PUT. Here the client must report **one** cache-write error and still produce the right local files.
-The proxy keeps the upstream socket open until it reads the forwarded prefix from a new private file
-in the writer's store. If no matching prefix appears, the trial fails: a 404 alone could mean Kuna
-never admitted the upload. The proxy disconnects both peers, then checks that the private file
-disappears within two seconds of the upstream disconnect. The writer checks for a miss directly at
-Kuna **before** starting the repair build.
-
-For the same key, the trace must then show the repair build's GET (404) and PUT (201), followed by
-the warm build's GET (200). Compare the warm response length and SHA-256 with the repair PUT. The
-interrupted archive can differ even when the compiler outputs match. Compare the outputs of all
-three builds with the uncached control.
-
-Invalid source must fail compilation without a cache hit. Backend absence is a different test. With
-sccache 0.18.0, the runtime probe compiles locally and matches its uncached output. Starting a new
-daemon against the absent backend fails.
+These runs don't test concurrent daemon startup, compiler reuse across Kuna restarts, invalid source
+or an unavailable backend. They don't interrupt a compiler upload to check local output, time
+private-file cleanup or follow a repair and subsequent hit. The
+[protected transport test](../../tests/test_protected_access.py) checks incomplete publication and
+lost replies directly, not how sccache handles them. The
+[native worker tests](../../crates/kuna-server/src/server/native_tests/workers.rs) hold a same-key
+read open to check that a second GET waits for the fence instead of failing.
 
 ### Rerun in a prepared checkout
 
@@ -95,17 +81,16 @@ From that ripgrep directory, choose a new output directory and run the client ph
 KUNA_ARTIFACT_DIR=/absolute/path/to/new-results python3 -m kuna_tooling.client
 ```
 
-Look for `client-completed.json` in the new directory. This uses fresh worker roots but doesn't
-rerun the outer checks. Exit this shell when you're done so the fixture compiler doesn't override
-Kuna's own toolchain.
+Look for `client-completed.json` in the new directory. This uses fresh working directories but
+doesn't rerun the outer checks. Exit this shell when you're done so the fixture compiler doesn't
+override Kuna's own toolchain.
 
 <a id="worker-root-reuse"></a>
 
 ## How checkout paths affect cache hits
 
-The writer rebuilds ripgrep at the same path. The second checkout exercises simultaneous daemon
-startup only. sccache 0.18.0 hashes the compilation working directory and relevant Cargo paths, so
-moving identical source to another directory can change its keys.
+Each suite builds at one checkout path. sccache 0.18.0 hashes the compilation working directory and
+relevant Cargo paths, so moving identical source to another directory can change its keys.
 
 ## Whole-build outage qualification
 

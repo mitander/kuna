@@ -77,7 +77,7 @@ prints a success message and exits nonzero can test the runner without simulatin
 | Was the right version visible while a disk result was pending?       | [Production Engine/Core in simulation](../crates/kuna-server/src/simulation.rs)                                                                   | Independent expected values, pins, charges and jobs as events interleave                        |
 | What happened to the file, descriptor, worker or lock?               | [Native serving tests](../crates/kuna-server/src/server/native_tests.rs) and [executor tests](../crates/kuna-server/src/executor/native_tests.rs) | Actual bytes, inode and descriptor lifetimes, notification delivery, progress on unrelated keys |
 | Does the executable honor the protocol and recover the store?        | [Executable tests](../tests/test_server.py)                                                                                                       | Complete wire responses, corruption refusal, storage ownership and process-crash recovery       |
-| Did a compiler hit save work and produce the right output?           | [Released-client tests](testing/client-qualification.md)                                                                                          | Complete outputs against an uncached reference, actual reuse and total failure cost             |
+| Did a compiler hit save work and produce the right output?           | [Released-client tests](testing/client-qualification.md)                                                                                          | Complete outputs against an uncached reference and actual reuse                                 |
 | Does the deployed access boundary hold?                              | [Service qualification](testing/service-qualification.md)                                                                                         | TLS, role refusals, local bypass attempts, readiness and retirement on the actual route         |
 | Is the cache useful at the claimed load?                             | [Measurements](testing/measurements.md) and [artifact qualification](testing/artifact-qualification.md)                                           | Successful operations under churn, latency by outcome, CPU, RSS and physical headroom           |
 
@@ -232,7 +232,7 @@ The [artifact API trial](testing/artifact-qualification.md) checks known bytes a
 load. It doesn't tell you whether a build got faster.
 
 The [sccache journey](testing/client-qualification.md) checks restored outputs against uncached
-builds. Its fault probes don't establish the
+builds. It doesn't test outage behavior or establish the
 [whole-build outage allowance](DESIGN.md#whole-build-outage-allowance). For an installation claim,
 [test the exact archive](testing/service-qualification.md#check-an-installed-archive).
 

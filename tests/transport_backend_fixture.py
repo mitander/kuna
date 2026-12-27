@@ -1,8 +1,4 @@
-"""Owned raw Unix upstream for protected transport faults, not a second proxy or cache.
-
-The listener records only bounded method/framing facts. No credentials or payloads are retained.
-Handlers have finite waits, and shutdown joins the sole serving thread before releasing storage.
-"""
+"""Unix peers for protected transport tests. Never log request bytes or credentials."""
 
 import select
 import socket
@@ -16,7 +12,54 @@ from kuna_tooling.resources import retire_thread
 Mode = Literal["stall_headers", "lost_reply", "short_get", "cancel", "echo", "write_stall"]
 
 
+def forward_request(
+    gateway: socket.socket,
+    backend: socket.socket,
+    path: str,
+    body: bytes | None,
+    *,
+    interrupt: bool = False,
+) -> None:
+    """Forward one small fixture request verbatim, optionally cutting the PUT body in half."""
+    method = "GET" if body is None else "PUT"
+    expected = body or b""
+    wire = b""
+    while True:
+        part = gateway.recv(8192)
+        if not part or len(wire) + len(part) > 8192:
+            raise AssertionError("incomplete or oversized gateway request")
+        wire += part
+        head, separator, received = wire.partition(b"\r\n\r\n")
+        if separator and len(received) >= len(expected):
+            break
+
+    first, *headers = head.split(b"\r\n")
+    if first != f"{method} {path} HTTP/1.1".encode() or received != expected:
+        raise AssertionError("unexpected gateway request or body")
+    lengths: list[bytes] = []
+    for header in headers:
+        name, _, value = header.partition(b":")
+        name = name.strip().lower()
+        if name in (b"authorization", b"proxy-authorization"):
+            raise AssertionError("gateway forwarded credentials")
+        if name == b"transfer-encoding":
+            raise AssertionError("unexpected transfer encoding")
+        if name == b"content-length":
+            lengths.append(value.strip())
+    expected_lengths = [] if body is None else [str(len(body)).encode()]
+    if lengths != expected_lengths:
+        raise AssertionError("unexpected gateway content length")
+
+    if interrupt:
+        if len(received) < 2:
+            raise ValueError("interruption needs a nonempty prefix and suffix")
+        received = received[: len(received) // 2]
+    backend.sendall(head + separator + received)
+
+
 class Upstream:
+    """Record bounded framing facts and join the sole serving thread before releasing storage."""
+
     def __init__(self, mode: Mode, *, unix_socket: Path) -> None:
         self.mode = mode
         self.unix_socket = unix_socket

@@ -12,13 +12,14 @@ import os
 import time
 from pathlib import Path
 
-from kuna_tooling.client.evidence import verify_reader
+from kuna_tooling.client.evidence import verify_protected
 from kuna_tooling.client.fixture import ClientFixture
-from kuna_tooling.client.journey import ClientSuite
+from kuna_tooling.client.journey import BACKEND_CAPACITY_BYTES, client_configuration, populate
 from kuna_tooling.client.ripgrep import RipgrepWorkload
-from kuna_tooling.measurement import measurement_identity, store_snapshot, write_json
+from kuna_tooling.measurement import StoreSnapshot, measurement_identity, store_snapshot, write_json
 from kuna_tooling.protected_access import BCRYPT_COST, CONFIG, VERIFIER_CONFIG, ProtectedNginx
 from kuna_tooling.resources import FixtureResources
+from kuna_tooling.server import Daemon
 from kuna_tooling.terminal import CommandParser
 
 
@@ -37,6 +38,12 @@ def reject_retained_credentials(evidence: Path, values: list[str]) -> None:
             leaked = True
     if leaked:
         raise RuntimeError("retained client evidence contained a fixture secret and was redacted")
+
+
+def retire_reader(reader: ClientFixture, store: Path, before: StoreSnapshot) -> None:
+    reader.close()
+    if store_snapshot(store) != before:
+        raise RuntimeError("read-only client changed independently observed stored values")
 
 
 def run(evidence: Path) -> None:
@@ -59,6 +66,23 @@ def run(evidence: Path) -> None:
         if proxy.ca_certificate is None:
             raise RuntimeError("protected client requires its fixture trust root")
 
+        endpoint = f"https://127.0.0.1:{proxy.port}"
+        backend = Daemon(
+            work / "cache",
+            disk_bytes_max=BACKEND_CAPACITY_BYTES,
+            unix_socket=proxy.upstream_socket,
+            operator_socket=proxy.operator_socket,
+        )
+        resources.callback(backend.stop)
+        writer = ClientFixture(
+            work,
+            evidence,
+            socket_path=client_socket,
+            cache_endpoint=endpoint,
+            webdav_credentials=("writer", proxy.passwords["writer"]),
+            tls_ca=proxy.ca_certificate,
+        )
+        resources.callback(writer.close)
         write_json(
             evidence / "identity.json",
             measurement_identity(
@@ -72,37 +96,16 @@ def run(evidence: Path) -> None:
                     ).hexdigest(),
                     "bcrypt_cost": BCRYPT_COST,
                     "hash_generation_seconds": proxy.hash_seconds,
-                    "sccache_sha256": hashlib.sha256(
-                        Path(os.environ["SCCACHE_BINARY"]).read_bytes()
-                    ).hexdigest(),
+                    **client_configuration(writer),
                 },
             ),
         )
 
-        endpoint = f"https://127.0.0.1:{proxy.port}"
-        writer_fixture = ClientFixture(
-            work,
-            evidence,
-            socket_path=client_socket,
-            cache_endpoint=endpoint,
-            webdav_credentials=("writer", proxy.passwords["writer"]),
-            tls_ca=proxy.ca_certificate,
-        )
-        resources.callback(writer_fixture.close)
-        writer_suite = ClientSuite(
-            writer_fixture, backend=proxy.upstream_socket, operator_socket=proxy.operator_socket
-        )
-        resources.callback(writer_suite.stop_backend)
-        writer_reference = writer_suite.run()
-        if writer_suite.daemon is None or writer_suite.daemon.process is None:
-            raise RuntimeError("protected reader journey requires the populated backend")
-        writer_store_before = store_snapshot(writer_suite.daemon.root)
-        if not writer_store_before["objects"]:
-            raise RuntimeError("protected reader requires stored writer objects")
+        writer_store = populate(writer, backend)
 
         reader_evidence = evidence / "reader"
         reader_evidence.mkdir()
-        reader_fixture = ClientFixture(
+        reader = ClientFixture(
             work,
             reader_evidence,
             socket_path=client_socket,
@@ -112,30 +115,18 @@ def run(evidence: Path) -> None:
             tls_ca=proxy.ca_certificate,
         )
 
-        # The explicit close is the observation barrier. Keep an idempotent fallback
-        # registered so failed reader retirement cannot lose its work or trust roots.
-        resources.callback(reader_fixture.close)
-        try:
-            reader_workload = RipgrepWorkload(reader_fixture)
-            reader_workload.build("reader-warm")
-            miss_rustflags = "--cfg=access_reader_miss"
-            reader_workload.build("reader-miss-control", cached=False, rustflags=miss_rustflags)
-            reader_workload.build("reader-miss", rustflags=miss_rustflags)
-        finally:
-            reader_fixture.close()
+        resources.callback(reader.close)
+        workload = RipgrepWorkload(reader)
+        workload.build("reader-warm")
+        miss_rustflags = "--cfg=access_reader_miss"
+        workload.build("reader-miss-control", cached=False, rustflags=miss_rustflags)
+        workload.build("reader-miss", rustflags=miss_rustflags)
 
-        # READ_ONLY misses report local put_raw refusals, not writer success.
-        # The shared observer keeps that exception out of strict writer acceptance.
-        reader_counts = verify_reader(reader_fixture.results, writer_reference)
-        if store_snapshot(writer_suite.daemon.root) != writer_store_before:
-            raise RuntimeError("read-only client changed independently observed stored values")
+        retire_reader(reader, backend.root, writer_store)
+        verify_protected(writer.results, reader.results)
         write_json(
             evidence / "reader-store-observation.json",
-            {
-                "unchanged": True,
-                **reader_counts,
-                "write_error_scope": "sccache 0.18 local READ_ONLY refusals before network writes",
-            },
+            {"unchanged": True, "objects": len(writer_store["objects"])},
         )
 
         started_at_seconds = time.monotonic()

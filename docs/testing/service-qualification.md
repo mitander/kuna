@@ -275,8 +275,17 @@ cargo xtask qualify transport --output .build/transport-results
 ```
 
 Check the exit status, `summary.json` and `protected-transport.log`. The runner checks source,
-executable and replay identity and requires a record in `protected/transport/` for every case. A
-case can save observations before its processes retire. A cleanup failure still fails the suite.
+executable and replay identity. It requires a JSON file in `protected/transport/` for every test,
+with the test ID and digests of Kuna, nginx and both templates. A failed case can write that file
+before its processes retire. Only the live run confirms that every case passed and cleanup
+succeeded.
+
+Some cases also save `measurements` for timing and byte limits. For example, compare
+`saturated_seconds` with `response_bound_seconds` alongside the occupied slots, available credits
+and reserved bytes. The JSON omits individual requests, retry counts, bcrypt setup times, paged
+inspection size and latency, and the client's status or error on a stalled write. To tell which
+allowed status (400 or 502) the proxy returned for chunked input, trace the live case.
+
 This command doesn't prepare `.build/client-fixture` or run any sccache builds. It doesn't qualify
 separate OS identities, installation, sustained capacity or whole-build fallback.
 
@@ -306,10 +315,15 @@ Separate real-verifier requests check challenges, roles, rotation and failure.
 
 Independent upstream and file observers check TLS trust, roles/routes, credential stripping,
 framing, incomplete transfers, inactivity, disconnects, no retries, explicit downstream closure and
-rotation. Backend saturation uses direct Unix partial uploads so proxy timeouts cannot remove the
-pressure before protected inspection. Inspection must finish within two seconds including TLS and
-bcrypt. Compare the full Core record and every private upload's bytes across the role checks. After
-pressure clears, require a healthy protected PUT and GET.
+rotation. Two PUTs to the same key both return 502. A Unix relay interrupts the first after Kuna
+writes the expected prefix to a private file. The file must disappear without publication. The relay
+drops the second reply only after reading Kuna's 201. The complete value must survive on disk and
+through an authenticated GET.
+
+Backend saturation uses direct Unix partial uploads so proxy timeouts cannot remove the pressure
+before protected inspection. Inspection must finish within two seconds including TLS and bcrypt.
+Compare the full Core record and every private upload's bytes across the role checks. After pressure
+clears, require a healthy protected PUT and GET.
 
 The [offline controls](../../tests/offline/test_access_config.py) feed the same observer synthetic
 replies and change one upload without changing its size. Check the phase log and saved results for
@@ -339,10 +353,16 @@ uses it for Cargo targets and Kuna stores, keeping Unix sockets and nginx files 
 directory under `/tmp`. For the full `cargo xtask qualify protected` command, keep `TMPDIR` short
 too. The native Rust tests bind their own Unix sockets under it.
 
-The journey keeps the pinned compiler, roots, flags and independent uncached output controls. Writer
-population, warm reuse and restart must work through TLS/Unix. Reader warm hits and cold misses must
-leave stored bytes unchanged with zero cache writes. sccache reports local read-only write refusals
-on cold misses as `cache_write_errors`, unlike writer builds, which require zero write errors.
+The writer [populates the store](client-qualification.md#test-compiler-caching-with-sccache) through
+TLS and Unix sockets. A fresh sccache daemon with the reader credentials and `READ_ONLY` must reuse
+every eligible compilation. Adding `--cfg=access_reader_miss` must turn those hits into misses.
+Compare the resulting files with a separate uncached build using the same flag.
+
+Check `protected/client/results.json` and `protected/client/reader/results.json` for the usernames,
+modes, outputs and counts. Neither reader build may report a cache write. On misses sccache reports
+local read-only refusals as `cache_write_errors`. The writer must report none.
+`reader-store-observation.json` records the separate check that the populated store still matches
+its snapshot after the reader exits.
 
 ### Check separate local identities
 

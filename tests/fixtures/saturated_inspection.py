@@ -51,14 +51,13 @@ def main() -> None:
                 (store / ".upload-0").write_bytes(private_detail.encode() + b"b")
             return status, body
 
-        observations: list[dict[str, object]] = []
+        measurements: dict[str, float] = {}
         try:
-            result = observe_saturated_operator(inspect, store, sensitive, 0.1)
+            measurements = observe_saturated_operator(inspect, store, sensitive, 0.1)
             if next(replies, None) is not None:
                 raise RuntimeError("missing inspection request")
-            observations.append(result)
         finally:
-            save_observations("Synthetic.saturation", observations)
+            save_observations("Synthetic.saturation", measurements)
 
 
 if __name__ == "__main__":

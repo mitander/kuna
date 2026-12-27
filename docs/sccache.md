@@ -61,7 +61,7 @@ sccache --stop-server
 
 In [one trial](DESIGN.md#why-sccache-remains-experimental), sccache restored all 108 eligible
 compilations without reducing total CI time. To measure the effect on your build, compare elapsed
-time and [outputs](testing/client-qualification.md#compare-outputs-and-observe-startup) with an
+time and [outputs](testing/client-qualification.md#test-compiler-caching-with-sccache) with an
 uncached build.
 
 If a second worker gets misses, check compiler-visible paths as well as flags. sccache includes

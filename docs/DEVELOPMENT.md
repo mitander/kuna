@@ -104,9 +104,11 @@ cargo xtask native
 `native` exercises the release executable with real files and loopback sockets and runs ignored
 `native_` adapter tests in an optimized test binary. The
 [operator diagnosis exercise](testing/service-qualification.md#practice-diagnosing-resource-pressure)
-requires a separate command. Trace-proxy checks cover partial uploads, complete downloads and
-credential redaction. Each fixture owns its store and listeners. Report the tested source or
-executable along with the command and result.
+requires a separate command. The Unix relay tests check the declared length and exact prefix at the
+receiving socket. The
+[live transport suite](testing/service-qualification.md#check-transport-and-roles) checks the
+resulting files through nginx and Kuna. Each fixture owns its store and listeners. Report the tested
+source or executable along with the command and result.
 
 xtask finds `kuna-server`'s `kuna` executable from Cargo artifact messages, including with a custom
 `CARGO_TARGET_DIR`. It saves the path in `.build/binary-path`. Python launchers use `KUNA_BINARY` or

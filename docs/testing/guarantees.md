@@ -11,8 +11,9 @@ files for the named tests or functions. [Design](../DESIGN.md) explains the cont
 
 - **`ci`** runs Rust units, simulation and offline tests of the Python tools. The simulator drives
   production Engine jobs and transitions, not HTTP, the kernel or the worker scheduler.
-- **`native`** runs native Rust tests, the release executable suite and trace-proxy tests. Some
-  cases control completion order with real files. Others use worker threads or process exit.
+- **`native`** runs native Rust tests, the release executable suite and Unix transport fixture
+  tests. Some cases control completion order with real files. Others use worker threads or process
+  exit.
 - **Linux and installed checks** exercise [specific routes](#access-and-installation). Neither a
   local pass nor a saved completion record qualifies an archive.
 
@@ -317,18 +318,15 @@ failure with the same 507 status. The [executable suite](../../tests/test_server
 [total allocation allowance](../DESIGN.md#memory-accounting) across concurrent PUTs and GETs.
 Allocation counters don't measure RSS or latency.
 
-**Compiler interoperability.** The [writer journey](../../tests/kuna_tooling/client/journey.py),
-[compiler probe](../../tests/kuna_tooling/client/compiler_probe.py),
-[upload interruption](../../tests/kuna_tooling/trace_proxy.py) and
-[protected client](../../tests/kuna_tooling/protected_client.py) need the released tools. The
-[observer](../../tests/kuna_tooling/client/evidence.py) checks outputs against uncached references,
-startup traffic, hits, repair and read-only behavior. `verify_reader` rejects even one miss
-alongside 33 warm hits. The protected client saves the checked counts in
-`reader-store-observation.json` after comparing the store across reader retirement.
-[Offline client checks](../../tests/offline/test_client.py) challenge command failure, missing
-traffic and changes to the store during reader shutdown. Feed wrong outputs and counts to the
-[observer tests](../../tests/offline/test_client_evidence.py). Run both Linux suites to check the
-actual build sequences and restored files. Hits don't establish a faster build or the
+**Compiler interoperability.** Run both the
+[plain client](../../tests/kuna_tooling/client/journey.py) and
+[protected client](../../tests/kuna_tooling/protected_client.py) on Linux. The
+[observer](../../tests/kuna_tooling/client/evidence.py) checks complete outputs against uncached
+references and requires actual hits. The protected reader must also miss on changed inputs without
+writing. [Offline client checks](../../tests/offline/test_client.py) exercise command failure and a
+store change during reader shutdown. The
+[observer tests](../../tests/offline/test_client_evidence.py) reject a clean rebuild with the right
+bytes but no hits. Hits don't establish a faster build or the
 [whole-build outage allowance](client-qualification.md#whole-build-outage-qualification).
 
 ## Can a check pass without doing the work?
@@ -346,7 +344,8 @@ actual build sequences and restored files. Hits don't establish a faster build o
   reads of stationary files.
 - [Resource tests](../../tests/offline/test_resources.py),
   [daemon tests](../../tests/offline/test_server_fixture.py) and
-  [proxy cases](../../tests/test_trace_proxy.py) check failure paths. For example, an inspection
-  returning 503 with malformed JSON must fail on status first. A stopped listener doesn't establish
-  handler retirement. Check the actual command, cleanup and
-  [retained evidence](evidence.md#read-completed-results) before trusting a run.
+  [transport backend tests](../../tests/test_transport_backend.py) check failure paths. For example,
+  an inspection returning 503 with malformed JSON must fail on status first. A receiving socket
+  checks that the interrupted PUT really carries a prefix under the original Content-Length. Check
+  the actual command, cleanup and [retained evidence](evidence.md#read-completed-results) before
+  trusting a run.

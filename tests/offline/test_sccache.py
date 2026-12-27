@@ -232,7 +232,7 @@ class SccacheSessionTests(unittest.TestCase):
 
     def test_unavailable_process_inventory_keeps_shutdown_and_observation_obligations(self) -> None:
         with (
-            patch.object(self.session, "command", return_value={"exit_code": 0}) as command,
+            patch.object(self.commands, "run") as command,
             patch(
                 "kuna_tooling.client.sccache.client_processes",
                 side_effect=PermissionError("unobservable"),
@@ -247,7 +247,7 @@ class SccacheSessionTests(unittest.TestCase):
                 [["/fixture/sccache", "--start-server"], ["/fixture/sccache", "--stop-server"]],
             )
         with (
-            patch.object(self.session, "command", return_value={"exit_code": 1}) as retry,
+            patch.object(self.commands, "run", return_value={"exit_code": 1}) as retry,
             patch("kuna_tooling.client.sccache.client_processes", return_value=[]),
         ):
             self.session.stop("observed-absent")
@@ -262,16 +262,14 @@ class SccacheSessionTests(unittest.TestCase):
         ):
             with (
                 self.subTest(failure=failure),
-                patch.object(
-                    self.session, "command", side_effect=failure, return_value={"exit_code": 0}
-                ),
+                patch.object(self.commands, "run", side_effect=failure),
                 patch("kuna_tooling.client.sccache.client_processes", return_value=[]),
                 self.assertRaises(type(failure) if failure is not None else RuntimeError),
             ):
                 self.session.start("start", self.endpoint)
 
             with (
-                patch.object(self.session, "command") as stop,
+                patch.object(self.commands, "run") as stop,
                 patch("kuna_tooling.client.sccache.client_processes", side_effect=[[123], []]),
                 patch("kuna_tooling.client.sccache.time.sleep") as wait,
             ):
@@ -280,7 +278,7 @@ class SccacheSessionTests(unittest.TestCase):
             self.assertEqual(stop.call_args.args[0], ["/fixture/sccache", "--stop-server"])
             wait.assert_called_once_with(0.01)
             with (
-                patch.object(self.session, "command") as stopped,
+                patch.object(self.commands, "run") as stopped,
                 patch("kuna_tooling.client.sccache.client_processes") as observe,
             ):
                 self.session.stop("again")
@@ -288,14 +286,17 @@ class SccacheSessionTests(unittest.TestCase):
             observe.assert_not_called()
 
     def test_failed_retirement_keeps_ownership_until_a_later_physical_absence(self) -> None:
-        with patch.object(self.session, "command", return_value={"exit_code": 1}):
-            self.session.start("expected-failure", self.endpoint, expect_success=False)
+        with (
+            patch.object(self.commands, "run", side_effect=RuntimeError("startup failed")),
+            self.assertRaisesRegex(RuntimeError, "startup failed"),
+        ):
+            self.session.start("start", self.endpoint)
         for failure in ("command", "deadline"):
             with (
                 self.subTest(failure=failure),
                 patch.object(
-                    self.session,
-                    "command",
+                    self.commands,
+                    "run",
                     side_effect=RuntimeError("stop failed") if failure == "command" else None,
                 ),
                 patch("kuna_tooling.client.sccache.client_processes", return_value=[123]),
@@ -304,7 +305,7 @@ class SccacheSessionTests(unittest.TestCase):
             ):
                 self.session.stop("cleanup")
         with (
-            patch.object(self.session, "command", return_value={"exit_code": 1}) as stop,
+            patch.object(self.commands, "run", return_value={"exit_code": 1}) as stop,
             patch("kuna_tooling.client.sccache.client_processes", return_value=[]) as observe,
         ):
             self.session.stop("absent")
@@ -316,13 +317,15 @@ class SccacheSessionTests(unittest.TestCase):
         processes: list[subprocess.Popen[bytes]] = []
         calls: list[str] = []
 
-        def command(arguments: list[str], _name: str, **_options: object) -> dict[str, object]:
+        def command(
+            arguments: list[str], _name: str, *, environment: dict[str, str], **_options: object
+        ) -> dict[str, object]:
             calls.append(arguments[1])
             if arguments[1] == "--start-server":
                 processes.append(
                     subprocess.Popen(
                         [sys.executable, "-c", "import time; time.sleep(30)"],
-                        env=self.session.cache_environment(self.endpoint),
+                        env=environment,
                         start_new_session=True,
                     )
                 )
@@ -332,7 +335,7 @@ class SccacheSessionTests(unittest.TestCase):
             return {"argv": arguments, "exit_code": 0, "seconds": 0}
 
         try:
-            with patch.object(self.session, "command", side_effect=command):
+            with patch.object(self.commands, "run", side_effect=command):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     self.session.start("start", self.endpoint)
                 self.assertIn(processes[0].pid, client_processes(str(self.root / "sccache.sock")))
@@ -353,29 +356,20 @@ class SccacheSessionTests(unittest.TestCase):
             "cache_misses": {"counts": {"Rust": 1}},
             "cache_writes": 0,
             "cache_write_errors": 0,
-            "compile_fails": 1,
-            "non_cacheable_compilations": 0,
-            "requests_not_cacheable": 0,
-            "not_cached": {},
         }
         snapshots = [
             {"stats": statistics, "external": [7]},
             {"stats": {**statistics, "cache_writes": 1}, "external": [7]},
         ]
-        for successful in (False, True):
-            responses = [
-                subprocess.CompletedProcess([], 0, stdout=json.dumps(snapshot).encode())
-                for snapshot in snapshots
-            ]
-            with (
-                patch("kuna_tooling.client.sccache.subprocess.run", side_effect=responses) as poll,
-                patch("kuna_tooling.client.sccache.time.sleep"),
-            ):
-                self.assertEqual(
-                    self.session.stats("settlement", {}, successful_compilation=successful),
-                    snapshots[1 if successful else 0],
-                )
-                self.assertEqual(poll.call_count, 2 if successful else 1)
+        responses = [
+            subprocess.CompletedProcess([], 0, stdout=json.dumps(snapshot).encode())
+            for snapshot in snapshots
+        ]
+        with (
+            patch("kuna_tooling.client.sccache.subprocess.run", side_effect=responses),
+            patch("kuna_tooling.client.sccache.time.sleep"),
+        ):
+            self.assertEqual(self.session.stats("settlement", {}), snapshots[1])
         for invalid in (True, -1, "0", None, 0.5, 2**63):
             snapshot = {"stats": {**statistics, "cache_writes": invalid}}
             response = subprocess.CompletedProcess([], 0, stdout=json.dumps(snapshot).encode())

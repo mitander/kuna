@@ -14,13 +14,13 @@ bytes it specified before the PUT. It doesn't need another program to read back 
 schedule, a separate checker can make omissions easier to spot. Give it the actual observations and
 an independently specified inventory.
 
-| Check                                                                 | Who checks it                                                                                                                                              |
-| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Required builds, worker-local outputs, cache hits and startup traffic | [Client observer](../../tests/kuna_tooling/client/evidence.py)                                                                                             |
-| Sustained offers, response digests and resource limits                | [Capacity observer](../../tests/kuna_tooling/benchmark/capacity/evidence.py)                                                                               |
-| File contents, descriptor lifetime and fault ordering                 | Live scenarios and native observers. Saved counters can't reconstruct an unobserved interval.                                                              |
-| Successful transport cases and cleanup                                | [Live transport tests](../../tests/test_protected_access.py) report success only after fixture retirement.                                                 |
-| Source, executable, selected phases and completion after retirement   | [Outer checker](../../tests/kuna_tooling/verify_evidence.py). It checks each transport record's identity, not the meaning of individual HTTP observations. |
+| Check                                                               | Who checks it                                                                                                                                              |
+| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Required builds, compiler outputs, cache hits and client roles      | [Client observer](../../tests/kuna_tooling/client/evidence.py)                                                                                             |
+| Sustained offers, response digests and resource limits              | [Capacity observer](../../tests/kuna_tooling/benchmark/capacity/evidence.py)                                                                               |
+| File contents, descriptor lifetime and fault ordering               | Live scenarios and native observers. Saved counters can't reconstruct an unobserved interval.                                                              |
+| Successful transport cases and cleanup                              | [Live transport tests](../../tests/test_protected_access.py) report success only after fixture retirement.                                                 |
+| Source, executable, selected phases and completion after retirement | [Outer checker](../../tests/kuna_tooling/verify_evidence.py). It checks each transport record's identity, not the meaning of individual HTTP observations. |
 
 Give the checker plausible bad results: same-length wrong bytes, two matching empty inventories,
 missing traffic, unsafe file input. A control that never reaches its target hasn't tested it.

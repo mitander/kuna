@@ -238,9 +238,9 @@ fn check_native() -> Result<(), String> {
             .args(NATIVE_FILTER),
     )?;
     run(
-        "trace proxy tests",
+        "transport backend tests",
         Command::new("python3")
-            .args(["-m", "unittest", "discover", "-s", "tests", "-p", "test_trace_proxy.py"])
+            .args(["-m", "unittest", "discover", "-s", "tests", "-p", "test_transport_backend.py"])
             .env("PYTHONDONTWRITEBYTECODE", "1"),
     )?;
     Ok(())

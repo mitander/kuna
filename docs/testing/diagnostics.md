@@ -36,9 +36,9 @@ output and retry in a fresh directory. Don't use partial reports from the failed
   line and region report filters out simulation, replay and native test files. Inline tests can
   still count. It doesn't cover xtask, doctests or Rust code run by Python.
 - **Python** (`python/html/index.html`): coverage.py measures statements and branches during
-  `unittest` discovery under `tests/`. This runs the offline, executable and trace proxy tests. The
-  executable tests use a separate uninstrumented release build. The report omits offline and root
-  `test_*.py` files and doesn't trace child processes.
+  `unittest` discovery under `tests/`. This runs the offline, executable and transport backend
+  tests. The executable tests use a separate uninstrumented release build. The report omits offline
+  and root `test_*.py` files and doesn't trace child processes.
 
 Neither report proves that every test contributed data. Killed processes can leave no counts.
 Coverage doesn't run nginx, released clients or the sustained trial.

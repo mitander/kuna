@@ -18,22 +18,19 @@ BUILD_JOBS = 4
 
 def artifact_manifest(target: Path) -> dict[str, str]:
     """Hash the rlib, metadata and dep-info outputs eligible for Rust cache restoration."""
-    return {
-        str(path.relative_to(target)): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in sorted((target / "debug/deps").iterdir())
-        if path.suffix in {".rlib", ".rmeta", ".d"}
-    }
+    artifacts: dict[str, str] = {}
+    for path in (target / "debug/deps").iterdir():
+        if path.suffix in {".rlib", ".rmeta", ".d"}:
+            data = path.read_bytes()
+            if not data:
+                raise RuntimeError(f"empty compiler output: {path.name}")
+            artifacts[str(path.relative_to(target))] = hashlib.sha256(data).hexdigest()
+    return artifacts
 
 
 class RipgrepWorkload:
     def __init__(self, fixture: ClientFixture) -> None:
         self.fixture = fixture
-
-    def compiler_settings(self, rustflags: str | None = None) -> dict[str, str]:
-        settings = {"CARGO_TARGET_DIR": str(self.fixture.work / "target"), "CARGO_INCREMENTAL": "0"}
-        if rustflags is not None:
-            settings["RUSTFLAGS"] = rustflags
-        return settings
 
     def verify_binary(self, name: str) -> str:
         executable = self.fixture.work / "target/debug/rg"
@@ -55,21 +52,33 @@ class RipgrepWorkload:
             raise RuntimeError(f"{name}: wrong executable output: {result.stdout!r}")
         return hashlib.sha256(executable.read_bytes()).hexdigest()
 
-    def build(self, name: str, *, cached: bool = True, rustflags: str | None = None) -> BuildResult:
+    def build(self, name: str, *, cached: bool = True, rustflags: str | None = None) -> None:
         fixture = self.fixture
         target_root = fixture.work / "target"
         if target_root.exists():
             shutil.rmtree(target_root)
 
-        settings = self.compiler_settings(rustflags)
-        environment = fixture.session.environment(settings)
+        settings = {
+            "CARGO_TARGET_DIR": str(target_root),
+            "CARGO_BUILD_BUILD_DIR": str(target_root),
+            "CARGO_INCREMENTAL": "0",
+        }
+        if rustflags is not None:
+            settings["RUSTFLAGS"] = rustflags
         if cached:
-            environment = fixture.start_cache(name, overrides=settings)
+            environment = fixture.session.start(name, fixture.cache_endpoint, overrides=settings)
             environment["RUSTC_WRAPPER"] = fixture.session.binary
-        if fixture.proxy:
-            fixture.proxy.phase = name
+        else:
+            environment = fixture.session.environment(settings)
+        if (
+            environment.get("RUSTUP_TOOLCHAIN") != "1.98.0"
+            or environment.get("CARGO_INCREMENTAL") != "0"
+            or environment.get("RUSTC_WORKSPACE_WRAPPER")
+            or "CARGO_ENCODED_RUSTFLAGS" in environment
+        ):
+            raise RuntimeError("unexpected compiler environment")
 
-        command_result = fixture.session.command(
+        command_result = fixture.commands.run(
             ["cargo", "build", "--locked", "--offline", "-j", str(BUILD_JOBS), "--bin", "rg"],
             name,
             environment=environment,
@@ -79,15 +88,15 @@ class RipgrepWorkload:
             **command_result,
             "binary_sha256": self.verify_binary(name),
             "artifact_manifest": artifact_manifest(target_root),
-            "build_jobs": BUILD_JOBS,
-            "target_state": "fresh",
-            "page_cache": "uncontrolled, not flushed",
+            "wrapper": environment["RUSTC_WRAPPER"],
+            "username": environment.get("SCCACHE_WEBDAV_USERNAME"),
+            "read_only": environment.get("SCCACHE_WEBDAV_RW_MODE") == "READ_ONLY",
+            "rustflags": environment.get("RUSTFLAGS"),
         }
         if cached:
-            result["stats"] = fixture.session.stats(name, environment, successful_compilation=True)
+            result["stats"] = fixture.session.stats(name, environment)
             fixture.session.stop(name)
 
         # Retain failed conformance observations too. The live observer, not this
         # workload, decides whether these statistics and artifacts are acceptable.
         fixture.save_result(name, result)
-        return result
