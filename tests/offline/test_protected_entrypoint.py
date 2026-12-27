@@ -130,7 +130,7 @@ class ProtectedEntrypointTests(unittest.TestCase):
                 if name == controlled_test and state == "missing":
                     continue
                 case = cases(name)
-                method_patch = patch.object(case, name)
+                method_patch = patch.object(case, name, return_value=None)
                 method = method_patch.start()
                 self.addCleanup(method_patch.stop)
                 if name == controlled_test:

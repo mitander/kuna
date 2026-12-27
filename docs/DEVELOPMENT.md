@@ -7,7 +7,9 @@ Pyright. The server doesn't need either runtime. The optional
 
 ## Setup
 
-From the repository root with rustup, Python 3.10+ and Node.js 22+ on `PATH`:
+From the repository root with rustup, Python 3.10+ and Node.js 22+ on `PATH`. Setup needs `venv` and
+`ensurepip`. The offline process tests need `os.waitid` to observe a child without reaping it. On
+macOS, check `python3 -c 'from os import waitid'` or use Python 3.14.
 
 ```sh
 cargo fetch --locked
@@ -20,10 +22,15 @@ the server compiler doesn't change the client workload.
 
 `cargo fetch --locked` prepares the workspace dependencies before the offline `xtask` alias can
 start. Setup downloads the checksum-pinned contributor tools without changing shell configuration,
-hooks or the default toolchain. Subsequent checks use locked, offline resolution and local dprint
-plugins. If a tool is missing, the check asks for setup rather than fetching it. Rustup itself can
-still install a missing toolchain _before_ xtask starts. Set `RUSTUP_AUTO_INSTALL=0` to make that
-fail instead. [Coverage and mutation testing](testing/diagnostics.md) have separate setup commands.
+hooks or the default toolchain. It installs Ruff, pytest and pytest-socket from hash-pinned wheels
+in `.dev-tools/python`. You don't need to activate the environment. Subsequent checks use locked,
+offline resolution and local dprint plugins. If a tool is missing, the check asks for setup rather
+than fetching it. Rustup itself can still install a missing toolchain _before_ xtask starts. Set
+`RUSTUP_AUTO_INSTALL=0` to make that fail instead.
+[Coverage and mutation testing](testing/diagnostics.md) have separate setup commands.
+
+To switch Python interpreters, move `.dev-tools/python` aside first. Run `cargo xtask setup` with
+that `python3` on `PATH`, then `cargo xtask setup coverage` if you use Linux coverage.
 
 ## Edit and check
 
@@ -88,12 +95,20 @@ commands as written too, including the terminal and directory instructions.
 
 ### Run focused tests
 
-`cargo test --workspace` runs units, simulation and tooling. Run only the offline Python suite with
-`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/offline -t tests`, or one module
-with `PYTHONPATH=tests python3 -m unittest offline.test_client_command`. New offline tests use
-standard `unittest` discovery. The Markdown tests build xtask offline with the locked dependencies
-so they exercise the same parser as `docs-check`. Executable and socket tests have separate entry
-points under `tests/`.
+`cargo test --workspace` runs units, simulation and tooling. For the offline Python suite or one
+named case, run:
+
+```sh
+.dev-tools/python/bin/python -IBm pytest -c pytest.ini --confcutdir=tests tests/offline
+.dev-tools/python/bin/python -IBm pytest 'tests/offline/test_terminal.py::test_subprocess_failure_does_not_echo_arguments_or_streams[signal]'
+```
+
+CI and coverage select [pytest.ini](../pytest.ini) explicitly and only load `conftest.py` files
+under `tests/`. The configuration limits discovery to `test_*.py` under `tests/offline`, loads
+pytest-socket explicitly and blocks Python socket creation during tests. It doesn't sandbox
+subprocesses. Unexpected thread failures and unraisable exceptions fail the run. The Markdown tests
+build xtask offline to exercise the parser from `docs-check`. Use `cargo xtask native` for
+executable and socket tests.
 
 ## Native checks
 

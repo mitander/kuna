@@ -45,6 +45,7 @@ class EvidenceFixture(unittest.TestCase):
                 "clippy.toml",
                 "dprint.json",
                 "ruff.toml",
+                "pytest.ini",
                 ".cargo/config.toml",
                 ".cargo/mutants.toml",
                 ".coveragerc",

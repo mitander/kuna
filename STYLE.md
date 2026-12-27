@@ -139,16 +139,21 @@ mass `Any`, unchecked casts or blanket suppressions.
 Use [`resources.py`](tests/kuna_tooling/resources.py) as a reference for grouping ordered work. Its
 cleanup code keeps retirement and directory removal in separate phases, and its docstring explains
 why callbacks must be safe to retry. [`evidence_json.py`](tests/kuna_tooling/evidence_json.py) shows
-how to check a value before returning it with a narrower type. For tests with a shared setup and a
-small variation per case, see
-[`test_benchmark_capacity_fixture.py`](tests/offline/test_benchmark_capacity_fixture.py).
+how to check a value before returning it with a narrower type.
+
+Write new [offline tests](docs/DEVELOPMENT.md#run-focused-tests) as typed pytest functions with
+plain assertions. Name independent variations as in
+[terminal failures](tests/offline/test_terminal.py). Keep ordered steps together, like the
+[manifest selection checks](tests/offline/test_measurement.py). Use `tmp_path` for disposable files,
+not roots a live worker may still need. Keep acceptance checks in standalone commands explicit,
+independent of pytest and Python's assertion settings.
 
 ## Formatting and lints
 
 Run `cargo xtask fmt`. It uses the pinned rustfmt for Rust, Ruff for Python imports and formatting,
 and dprint for Markdown, JSON and TOML. Wrap comments and rustdoc to roughly 100 columns. Keep
 links, tables and exact literals intact. To apply other Ruff fixes, run
-`.dev-tools/bin/ruff check --fix tests` separately and inspect the diff. `ruff.toml` and
+`.dev-tools/python/bin/ruff check --fix tests` separately and inspect the diff. `ruff.toml` and
 `pyrightconfig.json` cover every maintained Python file.
 
 [rustfmt.toml](rustfmt.toml) configures the same stable rustfmt used in editors and CI. The width is

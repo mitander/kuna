@@ -149,8 +149,9 @@ coordinator applies the successful unlink.
 
 ## Run Linux qualification
 
-Use a fresh owned Linux x86-64 checkout with rustup, a C linker, Python 3.10+, Node.js 22+, Git,
-curl, tar, unzip and SHA-256 tools. Choose a new or empty output directory. Select one suite:
+Use a fresh owned Linux x86-64 checkout with the [setup prerequisites](DEVELOPMENT.md#setup), a C
+linker, Git, curl, tar, unzip and SHA-256 tools. Choose a new or empty output directory. Select one
+suite:
 
 | `cargo xtask qualify` argument                                                         | Work after common checks and replay                                                             |
 | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |

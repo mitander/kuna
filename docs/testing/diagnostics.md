@@ -13,9 +13,9 @@ cargo xtask setup coverage
 cargo xtask coverage
 ```
 
-Coverage setup adds LLVM components to the pinned toolchain and installs cargo-llvm-cov and
-coverage.py under `.dev-tools`. Ordinary setup doesn't install them. macOS profiling isn't
-supported.
+Coverage setup adds LLVM components to the pinned toolchain and installs cargo-llvm-cov, the offline
+test dependencies and coverage.py under `.dev-tools`. Ordinary setup doesn't install the coverage
+tools. macOS profiling isn't supported.
 
 Open the two index pages printed on success. Each run writes to a fresh directory under
 `.build/coverage/`. To choose another new or empty directory:
@@ -35,10 +35,11 @@ output and retry in a fresh directory. Don't use partial reports from the failed
   server, including simulation and ignored native tests but not `protected_operator_diagnosis`. The
   line and region report filters out simulation, replay and native test files. Inline tests can
   still count. It doesn't cover xtask, doctests or Rust code run by Python.
-- **Python** (`python/html/index.html`): coverage.py measures statements and branches during
-  `unittest` discovery under `tests/`. This runs the offline, executable and transport backend
-  tests. The executable tests use a separate uninstrumented release build. The report omits offline
-  and root `test_*.py` files and doesn't trace child processes.
+- **Python** (`python/html/index.html`): coverage.py measures statements and branches in the offline
+  pytest run, then appends data from the executable and transport backend tests. Those run under
+  `unittest` outside the offline socket guard. The executable tests use a separate uninstrumented
+  release build. The report omits offline and root `test_*.py` files and doesn't trace child
+  processes.
 
 Neither report proves that every test contributed data. Killed processes can leave no counts.
 Coverage doesn't run nginx, released clients or the sustained trial.

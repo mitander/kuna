@@ -95,7 +95,8 @@ fn execute(lane: &str, lane_arguments: Vec<String>) -> Result<(), String> {
         "markdown-events" => markdown::extract(),
         "python-check" => {
             let tools = tools::Tools::local();
-            tools.check(tools::PYTHON_TOOLS)?;
+            tools.check_ruff()?;
+            tools.check_pyright()?;
             run(
                 "Ruff lint",
                 Command::new(&tools.ruff).args(["check", "tests", "config"]),
@@ -147,13 +148,14 @@ fn execute(lane: &str, lane_arguments: Vec<String>) -> Result<(), String> {
             )
         }
         "coverage" => {
-            tools::Tools::local().check_coverage()?;
+            let tools = tools::Tools::local();
+            tools.check_coverage()?;
             run(
                 lane,
-                Command::new("python3")
+                tools
+                    .test_python()?
                     .args(["tests/tooling.py", "coverage"])
-                    .args(&lane_arguments)
-                    .env("PYTHONDONTWRITEBYTECODE", "1"),
+                    .args(&lane_arguments),
             )
         }
         "qualify" => run(
@@ -186,7 +188,8 @@ fn execute(lane: &str, lane_arguments: Vec<String>) -> Result<(), String> {
 
 fn check_ci() -> Result<(), String> {
     let tools = tools::Tools::local();
-    tools.check(&[tools::Tool::Pyright])?;
+    let mut python = tools.test_python()?;
+    tools.check_pyright()?;
     format(FormatMode::Check)?;
     tools.check_python_types()?;
 
@@ -209,9 +212,7 @@ fn check_ci() -> Result<(), String> {
 
     run(
         "offline Python tests",
-        Command::new("python3")
-            .args(["-m", "unittest", "discover", "-s", "tests/offline", "-t", "tests"])
-            .env("PYTHONDONTWRITEBYTECODE", "1"),
+        python.args(["-IBm", "pytest", "-c", "pytest.ini", "--confcutdir=tests", "tests/offline"]),
     )?;
     test_routes::audit()?;
     run("workspace tests", cargo_test().arg("--workspace"))?;
@@ -259,7 +260,7 @@ fn mutation_command(tool: &Path, arguments: &[String]) -> Command {
 
 fn format(mode: FormatMode) -> Result<(), String> {
     let tools = tools::Tools::local();
-    tools.check(tools::FORMAT_TOOLS)?;
+    tools.check_formatters()?;
 
     for (name, mut command) in format_commands(mode, &tools) {
         run(name, &mut command)?;
@@ -498,60 +499,39 @@ mod tests {
 
     #[test]
     fn unit_formatter_commands_separate_formatting_from_lint_checks() {
-        for (mode, expected) in [
-            (
-                FormatMode::Write,
-                vec![
-                    vec!["cargo", "fmt", "--all"],
-                    vec![
-                        "ruff",
-                        "check",
-                        "--no-cache",
-                        "--fix",
-                        "--select=I001",
-                        "--exit-zero",
-                        "tests",
-                        "config",
-                    ],
-                    vec!["ruff", "format", "--no-cache", "tests", "config"],
-                    vec!["dprint", "fmt", "--config", "dprint.json"],
-                ],
-            ),
-            (
-                FormatMode::Check,
-                vec![
-                    vec!["cargo", "fmt", "--all", "--check"],
-                    vec!["ruff", "check", "--no-cache", "tests", "config"],
-                    vec!["ruff", "format", "--no-cache", "--check", "tests", "config"],
-                    vec!["dprint", "check", "--config", "dprint.json"],
-                    vec!["bash", "-n", "tests/setup-client.sh"],
-                    vec!["bash", "-n", "tests/setup-protected.sh"],
-                ],
-            ),
-        ] {
+        let write = [
+            "cargo fmt --all",
+            "python/bin/ruff check --no-cache --fix --select=I001 --exit-zero tests config",
+            "python/bin/ruff format --no-cache tests config",
+            "bin/dprint fmt --config dprint.json",
+        ];
+        let check = [
+            "cargo fmt --all --check",
+            "python/bin/ruff check --no-cache tests config",
+            "python/bin/ruff format --no-cache --check tests config",
+            "bin/dprint check --config dprint.json",
+            "bash -n tests/setup-client.sh",
+            "bash -n tests/setup-protected.sh",
+        ];
+        for (mode, expected) in [(FormatMode::Write, &write[..]), (FormatMode::Check, &check[..])] {
             let commands = format_commands(mode, &tools::Tools::local());
+            assert_eq!(commands.len(), expected.len());
             assert_eq!(
                 commands[0].1.get_envs().collect::<Vec<_>>(),
                 vec![("RUSTUP_AUTO_INSTALL".as_ref(), Some("0".as_ref()))]
             );
-            let actual: Vec<Vec<&str>> = commands
-                .iter()
-                .map(|(_, command)| {
-                    let program = Path::new(command.get_program())
-                        .file_name()
-                        .unwrap()
-                        .to_str()
-                        .unwrap();
-                    std::iter::once(program)
-                        .chain(
-                            command
-                                .get_args()
-                                .map(|argument| argument.to_str().unwrap()),
-                        )
-                        .collect()
-                })
-                .collect();
-            assert_eq!(actual, expected);
+            for ((_, command), line) in commands.iter().zip(expected) {
+                let mut words = line.split_ascii_whitespace();
+                assert!(
+                    Path::new(command.get_program()).ends_with(words.next().unwrap()),
+                    "{line}"
+                );
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    words.collect::<Vec<_>>(),
+                    "{line}"
+                );
+            }
         }
     }
 

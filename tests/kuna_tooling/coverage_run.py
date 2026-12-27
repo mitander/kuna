@@ -94,17 +94,17 @@ def _collect(output: Path, work: Path) -> None:
     ]
     env.update(
         KUNA_BINARY=binary,
-        PYTHONPATH=str(ROOT / ".dev-tools/coverage"),
+        PYTHONPATH=str(ROOT / "tests"),
         COVERAGE_FILE=str(work / ".coverage"),
         COVERAGE_RCFILE=str(ROOT / ".coveragerc"),
     )
     coverage = [sys.executable, "-m", "coverage"]
-    subprocess.run(
-        [*coverage, "run", "--timid", "-m", "unittest", "discover", "-s", "tests"],
-        cwd=ROOT,
-        env=env,
-        check=True,
-    )
+    # Keep real socket tests outside the offline guard. Only the second run appends.
+    for selection in (
+        ["-m", "pytest", "-c", "pytest.ini", "--confcutdir=tests", "tests/offline"],
+        ["--append", "-m", "unittest", "test_server", "test_transport_backend"],
+    ):
+        subprocess.run([*coverage, "run", "--timid", *selection], cwd=ROOT, env=env, check=True)
     subprocess.run([*coverage, "html", "-d", output / "python/html"], cwd=ROOT, env=env, check=True)
 
 

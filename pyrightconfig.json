@@ -1,6 +1,8 @@
 {
   "include": ["tests", "config"],
   "extraPaths": ["tests"],
+  "venvPath": ".dev-tools",
+  "venv": "python",
   "pythonVersion": "3.10",
   "pythonPlatform": "All",
   "typeCheckingMode": "strict"
