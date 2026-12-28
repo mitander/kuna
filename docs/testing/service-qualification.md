@@ -14,7 +14,8 @@ artifacts, not a checkout.
 | Can a full cache keep up?                                                | [Capacity criteria](artifact-qualification.md#standalone-final-qualification-criteria) | Whether an application saves time                  |
 
 Use the [operator diagnosis exercise](#practice-diagnosing-resource-pressure) only when explicitly
-selected. For published measurements see [0.1.0](../releases/0.1.0.md#performance-measurements).
+selected. For results on the exact archive, see the
+[0.2.0 release page](https://github.com/mitander/kuna/releases/tag/v0.2.0).
 
 ## Test an existing binary
 
@@ -186,8 +187,8 @@ unpublished archive without the separate verifier. Repeat the test on the candid
 The
 [earlier installed measurements](earlier-results.md#installed-capacity-before-the-separate-verifier)
 predate the separate nginx verifier and cover a different unpublished archive from the boot trial.
-For the published archive, use the [0.1.0 results](../releases/0.1.0.md#performance-measurements).
-Neither qualifies the current checkout.
+The [0.1.0 results](../releases/0.1.0.md#performance-measurements) also used a single nginx process.
+None of these results qualifies the current checkout.
 
 <a id="first-verified-compiler-reuse"></a>
 

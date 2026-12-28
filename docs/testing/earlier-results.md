@@ -1,7 +1,7 @@
 # Earlier test results
 
 These runs explain design choices and identify older measurements. **None qualifies this checkout.**
-For the published archive, use the
+For measurements on the first release, see the
 [0.1.0 release notes](../releases/0.1.0.md#performance-measurements). For a new run,
 [pick the check for the change](../TESTING.md#required-checks-for-a-change).
 

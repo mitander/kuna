@@ -1,9 +1,9 @@
 # Kuna documentation
 
 [Try Kuna locally](../README.md#quick-start) to store two versions of an artifact, inspect what they
-cost and fetch the second version after restart. These guides describe **this checkout**. For the
-published Linux archive, use the [0.1.0 guide and results](releases/0.1.0.md). It uses a different
-nginx setup.
+cost and fetch the second version after restart. These guides describe **this checkout**. For a
+Linux download, use the [0.2.0 installation notes](releases/0.2.0.md) or the
+[0.1.0 guide and results](releases/0.1.0.md). The two releases use different nginx configurations.
 
 <a id="write-a-client"></a>
 

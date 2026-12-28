@@ -152,7 +152,7 @@ compiler wrappers. As in `native`, Cargo identifies the binary.
 For a release, use a fresh, clean checkout of the intended revision and pass the intended tag:
 
 ```sh
-cargo xtask package --release-tag v0.1.0 --output .build/release
+cargo xtask package --release-tag v0.2.0 --output .build/release
 ```
 
 This checks the tag against Cargo's resolved `kuna-server` version before assembly. It neither

@@ -242,7 +242,7 @@ A probe timeout alone doesn't diagnose disk failure or justify a restart. For a 
 ## Use a prepared Linux archive
 
 Use the guide in your archive's `source/docs/`. A development build can report the same version as
-[the published release](releases/0.1.0.md) but require different units. This procedure assumes both
+[the 0.2.0 release](releases/0.2.0.md) but require different units. This procedure assumes both
 nginx templates and the backend, verifier and gateway units. Boot files are optional.
 
 [Verify the archive](#verify-and-unpack) →
@@ -564,12 +564,11 @@ recursively change permissions or automatically start a fallback binary. Recover
 removed recognized private, corrupt or excess files. Switching `current` back can't undo that.
 
 The current retained format is `KUNA0001`, with eager body verification. It is not a frozen public
-interchange format. The first package has no older public upgrade baseline. There is no downgrade or
-migration guarantee. Do not start an older binary against a newer store without an explicit
-compatibility result. If compatibility is unknown, keep the old store untouched and use a newly
-provisioned empty directory under a separately selected configuration. Shrinking capacity can lose
-recognized entries or refuse recovery. Clients must tolerate cache loss, and power-loss durability
-is not promised.
+interchange format. Replacing 0.2.0 with the same archive doesn't test an upgrade from 0.1.0. Do not
+start a different version against an existing store without an explicit compatibility result. If
+compatibility is unknown, keep the old store untouched and use a newly provisioned empty directory
+under a separately selected configuration. Shrinking capacity can lose recognized entries or refuse
+recovery. Clients must tolerate cache loss, and power-loss durability is not promised.
 
 **Removal keeps `/var/lib/kuna` and its owner by default.** Deleting retained data requires a
 separate explicit request naming that directory.

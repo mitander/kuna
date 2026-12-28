@@ -21,14 +21,14 @@ artifact matches the current inputs. Kuna handles storage, eviction and integrit
 ### Start the server
 
 **Linux x86-64:** use the
-[prebuilt 0.1.0 binary](https://github.com/mitander/kuna/releases/tag/v0.1.0). It requires
-`libgcc_s.so.1` and glibc with `GLIBC_2.34` symbols. No Rust toolchain, nginx or service
-installation is needed for this local run.
+[experimental 0.2.0 binary](https://github.com/mitander/kuna/releases/tag/v0.2.0). Check the shared
+libraries and glibc symbol versions in the archive's `runtime.txt`. This local run needs no Rust
+toolchain, nginx or service installation.
 
 Download and verify the archive in an empty directory you own:
 
 ```sh
-release=https://github.com/mitander/kuna/releases/download/v0.1.0
+release=https://github.com/mitander/kuna/releases/download/v0.2.0
 curl -fsSLO "$release/kuna-linux-x86_64.tar.gz" &&
   curl -fsSLO "$release/SHA256SUMS" &&
   sha256sum --check SHA256SUMS &&
@@ -176,10 +176,10 @@ processes the last reader's close.
 
 ## Sharing a cache across machines
 
-Use nginx, TLS and private Unix sockets. For the
-[0.1.0 archive](docs/releases/0.1.0.md#install-010), follow the bundled operator guide. This
-checkout's [protected access guide](docs/protected-access.md) uses a separate nginx verifier that
-isn't part of 0.1.0.
+Use nginx, TLS and private Unix sockets. Follow the
+[protected access guide](docs/protected-access.md) for this checkout or
+`source/docs/protected-access.md` in your archive. In 0.2.0 a separate nginx process checks
+credentials. Don't reuse the [0.1.0 configuration](docs/releases/0.1.0.md#install-010).
 
 Trust every writer: each can replace **any** key. A valid checksum can't tell you whether another
 worker produced the right artifact.
@@ -190,7 +190,7 @@ experimental. An unavailable cache can delay a build or prevent sccache startup.
 ## Documentation
 
 [Guides](docs/README.md) · [Design](docs/DESIGN.md) ·
-[Release notes and installation (0.1.0)](docs/releases/0.1.0.md) · [Contributing](CONTRIBUTING.md)
+[Release notes and installation (0.2.0)](docs/releases/0.2.0.md) · [Contributing](CONTRIBUTING.md)
 
 ## License
 
