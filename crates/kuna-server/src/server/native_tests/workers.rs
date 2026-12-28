@@ -629,8 +629,9 @@ fn native_worker_partial_failure_passive_unlink_retry_and_negative_cleanup_contr
     // Suppress the necessary maintenance after already accepted cleanup has settled. A checker
     // that trusts only returned credits would incorrectly accept this history.
     poller.until(|poller| poller.fixture.server.pending.iter().all(Option::is_none));
-    poller.fixture.server.cleanup_remaining = 0;
-    poller.fixture.server.cleanup_next_ms = u64::MAX;
+    let server = &mut poller.fixture.server;
+    server.cleanup_cursor = server.engine.config().entries_max;
+    server.cleanup_next_ms = u64::MAX;
     *injected.lock().unwrap() = Faults::default();
     for _ in 0..3 {
         poller.turn();

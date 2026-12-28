@@ -63,7 +63,7 @@ pub(super) enum Phase {
     OpeningRead(Key),
     /// Retain a reservation while waiting to prepare private-file setup.
     CreatingUpload(UploadProgress),
-    /// Receive or write body bytes with the private descriptor locally owned.
+    /// Receive, write or publish with the private descriptor locally owned.
     Upload(Upload),
     /// Wait for the driver to apply this exact operation's result.
     Pending { operation: OperationId },
@@ -159,6 +159,25 @@ pub(super) struct Upload {
     pub(super) progress: UploadProgress,
     /// Descriptor to transfer to the next job or retire on cancellation.
     pub(super) file: PrivateFile<File>,
+}
+
+/// The next step for an idle upload, independent of deadlines and disk availability.
+pub(super) enum UploadStep {
+    Receive,
+    Write,
+    Publish,
+}
+
+impl Upload {
+    pub(super) fn next_step(&self, suffix: &Range<usize>) -> UploadStep {
+        if self.progress.written_bytes == self.progress.body_bytes {
+            UploadStep::Publish
+        } else if self.progress.buffered_bytes > 0 || !suffix.is_empty() {
+            UploadStep::Write
+        } else {
+            UploadStep::Receive
+        }
+    }
 }
 
 /// Second-pass streaming through the same verified descriptor, preserving its pin until close.

@@ -137,7 +137,7 @@ pub(super) struct Capture<'a> {
     pub(super) application_allocations: u64,
     /// Byte total reported by the application allocation meter.
     pub(super) application_allocated_bytes: u64,
-    /// Configured maximum worker concurrency.
+    /// Size of the worker pool at startup, not the number of busy workers.
     pub(super) file_io_concurrency_max: u32,
 }
 

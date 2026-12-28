@@ -21,7 +21,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use self::{
     connection::{
         Admission, Connection, Download, Output, Owner, Phase, Request, Response, Upload,
-        UploadProgress,
+        UploadProgress, UploadStep,
     },
     jobs::{Continuation, Pending},
     transport::{Listener, Socket},
@@ -76,8 +76,8 @@ struct Server {
     started: Instant,
     #[cfg(test)]
     fixed_now_ms: Option<u64>,
+    // Next slot in this sweep. At entries_max, wait for cleanup_next_ms before restarting.
     cleanup_cursor: usize,
-    cleanup_remaining: usize,
     cleanup_next_ms: u64,
     event_position: u64,
     io_failure_count: u64,
@@ -141,7 +141,6 @@ fn fatal_invariant() -> ! {
 
 impl Server {
     fn new(engine: Engine, storage: Arc<Files>, executor: DiskExecutor) -> Self {
-        let cleanup_remaining = engine.config().entries_max;
         Self {
             engine,
             operator: None,
@@ -154,7 +153,6 @@ impl Server {
             #[cfg(test)]
             fixed_now_ms: None,
             cleanup_cursor: 0,
-            cleanup_remaining,
             cleanup_next_ms: 0,
             event_position: 0,
             io_failure_count: 0,
@@ -210,7 +208,7 @@ impl Server {
         }
         let has_operation_credit = self.engine.has_operation_credit();
         let now_ms = self.now_ms();
-        let mut has_ready_work = self.cleanup_remaining > 0;
+        let mut has_ready_work = !self.cleanup_sweep_complete();
         for (index, connection) in connections.iter().enumerate() {
             if let Some(request) = &connection.request {
                 let interest = match &request.phase {
@@ -227,10 +225,8 @@ impl Server {
                     {
                         PollFlags::IN
                     }
-                    Phase::Upload(Upload { progress, .. })
-                        if progress.buffered_bytes == 0
-                            && request.suffix.is_empty()
-                            && progress.written_bytes < progress.body_bytes =>
+                    Phase::Upload(upload)
+                        if matches!(upload.next_step(&request.suffix), UploadStep::Receive) =>
                     {
                         PollFlags::IN
                     }
@@ -343,15 +339,18 @@ impl Server {
             Phase::Verify(_) | Phase::CreatingUpload(_) => true,
             Phase::Admitting(admission) => self.admission_ready(admission),
             Phase::OpeningRead(key) => !self.engine.has_namespace_conflict(*key),
-            Phase::Upload(Upload { progress, .. })
-                if progress.written_bytes == progress.body_bytes =>
-            {
-                let entry = self.engine.entry(progress.entry).ok_or(Error::State)?;
-                !self.has_close_debt() && !self.engine.has_namespace_conflict(entry.value().key())
-            }
-            Phase::Upload(upload) => {
-                upload.progress.buffered_bytes > 0 || !request.suffix.is_empty()
-            }
+            Phase::Upload(upload) => match upload.next_step(&request.suffix) {
+                UploadStep::Receive => false,
+                UploadStep::Write => true,
+                UploadStep::Publish => {
+                    let entry = self
+                        .engine
+                        .entry(upload.progress.entry)
+                        .ok_or(Error::State)?;
+                    !self.has_close_debt()
+                        && !self.engine.has_namespace_conflict(entry.value().key())
+                }
+            },
             _ => false,
         })
     }
@@ -393,12 +392,14 @@ impl Server {
         Ok(())
     }
 
+    fn cleanup_sweep_complete(&self) -> bool {
+        self.cleanup_cursor == self.engine.config().entries_max
+    }
+
     fn cleanup_step(&mut self) -> Result<(), Error> {
         let entries_max = self.engine.config().entries_max;
-        for _ in 0..CLEANUP_SCAN_MAX.min(self.cleanup_remaining) {
-            let slot = self.cleanup_cursor;
-            self.cleanup_cursor = (slot + 1) % entries_max;
-            self.cleanup_remaining -= 1;
+        for slot in (self.cleanup_cursor..entries_max).take(CLEANUP_SCAN_MAX) {
+            self.cleanup_cursor = slot + 1;
             let entry = self.engine.entry_at(slot).ok_or(Error::State)?;
             if !matches!(entry.state(), EntryState::Garbage | EntryState::Corrupt)
                 || self.has_close_debt()
@@ -492,8 +493,8 @@ impl Server {
             last_io_failure: self.last_io_failure,
             application_allocations: allocation_count,
             application_allocated_bytes: allocated_bytes,
-            file_io_concurrency_max: u32::try_from(Settings::default().workers_max)
-                .expect("default worker count fits the inspection schema"),
+            file_io_concurrency_max: u32::try_from(self.executor.worker_count())
+                .expect("worker count is bounded by the Engine operation slots"),
         };
         crate::diagnostic::encode(output, &capture).map_err(|_| Error::Encoding)
     }
@@ -546,15 +547,14 @@ fn send(
     }
 }
 
-fn upload_rejection(failure: Error) -> Result<response::Message<'static>, Error> {
+fn upload_rejection(failure: Failure) -> Result<response::Message<'static>, Error> {
     match failure {
-        Error::Core(Failure::Oversize) => Ok(response::UPLOAD_TOO_LARGE),
-        Error::Core(Failure::Busy) => Ok(response::UPLOAD_CONFLICT),
-        Error::Core(
-            Failure::Capacity | Failure::MetadataFull | Failure::UploadsFull | Failure::Exhausted,
-        )
-        | Error::Io => Ok(response::UPLOAD_REJECTED),
-        failure => Err(failure),
+        Failure::Oversize => Ok(response::UPLOAD_TOO_LARGE),
+        Failure::Busy => Ok(response::UPLOAD_CONFLICT),
+        Failure::Capacity | Failure::MetadataFull | Failure::UploadsFull | Failure::Exhausted => {
+            Ok(response::UPLOAD_REJECTED)
+        }
+        failure => Err(failure.into()),
     }
 }
 
@@ -659,7 +659,7 @@ mod tests {
             (Failure::Exhausted, Some(507), Some(503)),
         ] {
             assert_eq!(
-                rejection_status(upload_rejection(Error::Core(failure))),
+                rejection_status(upload_rejection(failure)),
                 upload_status.ok_or(Error::Core(failure)),
                 "upload admission: {failure:?}"
             );
@@ -669,10 +669,5 @@ mod tests {
                 "read admission: {failure:?}"
             );
         }
-        assert_eq!(rejection_status(upload_rejection(Error::Io)), Ok(507));
-        assert_eq!(
-            rejection_status(upload_rejection(Error::State)),
-            Err(Error::State)
-        );
     }
 }

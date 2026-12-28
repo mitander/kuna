@@ -457,14 +457,14 @@ impl Server {
     pub(super) fn maintenance(&mut self) -> Result<(), Error> {
         self.schedule_closes()?;
 
-        if self.cleanup_remaining == 0 {
+        if self.cleanup_sweep_complete() {
             if self.now_ms() < self.cleanup_next_ms {
                 return Ok(());
             }
-            self.cleanup_remaining = self.engine.config().entries_max;
+            self.cleanup_cursor = 0;
         }
         self.cleanup_step()?;
-        if self.cleanup_remaining == 0 {
+        if self.cleanup_sweep_complete() {
             self.cleanup_next_ms = self.now_ms().saturating_add(100);
         }
         Ok(())

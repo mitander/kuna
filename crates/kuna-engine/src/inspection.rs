@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::{
     AdmissionId, Engine, OPERATIONS_MAX, OperationId,
     lifecycle::UploadKind,
-    operation::{Phase, Work},
+    operation::{NamespaceFence, Phase, Work},
     read::{ReadChunkKind, ReadKind},
 };
 
@@ -144,7 +144,7 @@ impl Engine {
     pub fn operations(&self) -> EngineSnapshot {
         let mut snapshot = EngineSnapshot {
             schema_version: 4,
-            operations_max: self.limits.operations_max,
+            operations_max: self.operations.len(),
             available: 0,
             retired: 0,
             preparing: 0,
@@ -152,7 +152,7 @@ impl Engine {
             executing: 0,
             awaiting_application: 0,
             namespace_owners: [None; OPERATIONS_MAX],
-            buffers_max: self.limits.buffers_max,
+            buffers_max: self.buffers.len(),
             buffers_available: self
                 .buffers
                 .iter()
@@ -246,19 +246,12 @@ impl Engine {
                     view.kind = Some(OperationKind::Close);
                 }
             }
-            snapshot.namespace_owners[slot] = match work {
-                Work::Lifecycle(record) if record.kind == UploadKind::Publish => {
-                    Some(NamespaceOwner::Publication(view.operation))
-                }
-                Work::Read(record) if matches!(record.kind, ReadKind::Open) => {
-                    Some(NamespaceOwner::ReadOpen(view.operation))
-                }
-                Work::Eviction(_) => Some(NamespaceOwner::Eviction(view.operation)),
-                Work::Close(record) if record.reader.is_none() => {
-                    Some(NamespaceOwner::Close(view.operation))
-                }
-                _ => None,
-            };
+            snapshot.namespace_owners[slot] = work.namespace_fence().map(|fence| match fence {
+                NamespaceFence::Publication => NamespaceOwner::Publication(view.operation),
+                NamespaceFence::ReadOpen => NamespaceOwner::ReadOpen(view.operation),
+                NamespaceFence::Eviction => NamespaceOwner::Eviction(view.operation),
+                NamespaceFence::PrivateClose => NamespaceOwner::Close(view.operation),
+            });
             snapshot.operations[slot] = Some(view);
         }
 

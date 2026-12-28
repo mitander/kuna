@@ -325,7 +325,7 @@ impl Fixture {
     }
 
     fn cleanup_step(&mut self) -> Result<(), Error> {
-        self.server.cleanup_remaining = self.server.engine.config().entries_max;
+        self.server.cleanup_cursor = 0;
         self.server.cleanup_step()?;
         self.server.progress_jobs(&mut self.connections)
     }
@@ -1282,6 +1282,62 @@ fn native_owned_setup_and_unlink_retain_descriptors_and_charges_until_applicatio
     fixture.server.engine.cancel_upload(replacement).unwrap();
     fixture.cleanup_step().unwrap();
     fixture.put(b"healthy");
+}
+
+#[test]
+#[ignore = "controlled unlink results and real idle polls: cargo xtask native"]
+fn native_idle_cleanup_visits_the_seventeenth_slot_before_starting_the_retry_delay() {
+    let mut fixture = Fixture::new(4096);
+    fixture.server.engine = Engine::new(
+        Config {
+            entries_max: 17,
+            ..fixture.server.engine.config()
+        },
+        Limits { operations_max: 16, buffers_max: 1 },
+    )
+    .unwrap();
+    fixture.server.fixed_now_ms = Some(0);
+    for _ in 0..17 {
+        let (mut connection, _peer) = connected_pair();
+        fixture.begin_upload(&mut connection, 1, b"").unwrap();
+        fixture.close_connection(&mut connection).unwrap();
+    }
+    fixture.assert_charges(0, 17 * 49);
+
+    // The driver applies the first 16 unlinks before poll and queues the last one after it.
+    let sample = poll_resuming(&mut fixture, Some(20));
+    assert_eq!(sample.timeout.tv_nsec, 0);
+    fixture.assert_charges(0, 49);
+    assert_eq!(fixture.server.engine.operations().queued, 1);
+    let last = fixture.directory.0.join(".upload-16-1");
+    assert!(last.is_file());
+
+    // Fail that last unlink. The 100 ms delay runs from sweep completion, not the first chunk.
+    let fault = faults::install(Faults {
+        should_fail_private_unlink: true,
+        ..Faults::default()
+    });
+    fixture.server.fixed_now_ms = Some(119);
+    assert_eq!(
+        poll_once(&mut fixture).timeout.tv_nsec,
+        POLL_IDLE_TIMEOUT_NS
+    );
+    assert_eq!(fixture.server.io_failure_count, 1);
+    assert!(last.is_file());
+    fixture.assert_charges(0, 49);
+    fixture.assert_credits(16, 1);
+    drop(fault);
+
+    fixture.server.fixed_now_ms = Some(120);
+    assert_eq!(poll_once(&mut fixture).timeout.tv_nsec, 0);
+    fixture
+        .server
+        .progress_jobs(&mut fixture.connections)
+        .unwrap();
+    assert!(!last.try_exists().unwrap());
+    assert_eq!(fs::read_dir(&fixture.directory.0).unwrap().count(), 1);
+    fixture.assert_charges(0, 0);
+    fixture.assert_credits(16, 1);
 }
 
 #[test]

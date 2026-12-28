@@ -9,6 +9,7 @@ use kuna_core::{EntryId, Key};
 use crate::{
     Engine, OperationError, OperationId, WriteOutcome,
     lifecycle::{Lifecycle, UploadKind},
+    read::{ReadKind, ReadWork},
     write::Write,
 };
 
@@ -149,22 +150,39 @@ pub(crate) enum Work {
     /// Upload setup, publication, or private cleanup.
     Lifecycle(Lifecycle),
     /// Pinned open or chunk read.
-    Read(crate::read::ReadWork),
+    Read(ReadWork),
     /// Exact victim entry whose key stays fenced until rollback or application.
     Eviction(EntryId),
     /// Descriptor retirement before pin or fence release.
     Close(crate::close::CloseWork),
 }
 
+/// The pending operation itself owns same-key exclusion through rollback or application.
+pub(crate) enum NamespaceFence {
+    Publication,
+    ReadOpen,
+    Eviction,
+    PrivateClose,
+}
+
 impl Work {
-    /// The pending operation itself owns same-key exclusion through rollback or application.
-    /// Setup, private writes, private unlink and already-open read chunks do not fence the key.
-    /// Private descriptor close fences it. Read close retains only its pin.
-    pub(crate) fn fences_namespace(self) -> bool {
-        matches!(self, Self::Lifecycle(record) if record.kind == UploadKind::Publish)
-            || matches!(self, Self::Read(record) if matches!(record.kind, crate::read::ReadKind::Open))
-            || matches!(self, Self::Eviction(_))
-            || matches!(self, Self::Close(record) if record.reader.is_none())
+    pub(crate) fn namespace_fence(self) -> Option<NamespaceFence> {
+        match self {
+            Self::Write(_) => None,
+            Self::Lifecycle(record) => match record.kind {
+                UploadKind::Publish => Some(NamespaceFence::Publication),
+                UploadKind::Setup | UploadKind::Cleanup => None,
+            },
+            Self::Read(record) => match record.kind {
+                ReadKind::Open => Some(NamespaceFence::ReadOpen),
+                ReadKind::Chunk { .. } => None,
+            },
+            Self::Eviction(_) => Some(NamespaceFence::Eviction),
+            Self::Close(record) => record
+                .reader
+                .is_none()
+                .then_some(NamespaceFence::PrivateClose),
+        }
     }
 
     /// Identifies the charge protected by this work, even after cancellation and upload-slot reuse.
@@ -323,8 +341,8 @@ impl Engine {
             (Work::Close(_), Outcome::Close) => {}
             (Work::Read(read), Outcome::Read(outcome)) => {
                 let count_bytes = match read.kind {
-                    crate::read::ReadKind::Open => 0,
-                    crate::read::ReadKind::Chunk { count_bytes, .. } => count_bytes,
+                    ReadKind::Open => 0,
+                    ReadKind::Chunk { count_bytes, .. } => count_bytes,
                 };
                 if outcome.read_bytes > count_bytes
                     || (outcome.failure.is_none() && outcome.read_bytes != count_bytes)
@@ -347,7 +365,7 @@ impl Engine {
             let Some(work) = operation
                 .phase
                 .work()
-                .filter(|work| work.fences_namespace())
+                .filter(|work| work.namespace_fence().is_some())
             else {
                 return false;
             };

@@ -160,7 +160,6 @@ pub struct Engine {
     core: Core,
     operations: Box<[Operation]>,
     buffers: Box<[Option<Box<[u8]>>]>,
-    limits: Limits,
     admission: Option<admission::PressureAdmission>,
     admission_generation: u64,
 }
@@ -199,7 +198,6 @@ impl Engine {
             core,
             operations: operations.into_boxed_slice(),
             buffers: buffers.into_boxed_slice(),
-            limits,
             admission: None,
             admission_generation: 0,
         })
@@ -408,7 +406,8 @@ mod tests {
         let job = engine
             .prepare_write(upload, PrivateFile::new(()), b"x")
             .unwrap();
-        assert_eq!(engine.operations().buffers_available, 0);
+        let snapshot = engine.operations();
+        assert_eq!((snapshot.buffers_max, snapshot.buffers_available), (1, 0));
         assert!(engine.has_operation_credit());
         engine.rollback_write(job).unwrap();
 
@@ -420,7 +419,8 @@ mod tests {
         assert!(!engine.has_operation_credit());
         engine.rollback_setup(job).unwrap();
         assert!(!engine.has_operation_credit());
-        assert_eq!(engine.operations().retired, 2);
+        let snapshot = engine.operations();
+        assert_eq!((snapshot.operations_max, snapshot.retired), (2, 2));
     }
 
     #[test]

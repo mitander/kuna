@@ -285,8 +285,8 @@ fn native_corrupt_name_stays_charged_until_cleanup_succeeds() {
 
     // Drain starts at the tail of a sweep, with no pending job. The corrupt entry alone
     // must keep it running until the next sweep can retry the unlink.
-    fixture.server.cleanup_cursor = entry.slot() + 1;
-    fixture.server.cleanup_remaining = 1;
+    fixture.server.cleanup_cursor = fixture.server.engine.config().entries_max - 1;
+    assert!(entry.slot() < fixture.server.cleanup_cursor);
     fixture.server.drain(&mut fixture.connections);
     assert!(!path.try_exists().unwrap());
     fixture.assert_charges(0, 0);

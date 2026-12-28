@@ -122,7 +122,8 @@ fn native_operator_complete_head_selects_page_or_first_rejection() {
 #[test]
 #[ignore = "real fragmented operator input and applied upload progress: cargo xtask native"]
 fn native_operator_partial_inspection_captures_current_data_at_header_completion() {
-    let mut poller = PollFixture::new(Controls::default());
+    let settings = Settings { workers_max: 2, ..Settings::default() };
+    let mut poller = PollFixture::start_settings(Fixture::new(4096), settings, Controls::default());
     let path = enable(&mut poller);
     let mut peer = UnixStream::connect(&path).unwrap();
     peer.write_all(b"GET /_inspect HTTP/1.1\r\n").unwrap();
@@ -170,6 +171,7 @@ fn native_operator_partial_inspection_captures_current_data_at_header_completion
     assert_eq!(view["connections"], serde_json::json!(expected_connections));
     assert_eq!(view["core"]["reserved_bytes"], 55);
     assert_eq!(view["engine"]["available"], 8);
+    assert_eq!(view["file_io_concurrency_max"], 2);
     assert_eq!(
         view["operator"],
         serde_json::json!({

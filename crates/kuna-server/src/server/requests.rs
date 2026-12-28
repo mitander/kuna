@@ -11,7 +11,7 @@ use rustix::event::PollFlags;
 
 use super::{
     Admission, Connection, ConnectionAction, DiskJob, Download, Error, Output, Phase, Request,
-    Server, Upload, UploadProgress, connection::AdmissionState, jobs::Continuation,
+    Server, Upload, UploadProgress, UploadStep, connection::AdmissionState, jobs::Continuation,
     nonblocking_read, operation_error, read_rejection, receive, response, send, upload_rejection,
 };
 use crate::{
@@ -155,29 +155,30 @@ impl Server {
                 self.begin_read(request, buffer, key)?;
             }
             Phase::CreatingUpload(_) => self.create_upload(request)?,
-            Phase::Upload(Upload { progress, .. }) => {
-                if progress.written_bytes == progress.body_bytes {
-                    self.publish_upload(request)?;
-                    return Ok(ConnectionAction::KeepOpen);
-                }
-
-                let mut count = progress.buffered_bytes;
-                if count == 0 && request.suffix.is_empty() {
-                    if !events.contains(PollFlags::IN) {
+            Phase::Upload(upload) => {
+                let count = match upload.next_step(&request.suffix) {
+                    UploadStep::Publish => {
+                        self.publish_upload(request)?;
                         return Ok(ConnectionAction::KeepOpen);
                     }
-                    let wanted = usize::try_from(
-                        (progress.body_bytes - progress.written_bytes).min(TRANSFER_BYTES as u64),
-                    )
-                    .expect("receive length is bounded by the usize transfer-buffer capacity");
-                    let Some(received) = receive(&request.socket, &mut buffer[..wanted])? else {
-                        return Ok(ConnectionAction::KeepOpen);
-                    };
-                    if received == 0 {
-                        return Ok(ConnectionAction::Close);
+                    UploadStep::Write => upload.progress.buffered_bytes,
+                    UploadStep::Receive => {
+                        if !events.contains(PollFlags::IN) {
+                            return Ok(ConnectionAction::KeepOpen);
+                        }
+                        let missing = upload.progress.remaining_input(&request.suffix);
+                        let wanted = usize::try_from(missing.min(TRANSFER_BYTES as u64))
+                            .expect("one socket turn fits in the transfer buffer");
+                        let Some(received) = receive(&request.socket, &mut buffer[..wanted])?
+                        else {
+                            return Ok(ConnectionAction::KeepOpen);
+                        };
+                        if received == 0 {
+                            return Ok(ConnectionAction::Close);
+                        }
+                        received
                     }
-                    count = received;
-                }
+                };
                 self.write_upload_chunk(request, &buffer[..count], &connection.read_ahead)?;
             }
             Phase::Verify(_) => {
@@ -336,7 +337,7 @@ impl Server {
                 }
                 Err(OperationError::Core(failure)) => {
                     admission.state = AdmissionState::Waiting;
-                    return request.respond(buffer, upload_rejection(failure.into())?);
+                    return request.respond(buffer, upload_rejection(failure)?);
                 }
                 Err(error) => return Err(operation_error(error)),
             }
@@ -351,7 +352,7 @@ impl Server {
                     admission.state = AdmissionState::Reclaiming(owner);
                     return Ok(());
                 }
-                Err(failure) => return request.respond(buffer, upload_rejection(failure.into())?),
+                Err(failure) => return request.respond(buffer, upload_rejection(failure)?),
             }
         };
 

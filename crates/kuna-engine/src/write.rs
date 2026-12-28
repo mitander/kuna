@@ -61,11 +61,6 @@ impl<F> PrivateFile<F> {
     pub fn digest(&self) -> Digest {
         self.hasher.clone().finalize().into()
     }
-
-    /// Returns descriptor ownership for closure after settlement or synchronous publication.
-    pub fn into_inner(self) -> F {
-        self.file
-    }
 }
 
 /// Private-body execution resources. Only Engine can construct a job containing this payload.
