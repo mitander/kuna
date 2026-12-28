@@ -395,31 +395,33 @@ fn native_operator_trickled_headers_do_not_renew_the_acceptance_deadline() {
         "expiry at 1000 ms: slots={used}, original descriptor owned={owned}"
     );
 
-    // Only the peer may wait for EOF. Never give the server another turn to close the socket.
+    assert_peer_eof(&mut peer, deadline);
+    assert_eq!(poller.fixture.server.engine.inspect(0), before);
+    assert_eq!(capture(&mut poller, &path)["readiness"], "ready");
+}
+
+// Only the peer may wait for EOF. Never give the server another turn to close the socket.
+#[track_caller]
+fn assert_peer_eof(peer: &mut UnixStream, deadline: Instant) {
     loop {
-        let read = peer.read(&mut [0]);
         let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(
             !remaining.is_zero(),
-            "peer EOF exceeded 2 s: {read:?}, original descriptor owned={owned}"
+            "operator peer EOF exceeded observation deadline"
         );
-        match read {
-            Ok(0) => break,
+        match peer.read(&mut [0]) {
+            Ok(0) => return,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            other => panic!("expected peer EOF, got {other:?}, original descriptor owned={owned}"),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            other => panic!("expected peer EOF, got {other:?}"),
         }
         let timeout = Timespec::try_from(remaining).unwrap();
-        let mut fds = [PollFd::new(&peer, PollFlags::IN)];
+        let mut fds = [PollFd::new(&*peer, PollFlags::IN)];
         match poll(&mut fds, Some(&timeout)) {
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
-            Err(error) => {
-                panic!("peer EOF poll failed: {error}, original descriptor owned={owned}")
-            }
+            Err(error) => panic!("operator peer poll failed: {error}"),
         }
     }
-
-    assert_eq!(poller.fixture.server.engine.inspect(0), before);
-    assert_eq!(capture(&mut poller, &path)["readiness"], "ready");
 }
 
 #[test]
@@ -449,6 +451,9 @@ fn native_operator_refuses_data_routes_and_retires_stalled_peers_without_blockin
             .connections_used
             == 1
     });
+    let operator = poller.fixture.server.operator.as_ref().unwrap();
+    let socket = descriptor_path(&operator.poll_fds()[1]);
+    let original = descriptor_identity(&socket).unwrap();
     assert_eq!(capture(&mut poller, &path)["readiness"], "ready");
     let mut unread = request(&path, "/_inspect");
     poller.until(|p| {
@@ -493,7 +498,12 @@ fn native_operator_refuses_data_routes_and_retires_stalled_peers_without_blockin
             .connections_used
             == 0
     });
-    assert_eq!(slow.read(&mut [0]).unwrap(), 0);
+    assert_ne!(
+        descriptor_identity(&socket),
+        Some(original),
+        "stalled descriptor still owned"
+    );
+    assert_peer_eof(&mut slow, Instant::now() + Duration::from_secs(2));
 
     let mut output = Vec::new();
     unread.read_to_end(&mut output).unwrap();
