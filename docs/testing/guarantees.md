@@ -85,9 +85,12 @@ survived the failure.
 - `test_entry_and_byte_limits_are_independent_and_survive_restart` predicts the newest keys that fit
   before the crash. It checks the exact filenames, stored bytes, charges and GETs on both sides of
   restart. `test_pressure_admission_reclaims_the_three_oldest_values` checks a single PUT that needs
-  three victims. When the budget shrinks **during** recovery,
-  `test_recovery_discards_excess_value_when_byte_budget_shrinks` accepts either whole survivor
-  because recovery doesn't promise a directory order.
+  three victims.
+- `test_pressure_evicts_recovered_values_before_new_publications` recovers A and B in a full
+  two-entry store. Either can go when C arrives. After D, only C and D may remain. The inventory
+  check waits for each GET's pin to settle before the next PUT. When the budget shrinks **during**
+  recovery, `test_recovery_discards_excess_value_when_byte_budget_shrinks` accepts either whole
+  survivor because recovery doesn't promise a directory order.
 
 **Could a refusal be wrong even when every total balances?** The
 [seeded histories](../../crates/kuna-server/src/simulation/seeded.rs) use
@@ -104,17 +107,18 @@ Once a write returns its credit, both a miss and an unfenced hit must work.
 [fixed histories](../../crates/kuna-server/src/simulation/operations.rs),
 `sim_lifecycle_fences_physical_namespace_until_application_and_preserves_pins` holds the result
 between rename and application. Engine reports `Busy` for a new open on the same key. The old reader
-still owns the old version.
-[Native rename and write tests](../../crates/kuna-server/src/server/native_tests.rs) check actual
-files, inodes and descriptors. In the [executable suite](../../tests/test_server.py),
+still owns the old version. [Native publication tests](#publication-files) check actual files,
+inodes and descriptors. In the [executable suite](../../tests/test_server.py),
 `test_open_get_finishes_old_value_after_same_length_replacement` distinguishes equal-sized bodies. A
 successful PUT doesn't imply the previous file is free.
 
 **Can a reused ID change a different operation?** See
-`unit_distinct_identities_revalidate_each_reused_pool` in [Core](../../crates/kuna-core/src/lib.rs),
-the [credit and buffer guards](../../crates/kuna-engine/src/lib.rs) and the
-[typed application tests](../../crates/kuna-engine/src/lifecycle.rs). Check the generation, phase
-and exact outcome. A balanced total doesn't identify its owner.
+`unit_distinct_identities_revalidate_each_reused_pool` in [Core](../../crates/kuna-core/src/lib.rs)
+and the [typed application tests](../../crates/kuna-engine/src/lifecycle.rs). Check the generation,
+phase and exact outcome. A balanced total doesn't identify its owner. For credit and buffer reuse,
+see `unit_operation_credit_query_waits_for_rollback_or_application` in
+[Engine](../../crates/kuna-engine/src/lib.rs) and
+`sim_private_write_credit_and_buffer_exhaustion_return_resources` in the fixed histories.
 
 **Who settles cancelled work?**
 [Cancellation checkpoints](../../crates/kuna-server/src/simulation/debug.rs) show 58 bytes still
@@ -143,13 +147,19 @@ verification, streaming, close rejection and lost results. In the worker tests,
 actual close. Check [the accounting example](../disk-jobs.md#operation-credits-and-buffers) against
 application, not socket retirement.
 
+<a id="publication-files"></a>
+
 **Did execution close the publication file?** In the
-[native rename case](../../crates/kuna-server/src/server/native_tests.rs),
-`native_rename_drops_its_file_before_delivering_the_still_fenced_result` checks that the original
-descriptor no longer names the file, on success and known failure. Other tests can reuse the number
-immediately. A hard link keeps the original inode from being recycled. Unexpected lookup errors fail
-the check. The test also checks the inode, body and envelope under the expected name while the old
-reader still owns its bytes.
+[worker tests](../../crates/kuna-server/src/server/native_tests/workers.rs),
+`native_worker_late_publication_settles_without_responding_to_the_reused_slot` pauses after rename
+but before delivery. The visible name must refer to the original private inode with the expected
+body and envelope. After the new GET succeeds, the old reader still has its bytes and charge.
+
+On [known failure](../../crates/kuna-server/src/server/native_tests.rs),
+`native_publication_errors_preserve_old_value_and_charge_until_cleanup_retry` checks the private
+inode, partial or complete envelope and old value **after application**. Both tests check that the
+original descriptor no longer names the file. A hard link prevents inode reuse. The failure test
+would catch a leak of that descriptor, but not a close delayed until application.
 
 **Corrupt or unavailable?**
 [Native read cases](../../crates/kuna-server/src/server/native_tests/reads.rs) check the envelope,

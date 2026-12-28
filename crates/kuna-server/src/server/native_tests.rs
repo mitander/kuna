@@ -150,6 +150,12 @@ fn descriptor_identity(path: &std::path::Path) -> Option<(u64, u64)> {
     }
 }
 
+// Compare the file's own metadata, not the device reported by /dev/fd on macOS.
+fn assert_same_file(original: &fs::Metadata, path: &std::path::Path) {
+    let named = fs::metadata(path).unwrap();
+    assert_eq!((named.dev(), named.ino()), (original.dev(), original.ino()));
+}
+
 /// Observes a descriptor without retaining it. An external hard link prevents inode reuse from
 /// disguising a leaked or closed descriptor, including after replacement or private unlink.
 struct DescriptorObservation {
@@ -1107,6 +1113,7 @@ fn native_publication_errors_preserve_old_value_and_charge_until_cleanup_retry()
         let upload_id = upload.progress.id;
         let private = fixture.private_path(entry);
         let descriptor = DescriptorObservation::new(upload.file.file(), &private);
+        let original = upload.file.file().metadata().unwrap();
         let mut expected = vec![0; 48];
         expected[..8].copy_from_slice(b"KUNA0001");
         expected.extend_from_slice(b"abcdefgh");
@@ -1143,7 +1150,7 @@ fn native_publication_errors_preserve_old_value_and_charge_until_cleanup_retry()
             assert_eq!(fs::read(&visible).unwrap(), old_bytes);
             assert_eq!(fs::metadata(&visible).unwrap().ino(), old_metadata.ino());
             assert_eq!(fs::read(&private).unwrap(), expected);
-            assert_eq!(fs::metadata(&private).unwrap().len(), 56);
+            assert_same_file(&original, &private);
             descriptor.assert_closed();
             assert_eq!(fixture.server.io_failure_count, 1);
             assert_eq!(fixture.server.engine.operations().available, 8);
@@ -1164,118 +1171,6 @@ fn native_publication_errors_preserve_old_value_and_charge_until_cleanup_retry()
         fixture.put(b"healthy");
         fixture.assert_charges(0, 55);
         assert_eq!(fs::read_dir(&fixture.directory.0).unwrap().count(), 2);
-    }
-}
-
-#[test]
-#[ignore = "real filesystem and sockets: cargo xtask native"]
-fn native_rename_drops_its_file_before_delivering_the_still_fenced_result() {
-    for succeeds in [false, true] {
-        let mut fixture = Fixture::new(4096);
-        let old = fixture.put(b"old");
-        let reader = fixture.open_read();
-        let (upload, file) = fixture.written_upload(b"abcdefgh");
-        let entry = fixture.server.engine.upload(upload).unwrap().entry();
-        let private = fixture.private_path(entry);
-        let descriptor = DescriptorObservation::new(file.file(), &private);
-        let original = file.file().metadata().unwrap();
-        let visible = fixture.visible_path();
-        let job = fixture
-            .server
-            .engine
-            .prepare_publication(upload, file)
-            .unwrap();
-        let owner = kuna_engine::inspection::NamespaceOwner::Publication(job.id());
-        let job = issue_job(&mut fixture.server.engine, job);
-        let completion = {
-            let _fault = faults::install(Faults {
-                should_fail_rename: !succeeds,
-                ..Faults::default()
-            });
-            let storage = &fixture.server.storage;
-            job.publish(|file, entry, value| storage.try_publish(file, entry, value).unwrap())
-        };
-
-        // Other tests can reuse the number immediately. The hard link keeps this inode unique.
-        descriptor.assert_closed();
-        let published_path = if succeeds { &visible } else { &private };
-        let named = fs::metadata(published_path).unwrap();
-        assert_eq!((original.dev(), original.ino()), (named.dev(), named.ino()));
-        let bytes = fs::read(published_path).unwrap();
-        assert_eq!(&bytes[..48], &COMPLETE_ENVELOPE);
-        assert_eq!(&bytes[48..], b"abcdefgh");
-        assert_eq!(private.try_exists().unwrap(), !succeeds);
-        let receipt = completion.receipt();
-
-        // Inspect both before notification and while awaiting application. Neither physical
-        // success nor a known failure may release the fence or reservation early.
-        for notified in [false, true] {
-            fixture.assert_namespace_fenced();
-            namespace::progress_other_key(&mut fixture, owner);
-            fixture.assert_charges(56, 51);
-            assert_eq!(fixture.server.engine.lookup(key()), Some(old));
-            let operations = fixture.server.engine.operations();
-            assert_eq!(operations.executing, usize::from(!notified));
-            assert_eq!(operations.awaiting_application, usize::from(notified));
-            assert_eq!((operations.available, operations.buffers_available), (7, 8));
-            let mut old_bytes = [0; 3];
-            let file = reader.file().unwrap();
-            file.read_exact_at(&mut old_bytes, 48).unwrap();
-            assert_eq!(&old_bytes, b"old");
-            assert_ne!(
-                file.metadata().unwrap().ino(),
-                fs::metadata(published_path).unwrap().ino()
-            );
-            if !succeeds {
-                assert_eq!(&fs::read(&visible).unwrap()[48..], b"old");
-                fixture.cleanup_step().unwrap();
-                assert!(private.exists());
-            }
-            assert_eq!(fixture.server.engine.finished(receipt).unwrap(), !notified);
-        }
-
-        assert_eq!(
-            fixture.server.engine.apply_publication(completion).unwrap(),
-            succeeds
-        );
-        assert!(fixture.server.engine.upload(upload).is_none());
-        fixture.assert_charges(0, 107);
-        assert_eq!(fixture.server.engine.operations().available, 8);
-        let current = fixture.open_read();
-        let owner = fixture.server.engine.reader(current.reader()).unwrap();
-        if succeeds {
-            assert_eq!(owner.entry(), entry);
-            assert_eq!(
-                fixture.server.engine.entry(old).unwrap().state(),
-                EntryState::Retired
-            );
-        } else {
-            assert_eq!(owner.entry(), old);
-            assert_eq!(
-                fixture.server.engine.entry(entry).unwrap().state(),
-                EntryState::Garbage
-            );
-        }
-        fixture.finish_read(current);
-        fixture.finish_read(reader);
-        if succeeds {
-            fixture.assert_charges(0, 56);
-        } else {
-            {
-                let _fault = faults::install(Faults {
-                    should_fail_private_unlink: true,
-                    ..Faults::default()
-                });
-                fixture.cleanup_step().unwrap();
-                assert_eq!(fs::metadata(&private).unwrap().len(), 56);
-                fixture.assert_charges(0, 107);
-            }
-            fixture.cleanup_step().unwrap();
-            assert!(!private.exists());
-            fixture.assert_charges(0, 51);
-        }
-        fixture.put(b"healthy");
-        fixture.assert_charges(0, 55);
     }
 }
 

@@ -526,9 +526,12 @@ fn native_worker_late_publication_settles_without_responding_to_the_reused_slot(
     let mut fixture = Fixture::new(4096);
     let old = fixture.put(b"old");
     let (mut poller, target, gate) = PollFixture::paused(fixture, Pause::BeforeReturn);
-    let (upload, file) = poller.fixture.written_upload(b"fresh");
+    let reader = poller.fixture.open_read();
+    let (upload, file) = poller.fixture.written_upload(b"abcdefgh");
+    let original = file.file().metadata().unwrap();
     let entry = poller.fixture.server.engine.upload(upload).unwrap().entry();
-    let descriptor = DescriptorObservation::new(file.file(), &poller.fixture.private_path(entry));
+    let private = poller.fixture.private_path(entry);
+    let descriptor = DescriptorObservation::new(file.file(), &private);
     let visible = poller.object_path('a');
     target.select(&mut poller, move |op, _| {
         op.kind == Some(OperationKind::Publish) && op.upload == Some(upload)
@@ -539,8 +542,8 @@ fn native_worker_late_publication_settles_without_responding_to_the_reused_slot(
         progress: UploadProgress {
             id: upload,
             entry,
-            body_bytes: 5,
-            written_bytes: 5,
+            body_bytes: 8,
+            written_bytes: 8,
             buffered_bytes: 0,
         },
         file,
@@ -551,14 +554,18 @@ fn native_worker_late_publication_settles_without_responding_to_the_reused_slot(
 
     // The worker renamed and closed the file, but no result has reached the driver yet.
     descriptor.assert_closed();
-    assert_eq!(&fs::read(&visible).unwrap()[48..], b"fresh");
-    poller.fixture.assert_charges(53, 51);
+    assert_same_file(&original, &visible);
+    assert!(!private.try_exists().unwrap());
+    let bytes = fs::read(&visible).unwrap();
+    assert_eq!(&bytes[..48], &COMPLETE_ENVELOPE);
+    assert_eq!(&bytes[48..], b"abcdefgh");
+    poller.fixture.assert_charges(56, 51);
     assert_eq!(poller.fixture.server.engine.lookup(key()), Some(old));
     let view = poller.view(0);
     assert_eq!(view.phase, ConnectionPhase::Upload);
     assert_eq!(
         (view.upload, view.reader, view.transferred_bytes),
-        (None, None, 5)
+        (None, None, 8)
     );
     peer.set_nonblocking(true).unwrap();
     assert_no_reply(&mut peer);
@@ -572,11 +579,23 @@ fn native_worker_late_publication_settles_without_responding_to_the_reused_slot(
     let replacement = poller.request("GET", b'a', 0, b"");
     poller.until(|p| matches!(phase(&p.connections[0]), Some(Phase::OpeningRead(_))));
 
-    // The reused slot still cannot open the new name until the old operation is applied.
-    poller.fixture.assert_charges(53, 51);
+    // Only the reused slot's key is fenced. Another key can publish, read and evict.
+    let owner = kuna_engine::inspection::NamespaceOwner::Publication(*target.id.get().unwrap());
+    namespace::progress_other_key(&mut poller.fixture, owner);
+    poller.fixture.assert_charges(56, 51);
     drop(gate);
-    assert_download(&poller.response(replacement), b"fresh");
-    poller.until(|p| p.settled(53).is_ok());
+    assert_download(&poller.response(replacement), b"abcdefgh");
+
+    let mut previous = [0; 3];
+    reader
+        .file()
+        .unwrap()
+        .read_exact_at(&mut previous, 48)
+        .unwrap();
+    assert_eq!(&previous, b"old");
+    poller.fixture.assert_charges(0, 107);
+    poller.fixture.finish_read(reader);
+    poller.until(|p| p.settled(56).is_ok());
     assert_eq!(poller.fixture.server.engine.lookup(key()), Some(entry));
 }
 

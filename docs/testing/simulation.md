@@ -88,10 +88,9 @@ Find `sim_lifecycle_fences_physical_namespace_until_application_and_preserves_pi
 [fixed histories](../../crates/kuna-server/src/simulation/operations.rs). Even after Engine receives
 the successful result, the test expects the old index entry, a busy key and a charge for both files.
 Only `apply_publication` can change the visible version. The
-[native counterpart](../../crates/kuna-server/src/server/native_tests.rs),
-`native_rename_drops_its_file_before_delivering_the_still_fenced_result`, checks that execution
-closed the descriptor on success and known failure. It compares the original inode with the visible
-file on success or the private file on failure.
+[native publication tests](guarantees.md#publication-files) compare the original inode with the
+visible file on success or the private file on known failure. They check descriptor closure before
+result delivery on success and after application on failure.
 
 Use production jobs and completions, not a second coordinator. Generated histories must reach the
 declared faults and overlaps during exploration, with healthy work between fault-heavy intervals.

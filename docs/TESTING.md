@@ -51,8 +51,8 @@ archive. A valid link can still lead to instructions for the wrong version.
 
 Ask what decision the next run will change before adding a permanent test or tool.
 
-- **Correctness tests** protect a product guarantee. Keep a regression for a reader seeing a partial
-  replacement. Exercise the ordering that exposed it, not every step of the original investigation.
+- **Correctness tests** protect a product guarantee. Keep a regression for a demonstrated defect.
+  Exercise the ordering that exposed it, not every step of the original investigation.
 - **Qualification** answers a recurring question about a real configuration, client or workload. Can
   the protected service keep up at the declared arrival rate? A fixed schedule, independently
   expected bytes and a failure on a missed offer matter to that decision.
@@ -62,6 +62,17 @@ Ask what decision the next run will change before adding a permanent test or too
 
 Apply the same test to an existing tool before maintaining its fixtures. A test that catches a bug
 in a report tells you the check works. It doesn't tell you whether anyone needs the report.
+
+Before adding another scenario, name the consequence and the observation missing from the
+[existing checks](testing/guarantees.md). Try a new input or checkpoint in a history that already
+reaches the right state. For example, an empty PUT and one with a buffered prefix can share a setup
+that returns at the deadline. Check the next job offered. A missing 201 alone can't rule out a late
+publication.
+
+When replacing tests, try the same mistakes against both versions. Check why each fails and name
+what would stop being detected. Losing a check on an internal assertion isn't the same as losing
+evidence that an issued write keeps its credit. Try one more variation before adopting a shared
+fixture. Count the hooks and helpers it takes to add that case, not just the tests it replaces.
 
 Keep the scenario easy to follow: exercise the real operation, compare the result with an
 [independent expectation](#independent-expectations), report the failure and

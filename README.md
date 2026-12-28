@@ -130,7 +130,9 @@ For example, stop the first server and restart it with 4,096 slots and 8 GiB of 
 
 Under [entry or byte pressure](docs/configuration.md#which-limit-evicted-my-file), the server
 [evicts the oldest eligible publication](docs/DESIGN.md#making-room-for-a-put). GETs don't refresh
-that order, so a burst of one-off uploads can evict a frequently read artifact.
+that order, so a burst of one-off uploads can evict a frequently read artifact. After a restart,
+Kuna treats recovered files as older than new publications. It orders the recovered files by
+directory traversal, not by their original publication times.
 
 Increasing storage doesn't raise the **64 MiB per object** limit or extend the **10-second data
 request deadline**. See [Configuration](docs/configuration.md) for all options and fixed limits.

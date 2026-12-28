@@ -907,6 +907,25 @@ class StorageLimitTests(unittest.TestCase):
                 self.assert_inventory(daemon, expected, kept * 52)
                 daemon.stop()
 
+    def test_pressure_evicts_recovered_values_before_new_publications(self) -> None:
+        daemon = self.start(104, 2)
+        recovered = {"a" * 64: b"AAAA", "b" * 64: b"BBBB"}
+        for key, body in recovered.items():
+            self.assertEqual(daemon.request("PUT", object_path(key), body)[0], 201)
+        daemon.stop(crash=True)
+        daemon.start()
+        self.assert_inventory(daemon, recovered, 104)
+
+        # Either recovered file can go first. Both must go before C.
+        self.assertEqual(daemon.request("PUT", self.path, b"CCCC")[0], 201)
+        (kept,) = [key for key in recovered if (daemon.root / key).exists()]
+        (missing,) = recovered.keys() - {kept}
+        self.assert_inventory(daemon, {kept: recovered[kept], self.key: b"CCCC"}, 104, missing)
+
+        last = "d" * 64
+        self.assertEqual(daemon.request("PUT", object_path(last), b"DDDD")[0], 201)
+        self.assert_inventory(daemon, {self.key: b"CCCC", last: b"DDDD"}, 104, *recovered)
+
     def test_recovery_discards_excess_value_when_byte_budget_shrinks(self) -> None:
         daemon = self.start(104)
         values = {"a" * 64: b"AAAA", "b" * 64: b"BBBB"}
