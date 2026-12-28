@@ -149,7 +149,7 @@ The server writes each replacement to a private file. Once the upload is complet
 writes the final checksum and renames the file over the old one. GET 1 already has the old file open
 and keeps reading from the same descriptor.
 
-```text diagram
+```text
                      file renamed     index updated
 GET 1   read old file ─────┴────────────────┴──────────────── →
 PUT     write new file ────┴────────────────╯ → can send 201

@@ -46,16 +46,16 @@ sustained capacity.
 ### Check an installed archive
 
 Use a **fresh**, separately authorized Debian 13 x86-64 KVM guest with owned ext4 storage. Verify
-its image, actual acceleration and SSH host key as for
-[separate local identities](#check-separate-local-identities). Install distribution-verified nginx
-1.26.3, apache2-utils and OpenSSL 3 before the check. Prevent the vendor nginx service from starting
-during package installation and mask it before any subsequent boot. No default or public listener is
-part of this trial.
+its architecture, publisher image identity, actual KVM acceleration, SSH host key and transferred
+artifact digests. Don't forward an agent or share writable host directories. Install
+distribution-verified nginx 1.26.3, apache2-utils and OpenSSL 3 before the check. Prevent the vendor
+nginx service from starting during package installation and mask it before any subsequent boot. No
+default or public listener is part of this trial.
 
 Provision `kuna`, `kunaproxy` and `kunaoutside` as distinct non-root identities and `kuna-edge` as a
 dedicated group. Only `kunaproxy` joins the group. Do not provision the install layout, units or
-storage: the observer refuses any pre-existing installation. Transfer the trusted archive and both
-standalone observers, `tests/test_installed_package.py` and `tests/test_access_permissions.py`, into
+storage: the observer refuses any pre-existing installation. Transfer the trusted archive,
+`tests/test_installed_package.py` and its probe helper `tests/test_access_permissions.py` into
 `/opt/kuna-package-check/`. That directory, both scripts and their ancestors must be root-owned,
 nonwritable by other identities and safely traversable/readable for the unprivileged permission
 probes (directories 0755, scripts 0644). No checkout, Cargo, client or private helper is needed.
@@ -73,8 +73,8 @@ sudo env KUNA_ISOLATED_PACKAGE_TEST=1 python3 /opt/kuna-package-check/test_insta
 Retain exit success, `completed.json` and `service-journal.log`. The observer verifies outer and
 inner checksums, records the exact binary, observer/configuration hashes and runtime versions, then
 installs that archive without rebuilding. The smoke settings are 32 entries, 16 MiB logical bytes
-and an 8 MiB Core-pool ceiling. The observer verifies the running binary and capacity arguments. It
-reuses the standalone permission observer's certificate issuer and kernel probes.
+and an 8 MiB Core-pool ceiling. The observer verifies the running binary and capacity arguments.
+Retain command logs and observations without credentials or private keys.
 
 The smoke check does not qualify sustained capacity. The
 [standalone capacity runner](measurements.md#run-the-sustained-capacity-trial) checks the workload
@@ -86,8 +86,13 @@ and results with the tested archive. An earlier archive's result does not qualif
 After each denied PUT, the check compares the stored file names and hashes before the authorized
 writer can overwrite the target. It reads the published bytes independently of the authenticated
 PUT/GET. It tests that the operator can't read or write artifacts and that cache and anonymous
-requests can't inspect the service. It also checks requests on the wrong listener, attempts to
-bypass the proxy via the filesystem or sockets, and the actual process IDs and listeners.
+requests can't inspect the service. It also checks requests on the wrong listener.
+
+The trial runs kernel probes under the actual guest identities. Require `EACCES` for outsider
+connections to all three sockets, store and object reads by the outsider and proxy, and backend
+access to the verifier socket. The proxy must connect to both backend sockets. Check the process
+identities, verifier socket peer, no backend or verifier TCP listeners and exactly two loopback
+proxy listeners. A same-user TLS pass can't establish these properties.
 
 It then drives systemd: restart an empty store, inspect under full data slots, rotate the operator
 credential, and interrupt and recover a populated store. Invalid settings, wrong ownership, a
@@ -176,43 +181,13 @@ unpublished archive without the separate verifier. Repeat the test on the candid
 
 <a id="installed-artifact-trial"></a>
 
-### Loopback and two-host trial results
+### Earlier installed results
 
 The
 [earlier installed measurements](earlier-results.md#installed-capacity-before-the-separate-verifier)
 predate the separate nginx verifier and cover a different unpublished archive from the boot trial.
 For the published archive, use the [0.1.0 results](../releases/0.1.0.md#performance-measurements).
 Neither qualifies the current checkout.
-
-### Run a pinned two-host recipe
-
-The two-host run requires a macOS operator host and a separately supplied, trusted recipe for the
-guest and relay. The checkout alone cannot reproduce it. To test capacity from a checkout, use the
-[standalone trial](measurements.md#run-the-sustained-capacity-trial) instead. If you have the
-recipe, check it without starting the guest:
-
-```sh
-python3 -ESB tests/qualify_two_host.py check "$RECIPE" --sha256 "$RECIPE_SHA256"
-```
-
-`RECIPE_SHA256` identifies the independently reviewed `observer-sources.json`, not the product
-archive. The recipe contains executable code. A checksum supplied by an untrusted recipe isn't
-approval to run it. The launcher checks every listed input and matches the archive, schedule and
-guest observer against the installed loopback control. Personal host configuration stays outside the
-checkout. Checking the recipe does not qualify the archive.
-
-When authorized to use that private route, choose an unused directory under a private parent:
-
-```sh
-python3 -ESB tests/qualify_two_host.py run "$RECIPE" --sha256 "$RECIPE_SHA256" --output "$NEW_RUN"
-```
-
-The command copies only verified inputs, not previous receipts. It runs the recipe once, without
-rebuilding. Follow `mac-campaign.log` in the printed directory for window progress. Acceptance
-requires the driver to finish its retirement and independent verification, exit successfully, and
-leave `campaign-reconciliation.json` for the selected archive and all six windows. On interruption
-or failure, retain the directory and inspect guest and relay ownership before any new run. Do not
-publish the raw directory: it contains private host state. Neither command publishes a release.
 
 <a id="first-verified-compiler-reuse"></a>
 
@@ -228,19 +203,18 @@ trying to measure.
 
 To check TLS, roles and interrupted transfers without a compiler fixture, select `transport`. For an
 access-boundary change, run `protected` (transport **and** released-client builds) and the
-[separate local identity check](#check-separate-local-identities). Get independent read-only review.
-Both checkout commands include `ci` and `native`. Operator diagnosis is optional.
+[installed trial](#check-an-installed-archive) with separate users. Get independent read-only
+review. Both checkout commands include `ci` and `native`. Operator diagnosis is optional.
 
 The [gateway design](../gateway.md) explains why password checks and uploads run in different
 processes.
 
 Use explicitly provisioned and verified nginx 1.26.3 with `--with-http_auth_request_module` and TLS
 support, `htpasswd` and OpenSSL 3, with bcrypt cost 12. Validate both rendered profiles against the
-executable under test. The separate-identity Linux reference uses Debian's signed
-`nginx 1.26.3-3+deb13u10` package. The unprivileged hosted lane builds checksum-pinned upstream
-nginx and extracts authenticated Ubuntu packages for htpasswd without installing them. `ci` checks
-rendering and redaction offline. Neither ordinary gate installs a proxy or treats skipped tests as
-qualification.
+executable under test. The installed reference uses Debian's signed `nginx 1.26.3-3+deb13u10`
+package. The unprivileged hosted lane builds checksum-pinned upstream nginx and extracts
+authenticated Ubuntu packages for htpasswd without installing them. `ci` checks rendering and
+redaction offline. Neither ordinary gate installs a proxy or treats skipped tests as qualification.
 
 On a fresh Ubuntu 24.04 checkout with its compiler, OpenSSL 3 and development libraries, prepare the
 same-user tools once in a new directory:
@@ -370,38 +344,6 @@ its snapshot after the reader exits.
 
 The [transport tests](#check-transport-and-roles) check inspection on separate instances. The
 compiler run doesn't check whether its own server answers operator requests after the builds.
-
-### Check separate local identities
-
-Same-user fixtures cannot establish bypass protection. Use an explicitly authorized disposable
-Debian 13 Linux x86-64 guest with actual KVM acceleration and owned ext4 storage. Verify
-architecture, publisher image identity, guest SSH host key and transferred artifact digests. Do not
-forward an agent or share writable host directories.
-
-Provision distinct non-root `kuna`, `kunaproxy` and `kunaoutside` identities. Only `kunaproxy` joins
-`kuna-edge`. The guest administrator creates the root-owned `/etc/kuna-access-qualification` marker.
-It records purpose, not permission to test a live host. Transfer only the executables, both
-templates (`protected.nginx.conf` and `verifier.conf` side by side) and the standalone observer.
-Inside the guest:
-
-```sh
-sudo env KUNA_ISOLATED_ACCESS_TEST=1 python3 /opt/kuna-access/test_access_permissions.py \
-  --kuna /opt/kuna-access/kuna \
-  --nginx /opt/kuna-access/nginx \
-  --htpasswd /opt/kuna-access/htpasswd \
-  --profile /opt/kuna-access/protected.nginx.conf \
-  --output /absolute/path/to/new-permission-results
-```
-
-The observer creates no users or services. It runs real authenticated TLS/Unix publication under
-separate identities and reads the complete stored envelope/body independently. Outsider connections
-to all three sockets and storage reads must fail with `EACCES`. Proxy storage reads must fail while
-both backend socket connections succeed. Kernel observations must identify the verifier socket's
-peer, no backend or verifier TCP listener and only the two loopback proxy listeners.
-
-For every check, retain command success, full logs and raw observations. Completion follows owned
-process retirement. Keep credentials and private keys out of retained artifacts. These checks do not
-install a service or resolve the whole-build outage requirement.
 
 <a id="operator-diagnosis-exercise"></a>
 

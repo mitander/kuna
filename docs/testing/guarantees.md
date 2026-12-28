@@ -82,8 +82,10 @@ survived the failure.
   `unit_upload_empty_store_charge_boundaries`. An empty body costs 48 bytes. In
   `test_impossible_upload_preserves_values_before_pressure_eviction`, a charge of 105 bytes in a
   104-byte store must not displace either file. Exceeding the object limit gives a different error.
-- `test_entry_and_byte_limits_are_independent_and_survive_restart` counts files and charges before
-  restart, then reads the observed survivors. It doesn't predict which keys survived.
+- `test_entry_and_byte_limits_are_independent_and_survive_restart` predicts the newest keys that fit
+  before the crash. It checks the exact filenames, stored bytes, charges and GETs on both sides of
+  restart. `test_pressure_admission_reclaims_the_three_oldest_values` checks a single PUT that needs
+  three victims. When the budget shrinks **during** recovery,
   `test_recovery_discards_excess_value_when_byte_budget_shrinks` accepts either whole survivor
   because recovery doesn't promise a directory order.
 
@@ -205,14 +207,16 @@ turn. This doesn't test a completion arriving during the wait or measure service
 - **What survives process death?**
   [Replacement crash cases](../../crates/kuna-server/src/server/native_tests/workers/replacement.rs)
   kill a child before and after rename and exercise broken wake and ambiguous rename. The parent
-  checks exit and absence of a reply before a new process verifies the named version. This isn't
-  power-loss durability.
+  checks exit and absence of a reply. A new process reads the expected version and replaces it. The
+  parent checks the new body on disk after that process exits. This isn't power-loss durability.
 - **May recovery claim these files?** [Format units](../../crates/kuna-server/src/files.rs) check
   literal envelope bytes and canonical private names.
   [Startup I/O tests](../../crates/kuna-server/src/server/native_tests.rs) distinguish failure from
   corruption. The [executable](../../tests/test_server.py)
   `test_retained_envelope_and_fail_closed_startup` supplies independently encoded bytes, checks
-  exclusion of a second process and preserves an unknown file. See
+  exclusion of a second process and preserves an unknown file. An unknown name can stop startup even
+  if the server wrongly claimed the directory first. For an unmarked store, the test checks that
+  every filename and byte remains unchanged and no marker appears. See
   [recovery limits](../DESIGN.md#storage-ownership-and-recovery).
 
 ## Request and response bytes
@@ -237,7 +241,7 @@ turn. This doesn't test a completion arriving during the wait or measure service
   smaller body range.
 - `UnixServingTests` in the executable suite checks Unix serving, permissions and preservation of
   foreign endpoints. Different OS identities require
-  [separate probes](service-qualification.md#check-separate-local-identities).
+  [installed probes](service-qualification.md#check-an-installed-archive).
 
 ## Inspection and replay
 
@@ -277,18 +281,15 @@ exhaustion or a restorable process image.
   lost replies. Both `qualify transport` and `qualify protected` run these checks. Neither
   establishes local isolation between users. A controlled verifier doesn't measure password-check
   cost.
-- [Permission probes](../../tests/test_access_permissions.py) check kernel access to the store and
-  sockets and the actual listening processes. They need an authorized isolated environment, not just
-  rendered configuration.
 - The [installed trial](../../tests/test_installed_package.py) checks the running binary, settings,
-  roles, saturation, restart, failed starts, same-artifact replacement and removal. `check_routes`
-  compares file names and digests after each denied PUT, before the writer publishes different
-  bytes. This detects a changed store, not whether a request reached the backend.
+  roles, saturation, restart, failed starts, same-artifact replacement and removal. It runs
+  [permission probes](../../tests/test_access_permissions.py) under distinct OS identities against
+  the actual service sockets and store. `check_routes` compares file names and digests after each
+  denied PUT, before the writer publishes different bytes. This detects a changed store, not whether
+  a request reached the backend.
 - The [boot observer](../../tests/test_installed_boot.py) checks a new boot, retained contents,
   conflicting endpoints and retirement. Manual restart isn't reboot. Replacing the same artifact
   isn't cross-version rollback.
-- The [two-host launcher](../../tests/qualify_two_host.py) binds an independently supplied recipe to
-  the archive and control. Recipe verification alone doesn't execute or qualify a network path.
 
 Follow the [installed procedure](service-qualification.md#check-an-installed-archive) for the
 selected archive. The [0.1.0 results](../releases/0.1.0.md) used a different gateway. They don't
@@ -303,8 +304,10 @@ faults, retained values and crash recovery. The
 [scheduler](../../tests/kuna_tooling/benchmark/capacity/steady.py) must record a missed offer rather
 than slow down. The [checker](../../tests/kuna_tooling/benchmark/capacity/evidence.py) checks the
 declared plan, digests, outcome inventory, separate GET and PUT tails, occupancy and resources
-including the verifier. [Offline controls](../../tests/offline/test_benchmark_capacity.py) include a
-fifth offer with four outstanding and a final CPU breach. They don't measure service.
+including the verifier. [Offline controls](../../tests/offline/test_benchmark_capacity.py) run the
+scheduler and consumer against a manual clock and substitute the HTTP exchange. They check that a
+replacement delay spends part of the slot's request budget, a fifth offer with four outstanding
+fails and the final CPU sample can still fail the window. They don't measure service.
 
 The [consumer](../../tests/kuna_tooling/benchmark/capacity/fixture.py) times scheduled operations
 from the slot, including preparation. Auxiliary requests start timing after preparation. The offline
@@ -317,6 +320,16 @@ responses and same-length wrong values. They also distinguish a rejected PUT fro
 failure with the same 507 status. The [executable suite](../../tests/test_server.py) checks the
 [total allocation allowance](../DESIGN.md#memory-accounting) across concurrent PUTs and GETs.
 Allocation counters don't measure RSS or latency.
+
+**What does a capacity pass leave open?** The [transport test](../../tests/test_protected_access.py)
+in `qualify capacity` times inspection with all 16 data slots full but eight credits available. The
+[operator criterion](artifact-qualification.md#standalone-final-qualification-criteria) also covers
+exhausted credits and drain. Run the
+[separate protected exercise](service-qualification.md#practice-diagnosing-resource-pressure) to
+check those conditions. For restarts, the trial times
+[`Daemon.start`](../../tests/kuna_tooling/server.py) through an inspection with the expected process
+ID and integer Core byte counters. It doesn't require `readiness` to be `ready` within that
+interval.
 
 **Compiler interoperability.** Run both the
 [plain client](../../tests/kuna_tooling/client/journey.py) and
@@ -331,17 +344,21 @@ bytes but no hits. Hits don't establish a faster build or the
 
 ## Can a check pass without doing the work?
 
+- [Documentation checks](../DEVELOPMENT.md#check-documentation) run in `ci`. The
+  [Markdown tests](../../tests/offline/test_markdown.py) distinguish a broken link from the same
+  text inside a code block. A clean build can't tell you whether an internal caller knows who owns a
+  rejected job or whether a diagram shows the reply too early.
 - [Rust routing](../../xtask/src/test_routes.rs) checks selection and ignore status, not execution.
   [Hosted wiring checks](../../tests/offline/test_qualification_run.py) check the configured jobs
   and aggregate, not branch protection. [Coverage and mutations](diagnostics.md) are diagnostics.
-- [The runner](../../tests/kuna_tooling/run.py) requires command success. In the hosted wiring
-  checks, `test_failure_cannot_complete_and_retains_command_observations` substitutes a child that
-  exits 17 and checks the log, failed phase, overall status and absence of later work. The
-  [outer checker](../../tests/kuna_tooling/verify_evidence.py) checks phase and input agreement.
-  [Evidence controls](../../tests/offline/test_evidence.py) reject missing or mismatched work. Both
-  offline tests use [one phase inventory](../../tests/offline/evidence_fixture.py) independent of
-  the runner and checker. [File controls](../../tests/offline/test_evidence_files.py) check bounded
-  reads of stationary files.
+- [Runner tests](../../tests/offline/test_qualification_run.py) distinguish a child that exits 17
+  from one that exits zero but omits completion. The first stops the run at the failed phase. The
+  second must fail [verification](../../tests/kuna_tooling/verify_evidence.py) after every phase
+  passed. [Evidence tests](../../tests/offline/test_evidence.py) challenge the checker directly with
+  missing or mismatched files. Both use
+  [one phase inventory](../../tests/offline/evidence_fixture.py) independent of the runner and
+  checker. [File controls](../../tests/offline/test_evidence_files.py) check bounded reads of
+  stationary files.
 - [Resource tests](../../tests/offline/test_resources.py),
   [daemon tests](../../tests/offline/test_server_fixture.py) and
   [transport backend tests](../../tests/test_transport_backend.py) check failure paths. For example,

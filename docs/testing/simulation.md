@@ -61,7 +61,7 @@ For a **seeded failure**, shorten `--events` with the same seed. Both runs start
 longer run takes one more step **before** its settlement tail. That step can change which jobs
 remain.
 
-```text diagram
+```text
 N events       replay first N events → settle pending work
 N + 1 events   replay first N events → one more event → settle pending work
 ```

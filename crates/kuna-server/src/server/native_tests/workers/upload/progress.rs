@@ -42,16 +42,7 @@ fn send_available(peer: &mut UnixStream, bytes: &[u8]) -> usize {
 #[test]
 #[ignore = "real Unix socket and held private write: cargo xtask native"]
 fn native_stalled_write_unblocks_the_sender_then_restores_backpressure() {
-    let target = OperationTarget::default();
-    let gate = Arc::new(Gate::default());
-    let mut poller = PollFixture::start(
-        Fixture::new(512 * 1024),
-        Controls {
-            after_started: Some(target.hold(&gate)),
-            ..Controls::default()
-        },
-    );
-    let _release = Release(Arc::clone(&gate));
+    let (mut poller, target, gate) = PollFixture::paused(Fixture::new(512 * 1024), Pause::BeforeIo);
     poller.fixture.server.fixed_now_ms = Some(0);
     let mut body = b"abcd".to_vec();
     body.extend((0_u8..251).cycle().take(256 * 1024));
@@ -63,7 +54,7 @@ fn native_stalled_write_unblocks_the_sender_then_restores_backpressure() {
     let upload = upload_progress(&poller.connections[0]).unwrap();
     target.select_write(&mut poller, upload.id, 3);
     peer.write_all(b"d").unwrap();
-    poller.until(|_| gate.entered());
+    poller.until(|_| gate.0.entered());
 
     // Fit the initial backlog in one read turn and leave more than a socket's worth beyond
     // the window. Check what the kernel accepts rather than assuming an exact buffer size.
@@ -93,7 +84,7 @@ fn native_stalled_write_unblocks_the_sender_then_restores_backpressure() {
 
     poller.until(|p| {
         sent += send_available(&mut peer, &body[sent..]);
-        p.connections[0].request.as_ref().unwrap().suffix.len() == 256 * 1024
+        p.active(0).suffix.len() == 256 * 1024
     });
     assert!(sent < body.len());
     let idle = assert_backpressure(&mut poller, 0, b't');
@@ -101,20 +92,13 @@ fn native_stalled_write_unblocks_the_sender_then_restores_backpressure() {
     assert!(idle.timeout.tv_nsec > 0, "{idle:?}");
 
     let server = &poller.fixture.server;
-    let connection = &poller.connections[0];
-    assert_eq!(connection.request.as_ref().unwrap().suffix, 0..256 * 1024);
-    assert_eq!(
-        server
-            .connection_view(0, connection)
-            .unwrap()
-            .transferred_bytes,
-        3
-    );
+    assert_eq!(poller.active(0).suffix, 0..256 * 1024);
+    assert_eq!(poller.view(0).transferred_bytes, 3);
     assert_eq!(&fs::read(private).unwrap()[48..], b"abc");
     let ops = server.engine.operations();
     assert_eq!((ops.available, ops.buffers_available), (7, 7));
 
-    gate.release();
+    drop(gate);
     poller.until(|p| {
         sent += send_available(&mut peer, &body[sent..]);
         p.connections[0].request.is_none()
@@ -122,26 +106,12 @@ fn native_stalled_write_unblocks_the_sender_then_restores_backpressure() {
     assert_eq!(sent, body.len());
     peer.set_nonblocking(false).unwrap();
     assert_created(&mut peer);
-    let get = poller.request("GET", b'a', 0, b"");
-    assert_download(&poller.response(get), &body);
+    poller.assert_get(b'a', &body);
     poller.until(|p| p.settled(body.len() as u64 + 48).is_ok());
 }
 
-fn four_upload_poller(disk_bytes_max: u64, controls: Controls) -> PollFixture {
-    let mut fixture = Fixture::new(disk_bytes_max);
-    fixture.server.engine = Engine::new(
-        Config {
-            uploads_max: 4,
-            ..fixture.server.engine.config()
-        },
-        Limits::default(),
-    )
-    .unwrap();
-    PollFixture::start(fixture, controls)
-}
-
 fn four_uploads(controls: Controls) -> (PollFixture, [UnixStream; 4]) {
-    let mut poller = four_upload_poller(4096, controls);
+    let mut poller = PollFixture::start(concurrent_uploads(4096, 4, 4), controls);
     let peers = std::array::from_fn(|i| {
         unix_put(
             &mut poller.connections[i],
@@ -152,23 +122,11 @@ fn four_uploads(controls: Controls) -> (PollFixture, [UnixStream; 4]) {
     (poller, peers)
 }
 
-fn upload_progress(connection: &Connection) -> Option<UploadProgress> {
-    match &connection.request.as_ref()?.phase {
-        Phase::Upload(upload) => Some(upload.progress),
-        _ => None,
-    }
-}
-
 #[test]
 #[ignore = "real saved input and private files under one-credit pressure: cargo xtask native"]
 fn native_put_keeps_saved_bytes_when_close_takes_the_last_credit_twice() {
     for saved in [65_537, 65_543, 262_143, 262_144] {
-        let mut fixture = Fixture::new(512 * 1024);
-        fixture.server.engine = Engine::new(
-            fixture.server.engine.config(),
-            Limits { operations_max: 1, buffers_max: 1 },
-        )
-        .unwrap();
+        let mut fixture = single_credit_fixture(512 * 1024);
         fixture.server.fixed_now_ms = Some(0);
         fixture.put(b"A");
         let reader = fixture.open_read();
@@ -177,19 +135,12 @@ fn native_put_keeps_saved_bytes_when_close_takes_the_last_credit_twice() {
         let mut body = b"abc".to_vec();
         body.extend((0_u8..251).cycle().take(saved));
         body.extend_from_slice(b"YZ");
-        let (mut request, mut peer) = unix_request();
-        let slot = &mut fixture.connections[0];
-        fixture
-            .server
-            .begin_upload(
-                &mut request,
-                &mut slot.buffer,
-                key(),
-                body.len() as u64,
-                b"abc",
-            )
-            .unwrap();
-        slot.request = Some(request);
+        let mut peer = begin_unix_upload(
+            &mut fixture.server,
+            &mut fixture.connections[0],
+            key(),
+            body.len() as u64,
+        );
         fixture.server.executor.execute_next();
         poll_once(&mut fixture);
         let private = fixture.private_path(fixture.server.engine.uploads().next().unwrap().entry());
@@ -296,7 +247,12 @@ fn native_put_keeps_saved_bytes_when_close_takes_the_last_credit_twice() {
 
 fn start_with_prefix(poller: &mut PollFixture, slot: usize, body_bytes: u64) -> UnixStream {
     let key = Key::object(&[b"abcd"[slot]; 64]).unwrap();
-    begin_unix_upload(poller, slot, key, body_bytes, b"abc")
+    begin_unix_upload(
+        &mut poller.fixture.server,
+        &mut poller.connections[slot],
+        key,
+        body_bytes,
+    )
 }
 
 fn disconnect_after_read_ahead(
@@ -335,33 +291,14 @@ fn settle_disconnected_puts(queued_tail: bool) {
     const BODY_BYTES: u64 = 4 * 1024 * 1024 - 48;
     const CHARGE_BYTES: u64 = 4 * (BODY_BYTES + 48);
 
-    let io = Arc::new(Gate::default());
-    let closes = Arc::new(Gate::default());
-    let held_io = Arc::clone(&io);
-    let held_closes = Arc::clone(&closes);
-    let callbacks = Arc::new(AtomicUsize::new(0));
-    let started = Arc::clone(&callbacks);
-    let mut poller = four_upload_poller(
-        CHARGE_BYTES,
-        Controls {
-            after_started: Some(Arc::new(move |_| {
-                // Let A's setup and prefix write finish. Check both held groups by job below.
-                match started.fetch_add(1, Ordering::Relaxed) {
-                    2..=5 => held_io.hold(),
-                    6..=9 => held_closes.hold(),
-                    _ => {}
-                }
-            })),
-            ..Controls::default()
-        },
-    );
-    let _release_io = Release(Arc::clone(&io));
-    let _release_closes = Release(Arc::clone(&closes));
-
+    // Let A's setup and prefix write finish, then hold four I/O jobs and four closes.
+    let fixture = concurrent_uploads(CHARGE_BYTES, 4, 4);
+    let (mut poller, callbacks, io, closes) =
+        hold_starts(fixture, Settings::default(), 2..6, 6..10);
     poller.fixture.server.fixed_now_ms = Some(0);
     let mut a = start_with_prefix(&mut poller, 0, BODY_BYTES);
     let private = wait_for_upload_prefix(&mut poller, b"abc");
-    let Phase::Upload(upload) = &poller.connections[0].request.as_ref().unwrap().phase else {
+    let Phase::Upload(upload) = &poller.active(0).phase else {
         unreachable!()
     };
     let descriptor = DescriptorObservation::new(upload.file.file(), &private);
@@ -383,7 +320,7 @@ fn settle_disconnected_puts(queued_tail: bool) {
     let held = poller.fixture.server.engine.operations();
     assert_eq!((held.available, held.buffers_available), (4, 7));
     let entries = [0, 1, 2, 3].map(|slot| {
-        let request = poller.connections[slot].request.as_ref().unwrap();
+        let request = poller.active(slot);
         let id = request.pending_operation().unwrap();
         let job = held
             .operations
@@ -415,7 +352,7 @@ fn settle_disconnected_puts(queued_tail: bool) {
         assert!(!poller.fixture.private_path(*entry).try_exists().unwrap());
     }
 
-    io.release();
+    drop(io);
     poller.until(|p| {
         let ops = p.fixture.server.engine.operations();
         ops.executing == 4
@@ -447,7 +384,7 @@ fn settle_disconnected_puts(queued_tail: bool) {
         assert_eq!(&fs::read(path).unwrap()[48..], expected);
     }
 
-    closes.release();
+    drop(closes);
     poller.until(|p| p.fixture.server.engine.operations().available == 8);
     descriptor.assert_closed();
     poller.fixture.assert_charges(0, CHARGE_BYTES);
@@ -468,8 +405,7 @@ fn settle_disconnected_puts(queued_tail: bool) {
 
     let put = poller.request("PUT", b'a', 5, b"fresh");
     assert_eq!(poller.response(put), CREATED);
-    let get = poller.request("GET", b'a', 0, b"");
-    assert_download(&poller.response(get), b"fresh");
+    poller.assert_get(b'a', b"fresh");
     poller.until(|p| p.settled(53).is_ok());
 }
 
@@ -575,11 +511,7 @@ fn exercise(schedule: Schedule) {
     peers[0].write_all(b"d").unwrap();
     poller.until(|_| gate.entered());
     assert_eq!(
-        poller.connections[0]
-            .request
-            .as_ref()
-            .unwrap()
-            .pending_operation(),
+        poller.active(0).pending_operation(),
         Some(held_operation.recv_timeout(WAIT).unwrap())
     );
     for (peer, body) in peers[1..].iter_mut().zip(&BODIES[1..]) {
@@ -589,7 +521,7 @@ fn exercise(schedule: Schedule) {
     for peer in &mut peers[1..] {
         assert_created(peer);
     }
-    let visible = poller.fixture.directory.0.join("a".repeat(64));
+    let visible = poller.object_path('a');
     let assert_prefix_is_private = || {
         assert!(!visible.try_exists().unwrap());
         assert_eq!(&fs::read(&private).unwrap()[48..], b"abcd");
@@ -630,10 +562,7 @@ fn exercise(schedule: Schedule) {
         );
         assert_prefix_is_private();
         peer.set_nonblocking(true).unwrap();
-        assert_eq!(
-            peer.read(&mut [0]).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        assert_no_reply(peer);
         peer.set_nonblocking(false).unwrap();
 
         // Restore only the interest. No new bytes, request, or inspection can rescue the PUT.
@@ -650,8 +579,7 @@ fn exercise(schedule: Schedule) {
     }
     assert_created(peer);
     for (key, body) in "abcd".chars().zip(BODIES) {
-        let path = poller.fixture.directory.0.join(key.to_string().repeat(64));
-        assert_eq!(&fs::read(path).unwrap()[48..], body);
+        poller.assert_stored(key, body);
     }
     assert_eq!(poller.settled(4 * 48 + 8 + 5 + 7 + 5), Ok(()));
 }

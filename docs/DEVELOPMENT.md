@@ -50,22 +50,26 @@ sockets, clients or capacity measurements, see
 After setup, `fmt` and `fmt-check` don't need Node or Pyright. `python-check` needs Ruff and Pyright
 with Node.js 22+, but not rustfmt, dprint or its plugins.
 
-| Focused command                    | What it checks                                                                     |
-| ---------------------------------- | ---------------------------------------------------------------------------------- |
-| `cargo xtask fmt-check`            | Formatting, Python lints and shell syntax                                          |
-| `cargo xtask python-check`         | Selected Ruff rules and strict Pyright across maintained Python                    |
-| `cargo xtask docs-check`           | Local links and diagrams, shared Rust declarations, and private and public rustdoc |
-| `cargo xtask audit`                | Rust test names, ignore status and lane selections without running the tests       |
-| `cargo xtask unit`                 | Workspace `unit_` tests                                                            |
-| `cargo xtask sim`                  | Server `sim_` tests                                                                |
-| `cargo test --locked -p kuna-core` | Core without compiling the server                                                  |
-| `cargo tree --locked -p kuna-core` | Core dependencies                                                                  |
+| Focused command                    | What it checks                                                               |
+| ---------------------------------- | ---------------------------------------------------------------------------- |
+| `cargo xtask fmt-check`            | Formatting, Python lints and shell syntax                                    |
+| `cargo xtask python-check`         | Selected Ruff rules and strict Pyright across maintained Python              |
+| `cargo xtask docs-check`           | Local links, fenced code blocks and compiled Rust documentation              |
+| `cargo xtask audit`                | Rust test names, ignore status and lane selections without running the tests |
+| `cargo xtask unit`                 | Workspace `unit_` tests                                                      |
+| `cargo xtask sim`                  | Server `sim_` tests                                                          |
+| `cargo test --locked -p kuna-core` | Core without compiling the server                                            |
+| `cargo tree --locked -p kuna-core` | Core dependencies                                                            |
 
 ### Check documentation
 
-`cargo xtask docs-check` checks [caller-facing rustdoc](../STYLE.md#caller-facing-documentation),
-local links and diagrams offline with Python 3.10+ and the pinned Rust toolchain. The
-[Markdown checker](../tests/kuna_tooling/markdown.py) reads root guides, `docs/` and the
+Run `cargo xtask docs-check` offline with Python 3.10+ and the pinned Rust toolchain. It runs the
+[Markdown checker](../tests/kuna_tooling/markdown.py) and builds workspace documentation with
+private items included and warnings denied. The compiler checks missing docs on externally reachable
+APIs. Rustdoc checks intra-doc links in compiled documentation. Review
+[internal contracts](../STYLE.md#caller-facing-documentation) and inactive code separately.
+
+The Markdown checker reads root guides, `docs/` and the
 [archive README](../xtask/src/package/README.md.in). It passes each page to
 [xtask's Markdown parser](../xtask/src/markdown.rs), which uses `pulldown-cmark` to distinguish
 links from examples in code spans and blocks, including blocks inside quotes.
@@ -75,10 +79,9 @@ Use single-line inline links such as `[Capacity](configuration.md#capacity)`. Th
 other than tabs and line endings. It checks case-sensitive paths and GitHub-style heading IDs.
 Bundled guides can't link to `AGENTS.md`, which releases omit.
 
-For [diagrams](../STYLE.md#diagrams-and-tables), label the opening fence `text diagram`. The checker
-reports the first layout error per diagram. It checks the character set, width, arrow spacing, route
-alignment and timeline markers. Ordinary `text` blocks are exempt. The checker doesn't render
-Markdown, run examples or fetch external URLs. Use `cargo xtask fmt-check` for formatting.
+The checker treats a [diagram](../STYLE.md#diagrams-and-tables) like any other fenced example. It
+checks that the fence closes, not the layout or event order. Inspect the rendered page. The checker
+doesn't fetch external URLs. Use `cargo xtask fmt-check` for formatting.
 
 `cargo xtask native` checks the [quick start](../README.md#quick-start) URLs, values and output
 against a disposable store. It compares the capacity tables in the README and

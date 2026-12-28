@@ -1,4 +1,4 @@
-//! Extract the Markdown syntax used by the isolated Python link and diagram checker.
+//! Extract the Markdown syntax used by the isolated Python link and fence checker.
 //! Each record names the construct, its one-based source line and its text or destination.
 
 use std::{
@@ -77,19 +77,13 @@ fn records(text: &str) -> Vec<(&'static str, usize, String)> {
                     references.insert(line(span.start));
                 }
             },
-            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
-                let diagram = info.split_whitespace().eq(["text", "diagram"]);
-                let mut body = String::new();
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
                 let mut content_end = span.end;
                 if let Some(first_break) = text[span.clone()].find('\n') {
                     content_end = span.start + first_break + 1;
                 }
-                for (event, range) in events.by_ref() {
-                    let Event::Text(row) = event else { break };
+                while let Some((Event::Text(_), range)) = events.next() {
                     content_end = range.end;
-                    if diagram {
-                        body.push_str(&row);
-                    }
                 }
 
                 // CommonMark can end the block implicitly. After the last literal row there
@@ -98,8 +92,6 @@ fn records(text: &str) -> Vec<(&'static str, usize, String)> {
                 let closed = text[content_end..span.end].trim_end().ends_with(opening);
                 if !closed {
                     records.push(("unclosed", line(span.start), String::new()));
-                } else if diagram {
-                    records.push(("diagram", line(span.start), body));
                 }
             }
             _ => {}

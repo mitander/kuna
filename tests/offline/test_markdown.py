@@ -56,20 +56,18 @@ class MarkdownTests(unittest.TestCase):
             ],
         )
 
-    def test_diagram_errors_do_not_hide_links_or_unclosed_fences(self) -> None:
+    def test_diagram_fences_ignore_content_but_require_closure(self) -> None:
         self.readme.write_text(
-            "```text diagram\nA → one → data\nB → two  → inspection\n```\n"
-            "```text diagram\n    done\nA ────╯ → ready\nB ┄┄┄╯ → ready\n```\n"
-            "[Missing](gone.md)\n[Guide][page]\n```sh\n"
+            "```text diagram\nA\t-> [Ignored](missing.md)\n```\n"
+            "[Missing](gone.md)\n[Guide][page]\n"
+            "> ```text diagram\n> [Ignored](missing.md)\n"
         )
         self.assertCountEqual(
             check(self.root, self.xtask),
             [
-                "README.md:3:10: diagram: expected arrow in column 9",
-                "README.md:8:6: diagram: center ╯ under an event",
-                "README.md:10: missing path: gone.md",
-                "README.md:11: use an inline link instead of a reference",
-                "README.md:12: unclosed code fence",
+                "README.md:4: missing path: gone.md",
+                "README.md:5: use an inline link instead of a reference",
+                "README.md:6: unclosed code fence",
             ],
         )
 
@@ -110,7 +108,7 @@ class MarkdownTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"")
         self.assertEqual(
             result.stderr,
-            b"failed   Markdown links and diagrams\n"
+            b"failed   Markdown links and fences\n"
             b"  README.md:1: unexpected control character '\\x1b'\n"
             b"  'other.md:1: missing path: gone\\x1b[2J.md'\n",
         )

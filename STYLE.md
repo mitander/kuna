@@ -199,22 +199,14 @@ Document crate roots and substantive modules with `//!`. Explain what they own a
 Give the main usage model a compiling example where useful. Thin re-exports don't need a second
 explanation of the same contract.
 
-Document shared declarations with `///`, including restricted visibility in private modules.
-Document trait members at the trait. Implementations inherit their contracts and re-exports point to
-the original. Shared constants get rustdoc like other shared items. Private constants need no
-comment when the name and value are enough. Use `//` for a local reason such as why a bound exists
-or why a test value is deliberately independent.
+Document externally reachable APIs with `///`. Document trait contracts at the trait.
+Implementations inherit them and re-exports point to the original.
 
-For named struct fields, follow the field's visibility, not the struct's. Give each `pub`,
-`pub(crate)`, `pub(super)` or `pub(in …)` field its own rustdoc, even on a private struct. Explain
-what a caller needs beyond the name and type, such as which files count toward a byte limit.
-
-Document each variant of a shared enum. Explain the payload on the variant and a tuple struct's
-contents on the type. Add field docs where the compiler requires them for exported payloads.
-
-Give a private struct or enum rustdoc when its role or an invariant isn't clear from the
-declaration. For private fields, including `pub(self)`, explain relationships on the type or put a
-local reason in an adjacent `//` comment. Leave self-explanatory details alone.
+For internal interfaces, document what a caller needs beyond the name and type. For example,
+[`Engine::submit`](crates/kuna-engine/src/operation.rs) explains what happens to the job and its
+credit if the executor refuses it. Explain relationships between fields on the type when they form
+one invariant. A self-explanatory internal field doesn't need a comment just because a sibling
+module can read it.
 
 Distinguish what a caller must do from what the function checks. Document bounds, ownership
 transfers, side effects, failure, cancellation and ordering at their owning interface. Add
@@ -233,12 +225,8 @@ non-obvious invariant. Put each comment directly above the code it explains. Use
 only for short value or table annotations, never safety or cleanup obligations. Don't align comment
 columns. If a better name makes the comment redundant, use the name.
 
-`cargo xtask docs-check` uses Syn to check shared functions, types, constants, statics, inherent
-items, trait contracts, named struct fields and enum variants, including cfg-disabled source but not
-macro expansions. The source check does not require private member docs, payload field docs or
-module prose. Ordinary comments, empty docs and `#[doc(hidden)]` don't count. Compiler
-`missing_docs` and warning-denying rustdoc also check compiled APIs and links with private items
-rendered. Review still has to check the meaning.
+Run [the documentation checks](docs/DEVELOPMENT.md#check-documentation). Review the contract against
+the implementation, including failure paths and code disabled on the current target.
 
 ## Documentation responsibilities
 
@@ -300,19 +288,10 @@ Use a [timeline](README.md#how-replacement-works) for overlapping operations, a
 [table](docs/DESIGN.md#replacement-with-an-active-reader) when readers need to compare values. Keep
 commands in language-tagged blocks and literal output or equations in `text`.
 
-Write diagrams directly in `text diagram` fences. Keep each one to a single point and state it in
-nearby prose. Number repeated requests in order (`GET 1`, `GET 2`) and use the same names in the
-text. Draw left to right with printable ASCII labels, spaces and at most 80 columns per line.
+Keep each diagram to one point and state it in nearby prose. Use a fenced text block and the same
+names as the explanation. Number repeated requests (`GET 1`, `GET 2`) so the reader can follow each
+one through a wait or replacement.
 
-- Leave space around `→`. Fonts can draw arrows and strokes at different heights. Line spacing can
-  break vertical joins, so give each route its own row and align the arrows. For alternatives, align
-  the arrows where the paths diverge. Use a table for effects that happen together.
-- On a timeline, draw ongoing work with `─` and a labelled wait with `┄`. Line length doesn't
-  measure time. Separate event labels by at least two spaces on the first line. Use `╰` and `╯` for
-  events that start and end an interval, `┴` for events during it. Center each mark under its label,
-  using the right middle column for even widths. Keep one space on each side of a timeline arrow so
-  results from the same event line up.
-
-[Check the layout](docs/DEVELOPMENT.md#check-documentation), inspect the rendered page and trace
-each path against the implementation. An aligned arrow can still put a reply before the operation
-that permits it.
+Inspect the rendered page and trace each path against the implementation. For example, a PUT can
+return 201 only after the coordinator applies the successful rename. A timeline that places the
+reply at rename tells the reader the wrong thing even if every arrow lines up.

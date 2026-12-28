@@ -1,611 +1,460 @@
-"""Negative controls for the artifact-only installed observer, without privileged operations."""
+"""Negative controls for the installed observer. No installation or guest commands."""
 
 import base64
 import hashlib
-import io
 import json
 import subprocess
+import sys
 import tarfile
-import tempfile
-import unittest
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import nullcontext
 from pathlib import Path
 from typing import BinaryIO
-from unittest.mock import create_autospec, patch
+from unittest.mock import Mock, call, patch
 
-from test_installed_package import (
-    PAYLOAD,
-    TARGET,
-    UNITS,
-    InstalledTrial,
-    check_archive,
-    main,
-    require_start_refusal,
-    stop,
-    stop_and_clear,
-    wait_for_upload_prefixes,
+import pytest
+import test_installed_package as installed
+from test_installed_package import InstalledTrial
+
+
+@pytest.fixture
+def trial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> InstalledTrial:
+    monkeypatch.setattr(installed, "command", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(installed, "STORE", tmp_path / "store")
+    installed.STORE.mkdir()
+    trial = InstalledTrial(tmp_path / "archive", "0" * 64, tmp_path)
+    trial.release = tmp_path / "release"
+    return trial
+
+
+def _archive(path: Path, name: str, kind: bytes = tarfile.REGTYPE) -> str:
+    with tarfile.open(path, "w:gz") as package:
+        member = tarfile.TarInfo(name)
+        member.type = kind
+        package.addfile(member)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("name", "kind"),
+    [
+        ("../escape", tarfile.REGTYPE),
+        ("kuna-linux-x86_64/../escape", tarfile.REGTYPE),
+        ("/absolute", tarfile.REGTYPE),
+        ("kuna-linux-x86_64/link", tarfile.SYMTYPE),
+        ("kuna-linux-x86_64/hardlink", tarfile.LNKTYPE),
+    ],
 )
+def test_hostile_members_with_correct_digest(tmp_path: Path, name: str, kind: bytes) -> None:
+    archive = tmp_path / "package.tar.gz"
+    digest = _archive(archive, name, kind)
+    with pytest.raises(RuntimeError, match="unsupported archive"):
+        installed.check_archive(archive, digest)
 
 
-class SaturationUploadTests(unittest.TestCase):
-    def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.store = Path(directory.name)
-        self.envelope = b"KUNA0001" + bytes(40)
-        self.expected = {f".upload-{i}-1": self.envelope + b"x" for i in range(16)}
-        for name, data in self.expected.items():
-            (self.store / name).write_bytes(data)
-        self.last = self.store / ".upload-15-1"
+def test_private_archive_is_rechecked_before_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "package.tar.gz"
+    digest = _archive(source, "kuna-linux-x86_64/bin/kuna")
+    alternate = tmp_path / "other.tar.gz"
+    _archive(alternate, "kuna-linux-x86_64/other")
+    output = tmp_path / "results"
+    args = ["check", f"--archive={source}", f"--archive-sha256={digest}"]
+    monkeypatch.setattr(installed, "preflight", Mock())
 
-    def test_snapshot_waits_for_the_last_body_write(self) -> None:
-        self.last.write_bytes(self.envelope)
+    def substitute_archive(_source: BinaryIO, destination: BinaryIO) -> None:
+        destination.write(alternate.read_bytes())
 
-        def finish_write(_seconds: float) -> None:
-            with self.last.open("ab") as upload:
-                upload.write(b"x")
+    with patch.object(InstalledTrial, "run", autospec=True) as run:
+        monkeypatch.setattr(sys, "argv", [*args, f"--output={tmp_path / 'rejected'}"])
+        with (
+            patch.object(installed.shutil, "copyfileobj", substitute_archive),
+            pytest.raises(RuntimeError, match="outer archive digest differs"),
+        ):
+            installed.main()
+        run.assert_not_called()
 
-        with patch("test_installed_package.time") as clock:
+        monkeypatch.setattr(sys, "argv", [*args, f"--output={output}"])
+        installed.main()
+    selected: InstalledTrial = run.call_args.args[0]
+    private = selected.private_archive
+    assert selected.archive_sha256 == digest
+    assert selected.evidence_directory == output == private.parent
+    assert not private.samefile(source)
+    assert private.read_bytes() == source.read_bytes()
+    assert private.stat().st_mode & 0o777 == 0o600
+    assert output.stat().st_mode & 0o777 == 0o700
+
+
+def test_reserved_output_rejected_before_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "reserved"
+    alias = tmp_path / "alias"
+    alias.symlink_to(store)
+    monkeypatch.setattr(installed, "RESERVED_PATHS", (store,))
+    monkeypatch.setattr(installed, "preflight", Mock(side_effect=AssertionError))
+    for output in (store, store / "results", alias / "results"):
+        args = ["check", "--archive=unused", "--archive-sha256=" + "0" * 64, f"--output={output}"]
+        monkeypatch.setattr(sys, "argv", args)
+        with pytest.raises(RuntimeError, match="reserved install layout"):
+            installed.main()
+        assert not store.exists()
+
+
+def test_rotated_credentials_are_redacted_from_the_journal(trial: InstalledTrial) -> None:
+    secrets: list[bytes] = []
+    for password, hashed in (("first", "$2y$12$one"), ("second", "$2b$12$two")):
+        line = f"operator:{hashed}\n"
+        result = subprocess.CompletedProcess(["htpasswd"], 0, stdout=line.encode())
+        with (
+            patch.object(installed.secrets, "token_urlsafe", return_value=password),
+            patch.object(subprocess, "run", return_value=result) as generate,
+        ):
+            assert trial.new_password("operator") == line
+        assert generate.call_args.args[0] == ["htpasswd", "-niB", "-C", "12", "operator"]
+        assert generate.call_args.kwargs["input"] == (password + "\n").encode()
+        assert generate.call_args.kwargs["capture_output"] is True
+        credential = b"Basic " + base64.b64encode(f"operator:{password}".encode())
+        assert trial.credentials["operator"] == credential.decode()
+        secrets.extend((password.encode(), hashed.encode(), credential))
+
+    with (
+        patch.object(installed, "command", return_value=b"journal\n" + b"\n".join(secrets)),
+        pytest.raises(RuntimeError, match="credential leak"),
+    ):
+        trial.save_journal()
+    journal = (trial.evidence_directory / "service-journal.log").read_bytes()
+    assert b"journal" in journal and all(secret not in journal for secret in secrets)
+
+
+def test_verifier_refusal_needs_a_fresh_scoped_journal_entry() -> None:
+    old, new = "a" * 32, "b" * 32
+    state = {"ActiveState": "failed", "InvocationID": old}
+    message = "verifier endpoint occupied"
+
+    def refusal() -> str:
+        return installed.require_start_refusal(
+            "kuna-verifier.service", state, previous=old, uid=123, expected_message=message
+        )
+
+    with patch.object(installed, "command", return_value=message.encode()) as journal:
+        with pytest.raises(RuntimeError, match=r"new kuna-verifier\.service invocation"):
+            refusal()
+        state["InvocationID"] = new
+        assert refusal() == new
+        assert {
+            f"_SYSTEMD_INVOCATION_ID={new}",
+            "_SYSTEMD_UNIT=kuna-verifier.service",
+            "_UID=123",
+        }.issubset(journal.call_args.args[0])
+        journal.return_value = b"nginx: bind failed\n"
+        with pytest.raises(RuntimeError, match="expected pre-start refusal"):
+            refusal()
+
+
+def test_saturation_waits_for_last_exact_prefix(tmp_path: Path) -> None:
+    envelope = b"KUNA0001" + bytes(40)
+    prefix = envelope + b"x"
+    for slot in range(15):
+        (tmp_path / f".upload-{slot}-1").write_bytes(prefix)
+    last = tmp_path / ".upload-15-1"
+
+    def finish_write(_seconds: float) -> None:
+        last.write_bytes(prefix)
+
+    with patch.object(installed, "time") as clock:
+        for body in (None, b"y", b"xx", b""):
+            if body is not None:
+                last.write_bytes(envelope + body)
             clock.monotonic.side_effect = (0, 0, 1, 3)
-            clock.sleep.side_effect = finish_write
-            self.assertEqual(wait_for_upload_prefixes(self.store), self.expected)
+            with pytest.raises(RuntimeError, match="16 private upload prefixes"):
+                installed.wait_for_upload_prefixes(tmp_path)
 
-    def test_missing_upload_or_inexact_prefix_times_out(self) -> None:
-        for body in (None, b"", b"y", b"xx"):
-            with self.subTest(body=body), patch("test_installed_package.time") as clock:
-                if body is None:
-                    self.last.unlink()
-                else:
-                    self.last.write_bytes(self.envelope + body)
-
-                clock.monotonic.side_effect = (0, 0, 3)
-                with self.assertRaisesRegex(RuntimeError, "16 private upload prefixes"):
-                    wait_for_upload_prefixes(self.store)
+        clock.monotonic.side_effect = (0, 0, 1, 3)
+        clock.sleep.side_effect = finish_write
+        uploads = installed.wait_for_upload_prefixes(tmp_path)
+    assert uploads == {f".upload-{i}-1": prefix for i in range(16)}
 
 
-class InstalledPackageTests(unittest.TestCase):
-    def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        hierarchy = Path(directory.name)
-        system_slice = hierarchy / "system.slice"
-        system_slice.mkdir()
-        (system_slice / "cgroup.controllers").touch()
-        mount = patch("test_installed_package.CGROUP_ROOT", hierarchy)
-        mount.start()
-        self.addCleanup(mount.stop)
+@pytest.fixture
+def lifecycle(trial: InstalledTrial, monkeypatch: pytest.MonkeyPatch) -> InstalledTrial:
+    monkeypatch.setattr(trial, "start", Mock())
+    monkeypatch.setattr(trial, "check_value", Mock())
+    monkeypatch.setattr(installed, "stop_and_clear", Mock())
+    return trial
 
-    def test_operator_account_replacement_keeps_both_credentials_for_redaction(self) -> None:
-        trial = InstalledTrial(Path("/unused/archive"), "0" * 64, Path("/unused/results"))
-        for password, hashed in (("first", "$2y$12$first"), ("second", "$2b$12$second")):
-            line = f"operator:{hashed}\n"
-            result = subprocess.CompletedProcess(["htpasswd"], 0, stdout=line.encode())
-            with (
-                patch("test_access_permissions.secrets.token_urlsafe", return_value=password),
-                patch("test_access_permissions.subprocess.run", return_value=result) as generate,
-            ):
-                self.assertEqual(trial.new_password("operator"), line)
-            generate.assert_called_once_with(
-                ["htpasswd", "-niB", "-C", "12", "operator"],
-                input=(password + "\n").encode(),
-                capture_output=True,
-                timeout=30,
-                check=False,
-            )
-            credential = b"Basic " + base64.b64encode(f"operator:{password}".encode())
-            self.assertEqual(trial.credentials["operator"], credential.decode())
 
-        for password, hashed in ((b"first", b"$2y$12$first"), (b"second", b"$2b$12$second")):
-            self.assertIn(password, trial.secret_values)
-            self.assertIn(hashed, trial.secret_values)
-            self.assertIn(
-                b"Basic " + base64.b64encode(b"operator:" + password), trial.secret_values
-            )
+@pytest.mark.parametrize("contents", [(), (".kuna", "a" * 64), (".kuna", ".upload-0-1")])
+def test_empty_restart_rejects_wrong_inventory(
+    lifecycle: InstalledTrial, contents: tuple[str, ...]
+) -> None:
+    for name in contents:
+        (installed.STORE / name).touch()
+    with pytest.raises(RuntimeError, match="just the ownership marker"):
+        lifecycle.check_empty_restart()
+    assert "empty_store_restart" not in lifecycle.observations
 
-    def test_archive_identity_and_members_are_checked_before_installation(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            archive = Path(directory) / "package.tar.gz"
-            for name, kind in (
-                ("kuna-linux-x86_64/bin/kuna", tarfile.REGTYPE),
-                ("../escape", tarfile.REGTYPE),
-                ("/absolute", tarfile.REGTYPE),
-                ("kuna-linux-x86_64/link", tarfile.SYMTYPE),
-                ("kuna-linux-x86_64/hardlink", tarfile.LNKTYPE),
-            ):
-                with self.subTest(name=name, kind=kind):
-                    with tarfile.open(archive, "w:gz") as output:
-                        member = tarfile.TarInfo(name)
-                        member.type = kind
-                        if kind == tarfile.REGTYPE:
-                            member.size = 5
-                            output.addfile(member, io.BytesIO(b"value"))
-                        else:
-                            member.linkname = "/etc/shadow"
-                            output.addfile(member)
-                    archive_sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()
 
-                    if name == "kuna-linux-x86_64/bin/kuna":
-                        check_archive(archive, archive_sha256)
-                    else:
-                        with self.assertRaisesRegex(RuntimeError, "unsupported archive"):
-                            check_archive(archive, archive_sha256)
-                    with self.assertRaisesRegex(RuntimeError, "digest differs"):
-                        check_archive(archive, "0" * 64)
+def test_empty_restart_requires_reader_miss(trial: InstalledTrial) -> None:
+    (installed.STORE / ".kuna").touch()
+    events = Mock()
+    events.request.side_effect = [(200, b""), (404, b"")]
+    with (
+        patch.object(trial, "start", events.start),
+        patch.object(installed, "stop_and_clear", events.stop),
+        patch.object(trial, "request", events.request),
+    ):
+        with pytest.raises(RuntimeError, match="served a hit"):
+            trial.check_empty_restart()
+        assert "empty_store_restart" not in trial.observations
+        trial.check_empty_restart()
+    assert trial.observations["empty_store_restart"] is True
 
-    def test_installation_receives_a_private_checked_archive_copy(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            source_archive = root / "package.tar.gz"
-            evidence_directory = root / "results"
-            with tarfile.open(source_archive, "w:gz") as package:
-                member = tarfile.TarInfo("kuna-linux-x86_64/bin/kuna")
-                member.size = 5
-                package.addfile(member, io.BytesIO(b"value"))
-            archive_sha256 = hashlib.sha256(source_archive.read_bytes()).hexdigest()
+    # A miss on first startup alone cannot prove a restart.
+    restart = [call.start(), call.stop(), call.start(), call.request("GET", TARGET, role="reader")]
+    assert events.mock_calls == restart * 2
 
-            def arguments(output: Path) -> list[str]:
-                return [
-                    "check",
-                    "--archive",
-                    str(source_archive),
-                    "--archive-sha256",
-                    archive_sha256,
-                    "--output",
-                    str(output),
-                ]
 
-            def short_copy(source: BinaryIO, destination: BinaryIO) -> None:
-                destination.write(source.read(16))
+def test_recovery_rejects_extra_published_file(lifecycle: InstalledTrial) -> None:
+    (installed.STORE / ("a" * 64)).write_bytes(b"value")
+    before = {"a" * 64: hashlib.sha256(b"value").hexdigest()}
+    extra = installed.STORE / ("c" * 64)
+    extra.touch()
+    with pytest.raises(RuntimeError, match="recovery changed storage"):
+        lifecycle.restart_after_interruption(before)
+    assert "stop_restart_and_interruption_recovery" not in lifecycle.observations
+    extra.unlink()
+    lifecycle.restart_after_interruption(before)
+    assert lifecycle.observations["stop_restart_and_interruption_recovery"] is True
 
-            with (
-                patch("test_installed_package.preflight"),
-                patch("test_installed_package.InstalledTrial") as trial_type,
-            ):
-                with (
-                    patch("sys.argv", arguments(root / "rejected")),
-                    patch("test_installed_package.shutil.copyfileobj", side_effect=short_copy),
-                    self.assertRaisesRegex(RuntimeError, "outer archive digest differs"),
-                ):
-                    main()
-                trial_type.assert_not_called()
-                with (
-                    patch("sys.argv", arguments(evidence_directory)),
-                    redirect_stdout(io.StringIO()),
-                ):
-                    main()
 
-            private_archive = evidence_directory / "input.tar.gz"
-            trial_type.assert_called_once_with(private_archive, archive_sha256, evidence_directory)
-            trial_type.return_value.run.assert_called_once_with()
-            self.assertFalse(private_archive.samefile(source_archive))
-            self.assertEqual(
-                hashlib.sha256(private_archive.read_bytes()).hexdigest(), archive_sha256
-            )
-            self.assertEqual(private_archive.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(evidence_directory.stat().st_mode & 0o777, 0o700)
+@pytest.mark.parametrize("old_release", [True, False])
+def test_replacement_checks_running_inode_and_pre_stop_inventory(
+    lifecycle: InstalledTrial, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, old_release: bool
+) -> None:
+    current = tmp_path / "current"
+    monkeypatch.setattr(installed, "CURRENT", current)
+    monkeypatch.setattr(installed, "INSTANCE", tmp_path / "instance")
+    monkeypatch.setattr(installed, "UNIT_DIRECTORY", tmp_path / "units")
+    monkeypatch.setattr(lifecycle, "verify_release", Mock())
+    monkeypatch.setattr(lifecycle, "failed_start", Mock())
+    binary = lifecycle.release / "bin/kuna"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"same executable bytes")
+    lifecycle.observations["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+    value = installed.STORE / ("a" * 64)
+    value.write_bytes(b"saved")
 
-    def test_output_cannot_create_a_reserved_layout_even_through_an_alias(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            stores = root / "campaign-stores"
-            alias = root / "alias"
-            alias.symlink_to(stores)
+    proc = tmp_path / "proc/321"
+    proc.mkdir(parents=True)
+    (proc / "exe").symlink_to(binary if old_release else current / "bin/kuna")
+    options = (
+        "--unix-socket /run/kuna/data.sock --operator-socket /run/kuna/operator.sock "
+        "--entries-max 32 --disk-bytes-max 16777216 --core-pool-bytes-max 8388608"
+    )
+    arguments = [str(current / "bin/kuna"), str(installed.STORE), *options.split()]
+    (proc / "cmdline").write_bytes(("\0".join(arguments) + "\0").encode())
+    monkeypatch.setattr(installed, "Path", {"/proc/321": proc}.__getitem__)
+    monkeypatch.setattr(installed, "unit_state", {"kuna.service": {"MainPID": "321"}}.__getitem__)
 
-            for output in (stores, stores / "results", alias / "results"):
-                with (
-                    self.subTest(output=output),
-                    patch("test_installed_package.RESERVED_PATHS", (stores,)),
-                    patch("test_installed_package.preflight") as preflight,
-                    patch(
-                        "sys.argv",
-                        [
-                            "check",
-                            "--archive",
-                            "unused",
-                            "--archive-sha256",
-                            "0" * 64,
-                            "--output",
-                            str(output),
-                        ],
-                    ),
-                    self.assertRaisesRegex(RuntimeError, "outside the reserved install layout"),
-                ):
-                    main()
-                preflight.assert_not_called()
-                self.assertFalse(stores.exists())
+    def lose_value(*, evidence: dict[str, object]) -> None:
+        value.unlink()
+        evidence["stopped"] = True
 
-    def test_empty_restart_distinguishes_ownership_marker_from_cached_files(self) -> None:
-        for contents, status, error in (
-            ((".kuna",), 404, None),
-            ((), 404, "just the ownership marker"),
-            ((".kuna", "a" * 64), 404, "just the ownership marker"),
-            ((".kuna", ".upload-0-1"), 404, "just the ownership marker"),
-            ((".kuna",), 200, "served a hit"),
-        ):
-            with (
-                self.subTest(contents=contents, status=status),
-                tempfile.TemporaryDirectory() as directory,
-            ):
-                store = Path(directory)
-                trial = InstalledTrial(store / "unused-archive", "0" * 64, store / "unused-results")
-                for name in contents:
-                    (store / name).touch()
+    monkeypatch.setattr(installed, "stop_and_clear", lose_value)
+    evidence: dict[str, object] = {}
+    error = "running release differs" if old_release else "final stop changed storage"
+    with pytest.raises(RuntimeError, match=error):
+        lifecycle.replace_and_remove(evidence)
+    assert value.exists() is old_release
+    assert bool(evidence) is not old_release
+    assert not (tmp_path / "unrelated.keep").exists()
 
-                with (
-                    patch("test_installed_package.STORE", store),
-                    patch.object(trial, "start") as start,
-                    patch("test_installed_package.stop") as stop_service,
-                    patch("test_installed_package.clear_endpoints") as clear_endpoints,
-                    patch.object(trial, "request", return_value=(status, b"")) as request,
-                ):
-                    if error is None:
-                        trial.check_empty_restart()
-                        request.assert_called_once_with("GET", TARGET, role="reader")
-                        self.assertIs(trial.observations["empty_store_restart"], True)
-                    else:
-                        with self.assertRaisesRegex(RuntimeError, error):
-                            trial.check_empty_restart()
-                        self.assertNotIn("empty_store_restart", trial.observations)
 
-                    self.assertEqual(start.call_count, 2)
-                    stop_service.assert_called_once()
-                    clear_endpoints.assert_called_once()
+def test_uncertain_retirement_blocks_restoration(
+    lifecycle: InstalledTrial, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capacity = tmp_path / "capacity.env"
+    capacity.write_bytes(b"original")
+    template = lifecycle.release / "source/config/capacity.env.example"
+    template.parent.mkdir(parents=True)
+    template.write_bytes(b"invalid")
+    monkeypatch.setattr(installed, "CAPACITY", capacity)
+    monkeypatch.setattr(lifecycle, "failed_start", Mock(side_effect=RuntimeError("start failed")))
+    monkeypatch.setattr(installed, "unit_state", Mock(return_value={"MainPID": "5"}))
+    with pytest.raises(RuntimeError, match="still has a main process"):
+        lifecycle.check_lifecycle()
+    assert capacity.read_bytes() == b"invalid"
 
-    def test_occupied_verifier_requires_its_own_fresh_pre_start_refusal(self) -> None:
-        previous, current = "a" * 32, "b" * 32
-        refusal = b"verifier endpoint occupied\n"
-        for invocation, journal, error in (
-            (previous, refusal, "new kuna-verifier.service invocation"),
-            (current, b"nginx: bind failed\n", "expected pre-start refusal"),
-            (current, refusal, None),
-        ):
-            with (
-                self.subTest(invocation=invocation, journal=journal),
-                patch("test_installed_package.command", side_effect=[b"", journal]) as command,
-                self.assertRaisesRegex(RuntimeError, error) if error else nullcontext(),
-            ):
-                result = require_start_refusal(
-                    "kuna-verifier.service",
-                    {"ActiveState": "failed", "InvocationID": invocation},
-                    previous=previous,
-                    uid=123,
-                    expected_message="verifier endpoint occupied",
-                )
-                self.assertEqual(result, current)
-                query = command.call_args.args[0]
-                self.assertIn(f"_SYSTEMD_INVOCATION_ID={current}", query)
-                self.assertIn("_SYSTEMD_UNIT=kuna-verifier.service", query)
-                self.assertIn("_UID=123", query)
 
-    def test_recovered_store_rejects_an_extra_non_upload_file(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            store = Path(directory)
-            trial = InstalledTrial(store / "unused-archive", "0" * 64, store / "unused-results")
-            (store / ("a" * 64)).write_bytes(b"value")
-            before = {"a" * 64: hashlib.sha256(b"value").hexdigest()}
-            extra = store / ("c" * 64)
-            extra.touch()
+INACTIVE = {"MainPID": "0", "ControlGroup": "", "ActiveState": "inactive"}
 
-            with (
-                patch("test_installed_package.STORE", store),
-                patch.object(trial, "start"),
-                patch.object(trial, "check_value"),
-                patch("test_installed_package.stop_and_clear"),
-            ):
-                with self.assertRaisesRegex(RuntimeError, "recovery changed storage"):
-                    trial.restart_after_interruption(before)
-                self.assertNotIn("stop_restart_and_interruption_recovery", trial.observations)
-                extra.unlink()
-                trial.restart_after_interruption(before)
-                self.assertIs(trial.observations["stop_restart_and_interruption_recovery"], True)
 
-    def test_running_binary_distinguishes_same_artifact_releases(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            current = root / "current"
-            original, replacement = root / "original", root / "replacement"
-            for release in (original, replacement):
-                (release / "bin").mkdir(parents=True)
-                (release / "bin/kuna").write_bytes(b"same executable bytes")
-            current.symlink_to(original)
-            trial = InstalledTrial(root / "archive", "0" * 64, root / "results")
-            trial.observations["binary_sha256"] = hashlib.sha256(
-                b"same executable bytes"
-            ).hexdigest()
-            proc = root / "proc-main"
-            proc.mkdir()
-            arguments = [
-                str(current / "bin/kuna"),
-                "/var/lib/kuna",
-                "--unix-socket",
-                "/run/kuna/data.sock",
-                "--operator-socket",
-                "/run/kuna/operator.sock",
-                "--entries-max",
-                "32",
-                "--disk-bytes-max",
-                "16777216",
-                "--core-pool-bytes-max",
-                "8388608",
-            ]
-            (proc / "cmdline").write_bytes(("\0".join(arguments) + "\0").encode())
-            exe = proc / "exe"
-            exe.symlink_to(original / "bin/kuna")
+def test_no_main_pid_does_not_prove_retirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(installed, "unit_state", {"kuna.service": INACTIVE}.__getitem__)
+    monkeypatch.setattr(installed, "CGROUP_ROOT", tmp_path)
+    group = tmp_path / "system.slice/kuna.service"
+    group.mkdir(parents=True)
+    events = group / "cgroup.events"
+    events.write_text("populated 1\nfrozen 0\n")
+    with pytest.raises(RuntimeError, match="live descendants"):
+        installed.retired("kuna.service")
+    events.write_text("populated 0\nfrozen 0\n")
+    installed.retired("kuna.service")
 
-            with (
-                patch("test_installed_package.CURRENT", current),
-                patch("test_installed_package.Path", return_value=proc) as process_path,
-            ):
-                with self.assertRaisesRegex(RuntimeError, "running release differs"):
-                    trial.check_running_binary(321, replacement)
-                process_path.assert_called_once_with("/proc/321")
-                exe.unlink()
-                exe.symlink_to(replacement / "bin/kuna")
-                self.assertEqual(trial.check_running_binary(321, replacement), arguments)
+    events.unlink()
+    group.rmdir()
+    with pytest.raises(FileNotFoundError):
+        installed.retired("kuna.service")
+    (group.parent / "cgroup.controllers").touch()
+    installed.retired("kuna.service")
 
-    def test_final_stop_cannot_reset_the_removal_inventory(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            trial = InstalledTrial(root / "archive", "0" * 64, root / "results")
-            trial.release = root / "release"
-            (trial.release / "bin").mkdir(parents=True)
-            (trial.release / "bin/kuna").touch()
-            store = root / "store"
-            store.mkdir()
-            value = store / ("a" * 64)
-            value.write_bytes(b"saved")
-            evidence: dict[str, object] = {}
-            stopped = {unit: {"state": {"InvocationID": unit}} for unit in UNITS}
 
-            def stop_and_lose_value(*, evidence: dict[str, object]) -> None:
-                evidence.update(stopped)
-                value.unlink()
+@pytest.mark.parametrize("failure", [None, "removal failed", "retirement unresolved"])
+def test_final_retirement_retries_only_owned_units_and_preserves_every_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
+) -> None:
+    proxy = "kuna-proxy.service"
+    units = [proxy, "kuna-verifier.service", "kuna.service"]
+    trial = Mock(
+        spec=InstalledTrial, evidence_directory=tmp_path, observations={}, owned_units=units.copy()
+    )
+    (tmp_path / "system.slice").mkdir()
+    (tmp_path / "system.slice/cgroup.controllers").touch()
+    monkeypatch.setattr(installed, "CGROUP_ROOT", tmp_path)
+    states = {name: {**INACTIVE, "InvocationID": name} for name in units}
+    command = Mock(return_value=b"")
+    clear = Mock()
+    monkeypatch.setattr(installed, "unit_state", states.__getitem__)
+    monkeypatch.setattr(installed, "command", command)
+    monkeypatch.setattr(installed, "clear_endpoints", clear)
 
-            with (
-                patch("test_installed_package.CURRENT", root / "current"),
-                patch("test_installed_package.STORE", store),
-                patch("test_installed_package.INSTANCE", root / "instance"),
-                patch(
-                    "test_installed_package.unit_state", return_value={"MainPID": "321"}
-                ) as state,
-                patch("test_installed_package.command") as command,
-                patch.object(trial, "verify_release"),
-                patch.object(trial, "failed_start"),
-                patch.object(trial, "start"),
-                patch.object(trial, "check_running_binary") as check_running,
-                patch.object(trial, "check_value"),
-                patch("test_installed_package.stop_and_clear", side_effect=stop_and_lose_value),
-                self.assertRaisesRegex(RuntimeError, "final stop changed storage"),
-            ):
-                trial.replace_and_remove(evidence)
-
-            check_running.assert_called_once_with(
-                321, root / (trial.archive_sha256 + "-replacement-trial")
-            )
-            state.assert_called_once_with("kuna.service")
-            self.assertEqual(evidence, stopped)
-            command.assert_not_called()
-            self.assertFalse((root / "unrelated.keep").exists())
-
-    def test_uncertain_retirement_prevents_configuration_restoration(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            capacity = root / "capacity.env"
-            capacity.write_bytes(b"original settings")
-            template = root / "source/config/capacity.env.example"
-            template.parent.mkdir(parents=True)
-            template.write_bytes(b"invalid trial settings")
-            trial = InstalledTrial(root / "archive", "0" * 64, root / "output")
-            trial.release = root
-
-            with (
-                patch("test_installed_package.CAPACITY", capacity),
-                patch("test_installed_package.stop"),
-                patch("test_installed_package.clear_endpoints"),
-                patch("test_installed_package.inventory", return_value={}),
-                patch.object(trial, "start"),
-                patch.object(trial, "check_value"),
-                patch.object(trial, "failed_start", side_effect=RuntimeError("still running")),
-                patch(
-                    "test_installed_package.retired",
-                    side_effect=RuntimeError("unresolved retirement"),
-                ),
-                self.assertRaisesRegex(RuntimeError, "unresolved retirement"),
-            ):
-                trial.check_lifecycle()
-
-            self.assertEqual(capacity.read_bytes(), b"invalid trial settings")
-
-    def test_failed_proxy_stop_checks_the_backend_and_survives_a_retry(self) -> None:
-        proxy_state = {"MainPID": "5", "ActiveState": "active", "ControlGroup": "/owned/proxy"}
-        kuna_state = {"MainPID": "0", "ActiveState": "inactive", "ControlGroup": ""}
-        evidence: dict[str, object] = {}
-
-        with (
-            patch(
-                "test_installed_package.command",
-                side_effect=[subprocess.TimeoutExpired("stop", 1), b"", b""],
-            ) as command,
-            patch(
-                "test_installed_package.unit_state",
-                side_effect=[proxy_state, kuna_state, kuna_state],
-            ),
-            patch("test_installed_package.clear_endpoints") as clear_endpoints,
-            self.assertRaisesRegex(RuntimeError, "retirement unresolved"),
-        ):
-            stop_and_clear(evidence=evidence)
-
-        self.assertEqual(
-            [call.args[0] for call in command.call_args_list],
-            [
-                ["systemctl", "stop", "kuna-proxy.service"],
-                ["systemctl", "stop", "kuna-verifier.service"],
-                ["systemctl", "stop", "kuna.service"],
-            ],
-        )
-        clear_endpoints.assert_not_called()
-        first_attempt = {
-            "kuna-proxy.service": {
-                "state": proxy_state,
-                "stop_error": "TimeoutExpired",
-                "retirement_error": "RuntimeError",
-            },
-            "kuna-verifier.service": {"state": kuna_state},
-            "kuna.service": {"state": kuna_state},
+    expected: dict[str, object] = {name: {"state": dict(state)} for name, state in states.items()}
+    retries = ["kuna.service"] if failure else []
+    timed_out = failure == "retirement unresolved"
+    if timed_out:
+        retries = units
+        command.side_effect = [subprocess.TimeoutExpired("stop", 1), b"", b""]
+        states[proxy] = {"MainPID": "5"}
+        expected[proxy] = {
+            "state": {"MainPID": "5"},
+            "stop_error": "TimeoutExpired",
+            "retirement_error": "RuntimeError",
         }
-        self.assertEqual(evidence, first_attempt)
 
-        # A successful retry must not erase why the first stop failed.
-        with (
-            patch("test_installed_package.command"),
-            patch("test_installed_package.unit_state", return_value=kuna_state),
-        ):
-            stop(evidence=evidence)
-        for unit, previous_attempt in first_attempt.items():
-            self.assertEqual(
-                evidence[unit], {"state": kuna_state, "previous_attempt": previous_attempt}
-            )
+    def remove(evidence: dict[str, object]) -> None:
+        try:
+            installed.stop_and_clear(evidence=evidence)
+        finally:
+            # Final cleanup sees fresh states. It must not replace the first attempt.
+            assert evidence == expected
+            command.side_effect = None
+            states.clear()
+            states.update({name: INACTIVE.copy() for name in retries})
+        trial.owned_units = ["kuna.service"] if failure else []
+        if failure:
+            raise RuntimeError("removal failed")
 
-    def test_trial_reports_pre_removal_evidence_on_success_and_failure(self) -> None:
-        states = {unit: {"state": {"InvocationID": unit}} for unit in UNITS}
-        for failed in (False, True):
-            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as directory:
-                # Exercise the report writer, not the privileged installation steps.
-                trial = create_autospec(InstalledTrial, instance=True)
-                root = Path(directory)
-                trial.evidence_directory = root
-                trial.observations = {}
-                trial.owned_units = [UNITS[0]] if failed else []
-
-                def remove(evidence: dict[str, object], *, fail: bool = failed) -> None:
-                    evidence.update(states)
-                    if fail:
-                        raise RuntimeError("removal failed")
-
-                trial.replace_and_remove.side_effect = remove
-                retired = {"MainPID": "0", "ActiveState": "inactive", "ControlGroup": ""}
-                with (
-                    patch("test_installed_package.command") as command,
-                    patch("test_installed_package.unit_state", return_value=retired),
-                    self.assertRaisesRegex(RuntimeError, "removal failed")
-                    if failed
-                    else nullcontext(),
-                ):
-                    InstalledTrial.run(trial)
-                self.assertEqual((root / "completed.json").exists(), not failed)
-                report = json.loads(
-                    (root / ("observations.json" if failed else "completed.json")).read_bytes()
-                )
-                expected: dict[str, object] = dict(states)
-                if failed:
-                    expected[UNITS[0]] = {"state": retired, "previous_attempt": states[UNITS[0]]}
-                else:
-                    command.assert_not_called()
-                self.assertEqual(report["final_retirement"], expected)
-
-    def test_failed_install_keeps_retirement_evidence_when_reporting_fails(self) -> None:
-        for report_blocked in (False, True):
-            with (
-                self.subTest(report_blocked=report_blocked),
-                tempfile.TemporaryDirectory() as directory,
-            ):
-                root = Path(directory)
-                observations_path = root / "observations.json"
-                if report_blocked:
-                    observations_path.mkdir()
-                trial = InstalledTrial(root / "archive", "0" * 64, root)
-                trial.owned_units.append("kuna.service")
-                state = {"MainPID": "4", "ControlGroup": "/owned/kuna", "ActiveState": "active"}
-                stderr = io.StringIO()
-
-                with (
-                    patch.object(trial, "provision", side_effect=ValueError("trial failed")),
-                    patch("test_installed_package.command") as command,
-                    patch("test_installed_package.unit_state", return_value=state),
-                    patch.object(trial, "save_journal") as journal,
-                    redirect_stderr(stderr),
-                    self.assertRaisesRegex(ValueError, "trial failed"),
-                ):
-                    trial.run()
-
-                command.assert_called_once_with(["systemctl", "stop", "kuna.service"])
-                journal.assert_called_once()
-                self.assertFalse((root / "completed.json").exists())
-                if report_blocked:
-                    report = json.loads(stderr.getvalue())
-                    self.assertEqual(report["observations_write_error"], "IsADirectoryError")
-                else:
-                    report = json.loads(observations_path.read_text())
-                    self.assertEqual(report["failure_chain"], ["ValueError"])
-                    self.assertEqual(report["cleanup_errors"], ["RuntimeError"])
-                self.assertEqual(
-                    report["final_retirement"],
-                    {"kuna.service": {"state": state, "retirement_error": "RuntimeError"}},
-                )
-
-    def test_installed_access_rejects_wrong_grants_and_publication_despite_denial(self) -> None:
-        denied = (
-            ("GET", TARGET, None, False),
-            ("PUT", TARGET, "reader", False),
-            ("GET", TARGET, "operator", False),
-            ("PUT", TARGET, "operator", False),
-            ("GET", "/_inspect", None, True),
-            ("GET", "/_inspect", "reader", True),
-            ("GET", "/_inspect", "writer", True),
-        )
-
-        def challenge(route: tuple[str, str, str | None, bool], *, publish: bool = False) -> None:
-            with (
-                self.subTest(route=route, publish=publish),
-                tempfile.TemporaryDirectory() as directory,
-            ):
-                store = Path(directory)
-                trial = InstalledTrial(store / "archive", "0" * 64, store / "results")
-                challenged = False
-
-                def request(
-                    method: str,
-                    path: str,
-                    *,
-                    role: str | None,
-                    operator: bool = False,
-                    body: bytes | None = None,
-                ) -> tuple[int, bytes]:
-                    nonlocal challenged
-                    actual = (method, path, role, operator)
-                    if challenged or actual not in denied:
-                        self.fail(f"unexpected request before rejection of {route}: {actual}")
-                    if actual == route:
-                        challenged = True
-                        if not publish:
-                            return (201 if method == "PUT" else 200), b""
-                        if not body or body == PAYLOAD:
-                            self.fail("denied PUT needs a distinct body")
-                        (store / ("a" * 64)).write_bytes(body)
-                    return 401, b""
-
-                with (
-                    patch("test_installed_package.STORE", store),
-                    patch.object(trial, "start"),
-                    patch.object(trial, "request", side_effect=request),
-                    patch.object(trial, "check_process_boundary", side_effect=AssertionError),
-                    self.assertRaises(RuntimeError) as failure,
-                ):
-                    trial.check_access()
-                self.assertTrue(challenged)
-                method, path, role, operator = route
-                expected = (
-                    f"denied {role} PUT changed storage"
-                    if publish
-                    else f"role/route differs: {method} {path} {role} operator={operator}"
-                )
-                self.assertEqual(str(failure.exception), expected)
-
-        for route in denied:
-            challenge(route)
-            if route[0] == "PUT":
-                challenge(route, publish=True)
+    trial.replace_and_remove.side_effect = remove
+    with pytest.raises(RuntimeError, match=failure) if failure else nullcontext():
+        InstalledTrial.run(trial)
+    assert clear.called is not timed_out
+    assert command.call_args_list == [call(["systemctl", "stop", name]) for name in units + retries]
+    for unit in retries:
+        expected[unit] = {"state": INACTIVE, "previous_attempt": expected[unit]}
+    completed = tmp_path / "completed.json"
+    assert completed.exists() == (failure is None)
+    report = tmp_path / "observations.json" if failure else completed
+    assert json.loads(report.read_bytes())["final_retirement"] == expected
 
 
-if __name__ == "__main__":
-    unittest.main()
+@pytest.mark.parametrize("blocked", [False, True])
+def test_failed_install_keeps_retirement_evidence(
+    trial: InstalledTrial, tmp_path: Path, capsys: pytest.CaptureFixture[str], blocked: bool
+) -> None:
+    observations = tmp_path / "observations.json"
+    if blocked:
+        observations.mkdir()
+    trial.owned_units.append("kuna.service")
+    state = {"MainPID": "4", "ControlGroup": "/owned/kuna", "ActiveState": "active"}
+    with (
+        patch.object(trial, "provision", side_effect=ValueError("trial failed")),
+        patch.object(installed, "command", return_value=b"") as command,
+        patch.object(installed, "unit_state", return_value=state),
+        pytest.raises(ValueError, match="trial failed"),
+    ):
+        trial.run()
+    stops = [call.args[0] for call in command.call_args_list if call.args[0][0] == "systemctl"]
+    assert stops == [["systemctl", "stop", "kuna.service"]]
+    assert (tmp_path / "service-journal.log").exists()
+    assert not (tmp_path / "completed.json").exists()
+    report = json.loads(capsys.readouterr().err if blocked else observations.read_text())
+    assert report["final_retirement"] == {
+        "kuna.service": {"state": state, "retirement_error": "RuntimeError"}
+    }
+
+
+# Match each sent request, not its position or the trial's self-reported inventory.
+Route = tuple[str, str, str | None, bool]
+TARGET = "/rust-ci/v1/a/a/a/" + "a" * 64
+ROUTES: dict[Route, int] = {
+    ("GET", TARGET, None, False): 401,
+    ("PUT", TARGET, "reader", False): 401,
+    ("GET", TARGET, "operator", False): 401,
+    ("PUT", TARGET, "operator", False): 401,
+    ("GET", "/_inspect", None, True): 401,
+    ("GET", "/_inspect", "reader", True): 401,
+    ("GET", "/_inspect", "writer", True): 401,
+    ("GET", "/_inspect", "operator", True): 200,
+    ("GET", "/_inspect", "writer", False): 404,
+    ("GET", TARGET, "operator", True): 404,
+}
+
+
+@pytest.mark.parametrize(
+    ("scenario", "fault"),
+    [("installed", None), ("post-boot", None)]
+    + [("grant", route) for route, status in ROUTES.items() if status != 200]
+    + [("hidden-write", route) for route in ROUTES if route[0] == "PUT"],
+)
+def test_routes_require_exact_grants_and_no_hidden_writes(
+    trial: InstalledTrial, scenario: str, fault: Route | None
+) -> None:
+    read_only = scenario == "post-boot"
+    pending = {
+        route: status for route, status in ROUTES.items() if not read_only or route[0] == "GET"
+    }
+
+    def request(
+        method: str, path: str, *, role: str | None, operator: bool = False, body: bytes | None
+    ) -> tuple[int, bytes]:
+        # Catch a hidden write before a later request can overwrite its evidence.
+        if fault is not None and fault not in pending:
+            pytest.fail(f"continued after {scenario} on {fault}")
+        route = (method, path, role, operator)
+        status = pending.pop(route)
+        if method == "GET":
+            assert body is None
+        if route == fault:
+            if scenario == "grant":
+                return (201 if method == "PUT" else 200), b""
+            assert body and body != installed.PAYLOAD
+            (installed.STORE / ("a" * 64)).write_bytes(body)
+        return status, b""
+
+    with (
+        patch.object(trial, "request", request),
+        patch.object(trial, "start"),
+        patch.object(trial, "check_process_boundary", side_effect=AssertionError),
+    ):
+        if fault is None:
+            trial.check_routes(read_only=read_only)
+            assert not pending
+        else:
+            error = "changed storage" if scenario == "hidden-write" else "role/route differs"
+            with pytest.raises(RuntimeError, match=error):
+                trial.check_access()
+            assert fault not in pending

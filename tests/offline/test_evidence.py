@@ -1,378 +1,305 @@
-"""Check that missing phases, mismatched inputs and incomplete runs fail verification."""
+"""Challenge the real checker without replaying the coordinator for each corrupt file."""
 
+import json
 import shutil
 import unittest
-from copy import deepcopy
+from pathlib import Path
 
+import pytest
 import test_protected_access
-from kuna_tooling.evidence_json import array, object_record
+from kuna_tooling.evidence_json import object_record, records
 from kuna_tooling.run import Suite
 from kuna_tooling.source import source_manifest
 from kuna_tooling.verify_evidence import verify_assembled_data
 
-from offline.evidence_fixture import COMMON_PHASES, SUITE_PHASES, EvidenceFixture, sha256
+from offline.evidence_fixture import (
+    BINARY,
+    PHASES,
+    WORKLOAD_FILES,
+    identity,
+    make_source,
+    manifest,
+    replay,
+    sha256,
+)
 
 
-class AssembledEvidenceTests(EvidenceFixture):
-    def assembled(self, suite: Suite | None) -> None:
-        for suite_name in ("client", "capacity", "protected"):
-            suite_artifacts = self.artifacts / suite_name
-            if suite_artifacts.exists():
-                shutil.rmtree(suite_artifacts)
+def write(path: Path, record: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record))
 
+
+class Evidence:
+    def __init__(self, root: Path, suite: Suite | None = None) -> None:
+        self.source = root / "source"
+        self.files = root / "artifacts"
+        self.files.mkdir()
+        self.summary: dict[str, object] = {"suite": suite, "binary_sha256": sha256(BINARY)}
+        self.replace_manifest(make_source(self.source))
+        (self.files / "kuna").write_bytes(BINARY)
+        (self.files / "binary-sha256.txt").write_text(f"{sha256(BINARY)}  kuna\n")
+        phases: list[dict[str, str]] = []
+        for name in PHASES[suite]:
+            phase = {"name": name, "status": "passed", "log": f"{name}.log"}
+            (self.files / phase["log"]).touch()
+            if name in ("replay", "replay-again"):
+                phase["output"] = f"{name}.json"
+                write(self.files / phase["output"], replay())
+            phases.append(phase)
+        self.summary["phases"] = phases
+
+        self.profile: dict[str, object] = {"profile": "pinned client"}
         if suite in ("transport", "protected", "capacity"):
+            templates = {
+                "config_sha256": sha256((self.source / "config/protected.nginx.conf").read_bytes()),
+                "verifier_config_sha256": sha256(
+                    (self.source / "config/verifier.conf").read_bytes()
+                ),
+            }
+            nginx = sha256(b"nginx")
+            self.profile = {"transport": "nginx-tls-unix", "nginx_sha256": nginx, **templates}
             cases = test_protected_access.ProtectedAccessTests
             for case in unittest.defaultTestLoader.getTestCaseNames(cases):
                 name = f"ProtectedAccessTests.{case}"
-                self.write_json(
-                    f"protected/transport/{name}.json",
+                write(
+                    self.files / f"protected/transport/{name}.json",
                     {
                         "test": f"__main__.{name}",
-                        "kuna_sha256": self.binary_sha256,
-                        "config_sha256": sha256(self.inputs["config/protected.nginx.conf"]),
-                        "verifier_config_sha256": sha256(self.inputs["config/verifier.conf"]),
-                        "proxy_sha256": sha256(b"nginx"),
+                        "kuna_sha256": sha256(BINARY),
+                        "proxy_sha256": nginx,
+                        **templates,
                     },
                 )
+        if suite is not None and suite in WORKLOAD_FILES:
+            path, completion, _ = WORKLOAD_FILES[suite]
+            write(self.files / path, identity(self.source_digest, self.profile))
+            write(self.files / completion, {"completed": True})
 
-        # Only the live entry points check the workload itself.
-        if suite == "client":
-            self.write_identity("client/client-identity.json", {"profile": "pinned client"})
-            self.write_json("client/client-completed.json", {"completed": True})
-        elif suite in ("protected", "capacity"):
-            prefix = "protected/client/" if suite == "protected" else "capacity/capacity-"
-            self.write_identity(
-                prefix + "identity.json",
-                {
-                    "transport": "nginx-tls-unix",
-                    "nginx_sha256": sha256(b"nginx"),
-                    "config_sha256": sha256(self.inputs["config/protected.nginx.conf"]),
-                    "verifier_config_sha256": sha256(self.inputs["config/verifier.conf"]),
-                },
-            )
-            self.write_json(prefix + "completed.json", {"completed": True})
-
-        phase_records: list[dict[str, object]] = []
-        for phase_name in (*COMMON_PHASES, *SUITE_PHASES[suite]):
-            log_path = f"{phase_name}.log"
-            record: dict[str, object] = {"name": phase_name, "status": "passed", "log": log_path}
-            if phase_name in ("replay", "replay-again"):
-                record["output"] = f"{phase_name}.json"
-            phase_records.append(record)
-            self.write_bytes(log_path, b"phase output\n")
-        self.summary: dict[str, object] = {
-            "suite": suite,
-            "source_manifest_sha256": self.source_manifest_sha256,
-            "binary_sha256": self.binary_sha256,
-            "phases": phase_records,
-        }
+    def replace_manifest(self, data: bytes) -> None:
+        (self.files / "source-sha256.txt").write_bytes(data)
+        self.source_digest = sha256(data)
+        self.summary["source_manifest_sha256"] = self.source_digest
 
     def verify(self) -> None:
-        verify_assembled_data(self.artifacts, self.source_root, self.summary)
+        verify_assembled_data(self.files, self.source, self.summary)
 
-    def test_selected_work_accepts_complete_identity_and_post_retirement_completion(self) -> None:
-        for suite in SUITE_PHASES:
-            with self.subTest(suite=suite):
-                self.assembled(suite)
-                self.verify()
 
-        completions: tuple[tuple[Suite, str, str], ...] = (
-            ("client", "results.json", "client-completed.json"),
-            ("capacity", "capacity-0-byte.json", "capacity-completed.json"),
-            ("protected", "client/results.json", "client/completed.json"),
-        )
-        for suite, diagnostic_path, completion_path in completions:
-            with self.subTest(suite=suite, completion_path=completion_path):
-                self.assembled(suite)
-                self.write_bytes(
-                    f"{suite}/{diagnostic_path}",
-                    b"diagnostic file is not a second acceptance format",
-                )
-                self.verify()
+@pytest.mark.parametrize("suite", WORKLOAD_FILES)
+def test_only_matching_workload_and_retired_completion_qualify(
+    tmp_path: Path, suite: Suite
+) -> None:
+    run = Evidence(tmp_path, suite)
+    path, completion, diagnostic = (run.files / p for p in WORKLOAD_FILES[suite])
+    run.verify()
+    for field in ("binary_sha256", "source_manifest_sha256", "configuration_sha256"):
+        write(path, {**identity(run.source_digest, run.profile), field: "0" * 64})
+        with pytest.raises(ValueError, match="measurement"):
+            run.verify()
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        run.verify()
 
-                (self.artifacts / suite / completion_path).unlink()
-                with self.assertRaises(OSError):
-                    self.verify()
+    write(path, identity(run.source_digest, run.profile))
+    for diagnostics in (False, True):
+        if diagnostics:
+            diagnostic.write_bytes(b"not a second acceptance format")
+        write(completion, {"completed": True})
+        run.verify()
+        write(completion, {"completed": False})
+        with pytest.raises(ValueError, match="missing completion"):
+            run.verify()
+    completion.unlink()
+    with pytest.raises(FileNotFoundError):
+        run.verify()
 
-    def test_transport_alone_cannot_certify_other_work(self) -> None:
-        self.assembled("transport")
-        self.verify()
-        for suite in (None, "client", "protected", "capacity"):
-            self.summary["suite"] = suite
-            with self.subTest(suite=suite), self.assertRaisesRegex(ValueError, "inventory|unknown"):
-                self.verify()
 
-    def test_protected_runs_require_each_transport_case_on_the_same_inputs(self) -> None:
-        case = "test_verifier_loss_fails_closed_before_backend_access"
-        path = f"protected/transport/ProtectedAccessTests.{case}.json"
-        for suite in ("transport", "protected", "capacity"):
-            self.assembled(suite)
-            original = self.read_record(path)
-            for field in (
-                "test",
-                "kuna_sha256",
-                "config_sha256",
-                "verifier_config_sha256",
-                "proxy_sha256",
-            ):
-                self.write_json(path, {**original, field: "0" * 64})
-                with (
-                    self.subTest(suite=suite, field=field),
-                    self.assertRaisesRegex(ValueError, "transport"),
-                ):
-                    self.verify()
-            (self.artifacts / path).unlink()
-            with self.assertRaises(FileNotFoundError):
-                self.verify()
+@pytest.mark.parametrize("suite", ["transport", "protected", "capacity"])
+def test_transport_binds_every_case_to_the_same_inputs(tmp_path: Path, suite: Suite) -> None:
+    run = Evidence(tmp_path, suite)
+    run.verify()
+    case = "test_verifier_loss_fails_closed_before_backend_access"
+    path = run.files / f"protected/transport/ProtectedAccessTests.{case}.json"
+    original = object_record(json.loads(path.read_bytes()))
+    for field in ("test", "kuna_sha256", "config_sha256", "verifier_config_sha256", "proxy_sha256"):
+        write(path, {**original, field: "0" * 64})
+        with pytest.raises(ValueError, match="transport"):
+            run.verify()
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        run.verify()
 
-    def test_protected_work_must_use_the_verified_transport_profile(self) -> None:
-        self.assembled("protected")
-        self.check_transport_profile("protected/client/identity.json")
-        self.assembled("capacity")
-        self.check_transport_profile("capacity/capacity-identity.json")
 
-    def check_transport_profile(self, path: str) -> None:
-        profile = object_record(self.read_record(path)["configuration"])
-        for field in ("transport", "nginx_sha256", "config_sha256", "verifier_config_sha256"):
-            # Rehash the changed configuration so its own digest still passes.
-            changed = {**profile, field: "plain" if field == "transport" else sha256(b"other")}
-            missing = profile.copy()
-            del missing[field]
-            for configuration in (changed, missing):
-                with self.subTest(field=field, present=field in configuration):
-                    self.write_identity(path, configuration)
-                    with self.assertRaisesRegex(ValueError, "transport profile"):
-                        self.verify()
-
-    def test_protected_entrypoint_binds_its_own_identity(self) -> None:
-        self.assembled("protected")
-        client = self.artifacts / "protected/client"
-
-        identity = self.read_record("protected/client/identity.json")
-        for field in ("binary_sha256", "source_manifest_sha256"):
-            self.write_json("protected/client/identity.json", {**identity, field: "0" * 64})
-            with (
-                self.subTest(field=field),
-                self.assertRaisesRegex(ValueError, "source/binary identity"),
-            ):
-                self.verify()
-        self.write_json("protected/client/identity.json", identity)
-        (client / "identity.json").unlink()
-        with self.assertRaises(OSError):
-            self.verify()
-
-    def test_missing_failed_or_wrong_phase_selection_cannot_complete(self) -> None:
-        self.assembled("client")
-        original = deepcopy(self.summary)
-        phases = array(original["phases"])
-        corruptions: list[dict[str, object]] = [
-            {"suite": None},
-            {"phases": []},
-            {"phases": phases[:-1]},
-            {"phases": [*phases, phases[0]]},
-        ]
-        for changes in corruptions:
-            self.summary = {**original, **changes}
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                self.verify()
-        self.summary = deepcopy(original)
-        object_record(array(self.summary["phases"])[0])["status"] = "failed"
-        with self.assertRaisesRegex(ValueError, "incomplete phase"):
-            self.verify()
-        self.summary = original
-        (self.artifacts / "ci.log").unlink()
-        with self.assertRaises(OSError):
-            self.verify()
-
-    def test_paths_and_combined_selections_are_rejected(self) -> None:
-        self.assembled("client")
-        client = self.artifacts / "client"
-        client.rename(self.artifacts / "elsewhere")
-        client.symlink_to(self.artifacts / "elsewhere", target_is_directory=True)
-        with self.assertRaises(OSError):
-            self.verify()
-        for suite in ("../elsewhere", ["client", "capacity"]):
-            self.summary["suite"] = suite
-            with self.subTest(suite=suite), self.assertRaisesRegex(ValueError, "unknown suite"):
-                self.verify()
-
-    def test_protected_identity_rejects_a_link_above_the_client_directory(self) -> None:
-        self.assembled("protected")
-        protected = self.artifacts / "protected"
-        protected.rename(self.artifacts / "outside")
-        protected.symlink_to(self.artifacts / "outside", target_is_directory=True)
-        with self.assertRaises(OSError):
-            self.verify()
-
-    def test_source_bytes_inventory_and_binary_are_independent_of_labels(self) -> None:
-        self.assembled(None)
-        path = self.source_root / "tests/fixture.py"
-        original = path.read_bytes()
-        path.write_bytes(b"changed source")
-        with self.assertRaisesRegex(ValueError, "source contents differ"):
-            self.verify()
-        path.write_bytes(original)
-        extra = self.source_root / "tests/new.py"
-        extra.write_bytes(b"extra")
-        with self.assertRaisesRegex(ValueError, "inventory differs"):
-            self.verify()
-        extra.unlink()
-        path.unlink()
-        with self.assertRaisesRegex(ValueError, "inventory differs"):
-            self.verify()
-        path.write_bytes(original)
-        self.write_bytes("kuna", b"wrong executable")
-        with self.assertRaisesRegex(ValueError, "executable digest differs"):
-            self.verify()
-
-    def test_oversized_executable_and_manifest_fail_before_digest_checks(self) -> None:
-        self.assembled(None)
-        for name, limit_mib in (("kuna", 128), ("source-sha256.txt", 4)):
-            path = self.artifacts / name
-            original = path.read_bytes()
-            with path.open("wb") as stream:
-                stream.truncate(limit_mib * 1024**2 + 1)
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "exceeds byte bound"):
-                self.verify()
-            path.write_bytes(original)
-
-    def test_product_inputs_ignore_nonpackages_but_require_each_packages_source(self) -> None:
-        self.assembled(None)
-        crates = self.source_root / "crates"
-        (crates / ".DS_Store").touch()
-        scratch = crates / "scratch"
-        (scratch / "src").mkdir(parents=True)
-        (scratch / "src/lib.rs").touch()
-        self.verify()
-
-        (scratch / "Cargo.toml").touch()
-        with self.assertRaisesRegex(ValueError, "inventory differs"):
-            self.verify()
-        shutil.rmtree(scratch / "src")
-        with self.assertRaisesRegex(ValueError, "missing package source directory"):
-            self.verify()
-
-    def test_changed_guide_invalidates_the_run_but_not_the_replay(self) -> None:
-        self.assembled(None)
-        (self.source_root / "docs/configuration.md").write_text("Changed default\n")
-        with self.assertRaisesRegex(ValueError, r"source contents differ: docs/configuration\.md"):
-            self.verify()
-
-        manifest = source_manifest(self.source_root).encode()
-        self.write_bytes("source-sha256.txt", manifest)
-        self.summary["source_manifest_sha256"] = sha256(manifest)
-        self.verify()
-
-    def test_identifying_guides_does_not_follow_links_before_docs_check(self) -> None:
-        guide = self.source_root / "README.md"
-        guide.unlink()
-        guide.symlink_to(self.artifacts / "kuna")
-        with self.assertRaises(OSError):
-            source_manifest(self.source_root)
-
-    def test_clippy_policy_changes_invalidate_source_and_replay_identity(self) -> None:
-        self.assembled(None)
-        self.verify()
-
-        changed_policy = b"allow-unwrap-in-tests = false\n"
-        (self.source_root / "clippy.toml").write_bytes(changed_policy)
-        with self.assertRaisesRegex(ValueError, r"source contents differ: clippy\.toml"):
-            self.verify()
-
-        updated_inputs = {**self.inputs, "clippy.toml": changed_policy}
-        manifest = "".join(
-            f"{sha256(contents)}  {path}\n" for path, contents in sorted(updated_inputs.items())
-        ).encode()
-        self.write_bytes("source-sha256.txt", manifest)
-        self.summary["source_manifest_sha256"] = sha256(manifest)
-        with self.assertRaisesRegex(ValueError, "replay source identity differs"):
-            self.verify()
-
-    def test_rehashing_an_incomplete_manifest_does_not_hide_omitted_source(self) -> None:
-        self.assembled(None)
-        lines = (self.artifacts / "source-sha256.txt").read_bytes().splitlines(keepends=True)
-        for path in (
-            ".cargo/config.toml",
-            "clippy.toml",
-            "README.md",
-            "STYLE.md",
-            "docs/configuration.md",
-            "docs/testing/evidence.md",
-            "xtask/src/package/README.md.in",
+@pytest.mark.parametrize("suite", ["protected", "capacity"])
+def test_rehashing_cannot_hide_a_different_transport(tmp_path: Path, suite: Suite) -> None:
+    run = Evidence(tmp_path, suite)
+    for field in ("transport", "nginx_sha256", "config_sha256", "verifier_config_sha256"):
+        missing = run.profile.copy()
+        del missing[field]
+        for profile in (
+            missing,
+            {**missing, field: "plain" if field == "transport" else sha256(b"other")},
         ):
-            with self.subTest(path=path):
-                manifest = b"".join(
-                    line for line in lines if not line.endswith(f"  {path}\n".encode())
-                )
-                self.write_bytes("source-sha256.txt", manifest)
-                self.summary["source_manifest_sha256"] = sha256(manifest)
-                with self.assertRaisesRegex(ValueError, "inventory differs"):
-                    self.verify()
+            write(run.files / WORKLOAD_FILES[suite][0], identity(run.source_digest, profile))
+            with pytest.raises(ValueError, match="transport profile"):
+                run.verify()
 
-    def test_replay_semantics_remain_rust_owned_but_all_diagnostic_bytes_must_match(self) -> None:
-        self.assembled(None)
-        capture = deepcopy(self.replay)
-        capture.update(simulation={"producer_owned": [1, 2]}, debug={"producer_owned": True})
-        object_record(capture["bookmark"]).update(
-            config={"producer_owned": True}, scheduler_version=99
+
+def test_only_the_selected_phases_and_logs_qualify(tmp_path: Path) -> None:
+    run = Evidence(tmp_path, "transport")
+    for suite in (None, "client", "protected", "capacity", "../elsewhere", ["client", "capacity"]):
+        with pytest.raises(ValueError, match=r"inventory|unknown"):
+            verify_assembled_data(run.files, run.source, {**run.summary, "suite": suite})
+    phases = records(run.summary["phases"])
+    for invalid in ([], phases[:-1], [*phases, phases[0]]):
+        with pytest.raises(ValueError, match="inventory"):
+            verify_assembled_data(run.files, run.source, {**run.summary, "phases": invalid})
+    phases[0]["status"] = "failed"
+    with pytest.raises(ValueError, match="incomplete phase"):
+        run.verify()
+    phases[0]["status"] = "passed"
+    (run.files / "ci.log").unlink()
+    with pytest.raises(FileNotFoundError):
+        run.verify()
+
+
+@pytest.mark.parametrize("suite", ["client", "protected"])
+def test_workload_directory_cannot_be_a_link(tmp_path: Path, suite: Suite) -> None:
+    run = Evidence(tmp_path, suite)
+    directory = run.files / suite
+    directory.rename(tmp_path / "elsewhere")
+    directory.symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    with pytest.raises(OSError, match=suite):
+        run.verify()
+
+
+@pytest.mark.parametrize("name,limit_mib", [("kuna", 128), ("source-sha256.txt", 4)])
+def test_size_limit_precedes_digest_check(tmp_path: Path, name: str, limit_mib: int) -> None:
+    run = Evidence(tmp_path)
+    with (run.files / name).open("wb") as stream:
+        stream.truncate(limit_mib * 1024**2 + 1)
+    with pytest.raises(ValueError, match="exceeds byte bound"):
+        run.verify()
+
+
+def test_inventory_requires_packages_and_the_retained_executable(tmp_path: Path) -> None:
+    run = Evidence(tmp_path)
+    crates = run.source / "crates"
+    (crates / ".DS_Store").touch()
+    scratch = crates / "scratch"
+    (scratch / "src").mkdir(parents=True)
+    (scratch / "src/lib.rs").touch()
+    run.verify()
+    (scratch / "Cargo.toml").touch()
+    with pytest.raises(ValueError, match="inventory differs"):
+        run.verify()
+    shutil.rmtree(scratch / "src")
+    with pytest.raises(ValueError, match="missing package source directory"):
+        run.verify()
+    (scratch / "Cargo.toml").unlink()
+    replacement = b"wrong executable"
+    (run.files / "kuna").write_bytes(replacement)
+    with pytest.raises(ValueError, match="executable digest differs"):
+        run.verify()
+    (run.files / "binary-sha256.txt").write_text(f"{sha256(replacement)}  kuna\n")
+    with pytest.raises(ValueError, match="executable digest differs"):
+        run.verify()
+
+
+def test_rehashing_an_incomplete_manifest_cannot_hide_omissions(tmp_path: Path) -> None:
+    run = Evidence(tmp_path)
+    lines = manifest(run.source).splitlines(keepends=True)
+    for name in (
+        ".cargo/config.toml",
+        "clippy.toml",
+        "README.md",
+        "STYLE.md",
+        "docs/configuration.md",
+        "docs/testing/evidence.md",
+        "xtask/src/package/README.md.in",
+    ):
+        run.replace_manifest(
+            b"".join(line for line in lines if not line.endswith(f"  {name}\n".encode()))
         )
-        self.write_replays(capture)
-        self.verify()
-        capture["debug"] = {"producer_owned": False}
-        self.write_json("replay-again.json", capture)
-        with self.assertRaisesRegex(ValueError, "replay differs"):
-            self.verify()
-
-    def test_replay_requires_requested_parameters_and_build_identity(self) -> None:
-        self.assembled(None)
-        corruptions: list[tuple[tuple[str, ...], object]] = [
-            (("status",), "failed"),
-            (("status",), None),
-            (("bookmark",), []),
-            (("bookmark", "schema_version"), 1),
-            (("bookmark", "schema_version"), True),
-            (("bookmark", "source_sha256"), "d" * 64),
-            (("bookmark", "source_sha256"), "bad"),
-            (("bookmark", "compiler_version"), ""),
-            (("bookmark", "target"), ""),
-            (("bookmark", "seed"), 8),
-            (("bookmark", "seed"), "7"),
-            (("bookmark", "event_prefix"), 0),
-            (("bookmark", "event_prefix"), True),
-            (("bookmark", "debug_stage"), "slot_reused"),
-        ]
-        for keys, value in corruptions:
-            capture = deepcopy(self.replay)
-            parent = capture
-            for key in keys[:-1]:
-                parent = object_record(parent[key])
-            if value is None:
-                del parent[keys[-1]]
-            else:
-                parent[keys[-1]] = value
-            self.write_replays(capture)
-            with self.subTest(keys=keys, value=value), self.assertRaises((ValueError, KeyError)):
-                self.verify()
-        self.write_replays(self.replay)
-        self.verify()
-
-    def test_completion_and_measurement_identity_cannot_be_forged_by_labels(self) -> None:
-        corruptions: tuple[tuple[Suite, str, dict[str, object]], ...] = (
-            ("client", "client-completed.json", {"completed": False}),
-            ("client", "client-identity.json", {"configuration_sha256": "0" * 64}),
-            ("client", "client-identity.json", {"binary_sha256": "f" * 64}),
-            ("capacity", "capacity-completed.json", {"completed": False}),
-            ("capacity", "capacity-identity.json", {"binary_sha256": "f" * 64}),
-        )
-        for suite, name, fields in corruptions:
-            artifact_path = f"{suite}/{name}"
-            with self.subTest(artifact_path=artifact_path, fields=fields):
-                self.assembled(suite)
-                self.write_json(artifact_path, {**self.read_record(artifact_path), **fields})
-
-                with self.assertRaises(ValueError):
-                    self.verify()
+        with pytest.raises(ValueError, match="inventory differs"):
+            run.verify()
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_nested_python_inputs_cannot_appear_or_disappear(tmp_path: Path) -> None:
+    run = Evidence(tmp_path)
+    original = run.source / "tests/offline/test_evidence.py"
+    added = original.with_name("new.py")
+    added.touch()
+    with pytest.raises(ValueError, match="inventory differs"):
+        run.verify()
+    added.unlink()
+    run.verify()
+    original.unlink()
+    with pytest.raises(ValueError, match="inventory differs"):
+        run.verify()
+
+
+def test_manifest_binds_guides_and_tests_but_only_product_changes_break_replay(
+    tmp_path: Path,
+) -> None:
+    run = Evidence(tmp_path)
+    run.verify()
+    for name in ("docs/configuration.md", "tests/fixture.py", "clippy.toml"):
+        (run.source / name).write_bytes(b"edited")
+        with pytest.raises(ValueError, match="source contents differ"):
+            run.verify()
+        run.replace_manifest(manifest(run.source))
+        if name == "clippy.toml":
+            with pytest.raises(ValueError, match="replay source identity differs"):
+                run.verify()
+        else:
+            run.verify()
+    guide = run.source / "README.md"
+    guide.unlink()
+    guide.symlink_to(run.files / "kuna")
+    with pytest.raises(OSError, match=r"README\.md"):
+        source_manifest(run.source)
+
+
+def test_replay_binds_request_and_build_but_not_debug_layout(tmp_path: Path) -> None:
+    run = Evidence(tmp_path)
+    capture = replay()
+    capture.update(simulation={"producer_owned": [1, 2]}, debug={"producer_owned": True})
+    bookmark = object_record(capture["bookmark"])
+    bookmark.update(config={"producer_owned": True}, scheduler_version=99)
+    first, second = run.files / "replay.json", run.files / "replay-again.json"
+    write(first, capture)
+    write(second, capture)
+    run.verify()
+    write(second, {**capture, "debug": {"producer_owned": False}})
+    with pytest.raises(ValueError, match="replay differs"):
+        run.verify()
+
+    for field, value in (
+        ("schema_version", 1),
+        ("schema_version", True),
+        ("source_sha256", "d" * 64),
+        ("source_sha256", "bad"),
+        ("compiler_version", ""),
+        ("target", ""),
+        ("seed", 8),
+        ("seed", "7"),
+        ("event_prefix", 0),
+        ("event_prefix", True),
+        ("debug_stage", "slot_reused"),
+    ):
+        invalid = {**capture, "bookmark": {**bookmark, field: value}}
+        write(first, invalid)
+        write(second, invalid)
+        with pytest.raises(ValueError, match=r"replay|SHA-256"):
+            run.verify()
+    broken: list[dict[str, object]] = [{"status": "failed"}, {"bookmark": []}]
+    for fields in broken:
+        write(first, {**capture, **fields})
+        write(second, {**capture, **fields})
+        with pytest.raises(ValueError, match=r"failed replay|expected JSON object"):
+            run.verify()
+    del capture["status"]
+    write(first, capture)
+    write(second, capture)
+    with pytest.raises(KeyError, match="status"):
+        run.verify()

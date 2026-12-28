@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Literal
 
-from kuna_tooling.resources import retire_thread
+from kuna_tooling.resources import FixtureResources, retire_thread
 
 Mode = Literal["stall_headers", "lost_reply", "short_get", "cancel", "echo", "write_stall"]
 
@@ -60,10 +60,8 @@ def forward_request(
 class Upstream:
     """Record bounded framing facts and join the sole serving thread before releasing storage."""
 
-    def __init__(self, mode: Mode, *, unix_socket: Path) -> None:
+    def __init__(self, resources: FixtureResources, mode: Mode, *, unix_socket: Path) -> None:
         self.mode = mode
-        self.unix_socket = unix_socket
-        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.stop = threading.Event()
         self.started = threading.Event()
         self.cancelled = threading.Event()
@@ -74,24 +72,21 @@ class Upstream:
         self.received_body_bytes = 0
         self.close_seconds: float | None = None
         self.error: BaseException | None = None
-        self.thread = threading.Thread(target=self.serve)
-        self._start_issued = False
+        self.thread = threading.Thread(target=self._serve)
+        self.listener = socket.socket(socket.AF_UNIX)
         try:
             self.listener.bind(str(unix_socket))
             self.listener.listen()
             self.listener.settimeout(0.1)
+            resources.callback(self.close)
         except BaseException:
             self.listener.close()
             raise
 
-    def start(self) -> None:
-        """Issue serving only after the caller owns close, including an interrupted start."""
-        if self._start_issued:
-            raise RuntimeError("upstream serving start is already owned")
-        self._start_issued = True
+        # An interrupted start still owes a join. An unconfirmed join retains the root.
         self.thread.start()
 
-    def serve(self) -> None:
+    def _serve(self) -> None:
         try:
             while not self.stop.is_set():
                 try:
@@ -110,15 +105,13 @@ class Upstream:
                         request_prefix += part
 
                     request_head, _, initial_body = request_prefix.partition(b"\r\n\r\n")
-                    lower_head = request_head.lower()
-                    self.has_authorization |= any(
-                        header in lower_head
-                        for header in (b"\r\nauthorization:", b"\r\nproxy-authorization:")
-                    )
-                    self.has_accept_encoding |= b"\r\naccept-encoding:" in lower_head
                     for line in request_head.split(b"\r\n")[1:]:
-                        name, _, value = line.partition(b":")
-                        if name.lower() == b"content-length":
+                        name, _, value = line.lower().partition(b":")
+                        if name in (b"authorization", b"proxy-authorization"):
+                            self.has_authorization = True
+                        elif name == b"accept-encoding":
+                            self.has_accept_encoding = True
+                        elif name == b"content-length":
                             self.declared_body_bytes = int(value)
                     self.received_body_bytes = len(initial_body)
 
@@ -184,8 +177,7 @@ class Upstream:
     def close(self) -> None:
         self.stop.set()
         try:
-            if self._start_issued:
-                retire_thread(self.thread, timeout_seconds=5)
+            retire_thread(self.thread, timeout_seconds=5)
         finally:
             self.listener.close()
         if self.error is not None:

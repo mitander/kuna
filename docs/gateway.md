@@ -7,7 +7,7 @@ a password check from delaying other requests on the same worker.
 In this checkout, one nginx process forwards requests and a second checks credentials. Both run
 under the same unprivileged account, but each has its own event loop.
 
-```text diagram
+```text
 cache TLS      → data.sock     → cache operations
 operator TLS   → operator.sock → inspection
 both listeners → check.sock    → verifier (decision only)

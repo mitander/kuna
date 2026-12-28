@@ -158,7 +158,7 @@ checks the envelope's digest and length against the pinned metadata and hashes t
 including an empty body, before sending HTTP 200. For a body with two chunks, A and B, the server
 finishes hashing B and sends the response headers before it reads A again.
 
-```text diagram
+```text
 Pass 1                             Headers    Pass 2
 hash A → hash B → digest matches → send 200 → read A → send A → read B → send B
 ```
@@ -267,7 +267,7 @@ The HTTP driver and the simulator each use their own instance of Engine to chang
 sends jobs to disk workers. The simulator runs the same jobs against a model of the disk. In both
 cases Engine applies the completion.
 
-```text diagram
+```text
 HTTP driver → Engine → Core
 simulator   → Engine → Core
 ```
@@ -316,7 +316,7 @@ A fence blocks conflicting operations on one key. Engine claims the fence when i
 before the driver submits it. Here a GET arrives before the rename. Even after the worker reports
 success, the GET waits for Engine to **apply the result** and update the index.
 
-```text diagram
+```text
       job prepared     file renamed    result reported   result applied
 Fence       ╰─ held ─────────┴────────────────┴─────────────────╯ → released
 GET              wait ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄╯ → can open

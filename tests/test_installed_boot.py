@@ -5,18 +5,18 @@ import grp
 import json
 import os
 import pwd
-import shutil
 import socket
 import ssl
 import stat
 import struct
-import subprocess
 import time
 from pathlib import Path
 
 import test_access_permissions as access
 import test_installed_package as installed
 
+OBSERVER = Path("/opt/kuna-package-check/test_installed_boot.py")
+RETIREMENT_UNIT = "kuna-trial-retirement.service"
 PREPARER = "kuna-prepare.service"
 DROP_IN = Path("kuna.service.d/boot.conf")
 STATE = Path("/var/lib/kuna-boot-trial")
@@ -35,12 +35,16 @@ def save(path: Path, value: object) -> None:
         output.write("\n")
 
 
-def record(path: Path) -> dict[str, str]:
+def _saved_record(path: Path) -> dict[object, object]:
     value: object = json.loads(path.read_bytes())
     if not access.is_record(value):
         raise ValueError("expected a saved record")
+    return value
+
+
+def record(path: Path) -> dict[str, str]:
     fields: dict[str, str] = {}
-    for key, item in value.items():
+    for key, item in _saved_record(path).items():
         if not isinstance(key, str) or not isinstance(item, str):
             raise ValueError("invalid saved field")
         fields[key] = item
@@ -99,60 +103,40 @@ def prepare(archive: Path, expected: str) -> None:
     installed.preflight(archive, expected)
     source = Path(__file__).resolve()
     access.require(
-        source == Path("/opt/kuna-package-check/test_installed_boot.py")
-        and source.stat().st_uid == 0
-        and not source.stat().st_mode & 0o022,
+        source == OBSERVER and source.stat().st_uid == 0 and not source.stat().st_mode & 0o022,
         "trusted boot observer required",
     )
-    for name in (PREPARER, "kuna-trial-retirement.service", *installed.UNITS):
-        access.require(
-            not installed.command(
-                ["systemctl", "show", "-p", "FragmentPath", "--value", name], check=False
-            ).strip()
-            and not os.path.lexists(installed.UNIT_DIRECTORY / name),
-            "existing unit",
-        )
-        details = installed.command(
-            ["systemctl", "show", "-p", "DropInPaths", "--value", name], check=False
-        )
-        access.require(not details.strip(), "existing drop-ins")
-        access.require(
-            not os.path.lexists(installed.UNIT_DIRECTORY / (name + ".d")), "existing drop-in path"
-        )
-    access.require(
-        installed.command(["systemctl", "is-enabled", "nginx.service"], check=False).strip()
-        == b"masked",
-        "mask vendor nginx before boot",
-    )
-    access.require(Path("/sys/fs/cgroup/cgroup.controllers").is_file(), "cgroup v2 required")
-    installed.command(["getfacl", "--version"])
-    installed.command(["setfacl", "--version"])
+    for name in (PREPARER, RETIREMENT_UNIT, *installed.UNITS):
+        installed.require_unused_unit_path(name)
+        installed.require_unused_unit_path(name, drop_in=True)
+    vendor = installed.command(["systemctl", "is-enabled", "nginx.service"], check=False)
+    access.require(vendor.strip() == b"masked", "mask vendor nginx before boot")
+    access.require((installed.CGROUP_ROOT / "cgroup.controllers").is_file(), "cgroup v2 required")
+    for tool in ("getfacl", "setfacl"):
+        installed.command([tool, "--version"])
+
     STATE.mkdir(mode=0o700)
-    private_archive = STATE / "input.tar.gz"
-    shutil.copyfile(archive, private_archive)
-    installed.check_archive(private_archive, expected)
-    trial = installed.InstalledTrial(private_archive, expected, STATE)
+    trial = installed.stage_trial(archive, expected, STATE)
     trial.provision()
     for name in installed.UNITS:
-        access.require(
-            installed.command(["systemctl", "is-enabled", name], check=False).strip()
-            == (b"static" if name == "kuna-verifier.service" else b"disabled"),
-            "manual units already enabled",
-        )
+        status = installed.command(["systemctl", "is-enabled", name], check=False)
+        expected_status = b"static" if name == installed.VERIFIER else b"disabled"
+        access.require(status.strip() == expected_status, "manual units already enabled")
     trial.check_access()
     save(STATE / "credentials.private", trial.credentials)
+
     for relative in (Path(PREPARER), DROP_IN):
         install_new(relative, (trial.release / "source/config" / relative).read_bytes())
     installed.command(["systemctl", "daemon-reload"])
     installed.command(["systemd-analyze", "verify", PREPARER, *installed.UNITS])
-    installed.command(["systemctl", "enable", PREPARER, installed.UNITS[0]])
+    installed.command(["systemctl", "enable", PREPARER, installed.GATEWAY])
     save(STATE / "identities.json", identities(trial))
     save(STATE / "prepared.json", {"boot_id": boot_id(), **trial.observations})
 
 
 def require_new_boot(receipt: str) -> None:
-    previous: object = json.loads((STATE / receipt).read_bytes())
-    if not access.is_record(previous) or not isinstance(previous.get("boot_id"), str):
+    previous = _saved_record(STATE / receipt)
+    if not isinstance(previous.get("boot_id"), str):
         raise ValueError("missing previous boot identity")
     access.require(previous["boot_id"] != boot_id(), "same kernel boot")
 
@@ -203,12 +187,8 @@ def observe(trial: installed.InstalledTrial) -> None:
 
 def gateway_refused() -> None:
     installed.command(["systemctl", "reset-failed", *installed.UNITS])
-    result = subprocess.run(
-        ["systemctl", "start", installed.UNITS[0]], capture_output=True, timeout=30
-    )
-    access.require(result.returncode != 0, "gateway start succeeded")
-    for name in installed.UNITS:
-        installed.retired(name)
+    installed.require_gateway_refusal()
+    installed.retired(installed.BACKEND)
     for port in (installed.DATA_PORT, installed.OPERATOR_PORT):
         with socket.socket() as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -242,17 +222,11 @@ def endpoint_receipt() -> dict[str, object]:
 
 
 def check_refusals() -> None:
-    observed: object = json.loads((STATE / "boot-observed.json").read_bytes())
-    access.require(
-        access.is_record(observed) and observed.get("boot_id") == boot_id(),
-        "observe this successful boot first",
-    )
+    observed = _saved_record(STATE / "boot-observed.json")
+    access.require(observed.get("boot_id") == boot_id(), "observe this successful boot first")
     runtime = installed.RUNTIME
     live = endpoint_receipt()
-    access.require(
-        access.is_record(observed) and observed.get("runtime") == live,
-        "runtime changed since boot observation",
-    )
+    access.require(observed.get("runtime") == live, "runtime changed since boot observation")
     installed.stop()
     access.require(snapshot(runtime) == live, "runtime changed before clearing retired endpoints")
     for name in NAMES:
@@ -265,14 +239,14 @@ def check_refusals() -> None:
 
     def refused(label: str, expected_message: str) -> None:
         before = snapshot(runtime)
-        previous = installed.unit_state("kuna.service")["InvocationID"]
+        previous = installed.unit_state(installed.BACKEND)["InvocationID"]
         gateway_refused()
         access.require(
             installed.unit_state(PREPARER)["ActiveState"] == "active", "preparer not active"
         )
         invocation = installed.require_start_refusal(
-            "kuna.service",
-            installed.unit_state("kuna.service"),
+            installed.BACKEND,
+            installed.unit_state(installed.BACKEND),
             previous=previous,
             uid=uid,
             expected_message=expected_message,
@@ -341,7 +315,7 @@ def check_refusals() -> None:
 def retirement_control() -> None:
     # This test-only unit deliberately leaves a bounded child in its cgroup when its
     # main process stops. Never apply KillMode=process to either installed service.
-    name = "kuna-trial-retirement.service"
+    name = RETIREMENT_UNIT
     install_new(
         Path(name),
         b"[Service]\nType=exec\nKillMode=process\nExecStart=/bin/sh -c 'sleep 30 & wait'\n",
@@ -349,7 +323,7 @@ def retirement_control() -> None:
     installed.command(["systemctl", "daemon-reload"])
     installed.command(["systemctl", "start", name])
     state = installed.unit_state(name)
-    directory = Path("/sys/fs/cgroup") / state["ControlGroup"].lstrip("/")
+    directory = installed.CGROUP_ROOT / state["ControlGroup"].lstrip("/")
     deadline = time.monotonic() + 5
     while len((directory / "cgroup.procs").read_text().split()) < 2:
         access.require(time.monotonic() < deadline, "retirement fixture child not observed")
@@ -386,10 +360,7 @@ def arm_conflict() -> None:
     # The fixture runs in the next boot before the first production mkdir. It records
     # the sentinel and directory inodes while they still exist on that boot's /run.
     source = Path(__file__).resolve()
-    access.require(
-        source == Path("/opt/kuna-package-check/test_installed_boot.py"),
-        "install the observer at the documented path",
-    )
+    access.require(source == OBSERVER, "install the observer at the documented path")
     install_new(
         FIXTURE,
         f"[Service]\nReadWritePaths={STATE}\nExecStartPre=/usr/bin/python3 -EB {source} seed-conflict\n".encode(),
@@ -408,18 +379,13 @@ def seed_conflict() -> None:
 
 
 def observe_conflict() -> None:
-    before: object = json.loads((STATE / "conflict-before.json").read_bytes())
-    refusals: object = json.loads((STATE / "refusals.json").read_bytes())
+    before = _saved_record(STATE / "conflict-before.json")
+    refusals = _saved_record(STATE / "refusals.json")
     access.require(
-        access.is_record(before)
-        and before.get("boot_id") == boot_id()
-        and before.get("runtime") == snapshot(installed.RUNTIME),
+        before.get("boot_id") == boot_id() and before.get("runtime") == snapshot(installed.RUNTIME),
         "preparation changed conflict",
     )
-    access.require(
-        access.is_record(refusals) and refusals.get("store") == snapshot(installed.STORE),
-        "failed boot changed store",
-    )
+    access.require(refusals.get("store") == snapshot(installed.STORE), "failed boot changed store")
     state = installed.retired(PREPARER)
     access.require(
         state["ActiveState"] == "failed" and state["ExecMainStatus"] != "0", "preparer did not fail"
@@ -438,7 +404,7 @@ def main() -> None:
     args = parser.parse_args()
     access.require(os.geteuid() == 0, "authorized guest root required")
     os.umask(0o077)
-    expected = Path("/etc/kuna-package-qualification").read_text().strip()
+    expected = installed.MARKER.read_text().strip()
     if args.phase != "seed-conflict":
         access.require(
             os.environ.get("KUNA_ISOLATED_PACKAGE_TEST") == "1", "explicit guest opt-in required"

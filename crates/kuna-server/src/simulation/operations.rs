@@ -4,6 +4,8 @@
 
 use std::io::{self, Write as _};
 
+#[cfg(test)]
+use kuna_core::Failure;
 use kuna_core::{Digest, EntryId, EntryState, Key, UploadId};
 use kuna_engine::{
     AppliedSetup, AppliedWrite, CleanupCompletion, Engine, Job, Limits, PrivateFile,
@@ -11,7 +13,9 @@ use kuna_engine::{
     inspection::EngineSnapshot,
 };
 #[cfg(test)]
-use kuna_engine::{Closing, OpenResult, PinnedRead};
+use kuna_engine::{
+    Closing, OpenResult, OperationError, PinnedRead, ReadJob, inspection::NamespaceOwner,
+};
 
 use super::{EXPECTED_ENVELOPE_BYTES, Error, MODEL_ENGINE_LIMITS, ModelFile, require};
 
@@ -87,20 +91,6 @@ pub(super) fn audit_core_records(state: &Engine) -> Result<(), Error> {
         reserved_bytes + stored_bytes <= observed.disk_bytes_max,
         "configured byte bound",
     )
-}
-
-#[cfg(test)]
-fn check_credits(capture: &EngineSnapshot, expected: [usize; 4]) -> Result<(), Error> {
-    check_credits_with_lifecycles(capture, expected, [0; 4], MODEL_ENGINE_LIMITS)
-}
-
-#[cfg(test)]
-fn check_owned_credits(
-    capture: &EngineSnapshot,
-    writes: [usize; 4],
-    lifecycle: [usize; 4],
-) -> Result<(), Error> {
-    check_credits_with_lifecycles(capture, writes, lifecycle, MODEL_ENGINE_LIMITS)
 }
 
 /// Checks credits and buffers against driver-owned work, not the captured counters.
@@ -372,6 +362,139 @@ pub(super) fn finish_publication(
     )
 }
 
+// Published SHA-256 vector for `abc`, independent of both the writer and the verifier.
+#[cfg(test)]
+pub(super) const ABC_DIGEST: Digest = [
+    0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+    0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+];
+
+#[cfg(test)]
+pub(super) const TRANSFER_PRESSURE: [(Limits, OperationError); 2] = [
+    (
+        Limits { operations_max: 1, buffers_max: 1 },
+        OperationError::OperationsFull,
+    ),
+    (
+        Limits { operations_max: 2, buffers_max: 1 },
+        OperationError::BuffersFull,
+    ),
+];
+
+#[cfg(test)]
+pub(super) fn check_conflicts(
+    capture: &EngineSnapshot,
+    expected: &[NamespaceOwner],
+) -> Result<(), Error> {
+    require(
+        capture.namespace_owners.iter().flatten().count() == expected.len()
+            && expected
+                .iter()
+                .all(|owner| capture.namespace_owners.contains(&Some(*owner))),
+        "key-local conflict owners",
+    )
+}
+
+#[cfg(test)]
+pub(super) fn assert_open_conflict(state: &mut Engine, key: Key) {
+    assert_eq!(
+        state.prepare_read::<ModelFile>(key).err(),
+        Some(OperationError::Core(Failure::Busy))
+    );
+    assert_eq!(state.begin_upload(key, 1), Err(Failure::Busy));
+}
+
+// Fixed histories expect four credits and buffers, independently of the configured pool sizes.
+#[cfg(test)]
+const EXPECTED_LIMITS: Limits = Limits { operations_max: 4, buffers_max: 4 };
+
+#[cfg(test)]
+pub(super) fn check_transfers(capture: &EngineSnapshot, phases: [usize; 4]) -> Result<(), Error> {
+    check_credits_with_lifecycles(capture, phases, [0; 4], EXPECTED_LIMITS)?;
+    check_conflicts(capture, &[])
+}
+
+#[cfg(test)]
+pub(super) fn check_unapplied_transfer(state: &Engine) {
+    check_transfers(&state.operations(), [0, 0, 0, 1]).unwrap();
+
+    // Releasing both resources conserves the totals but contradicts the held completion.
+    let mut capture = state.operations();
+    capture.available += 1;
+    capture.awaiting_application -= 1;
+    capture.buffers_available += 1;
+    assert!(matches!(
+        check_transfers(&capture, [0, 0, 0, 1]),
+        Err(Error::Check("operation credit owners"))
+    ));
+}
+
+#[cfg(test)]
+pub(super) fn check_lifecycle(
+    capture: &EngineSnapshot,
+    phases: [usize; 4],
+    owners: &[NamespaceOwner],
+) -> Result<(), Error> {
+    check_credits_with_lifecycles(capture, [0; 4], phases, EXPECTED_LIMITS)?;
+    check_conflicts(capture, owners)
+}
+
+#[cfg(test)]
+pub(super) fn charges(state: &Engine) -> (u64, u64) {
+    let core = state.inspect(0);
+    (core.reserved_bytes, core.stored_bytes)
+}
+
+#[cfg(test)]
+pub(super) fn reject_job<P>(state: &mut Engine, job: Job<P>) -> Job<P> {
+    let (error, returned) = state
+        .submit(job, Submission::Rejected)
+        .unwrap_err()
+        .into_parts();
+    assert_eq!(error, OperationError::Submission);
+    returned
+}
+
+#[cfg(test)]
+pub(super) fn start_job<P>(state: &mut Engine, job: Job<P>) -> Job<P> {
+    let job = submit_job(state, job).unwrap();
+    state.executing(job.id()).unwrap();
+    job
+}
+
+#[cfg(test)]
+pub(super) fn prepare_open(state: &mut Engine, key: Key) -> ReadJob<ModelFile> {
+    state.prepare_read(key).unwrap().unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn assert_read_miss(state: &mut Engine, key: Key) {
+    assert!(state.prepare_read::<ModelFile>(key).unwrap().is_none());
+}
+
+#[cfg(test)]
+pub(super) fn empty_private() -> PrivateFile<ModelFile> {
+    PrivateFile::new(ModelFile::new(Vec::new()))
+}
+
+#[cfg(test)]
+pub(super) fn write_upload(
+    state: &mut Engine,
+    key: Key,
+    body: &[u8],
+) -> (UploadId, PrivateFile<ModelFile>) {
+    let upload = state.begin_upload(key, body.len() as u64).unwrap();
+    let private = setup(state, upload).unwrap();
+    let job = state.prepare_write(upload, private, body).unwrap();
+    let job = start_job(state, job);
+    let completion = job.execute(|file, bytes| file.write(bytes));
+    state.finished(completion.receipt()).unwrap();
+    let applied = state.apply_write(completion).unwrap();
+    assert!(applied.delivered);
+    assert_eq!(applied.outcome.written_bytes(), body.len());
+    (upload, applied.private)
+}
+
 /// Applies an open with an empty modeled descriptor on a hit. The caller must settle the pin.
 #[cfg(test)]
 pub(super) fn open_model_read(
@@ -427,6 +550,19 @@ pub(super) fn publish(
 }
 
 #[cfg(test)]
+fn write_chunk(
+    state: &mut Engine,
+    upload: UploadId,
+    private: PrivateFile<ModelFile>,
+    bytes: &[u8],
+) -> Result<PrivateFile<ModelFile>, Error> {
+    let job = issue_write(state, upload, private, bytes, 0)?;
+    let applied = complete_write(state, job, false, 0)?;
+    require(applied.delivered, "complete write accepted")?;
+    Ok(applied.private)
+}
+
+#[cfg(test)]
 fn publish_reserved(
     state: &mut Engine,
     upload: UploadId,
@@ -439,11 +575,7 @@ fn publish_reserved(
     loop {
         let count_bytes = usize::try_from((body_bytes - written_bytes).min(buffer.len() as u64))
             .expect("chunk length is bounded by the usize buffer capacity");
-        let job = issue_write(state, upload, private, &buffer[..count_bytes], 0)?;
-        let AppliedWrite { private: returned, delivered, .. } =
-            complete_write(state, job, false, 0)?;
-        require(delivered, "complete write accepted")?;
-        private = returned;
+        private = write_chunk(state, upload, private, &buffer[..count_bytes])?;
         written_bytes += count_bytes as u64;
         if written_bytes == body_bytes {
             break;
@@ -459,8 +591,8 @@ mod tests {
     use std::collections::BTreeSet;
     use std::io;
 
-    use kuna_core::{Config, Failure};
-    use kuna_engine::{AdmissionProgress, AdmissionStart, Limits, OperationError, WriteFailure};
+    use kuna_core::Config;
+    use kuna_engine::{AdmissionProgress, AdmissionStart, WriteFailure};
 
     use super::*;
     use crate::simulation::{MODEL_CONFIG, MODEL_ENGINE_LIMITS};
@@ -482,19 +614,14 @@ mod tests {
     ) {
         let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
         let upload = state.begin_upload(key_for(0), 4).unwrap();
-        let private = PrivateFile::new(io::Cursor::new(Vec::new()));
+        let private = empty_private();
         let job = state.prepare_write(upload, private, b"abcd").unwrap();
-        check_credits(&state.operations(), [1, 0, 0, 0]).unwrap();
-        let (error, returned) = state
-            .submit(job, Submission::Rejected)
-            .err()
-            .unwrap()
-            .into_parts();
-        assert_eq!(error, OperationError::Submission);
-        check_credits(&state.operations(), [1, 0, 0, 0]).unwrap();
+        check_transfers(&state.operations(), [1, 0, 0, 0]).unwrap();
+        let returned = reject_job(&mut state, job);
+        check_transfers(&state.operations(), [1, 0, 0, 0]).unwrap();
         let private = state.rollback_write(returned).unwrap();
         assert!(private.file().get_ref().is_empty());
-        check_credits(&state.operations(), [0; 4]).unwrap();
+        check_transfers(&state.operations(), [0; 4]).unwrap();
 
         let mut request_buffer = *b"abcd";
         let job = state
@@ -508,7 +635,7 @@ mod tests {
                 Submission::Accepted
             })
             .unwrap();
-        check_credits(&state.operations(), [0, 1, 0, 0]).unwrap();
+        check_transfers(&state.operations(), [0, 1, 0, 0]).unwrap();
         state.executing(operation).unwrap();
         let mut calls = 0;
         let completion = queued.unwrap().execute(|file, bytes| {
@@ -530,40 +657,21 @@ mod tests {
         assert_eq!(state.inspect(0).reserved_bytes, 52);
         let (error, completion) = state.apply_write(completion).err().unwrap().into_parts();
         assert_eq!(error, OperationError::State);
-        check_credits(&state.operations(), [0, 0, 1, 0]).unwrap();
+        check_transfers(&state.operations(), [0, 0, 1, 0]).unwrap();
         let receipt = completion.receipt();
         assert!(state.finished(receipt).unwrap());
         assert!(!state.finished(receipt).unwrap());
-        check_credits(&state.operations(), [0, 0, 0, 1]).unwrap();
-
-        // This forged view conserves both totals, but contradicts the unapplied completion held here.
-        let mut premature = state.operations();
-        premature.available += 1;
-        premature.awaiting_application -= 1;
-        premature.buffers_available += 1;
-        assert!(matches!(
-            check_credits(&premature, [0, 0, 0, 1]),
-            Err(Error::Check("operation credit owners"))
-        ));
+        check_unapplied_transfer(&state);
 
         let AppliedWrite { private, outcome, delivered } = state.apply_write(completion).unwrap();
         assert!(delivered);
         assert_eq!(outcome.written_bytes(), 3);
         assert_eq!(outcome.failure(), Some(expected_failure));
         assert_eq!(private.file().get_ref(), b"abc");
-
-        // Published SHA-256 test vector, independent of the executor's hashing procedure.
-        assert_eq!(
-            private.digest(),
-            [
-                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
-                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
-                0xf2, 0x00, 0x15, 0xad,
-            ]
-        );
+        assert_eq!(private.digest(), ABC_DIGEST);
         assert_eq!(state.upload(upload).unwrap().written_bytes(), 3);
         assert!(!state.finished(receipt).unwrap());
-        check_credits(&state.operations(), [0; 4]).unwrap();
+        check_transfers(&state.operations(), [0; 4]).unwrap();
         drop(private);
         let garbage = state.cancel_upload(upload).unwrap();
         assert_eq!(state.inspect(0).stored_bytes, 52);
@@ -571,8 +679,16 @@ mod tests {
         assert_eq!(state.inspect(0).stored_bytes, 0);
         publish(&mut state, key_for(0), 4, digest_for(1)).unwrap();
         assert_eq!(state.inspect(0).stored_bytes, 52);
-        check_credits(&state.operations(), [0; 4]).unwrap();
+        check_transfers(&state.operations(), [0; 4]).unwrap();
         audit_core_records(&state).unwrap();
+    }
+
+    fn assert_cleanup_blocked(state: &mut Engine, entry: EntryId) {
+        assert!(!state.can_cleanup(entry));
+        assert_eq!(
+            state.prepare_cleanup(entry).err(),
+            Some(OperationError::State)
+        );
     }
 
     #[test]
@@ -581,23 +697,12 @@ mod tests {
         config.uploads_max = 1;
         let mut state = Engine::new(config, MODEL_ENGINE_LIMITS).unwrap();
         let old = state.begin_upload(key_for(0), 4).unwrap();
-        let pending = issue_write(
-            &mut state,
-            old,
-            PrivateFile::new(ModelFile::new(Vec::new())),
-            b"body",
-            0,
-        )
-        .unwrap();
+        let pending = issue_write(&mut state, old, empty_private(), b"body", 0).unwrap();
         let entry = state.cancel_upload(old).unwrap();
         let replacement = state.begin_upload(key_for(1), 4).unwrap();
         assert_eq!(old.slot(), replacement.slot());
         assert_ne!(old.generation(), replacement.generation());
-        assert!(!state.can_cleanup(entry));
-        assert_eq!(
-            state.prepare_cleanup(entry).err(),
-            Some(OperationError::State)
-        );
+        assert_cleanup_blocked(&mut state, entry);
         let AppliedWrite { private: returned, delivered, .. } =
             complete_write(&mut state, pending, false, 0).unwrap();
         assert!(!delivered);
@@ -605,36 +710,16 @@ mod tests {
         assert_eq!(state.inspect(0).stored_bytes, 52);
         drop(returned);
         cleanup(&mut state, entry).unwrap();
-        let next = issue_write(
-            &mut state,
-            replacement,
-            PrivateFile::new(ModelFile::new(Vec::new())),
-            b"next",
-            0,
-        )
-        .unwrap();
-        let AppliedWrite { private: returned, delivered, .. } =
-            complete_write(&mut state, next, false, 0).unwrap();
-        assert!(delivered);
+        let returned = write_chunk(&mut state, replacement, empty_private(), b"next").unwrap();
         state.seal(replacement, digest_for(2)).unwrap();
         finish_publication(&mut state, replacement, returned).unwrap();
-        assert_eq!(state.inspect(0).reserved_bytes, 0);
-        assert_eq!(state.inspect(0).stored_bytes, 52);
-        check_credits(&state.operations(), [0; 4]).unwrap();
+        assert_eq!(charges(&state), (0, 52));
+        check_transfers(&state.operations(), [0; 4]).unwrap();
     }
 
     #[test]
     fn sim_private_write_credit_and_buffer_exhaustion_return_resources() {
-        for (limits, expected) in [
-            (
-                Limits { operations_max: 1, buffers_max: 1 },
-                OperationError::OperationsFull,
-            ),
-            (
-                Limits { operations_max: 2, buffers_max: 1 },
-                OperationError::BuffersFull,
-            ),
-        ] {
+        for (limits, expected) in TRANSFER_PRESSURE {
             let mut state = Engine::new(MODEL_CONFIG, limits).unwrap();
             let first = state.begin_upload(key_for(0), 1).unwrap();
             let second = state.begin_upload(key_for(1), 1).unwrap();
@@ -671,29 +756,20 @@ mod tests {
 
             let upload = state.begin_upload(key_for(0), 4).unwrap();
             let private = setup(&mut state, upload).unwrap();
-            let job = issue_write(&mut state, upload, private, b"next", 0).unwrap();
-            let AppliedWrite { private, delivered, .. } =
-                complete_write(&mut state, job, false, 0).unwrap();
-            assert!(delivered);
+            let private = write_chunk(&mut state, upload, private, b"next").unwrap();
             state.seal(upload, digest_for(2)).unwrap();
 
             let job = state.prepare_publication(upload, private).unwrap();
-            check_owned_credits(&state.operations(), [0; 4], [1, 0, 0, 0]).unwrap();
-            let (_, rejected) = state
-                .submit(job, Submission::Rejected)
-                .unwrap_err()
-                .into_parts();
+            let owners = [NamespaceOwner::Publication(job.id())];
+            check_lifecycle(&state.operations(), [1, 0, 0, 0], &owners).unwrap();
+            let rejected = reject_job(&mut state, job);
             let private = state.rollback_publication(rejected).unwrap();
-            assert!(
-                state
-                    .prepare_read::<ModelFile>(key_for(1))
-                    .unwrap()
-                    .is_none()
-            );
+            assert_read_miss(&mut state, key_for(1));
 
             let job = state.prepare_publication(upload, private).unwrap();
+            let owners = [NamespaceOwner::Publication(job.id())];
             let job = submit_job(&mut state, job).unwrap();
-            check_owned_credits(&state.operations(), [0; 4], [0, 1, 0, 0]).unwrap();
+            check_lifecycle(&state.operations(), [0, 1, 0, 0], &owners).unwrap();
 
             state.executing(job.id()).unwrap();
             let mut namespace_version = 1;
@@ -705,38 +781,28 @@ mod tests {
             });
 
             // A completed physical effect alone cannot permit conflicting work or return a credit.
-            check_owned_credits(&state.operations(), [0; 4], [0, 0, 1, 0]).unwrap();
+            check_lifecycle(&state.operations(), [0, 0, 1, 0], &owners).unwrap();
             let receipt = completion.receipt();
             assert!(state.finished(receipt).unwrap());
-            check_owned_credits(&state.operations(), [0; 4], [0, 0, 0, 1]).unwrap();
+            check_lifecycle(&state.operations(), [0, 0, 0, 1], &owners).unwrap();
 
             let mut premature = state.operations();
             premature.awaiting_application = 0;
             premature.available += 1;
-            assert!(check_owned_credits(&premature, [0; 4], [0, 0, 0, 1]).is_err());
+            assert!(check_lifecycle(&premature, [0, 0, 0, 1], &owners).is_err());
 
             let before = state.operations();
             assert_eq!(state.operations(), before);
-            assert_eq!(
-                state.prepare_read::<ModelFile>(key_for(0)).err(),
-                Some(OperationError::Core(Failure::Busy))
-            );
-            assert_eq!(state.begin_upload(key_for(0), 1), Err(Failure::Busy));
+            assert_open_conflict(&mut state, key_for(0));
             assert!(state.prepare_eviction(4).unwrap().is_none());
             assert_eq!(state.cancel_upload(upload), Err(Failure::State));
             assert_eq!(state.lookup(key_for(0)), Some(old));
             assert_eq!(state.entry(old).unwrap().value().digest(), digest_for(1));
-            assert_eq!(
-                (
-                    state.inspect(0).reserved_bytes,
-                    state.inspect(0).stored_bytes
-                ),
-                (52, 51)
-            );
+            assert_eq!(charges(&state), (52, 51));
 
             assert_eq!(state.apply_publication(completion).unwrap(), succeeds);
             assert!(!state.finished(receipt).unwrap());
-            check_owned_credits(&state.operations(), [0; 4], [0; 4]).unwrap();
+            check_lifecycle(&state.operations(), [0; 4], &[]).unwrap();
 
             assert_eq!(namespace_version, if succeeds { 2 } else { 1 });
             let visible = state.lookup(key_for(0)).unwrap();
@@ -757,8 +823,7 @@ mod tests {
                 assert_eq!(state.inspect(0).stored_bytes, 103);
 
                 let job = state.prepare_cleanup(garbage).unwrap();
-                let job = submit_job(&mut state, job).unwrap();
-                state.executing(job.id()).unwrap();
+                let job = start_job(&mut state, job);
                 let completion = job.cleanup(|_| true);
 
                 assert!(state.finished(completion.receipt()).unwrap());
@@ -785,10 +850,7 @@ mod tests {
     fn sim_read_open_eviction_and_lost_publication_own_the_same_namespace_fence() {
         let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
         publish(&mut state, key_for(0), 3, digest_for(1)).unwrap();
-        let job = state
-            .prepare_read::<ModelFile>(key_for(0))
-            .unwrap()
-            .unwrap();
+        let job = prepare_open(&mut state, key_for(0));
         assert_eq!(
             state.prepare_read::<ModelFile>(key_for(0)).err(),
             Some(OperationError::Core(Failure::Busy))
@@ -798,53 +860,31 @@ mod tests {
         state.rollback_read(job).unwrap();
 
         let job = state.prepare_eviction(4).unwrap().unwrap();
-        assert_eq!(
-            state.prepare_read::<ModelFile>(key_for(0)).err(),
-            Some(OperationError::Core(Failure::Busy))
-        );
-        assert_eq!(state.begin_upload(key_for(0), 1), Err(Failure::Busy));
-        let job = submit_job(&mut state, job).unwrap();
-        state.executing(job.id()).unwrap();
+        assert_open_conflict(&mut state, key_for(0));
+        let job = start_job(&mut state, job);
         let completion = job.evict(|_| false);
         state.finished(completion.receipt()).unwrap();
         assert!(!state.apply_eviction(completion).unwrap());
         assert_eq!(state.inspect(0).stored_bytes, 51);
         let upload = state.begin_upload(key_for(0), 4).unwrap();
         let private = setup(&mut state, upload).unwrap();
-        let job = issue_write(&mut state, upload, private, b"next", 0).unwrap();
-        let AppliedWrite { private: file, .. } = complete_write(&mut state, job, false, 0).unwrap();
+        let file = write_chunk(&mut state, upload, private, b"next").unwrap();
         let job = state.prepare_publication(upload, file).unwrap();
-        let job = submit_job(&mut state, job).unwrap();
-        state.executing(job.id()).unwrap();
+        let owners = [NamespaceOwner::Publication(job.id())];
+        let job = start_job(&mut state, job);
         let completion = job.publish(|_, _, _| true);
 
         // Lost delivery leaves the outcome unknown. Neither retry nor resource reclamation is safe.
         drop(completion);
-        check_owned_credits(&state.operations(), [0; 4], [0, 0, 1, 0]).unwrap();
-        assert_eq!(
-            state.prepare_read::<ModelFile>(key_for(0)).err(),
-            Some(OperationError::Core(Failure::Busy))
-        );
-        assert_eq!(state.begin_upload(key_for(0), 1), Err(Failure::Busy));
+        check_lifecycle(&state.operations(), [0, 0, 1, 0], &owners).unwrap();
+        assert_open_conflict(&mut state, key_for(0));
         assert_eq!(
             state.prepare_eviction(4).err(),
             Some(OperationError::Core(Failure::Busy))
         );
         assert_eq!(state.cancel_upload(upload), Err(Failure::State));
-        assert_eq!(
-            (
-                state.inspect(0).reserved_bytes,
-                state.inspect(0).stored_bytes
-            ),
-            (52, 51)
-        );
-        assert!(
-            state
-                .operations()
-                .namespace_owners
-                .iter()
-                .any(Option::is_some)
-        );
+        assert_eq!(charges(&state), (52, 51));
+        check_conflicts(&state.operations(), &owners).unwrap();
     }
 
     #[test]
@@ -866,10 +906,7 @@ mod tests {
         assert_eq!(error, OperationError::OperationsFull);
         assert_eq!(*file.file(), 12);
         assert_eq!(state.operations().buffers_available, 1);
-        let (_, job) = state
-            .submit(job, Submission::Rejected)
-            .unwrap_err()
-            .into_parts();
+        let job = reject_job(&mut state, job);
         assert_eq!(state.operations().preparing, 1);
         state.rollback_setup(job).unwrap();
         assert_eq!(state.operations().available, 1);
@@ -903,8 +940,7 @@ mod tests {
             let upload = state.begin_upload(key_for(0), 8).unwrap();
             let entry = state.upload(upload).unwrap().entry();
             let job = state.prepare_setup(upload).unwrap();
-            let job = submit_job(&mut state, job).unwrap();
-            state.executing(job.id()).unwrap();
+            let job = start_job(&mut state, job);
 
             let completion = job.setup(|created_entry| {
                 assert_eq!(created_entry, entry);
@@ -912,9 +948,8 @@ mod tests {
             });
             let receipt = completion.receipt();
             assert!(state.finished(receipt).unwrap());
-            check_owned_credits(&state.operations(), [0; 4], [0, 0, 0, 1]).unwrap();
-            assert_eq!(state.inspect(0).reserved_bytes, 56);
-            assert_eq!(state.inspect(0).stored_bytes, 0);
+            check_lifecycle(&state.operations(), [0, 0, 0, 1], &[]).unwrap();
+            assert_eq!(charges(&state), (56, 0));
             assert_eq!(state.upload(upload).unwrap().written_bytes(), 0);
 
             let applied = state.apply_setup(completion).unwrap();
@@ -928,12 +963,8 @@ mod tests {
                 expected_bytes
             );
             assert_eq!(state.upload(upload).is_some(), succeeds);
-            assert_eq!(
-                state.inspect(0).reserved_bytes,
-                if succeeds { 56 } else { 0 }
-            );
-            assert_eq!(state.inspect(0).stored_bytes, if succeeds { 0 } else { 56 });
-            check_owned_credits(&state.operations(), [0; 4], [0; 4]).unwrap();
+            assert_eq!(charges(&state), if succeeds { (56, 0) } else { (0, 56) });
+            check_lifecycle(&state.operations(), [0; 4], &[]).unwrap();
             assert!(!state.finished(receipt).unwrap());
 
             drop(applied.private);
@@ -941,8 +972,7 @@ mod tests {
                 state.cancel_upload(upload).unwrap();
             }
             cleanup(&mut state, entry).unwrap();
-            assert_eq!(state.inspect(0).reserved_bytes, 0);
-            assert_eq!(state.inspect(0).stored_bytes, 0);
+            assert_eq!(charges(&state), (0, 0));
         }
     }
 
@@ -954,21 +984,17 @@ mod tests {
         let upload = state.begin_upload(key_for(0), 8).unwrap();
         let entry = state.upload(upload).unwrap().entry();
         let job = state.prepare_setup::<ModelFile>(upload).unwrap();
-        let job = submit_job(&mut state, job).unwrap();
-        state.executing(job.id()).unwrap();
+        let job = start_job(&mut state, job);
         state.cancel_upload(upload).unwrap();
         let replacement = state.begin_upload(key_for(1), 4).unwrap();
         assert_eq!(upload.slot(), replacement.slot());
-        assert_eq!(
-            state.prepare_cleanup(entry).err(),
-            Some(OperationError::State)
-        );
+        assert_cleanup_blocked(&mut state, entry);
         let completion = job.setup(|_| SetupResult::Failed {
             private: Some(PrivateFile::new(ModelFile::new(vec![7; 7]))),
         });
         let receipt = completion.receipt();
         assert!(state.finished(receipt).unwrap());
-        check_owned_credits(&state.operations(), [0; 4], [0, 0, 0, 1]).unwrap();
+        check_lifecycle(&state.operations(), [0, 0, 0, 1], &[]).unwrap();
         assert_eq!(state.inspect(0).stored_bytes, 56);
         let AppliedSetup { private: file, succeeded, delivered } =
             state.apply_setup(completion).unwrap();
@@ -978,8 +1004,7 @@ mod tests {
         assert!(!state.finished(receipt).unwrap());
         drop(file);
         cleanup(&mut state, entry).unwrap();
-        assert_eq!(state.inspect(0).stored_bytes, 0);
-        assert_eq!(state.inspect(0).reserved_bytes, 52);
+        assert_eq!(charges(&state), (52, 0));
     }
 
     #[test]
@@ -1161,10 +1186,7 @@ mod tests {
         assert_eq!(visible(&state), old);
         assert_eq!(visible(&restart(named)), old, "after setup");
 
-        let job = issue_write(&mut state, upload, private, body, 0).unwrap();
-        let AppliedWrite { private, delivered, .. } =
-            complete_write(&mut state, job, false, 0).unwrap();
-        assert!(delivered);
+        let private = write_chunk(&mut state, upload, private, body).unwrap();
         assert_eq!(visible(&state), old);
         assert_eq!(visible(&restart(named)), old, "after write");
 
@@ -1173,8 +1195,7 @@ mod tests {
         assert_eq!(visible(&restart(named)), old, "after seal");
 
         let job = state.prepare_publication(upload, private).unwrap();
-        let job = submit_job(&mut state, job).unwrap();
-        state.executing(job.id()).unwrap();
+        let job = start_job(&mut state, job);
         let completion = job.publish(|file, _, value| {
             assert_eq!(file.get_ref(), body);
             named = (value.key(), value.body_bytes(), value.digest());

@@ -7,7 +7,7 @@ and retains the installation for diagnosis. Never deletes the store or its owner
 """
 
 import argparse
-import errno
+import base64
 import grp
 import hashlib
 import http.client
@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import pwd
+import secrets
 import shutil
 import socket
 import ssl
@@ -23,13 +24,17 @@ import subprocess
 import sys
 import tarfile
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
 
 import test_access_permissions as access
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
-UNITS = ("kuna-proxy.service", "kuna-verifier.service", "kuna.service")
+GATEWAY = "kuna-proxy.service"
+VERIFIER = "kuna-verifier.service"
+BACKEND = "kuna.service"
+UNITS = (GATEWAY, VERIFIER, BACKEND)
 STORE = Path("/var/lib/kuna")
 RUNTIME = Path("/run/kuna")
 INSTANCE = Path("/etc/kuna/proxy")
@@ -38,6 +43,7 @@ CAPACITY = Path("/etc/kuna/capacity.env")
 PRESERVED_STORE = STORE.with_name("kuna-trial-preserved")
 RESERVED_PATHS = (CURRENT.parent, CAPACITY.parent, STORE, RUNTIME, PRESERVED_STORE)
 UNIT_DIRECTORY = Path("/etc/systemd/system")
+MARKER = Path("/etc/kuna-package-qualification")
 NGINX = Path("/usr/sbin/nginx")
 DATA_PORT = 18443
 OPERATOR_PORT = 19443
@@ -60,15 +66,17 @@ def command(arguments: list[str], *, check: bool = True) -> bytes:
 
 
 def unit_state(name: str) -> dict[str, str]:
-    text = command(
-        [
-            "systemctl",
-            "show",
-            name,
-            "--property=ActiveState,MainPID,ControlGroup,ExecMainStatus,InvocationID",
-        ]
-    ).decode()
+    properties = "ActiveState,MainPID,ControlGroup,ExecMainStatus,InvocationID"
+    text = command(["systemctl", "show", name, f"--property={properties}"]).decode()
     return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+
+
+def require_gateway_refusal() -> dict[str, str]:
+    """Both nginx units must retire. The backend may still be serving during verifier faults."""
+    result = subprocess.run(["systemctl", "start", GATEWAY], capture_output=True, timeout=30)
+    access.require(result.returncode != 0, "gateway start succeeded")
+    retired(GATEWAY)
+    return retired(VERIFIER)
 
 
 def require_start_refusal(
@@ -84,18 +92,8 @@ def require_start_refusal(
         f"refusal did not reach a new {name} invocation",
     )
     command(["journalctl", "--sync"])
-    messages = command(
-        [
-            "journalctl",
-            "-b",
-            "--no-pager",
-            "-o",
-            "cat",
-            f"_SYSTEMD_INVOCATION_ID={invocation}",
-            f"_SYSTEMD_UNIT={name}",
-            f"_UID={uid}",
-        ]
-    )
+    filters = (f"_SYSTEMD_INVOCATION_ID={invocation}", f"_SYSTEMD_UNIT={name}", f"_UID={uid}")
+    messages = command(["journalctl", "-b", "--no-pager", "-o", "cat", *filters])
     access.require(
         expected_message.encode() in messages.splitlines(),
         f"{name} did not report the expected pre-start refusal",
@@ -167,6 +165,22 @@ def stop_and_clear(*, evidence: dict[str, object] | None = None) -> None:
     clear_endpoints()
 
 
+@contextmanager
+def _restore_after_retirement(restore: Callable[[], object]) -> Generator[None, None, None]:
+    """A failed start or timeout is not proof that the backend released the fixture."""
+    try:
+        yield
+    finally:
+        retired(BACKEND)
+        restore()
+
+
+def _attempt_backend_start() -> None:
+    # Check the final unit state rather than treating a systemctl error as a refusal.
+    command(["systemctl", "reset-failed", BACKEND], check=False)
+    command(["systemctl", "start", BACKEND], check=False)
+
+
 def inventory() -> dict[str, str]:
     return {path.name: digest(path) for path in STORE.iterdir() if path.is_file()}
 
@@ -217,6 +231,15 @@ def check_output_path(output: Path) -> None:
         )
 
 
+def require_unused_unit_path(name: str, *, drop_in: bool = False) -> None:
+    field = "DropInPaths" if drop_in else "FragmentPath"
+    path = UNIT_DIRECTORY / (name + ".d" if drop_in else name)
+    loaded = command(["systemctl", "show", name, f"--property={field}", "--value"], check=False)
+    access.require(
+        not loaded.strip() and not os.path.lexists(path), f"pre-existing {field}: {name}"
+    )
+
+
 def preflight(archive: Path, expected: str) -> None:
     access.require(os.geteuid() == 0, "authorized guest root required")
     access.require(
@@ -231,13 +254,12 @@ def preflight(archive: Path, expected: str) -> None:
         system.get("ID") == "debian" and system.get("VERSION_ID") == "13", "Debian 13 required"
     )
 
-    marker = Path("/etc/kuna-package-qualification")
     access.require(
-        marker.is_file()
-        and not marker.is_symlink()
-        and marker.stat().st_uid == 0
-        and stat.S_IMODE(marker.stat().st_mode) == 0o600
-        and marker.read_text().strip() == expected,
+        MARKER.is_file()
+        and not MARKER.is_symlink()
+        and MARKER.stat().st_uid == 0
+        and stat.S_IMODE(MARKER.stat().st_mode) == 0o600
+        and MARKER.read_text().strip() == expected,
         "root-owned private marker must name this archive",
     )
     check_archive(archive, expected)
@@ -246,30 +268,12 @@ def preflight(archive: Path, expected: str) -> None:
         command([str(NGINX), "-v"]).strip() == b"nginx version: nginx/1.26.3",
         "installed proxy must be nginx 1.26.3",
     )
-    service_account, proxy_account, outsider_account = (
-        pwd.getpwnam(name) for name in ("kuna", "kunaproxy", "kunaoutside")
-    )
-    access.require(
-        len({0, service_account.pw_uid, proxy_account.pw_uid, outsider_account.pw_uid}) == 4,
-        "distinct non-root identities required",
-    )
-    socket_gid = grp.getgrnam("kuna-edge").gr_gid
-    for account, allowed in ((proxy_account, True), (outsider_account, False)):
-        access.require(
-            (socket_gid in os.getgrouplist(account.pw_name, account.pw_gid)) == allowed,
-            "socket group differs",
-        )
+    access.check_guest_accounts()
 
     for path in RESERVED_PATHS:
         access.require(not os.path.lexists(path), f"pre-existing path: {path}")
     for name in UNITS:
-        access.require(
-            not command(
-                ["systemctl", "show", name, "--property=FragmentPath", "--value"], check=False
-            ).strip(),
-            f"pre-existing unit: {name}",
-        )
-        access.require(not os.path.lexists(UNIT_DIRECTORY / name), "pre-existing unit path")
+        require_unused_unit_path(name)
     access.require(
         not command(["pgrep", "-x", "nginx"], check=False).strip(), "another nginx is running"
     )
@@ -300,22 +304,75 @@ class InstalledTrial:
         self.archive_sha256 = archive_sha256
         self.evidence_directory = output
         self.release = Path("/opt/kuna/releases") / archive_sha256
+        self.owned_units: list[str] = []
         self.credentials: dict[str, str] = {}
         self.secret_values: list[bytes] = []
         self.context = ssl.create_default_context()
         self.observations: dict[str, object] = {}
-        self.owned_units: list[str] = []
 
-    def connection(self, *, operator: bool = False) -> http.client.HTTPConnection:
-        return http.client.HTTPSConnection(
-            "127.0.0.1",
-            OPERATOR_PORT if operator else DATA_PORT,
-            timeout=3,
-            context=self.context,
+    def new_password(self, role: str) -> str:
+        password = secrets.token_urlsafe(24)
+        result = subprocess.run(
+            ["htpasswd", "-niB", "-C", "12", role],
+            input=(password + "\n").encode(),
+            capture_output=True,
+            timeout=30,
+            check=False,
         )
+        access.require(result.returncode == 0, "credential generation failed")
+        line = result.stdout.decode().strip()
+        access.require(
+            line.startswith((role + ":$2y$12$", role + ":$2b$12$")), "bcrypt cost 12 required"
+        )
+        credential = "Basic " + base64.b64encode(f"{role}:{password}".encode()).decode()
+        self.credentials[role] = credential
+        self.secret_values.extend(
+            (password.encode(), credential.encode(), line.split(":", 1)[1].encode())
+        )
+        return line + "\n"
 
-    def authorization(self, role: str) -> str:
-        return self.credentials[role]
+    def configure_proxy(self, group: int) -> None:
+        profile = self.release / "source/config/protected.nginx.conf"
+        ca, ca_key, certificate, key = (
+            INSTANCE / name for name in ("ca.pem", "ca.key", "tls.pem", "tls.key")
+        )
+        access.issue_proxy_certificates(
+            ca_certificate=ca,
+            ca_key=ca_key,
+            ca_subject="/CN=Kuna trial CA",
+            certificate=certificate,
+            key=key,
+        )
+        self.secret_values.extend(path.read_bytes() for path in (ca_key, key))
+        accounts = {role: self.new_password(role) for role in ("reader", "writer", "operator")}
+        paths = {
+            "CACHE_ACCOUNTS": INSTANCE / "cache.htpasswd",
+            "WRITER_ACCOUNTS": INSTANCE / "writers.htpasswd",
+            "OPERATOR_ACCOUNTS": INSTANCE / "operators.htpasswd",
+        }
+        access.write_account_files(paths, accounts)
+        verifier = INSTANCE / "verifier"
+        verifier.mkdir(mode=0o700)
+        owner = pwd.getpwnam("kunaproxy").pw_uid
+        for prefix, template in (
+            (INSTANCE, profile),
+            (verifier, profile.with_name("verifier.conf")),
+        ):
+            config = access.render_proxy_profile(
+                template,
+                certificate=certificate,
+                key=key,
+                endpoint=RUNTIME / "data.sock",
+                operator_endpoint=RUNTIME / "operator.sock",
+                cache_port=DATA_PORT,
+                operator_port=OPERATOR_PORT,
+                account_paths=paths,
+            )
+            (prefix / "nginx.conf").write_text(config)
+        for path in (*INSTANCE.iterdir(), verifier / "nginx.conf"):
+            os.chown(path, owner, group)
+            path.chmod(0o700 if path == verifier else 0o600)
+        self.context = ssl.create_default_context(cafile=str(ca))
 
     def request(
         self,
@@ -326,14 +383,72 @@ class InstalledTrial:
         operator: bool = False,
         body: bytes | None = None,
     ) -> tuple[int, bytes]:
-        connection = self.connection(operator=operator)
-        headers = {"Authorization": self.authorization(role)} if role else {}
+        connection = http.client.HTTPSConnection(
+            "127.0.0.1",
+            OPERATOR_PORT if operator else DATA_PORT,
+            timeout=3,
+            context=self.context,
+        )
+        headers = {"Authorization": self.credentials[role]} if role is not None else {}
         try:
             connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
             return response.status, response.read()
         finally:
             connection.close()
+
+    def check_routes(self, *, read_only: bool) -> None:
+        roles: list[dict[str, object]] = []
+        before = None if read_only else inventory()
+        for method, path, role, operator, expected in (
+            ("GET", TARGET, None, False, 401),
+            ("PUT", TARGET, "reader", False, 401),
+            ("GET", TARGET, "operator", False, 401),
+            ("PUT", TARGET, "operator", False, 401),
+            ("GET", "/_inspect", None, True, 401),
+            ("GET", "/_inspect", "reader", True, 401),
+            ("GET", "/_inspect", "writer", True, 401),
+            ("GET", "/_inspect", "operator", True, 200),
+            ("GET", "/_inspect", "writer", False, 404),
+            ("GET", TARGET, "operator", True, 404),
+        ):
+            if read_only and method != "GET":
+                continue
+            status, _ = self.request(
+                method,
+                path,
+                role=role,
+                operator=operator,
+                body=b"denied write" if method == "PUT" else None,
+            )
+            access.require(
+                status == expected,
+                f"role/route differs: {method} {path} {role} operator={operator}",
+            )
+            if method == "PUT":
+                access.require(inventory() == before, f"denied {role} PUT changed storage")
+            roles.append(
+                {
+                    "method": method,
+                    "path": path,
+                    "role": role,
+                    "operator": operator,
+                    "status": status,
+                }
+            )
+        self.observations["roles"] = roles
+
+    def check_value(self) -> None:
+        access.require(
+            self.request("GET", TARGET, role="reader") == (200, PAYLOAD),
+            "retrieved bytes differ",
+        )
+        # Specify the disk format independently of both the GET and the production encoder.
+        envelope = (
+            b"KUNA0001" + len(PAYLOAD).to_bytes(8, "little") + hashlib.sha256(PAYLOAD).digest()
+        )
+        stored = (STORE / ("a" * 64)).read_bytes()
+        access.require(stored == envelope + PAYLOAD, "physical envelope/body differs")
 
     def ready(self) -> None:
         deadline = time.monotonic() + 8
@@ -357,27 +472,19 @@ class InstalledTrial:
         command(["systemctl", "reset-failed", *UNITS], check=False)
         # Only the gateway pulls in the static verifier. Starting it separately could hide a
         # broken dependency and would race StopWhenUnneeded.
-        command(["systemctl", "start", "kuna-proxy.service"])
+        command(["systemctl", "start", GATEWAY])
         self.ready()
 
     def provision(self) -> None:
-        self.release.parent.mkdir(parents=True)
-        for path in (self.release.parent, self.release.parent.parent):
+        releases = self.release.parent
+        releases.mkdir(parents=True)
+        for path in (releases, releases.parent):
             path.chmod(0o755)
+        extract = ["tar", "--extract", "--gzip", "--file", str(self.private_archive)]
         command(
-            [
-                "tar",
-                "--extract",
-                "--gzip",
-                "--file",
-                str(self.private_archive),
-                "--directory",
-                str(self.release.parent),
-                "--no-same-owner",
-                "--no-same-permissions",
-            ]
+            [*extract, "--directory", str(releases), "--no-same-owner", "--no-same-permissions"]
         )
-        (self.release.parent / "kuna-linux-x86_64").rename(self.release)
+        (releases / "kuna-linux-x86_64").rename(self.release)
         for path in (self.release, *self.release.rglob("*")):
             os.chown(path, 0, 0)
             path.chmod(0o755 if path.is_dir() or path == self.release / "bin/kuna" else 0o644)
@@ -409,7 +516,7 @@ class InstalledTrial:
             f"KUNA_CORE_POOL_BYTES_MAX={CORE_POOL_BYTES_MAX}\n"
         )
         CAPACITY.chmod(0o644)
-        self.configure_proxy()
+        self.configure_proxy(socket_gid)
 
         for name in reversed(UNITS):
             path = UNIT_DIRECTORY / name
@@ -417,61 +524,43 @@ class InstalledTrial:
                 destination.write((self.release / "source/config" / name).read_bytes())
             self.owned_units.append(name)
             path.chmod(0o644)
-        command(
-            [
-                "systemd-analyze",
-                "verify",
-                *(str(UNIT_DIRECTORY / name) for name in UNITS),
-            ]
-        )
+        command(["systemd-analyze", "verify", *(str(UNIT_DIRECTORY / name) for name in UNITS)])
         command(["systemctl", "daemon-reload"])
         self._record_installation()
 
     def _record_installation(self) -> None:
-        # Hash the selected binary for comparison with the running executable later.
+        packages = ("nginx", "nginx-common", "apache2-utils", "openssl", "libc6")
+        configuration = (
+            CAPACITY,
+            INSTANCE / "nginx.conf",
+            INSTANCE / "verifier/nginx.conf",
+            CURRENT / "source/config/check_verifier.py",
+            *(UNIT_DIRECTORY / name for name in UNITS),
+        )
+
+        # Keep the selected binary digest for comparison with the running executable.
         self.observations.update(
-            {
-                "archive_sha256": self.archive_sha256,
-                "binary_sha256": digest(CURRENT / "bin/kuna"),
-                "build_manifest_sha256": digest(self.release / "build.json"),
-                "observer_sha256": {
-                    path.name: digest(path) for path in (Path(__file__), Path(access.__file__))
-                },
-                "trial_capacity": {
-                    "entries_max": ENTRIES_MAX,
-                    "disk_bytes_max": DISK_BYTES_MAX,
-                    "core_pool_bytes_max": CORE_POOL_BYTES_MAX,
-                    "qualified_profile": False,
-                },
-                "configuration_sha256": {
-                    str(path): digest(path)
-                    for path in (
-                        CAPACITY,
-                        INSTANCE / "nginx.conf",
-                        INSTANCE / "verifier/nginx.conf",
-                        CURRENT / "source/config/check_verifier.py",
-                        *(UNIT_DIRECTORY / name for name in UNITS),
-                    )
-                },
-                "runtime": {
-                    "os": platform.freedesktop_os_release(),
-                    "kernel": platform.release(),
-                    "systemd": command(["systemctl", "--version"]).decode(),
-                    "packages": command(
-                        [
-                            "dpkg-query",
-                            "-W",
-                            "nginx",
-                            "nginx-common",
-                            "apache2-utils",
-                            "openssl",
-                            "libc6",
-                        ]
-                    ).decode(),
-                    "nginx_sha256": digest(NGINX),
-                    "tls": ssl.OPENSSL_VERSION,
-                },
-            }
+            archive_sha256=self.archive_sha256,
+            binary_sha256=digest(CURRENT / "bin/kuna"),
+            build_manifest_sha256=digest(self.release / "build.json"),
+            observer_sha256={
+                path.name: digest(path) for path in (Path(__file__), Path(access.__file__))
+            },
+            trial_capacity={
+                "entries_max": ENTRIES_MAX,
+                "disk_bytes_max": DISK_BYTES_MAX,
+                "core_pool_bytes_max": CORE_POOL_BYTES_MAX,
+                "qualified_profile": False,
+            },
+            configuration_sha256={str(path): digest(path) for path in configuration},
+            runtime={
+                "os": platform.freedesktop_os_release(),
+                "kernel": platform.release(),
+                "systemd": command(["systemctl", "--version"]).decode(),
+                "packages": command(["dpkg-query", "-W", *packages]).decode(),
+                "nginx_sha256": digest(NGINX),
+                "tls": ssl.OPENSSL_VERSION,
+            },
         )
 
     @staticmethod
@@ -481,68 +570,26 @@ class InstalledTrial:
         )
         access.require(result.returncode == 0, "inner package checksums differ")
 
-    def configure_proxy(self) -> None:
-        ca_certificate, ca_key, certificate, key = (
-            INSTANCE / name for name in ("ca.pem", "ca.key", "tls.pem", "tls.key")
-        )
-        access.issue_proxy_certificates(
-            ca_certificate=ca_certificate,
-            ca_key=ca_key,
-            ca_subject="/CN=Kuna trial CA",
-            certificate=certificate,
-            key=key,
-        )
-        self.secret_values.extend(path.read_bytes() for path in (ca_key, key))
-
-        accounts = {role: self.new_password(role) for role in ("reader", "writer", "operator")}
-        account_paths = {
-            "CACHE_ACCOUNTS": INSTANCE / "cache.htpasswd",
-            "WRITER_ACCOUNTS": INSTANCE / "writers.htpasswd",
-            "OPERATOR_ACCOUNTS": INSTANCE / "operators.htpasswd",
-        }
-        access.write_account_files(account_paths, accounts)
-        access.write_profiles(
-            self.release / "source/config/protected.nginx.conf",
-            group=grp.getgrnam("kuna-edge").gr_gid,
-            certificate=certificate,
-            key=key,
-            endpoint=RUNTIME / "data.sock",
-            operator_endpoint=RUNTIME / "operator.sock",
-            cache_port=DATA_PORT,
-            operator_port=OPERATOR_PORT,
-            account_paths=account_paths,
-        )
-        self.context = ssl.create_default_context(cafile=str(ca_certificate))
-
-    def new_password(self, role: str) -> str:
-        return access.generate_account_line(
-            Path("htpasswd"), role, self.credentials, self.secret_values, timeout=30
-        )
-
     def check_verifier_restart(self) -> None:
         # BindsTo must close the gateway on verifier loss. Keep Kuna up for the occupied-name
         # check so an unrelated backend startup failure can't satisfy it.
-        previous = unit_state("kuna-verifier.service")["InvocationID"]
-        command(["systemctl", "stop", "kuna-verifier.service"])
-        for name in UNITS[:2]:
-            retired(name)
+        previous = unit_state(VERIFIER)["InvocationID"]
+        command(["systemctl", "stop", VERIFIER])
+        retired(GATEWAY)
+        retired(VERIFIER)
         endpoint = INSTANCE / "verifier/check.sock"
         endpoint.symlink_to("missing")
         identity = endpoint.lstat()
-        result = subprocess.run(
-            ["systemctl", "start", "kuna-proxy.service"], capture_output=True, timeout=30
-        )
-        access.require(result.returncode != 0, "gateway started with occupied verifier endpoint")
-        retired("kuna-proxy.service")
+        verifier = require_gateway_refusal()
         invocation = require_start_refusal(
-            "kuna-verifier.service",
-            retired("kuna-verifier.service"),
+            VERIFIER,
+            verifier,
             previous=previous,
             uid=pwd.getpwnam("kunaproxy").pw_uid,
             expected_message="verifier endpoint occupied",
         )
         access.require(
-            unit_state("kuna.service")["ActiveState"] == "active"
+            unit_state(BACKEND)["ActiveState"] == "active"
             and endpoint.is_symlink()
             and os.path.samestat(identity, endpoint.lstat()),
             "verifier did not refuse the existing entry untouched",
@@ -573,7 +620,8 @@ class InstalledTrial:
         access.require(
             not os.path.lexists(INSTANCE / "verifier/check.sock"), "verifier socket retained"
         )
-        (INSTANCE / "operators.htpasswd").write_text(self.new_password("operator"))
+        line = self.new_password("operator")
+        (INSTANCE / "operators.htpasswd").write_text(line)
         new_credential = self.credentials["operator"]
         self.start()  # nginx pre-start validates the exact configuration.
 
@@ -587,47 +635,6 @@ class InstalledTrial:
         self.check_value()
         self.observations["operator_rotation"] = {"old_status": old_status, "new_status": 200}
 
-    def check_routes(self, *, read_only: bool) -> None:
-        before = None if read_only else inventory()
-        observed_roles: list[dict[str, object]] = []
-        for method, path, role, operator, expected_status in (
-            ("GET", TARGET, None, False, 401),
-            ("PUT", TARGET, "reader", False, 401),
-            ("GET", TARGET, "operator", False, 401),
-            ("PUT", TARGET, "operator", False, 401),
-            ("GET", "/_inspect", None, True, 401),
-            ("GET", "/_inspect", "reader", True, 401),
-            ("GET", "/_inspect", "writer", True, 401),
-            ("GET", "/_inspect", "operator", True, 200),
-            ("GET", "/_inspect", "writer", False, 404),
-            ("GET", TARGET, "operator", True, 404),
-        ):
-            if read_only and method != "GET":
-                continue
-            status, _ = self.request(
-                method,
-                path,
-                role=role,
-                operator=operator,
-                body=b"denied write" if method == "PUT" else None,
-            )
-            access.require(
-                status == expected_status,
-                f"role/route differs: {method} {path} {role} operator={operator}",
-            )
-            if method == "PUT":
-                access.require(inventory() == before, f"denied {role} PUT changed storage")
-            observed_roles.append(
-                {
-                    "method": method,
-                    "path": path,
-                    "role": role,
-                    "operator": operator,
-                    "status": status,
-                }
-            )
-        self.observations["roles"] = observed_roles
-
     def check_access(self) -> None:
         self.start()
         self.check_routes(read_only=False)
@@ -638,67 +645,33 @@ class InstalledTrial:
         self.check_process_boundary()
 
     def check_process_boundary(self) -> None:
-        permission_checks: list[Mapping[str, object]] = []
-        for user in ("kunaoutside", "kunaproxy"):
-            for kind, path in (("store", STORE), ("object", STORE / ("a" * 64))):
-                observed = access.permissions(user, kind, path)
-                access.require(
-                    observed["allowed"] is False and observed["errno"] == errno.EACCES,
-                    "local storage bypass",
-                )
-                permission_checks.append(observed)
-
-        for name in ("data.sock", "operator.sock"):
-            path = RUNTIME / name
-            for user, allowed in (("kunaoutside", False), ("kunaproxy", True)):
-                observed = access.permissions(user, "socket", path)
-                access.require(
-                    observed["allowed"] is allowed
-                    and (allowed or observed["errno"] == errno.EACCES),
-                    "socket access differs",
-                )
-                permission_checks.append({**observed, "target": name})
-            meta = path.stat()
-            access.require(
-                meta.st_uid == pwd.getpwnam("kuna").pw_uid
-                and meta.st_gid == grp.getgrnam("kuna-edge").gr_gid
-                and stat.S_IMODE(meta.st_mode) == 0o660,
-                "socket metadata differs",
-            )
-
-        proxy_pid, verifier_pid, backend_pid = (int(unit_state(name)["MainPID"]) for name in UNITS)
+        proxy, verifier, backend = (int(unit_state(name)["MainPID"]) for name in UNITS)
         access.require(
-            len({backend_pid, proxy_pid, verifier_pid}) == 3
-            and access.effective_uid(backend_pid) == pwd.getpwnam("kuna").pw_uid
-            and access.effective_uid(proxy_pid)
-            == access.effective_uid(verifier_pid)
-            == pwd.getpwnam("kunaproxy").pw_uid
-            and all(Path(f"/proc/{pid}/exe").samefile(NGINX) for pid in (proxy_pid, verifier_pid)),
-            "service identities differ",
+            all(Path(f"/proc/{pid}/exe").samefile(NGINX) for pid in (proxy, verifier)),
+            "service executables differ",
         )
+        arguments = self.check_running_binary(backend, self.release)
         endpoint = INSTANCE / "verifier/check.sock"
-        access.check_verifier(endpoint, verifier_pid)
-        for user in ("kunaoutside", "kuna"):
-            observed = access.permissions(user, "socket", endpoint)
-            access.require(
-                not observed["allowed"] and observed["errno"] == errno.EACCES,
-                "verifier socket accessible",
-            )
-            permission_checks.append({**observed, "target": "check.sock"})
-        arguments = self.check_running_binary(backend_pid, self.release)
-        access.require(not access.tcp_listeners(backend_pid), "backend exposed TCP")
-        proxy_listeners = access.tcp_listeners(proxy_pid)
-        expected_listeners = sorted(f"0100007F:{port:04X}" for port in (DATA_PORT, OPERATOR_PORT))
-        access.require(proxy_listeners == expected_listeners, "proxy listeners differ")
-
+        access.require(len({backend, proxy, verifier}) == 3, "service PIDs overlap")
+        backend_uid, proxy_uid, verifier_uid = map(access.effective_uid, (backend, proxy, verifier))
+        access.require(backend_uid == pwd.getpwnam("kuna").pw_uid, "wrong backend identity")
+        expected_uid = pwd.getpwnam("kunaproxy").pw_uid
+        access.require(proxy_uid == expected_uid, "wrong proxy identity")
+        access.require(verifier_uid == expected_uid, "wrong verifier identity")
+        access.check_verifier(endpoint, verifier)
+        backend_listeners = access.tcp_listeners(backend)
+        proxy_listeners = access.tcp_listeners(proxy)
+        verifier_listeners = access.tcp_listeners(verifier)
+        access.require(not backend_listeners, "backend exposed TCP")
+        access.require(not verifier_listeners, "verifier exposed TCP")
+        expected = sorted(f"0100007F:{port:04X}" for port in (DATA_PORT, OPERATOR_PORT))
+        access.require(proxy_listeners == expected, "proxy listeners differ")
         self.observations.update(
-            {
-                "process_ids": {"kuna": backend_pid, "nginx": proxy_pid, "verifier": verifier_pid},
-                "verifier_listeners": access.tcp_listeners(verifier_pid),
-                "effective_capacity_arguments": arguments[-6:],
-                "permissions": permission_checks,
-                "proxy_listeners": proxy_listeners,
-            }
+            effective_capacity_arguments=arguments[-6:],
+            process_ids={"kuna": backend, "nginx": proxy, "verifier": verifier},
+            permissions=access.check_permissions(STORE, RUNTIME, endpoint),
+            proxy_listeners=proxy_listeners,
+            verifier_listeners=verifier_listeners,
         )
 
     def check_running_binary(self, pid: int, release: Path) -> list[str]:
@@ -725,21 +698,6 @@ class InstalledTrial:
         )
         access.require((process / "exe").samefile(release / "bin/kuna"), "running release differs")
         return arguments
-
-    def check_value(self) -> None:
-        access.require(
-            self.request("GET", TARGET, role="reader") == (200, PAYLOAD), "retrieved bytes differ"
-        )
-
-        # The authenticated reply cannot prove the independently specified on-disk format.
-        stored_bytes = (STORE / ("a" * 64)).read_bytes()
-        access.require(
-            stored_bytes[:8] == b"KUNA0001"
-            and int.from_bytes(stored_bytes[8:16], "little") == len(PAYLOAD)
-            and stored_bytes[16:48] == hashlib.sha256(PAYLOAD).digest()
-            and stored_bytes[48:] == PAYLOAD,
-            "physical envelope/body differs",
-        )
 
     def check_saturation(self) -> None:
         held_connections: list[socket.socket] = []
@@ -795,35 +753,24 @@ class InstalledTrial:
 
         inventory_before = inventory()
         capacity_bytes = CAPACITY.read_bytes()
-        # Restore each faulted setting only after proving the attempted start has retired.
-        try:
+        with _restore_after_retirement(lambda: CAPACITY.write_bytes(capacity_bytes)):
             CAPACITY.write_bytes((self.release / "source/config/capacity.env.example").read_bytes())
             self.failed_start("invalid_capacity", inventory_before)
-        finally:
-            retired("kuna.service")
-            CAPACITY.write_bytes(capacity_bytes)
 
-        service_account = pwd.getpwnam("kuna")
-        try:
+        account = pwd.getpwnam("kuna")
+        with _restore_after_retirement(lambda: os.chown(STORE, account.pw_uid, account.pw_gid)):
             os.chown(STORE, 0, 0)
             self.failed_start("wrong_store_owner", inventory_before)
-        finally:
-            retired("kuna.service")
-            os.chown(STORE, service_account.pw_uid, service_account.pw_gid)
 
-        try:
+        with _restore_after_retirement(lambda: STORE.chmod(0o700)):
             STORE.chmod(0o750)
             self.failed_start("wrong_store_mode", inventory_before)
-        finally:
-            retired("kuna.service")
-            STORE.chmod(0o700)
 
-        try:
+        with _restore_after_retirement(
+            lambda: os.chown(RUNTIME, account.pw_uid, grp.getgrnam("kuna-edge").gr_gid)
+        ):
             os.chown(RUNTIME, 0, grp.getgrnam("kuna-edge").gr_gid)
             self.failed_start("wrong_runtime_owner", inventory_before)
-        finally:
-            retired("kuna.service")
-            os.chown(RUNTIME, service_account.pw_uid, grp.getgrnam("kuna-edge").gr_gid)
 
         sentinel = RUNTIME / "data.sock"
         sentinel.write_bytes(b"foreign endpoint must survive")
@@ -836,20 +783,15 @@ class InstalledTrial:
         )
         sentinel.unlink()
 
-        retained_store = PRESERVED_STORE
-        access.require(not os.path.lexists(retained_store), "pre-existing retained-store path")
-        STORE.rename(retained_store)
-        try:
-            command(["systemctl", "reset-failed", "kuna.service"], check=False)
-            command(["systemctl", "start", "kuna.service"], check=False)
-            state = retired("kuna.service")
+        access.require(not os.path.lexists(PRESERVED_STORE), "pre-existing retained-store path")
+        STORE.rename(PRESERVED_STORE)
+        with _restore_after_retirement(lambda: PRESERVED_STORE.rename(STORE)):
+            _attempt_backend_start()
+            state = retired(BACKEND)
             access.require(
                 state["ActiveState"] == "failed" and not STORE.exists(),
                 "missing store was created or accepted",
             )
-        finally:
-            retired("kuna.service")
-            retained_store.rename(STORE)
         access.require(inventory() == inventory_before, "unavailable storage changed")
         self.observations["unavailable_storage"] = True
 
@@ -866,7 +808,7 @@ class InstalledTrial:
             while not list(STORE.glob(".upload-*")) and time.monotonic() < deadline:
                 time.sleep(0.01)
             access.require(bool(list(STORE.glob(".upload-*"))), "no interrupted private upload")
-            command(["systemctl", "kill", "--kill-whom=main", "--signal=KILL", "kuna.service"])
+            command(["systemctl", "kill", "--kill-whom=main", "--signal=KILL", BACKEND])
 
         self.restart_after_interruption(inventory_before)
 
@@ -880,16 +822,15 @@ class InstalledTrial:
         self.observations["stop_restart_and_interruption_recovery"] = True
 
     def failed_start(self, label: str, before: dict[str, str]) -> None:
-        command(["systemctl", "reset-failed", "kuna.service"], check=False)
-        command(["systemctl", "start", "kuna.service"], check=False)
+        _attempt_backend_start()
         deadline = time.monotonic() + 4
         while (
-            unit_state("kuna.service")["ActiveState"] not in ("inactive", "failed")
+            unit_state(BACKEND)["ActiveState"] not in ("inactive", "failed")
             and time.monotonic() < deadline
         ):
             time.sleep(0.05)
 
-        state = retired("kuna.service")
+        state = retired(BACKEND)
         access.require(
             state["ActiveState"] == "failed" and state["ExecMainStatus"] != "0",
             f"{label} did not fail",
@@ -915,7 +856,7 @@ class InstalledTrial:
         self.verify_release(replacement)
         _switch_current(next_link, release=replacement)
         self.start()
-        backend_pid = int(unit_state("kuna.service")["MainPID"])
+        backend_pid = int(unit_state(BACKEND)["MainPID"])
         self.check_running_binary(backend_pid, replacement)
         self.check_value()
         stop_and_clear(evidence=final_retirement)
@@ -1002,10 +943,8 @@ class InstalledTrial:
         finally:
             cleanup_errors: list[Exception] = []
             try:
-                stop(
-                    tuple(name for name in UNITS if name in self.owned_units),
-                    evidence=final_retirement,
-                )
+                remaining = tuple(name for name in UNITS if name in self.owned_units)
+                stop(remaining, evidence=final_retirement)
             except Exception as error:
                 cleanup_errors.append(error)
             self.observations["final_retirement"] = final_retirement
@@ -1027,28 +966,22 @@ class InstalledTrial:
                 cleanup_errors.append(error)
                 # Keep safe retirement details if the evidence volume is unavailable. A failed
                 # diagnostic stream must not supersede the original error either.
-                try:
-                    print(
-                        json.dumps(
-                            {
-                                "observations_write_error": type(error).__name__,
-                                "final_retirement": final_retirement,
-                            }
-                        ),
-                        file=sys.stderr,
-                    )
-                except OSError:
-                    pass
+                fallback = {
+                    "observations_write_error": type(error).__name__,
+                    "final_retirement": final_retirement,
+                }
+                with suppress(OSError):
+                    print(json.dumps(fallback), file=sys.stderr)
 
             if cleanup_errors and failure is None:
                 raise RuntimeError("failed to finish installed observations") from cleanup_errors[0]
 
         self.observations.update(
-            {
-                "completed": True,
-                "processes_retired": True,
-                "limits": "Lifecycle smoke check, not sustained capacity. Loopback only. No supported application client, prior-version upgrade, power-loss or blocked-syscall proof. Signals interrupt, not graceful drain.",
-            }
+            completed=True,
+            processes_retired=True,
+            limits="Lifecycle smoke check, not sustained capacity. Loopback only. No supported "
+            "application client, prior-version upgrade, power-loss or blocked-syscall proof. "
+            "Signals interrupt, not graceful drain.",
         )
         (self.evidence_directory / "completed.json").write_text(
             json.dumps(self.observations, indent=2) + "\n"
@@ -1061,6 +994,16 @@ class InstalledTrial:
             redacted = redacted.replace(value, b"[REDACTED FIXTURE SECRET]")
         (self.evidence_directory / "service-journal.log").write_bytes(redacted)
         access.require(logs == redacted, "credential leak detected and redacted")
+
+
+def stage_trial(archive: Path, expected: str, output: Path) -> InstalledTrial:
+    # The transferred archive can change after preflight. Install only the rechecked private copy.
+    private = output / "input.tar.gz"
+    with archive.open("rb") as source, private.open("xb") as destination:
+        shutil.copyfileobj(source, destination)
+    private.chmod(0o600)
+    check_archive(private, expected)
+    return InstalledTrial(private, expected, output)
 
 
 def main() -> None:
@@ -1077,14 +1020,7 @@ def main() -> None:
     evidence_directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     evidence_directory.chmod(0o700)
 
-    # The transferred archive can change after preflight. Check and install the same private copy.
-    private_archive = evidence_directory / "input.tar.gz"
-    with source_archive.open("rb") as source, private_archive.open("xb") as destination:
-        shutil.copyfileobj(source, destination)
-    private_archive.chmod(0o600)
-    check_archive(private_archive, arguments.archive_sha256)
-
-    InstalledTrial(private_archive, arguments.archive_sha256, evidence_directory).run()
+    stage_trial(source_archive, arguments.archive_sha256, evidence_directory).run()
     print("passed   installed archive trial  Storage and its owner retained.")
 
 

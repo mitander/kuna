@@ -97,8 +97,8 @@ qualify the current profile or an installed archive.
 
 Use the [0.1.0 installed results](../releases/0.1.0.md#performance-measurements) as the first
 reference for the standalone profile. They describe what that archive served at two offered
-operations per second, not its maximum throughput. Compare loopback with loopback and the two-host
-route with the same network path.
+operations per second, not its maximum throughput. Compare loopback with loopback. Historical
+measurements over a private network describe only that route.
 
 For a 0.x change that could affect service cost, name the question before testing. For example:
 **does replacement raise PUT latency under byte pressure?** Run the reference archive and the

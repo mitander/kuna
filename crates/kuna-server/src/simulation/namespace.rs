@@ -1,50 +1,17 @@
 //! Hold an open, publication or eviction in progress and check which keys Engine still lets other
 //! jobs use. Each test tracks the expected fences independently of Engine's inspection records.
 
-use std::io::Write as _;
-
-use kuna_core::{EntryState, Key, UploadId, UploadState};
-use kuna_engine::{
-    Engine, OpenResult, OperationId, PrivateFile, Submission,
-    inspection::{EngineSnapshot, NamespaceOwner},
-};
+use kuna_core::{EntryState, Key, UploadState};
+use kuna_engine::{Engine, OpenResult, OperationId, Submission, inspection::NamespaceOwner};
 
 use super::{
-    operations::{audit_core_records, cleanup, key_for, setup, submit_job},
+    operations::{
+        assert_open_conflict, audit_core_records, charges, check_conflicts, cleanup,
+        close_model_read, empty_private, key_for, prepare_open, reject_job, start_job,
+        write_upload,
+    },
     *,
 };
-
-fn written(state: &mut Engine, key: Key, body: &[u8]) -> (UploadId, PrivateFile<ModelFile>) {
-    let upload = state.begin_upload(key, body.len() as u64).unwrap();
-    let private = setup(state, upload).unwrap();
-    let job = state.prepare_write(upload, private, body).unwrap();
-    let job = submit_job(state, job).unwrap();
-    state.executing(job.id()).unwrap();
-    let completion = job.execute(|file, bytes| file.write(bytes));
-    state.finished(completion.receipt()).unwrap();
-    let applied = state.apply_write(completion).unwrap();
-    assert!(applied.delivered);
-    assert_eq!(applied.outcome.written_bytes(), body.len());
-    (upload, applied.private)
-}
-
-fn check_conflicts(capture: &EngineSnapshot, expected: &[NamespaceOwner]) -> Result<(), Error> {
-    require(
-        capture.namespace_owners.iter().flatten().count() == expected.len()
-            && expected
-                .iter()
-                .all(|owner| capture.namespace_owners.contains(&Some(*owner))),
-        "key-local conflict owners",
-    )
-}
-
-fn assert_open_conflict(state: &mut Engine, key: Key) {
-    assert_eq!(
-        state.prepare_read::<ModelFile>(key).err(),
-        Some(OperationError::Core(Failure::Busy))
-    );
-    assert_eq!(state.begin_upload(key, 1), Err(Failure::Busy));
-}
 
 #[test]
 fn sim_conflicts_share_the_sixteen_operation_bound_without_another_pool() {
@@ -59,14 +26,13 @@ fn sim_conflicts_share_the_sixteen_operation_bound_without_another_pool() {
     )
     .unwrap();
     state.recover_value(Key::Probe, 0, [0; 32]).unwrap();
-    for index in 0..16 {
-        let key = Key::object(&[b"0123456789abcdef"[index]; 64]).unwrap();
+    let keys = (*b"0123456789abcdef").map(|digit| Key::object(&[digit; 64]).unwrap());
+    for key in keys {
         state.recover_value(key, 0, [0; 32]).unwrap();
     }
     let mut jobs = Vec::new();
     let mut owners = Vec::new();
-    for index in 0..16 {
-        let key = Key::object(&[b"0123456789abcdef"[index]; 64]).unwrap();
+    for key in keys {
         let job = state.prepare_read::<()>(key).unwrap().unwrap();
         owners.push(NamespaceOwner::ReadOpen(job.id()));
         jobs.push(job);
@@ -93,13 +59,12 @@ fn sim_cancelled_open_orders_same_key_publication_while_another_publication_appl
     state.recover_value(key_for(0), 3, [1; 32]).unwrap();
     state.recover_value(key_for(1), 3, [2; 32]).unwrap();
     let old_a = state.lookup(key_for(0)).unwrap();
-    let (upload_a, private_a) = written(&mut state, key_for(0), b"a");
+    let (upload_a, private_a) = write_upload(&mut state, key_for(0), b"a");
 
-    let open = state.prepare_read(key_for(0)).unwrap().unwrap();
+    let open = prepare_open(&mut state, key_for(0));
     let reader = open.reader();
     let open_id = open.id();
-    let open = submit_job(&mut state, open).unwrap();
-    state.executing(open_id).unwrap();
+    let open = start_job(&mut state, open);
     let open_result_a = open.open(|_| OpenResult::Opened(ModelFile::new(b"aaa".to_vec())));
     state.cancel_read(reader).unwrap();
 
@@ -116,11 +81,10 @@ fn sim_cancelled_open_orders_same_key_publication_while_another_publication_appl
     assert_eq!(private_a.file().get_ref(), b"a");
 
     // B can admit and execute a replacement while A's physical open result is held.
-    let (upload_b, private_b) = written(&mut state, key_for(1), b"bbb");
+    let (upload_b, private_b) = write_upload(&mut state, key_for(1), b"bbb");
     let publication = state.prepare_publication(upload_b, private_b).unwrap();
     let publication_id = publication.id();
-    let publication = submit_job(&mut state, publication).unwrap();
-    state.executing(publication_id).unwrap();
+    let publication = start_job(&mut state, publication);
     let publication_result_b = publication.publish(|file, _, value| {
         assert_eq!(value.key(), key_for(1));
         assert_eq!(file.get_ref(), b"bbb");
@@ -143,31 +107,19 @@ fn sim_cancelled_open_orders_same_key_publication_while_another_publication_appl
     state.finished(publication_result_b.receipt()).unwrap();
     assert!(state.apply_publication(publication_result_b).unwrap());
     check_conflicts(&state.operations(), &[NamespaceOwner::ReadOpen(open_id)]).unwrap();
-    assert_eq!(
-        (
-            state.inspect(0).reserved_bytes,
-            state.inspect(0).stored_bytes
-        ),
-        (49, 102)
-    );
-    let read_b = state
-        .prepare_read::<ModelFile>(key_for(1))
-        .unwrap()
-        .unwrap();
+    assert_eq!(charges(&state), (49, 102));
+    let read_b = prepare_open(&mut state, key_for(1));
     state.rollback_read(read_b).unwrap();
 
     // Applying cancelled A releases its conflict, not its pin. Close application releases the pin.
     state.finished(open_result_a.receipt()).unwrap();
     let read = state.apply_read(open_result_a, &mut []).unwrap().read;
     assert_eq!(state.entry(old_a).unwrap().reader_count(), 1);
-    super::operations::close_model_read(&mut state, read).unwrap();
+    close_model_read(&mut state, read).unwrap();
     assert_eq!(state.entry(old_a).unwrap().reader_count(), 0);
 
     let publication = state.prepare_publication(upload_a, private_a).unwrap();
-    let (_, publication) = state
-        .submit(publication, Submission::Rejected)
-        .unwrap_err()
-        .into_parts();
+    let publication = reject_job(&mut state, publication);
     drop(state.rollback_publication(publication).unwrap());
     let garbage = state.cancel_upload(upload_a).unwrap();
     cleanup(&mut state, garbage).unwrap();
@@ -185,7 +137,7 @@ fn sim_victim_selection_skips_pending_keys_and_unknown_outcomes_retain_only_thei
     }
     let entry_b = state.lookup(key_for(1)).unwrap();
     let entry_c = state.lookup(key_for(2)).unwrap();
-    let (upload, private) = written(&mut state, key_for(0), b"next");
+    let (upload, private) = write_upload(&mut state, key_for(0), b"next");
     let publication = state.prepare_publication(upload, private).unwrap();
     let publication_id = publication.id();
     assert_eq!(
@@ -205,18 +157,13 @@ fn sim_victim_selection_skips_pending_keys_and_unknown_outcomes_retain_only_thei
     ];
     check_conflicts(&state.operations(), &owners).unwrap();
     assert_eq!(state.operations().available, 1);
-    let (_, unlink_c) = state
-        .submit(unlink_c, Submission::Rejected)
-        .unwrap_err()
-        .into_parts();
+    let unlink_c = reject_job(&mut state, unlink_c);
     state.rollback_eviction(unlink_c).unwrap();
     assert_eq!(state.entry(entry_c).unwrap().state(), EntryState::Live);
 
-    let publication = submit_job(&mut state, publication).unwrap();
-    state.executing(publication_id).unwrap();
+    let publication = start_job(&mut state, publication);
     let unknown_publication_a = publication.publish(|_, _, _| true);
-    let unlink_b = submit_job(&mut state, unlink_b).unwrap();
-    state.executing(unlink_b_id).unwrap();
+    let unlink_b = start_job(&mut state, unlink_b);
     let unknown_unlink_b = unlink_b.evict(|key| {
         assert_eq!(key, key_for(1));
         true
@@ -227,27 +174,17 @@ fn sim_victim_selection_skips_pending_keys_and_unknown_outcomes_retain_only_thei
     let retained_owners =
         [NamespaceOwner::Publication(publication_id), NamespaceOwner::Eviction(unlink_b_id)];
     check_conflicts(&state.operations(), &retained_owners).unwrap();
-    assert_eq!(
-        (
-            state.inspect(0).reserved_bytes,
-            state.inspect(0).stored_bytes
-        ),
-        (52, 153)
-    );
+    assert_eq!(charges(&state), (52, 153));
     assert_eq!(state.lookup(key_for(1)), Some(entry_b));
     for index in 0..2 {
         assert_open_conflict(&mut state, key_for(index));
     }
     assert_eq!(state.cancel_upload(upload), Err(Failure::State));
 
-    let open_c = state
-        .prepare_read::<ModelFile>(key_for(2))
-        .unwrap()
-        .unwrap();
+    let open_c = prepare_open(&mut state, key_for(2));
     state.rollback_read(open_c).unwrap();
     let unlink_c = state.prepare_eviction(6).unwrap().unwrap();
-    let unlink_c = submit_job(&mut state, unlink_c).unwrap();
-    state.executing(unlink_c.id()).unwrap();
+    let unlink_c = start_job(&mut state, unlink_c);
     let completion = unlink_c.evict(|key| {
         assert_eq!(key, key_for(2));
         true
@@ -269,8 +206,7 @@ fn sim_cancelled_preparation_and_reused_generations_cannot_release_another_confl
     let old_entry = state.lookup(key_for(0)).unwrap();
     let unlink = state.prepare_eviction(4).unwrap().unwrap();
     let old_id: OperationId = unlink.id();
-    let unlink = submit_job(&mut state, unlink).unwrap();
-    state.executing(old_id).unwrap();
+    let unlink = start_job(&mut state, unlink);
     let completion = unlink.evict(|_| true);
     let old_receipt = completion.receipt();
     state.finished(old_receipt).unwrap();
@@ -281,9 +217,7 @@ fn sim_cancelled_preparation_and_reused_generations_cannot_release_another_confl
     let request = state.upload(upload).unwrap().request_id();
     assert_eq!(entry.slot(), old_entry.slot());
     assert_ne!(entry.generation(), old_entry.generation());
-    let publication = state
-        .prepare_publication(upload, PrivateFile::new(ModelFile::new(vec![])))
-        .unwrap();
+    let publication = state.prepare_publication(upload, empty_private()).unwrap();
     let id = publication.id();
     assert_ne!(id, old_id);
     assert!(!state.finished(old_receipt).unwrap());
@@ -308,7 +242,7 @@ fn sim_cancelled_preparation_and_reused_generations_cannot_release_another_confl
         UploadState::Receiving
     );
     let job = state
-        .prepare_publication(replacement, PrivateFile::new(ModelFile::new(vec![])))
+        .prepare_publication(replacement, empty_private())
         .unwrap();
     let new_id = job.id();
     assert!(!state.finished(old_receipt).unwrap());

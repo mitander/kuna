@@ -1,5 +1,6 @@
 """Check the Unix fault peers independently of nginx and Kuna."""
 
+import errno
 import io
 import socket
 import tempfile
@@ -49,15 +50,19 @@ class TransportBackendTests(unittest.TestCase):
             server = socket.socket(socket.AF_UNIX)
             with (
                 patch("verification_fixture.socket.socket", return_value=server),
-                self.assertRaises(OSError),
+                self.assertRaises(OSError) as conflict,
                 ExitStack() as stack,
             ):
                 listener(stack, endpoint)
             self.assertEqual(server.fileno(), -1)
+            self.assertEqual(conflict.exception.errno, errno.EADDRINUSE)
 
     def test_raw_upstream_closes_listener_after_bind_or_thread_start_failure(self) -> None:
         for failure in ("bind", "thread"):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+            with (
+                self.subTest(failure=failure),
+                tempfile.TemporaryDirectory(dir="/tmp") as directory,
+            ):
                 endpoint = Path(directory) / "upstream.sock"
                 if failure == "bind":
                     endpoint.write_bytes(b"owned conflict")
@@ -72,8 +77,6 @@ class TransportBackendTests(unittest.TestCase):
                     self.assertRaises((OSError, RuntimeError)),
                     FixtureResources() as resources,
                 ):
-                    upstream = Upstream("echo", unix_socket=endpoint)
-                    resources.callback(upstream.close)
-                    upstream.start()
+                    Upstream(resources, "echo", unix_socket=endpoint)
                 self.assertEqual("fixture cleanup" in errors.getvalue(), failure == "thread")
                 self.assertEqual(listener.fileno(), -1)

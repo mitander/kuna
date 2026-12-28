@@ -28,18 +28,20 @@ before drawing conclusions.
 
 Use [focused commands](DEVELOPMENT.md#edit-and-check) while editing. Check that a filter actually
 ran the test. A focused case can diagnose a failure. `qualify transport` runs the full same-user
-TLS/Unix inventory without a compiler fixture. It can't replace `qualify protected` or the separate
-identity check for an access-boundary change. For changes to transport selection or acceptance, run
-both `transport` and `protected`. Also run `client` when changing shared compiler dispatch or
-acceptance.
+TLS/Unix inventory without a compiler fixture. For an access-boundary change, run
+`qualify protected` and the
+[installed trial](testing/service-qualification.md#check-an-installed-archive). Only the installed
+trial checks kernel access across service identities. For changes to transport selection or
+acceptance, run both `transport` and `protected`. Also run `client` when changing shared compiler
+dispatch or acceptance.
 
 Changes to `tests/kuna_tooling/http_wire.py` require both capacity and protected runs because they
 share that request path. A capacity workload change alone doesn't require compiler builds. Finish
 with the required checks and review on the source or binary you intend to merge.
 
-For documentation, [check links, diagrams and rustdoc](DEVELOPMENT.md#check-documentation). Check
-the order of events in diagrams against the implementation and verify changed examples against their
-expected output. For quick-start or capacity changes, also run the
+For documentation, [check links, fences and rustdoc](DEVELOPMENT.md#check-documentation). Review
+internal obligations at the call site, trace each diagram against the implementation and verify
+changed examples against their expected output. For quick-start or capacity changes, also run the
 [README tests](DEVELOPMENT.md#check-documentation). They check the startup defaults, example URLs,
 values and the replacement's byte charge against the actual file. The executable suite checks
 recovery after restart separately. Before release, follow the operator links in the unpacked
@@ -131,7 +133,7 @@ Upload 1 has a ten-byte body. Three bytes are acknowledged and seven are in flig
 and reuse its slot for Upload 2, which has a twenty-byte body. The simulator makes the old write
 finish **after** slot reuse.
 
-```text diagram
+```text
                Upload 1 cancelled     slot reused        old write done
 Slot         Upload 1 ──┴─ free ───────────┴─ Upload 2 (0 B) ───╯ → still 0 B
 Old body          3 B ──┴───────────────────────────────────────╯ → 10 B

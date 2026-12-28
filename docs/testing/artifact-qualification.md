@@ -81,9 +81,8 @@ unresolved cleanup owners. Do not optimize or extend the matrix inside qualifica
 
 For an installed-service claim, run the same workload and thresholds on the exact archive, without
 rebuilding. Test service identities, local bypass protection, start/stop and replacement, credential
-rotation and first use outside a checkout. For a two-host claim, record the network conditions and
-meet the same end-to-end deadline between those hosts. Loopback can't establish that result, and
-none of these runs tests application reuse.
+rotation and first use outside a checkout. These loopback trials establish neither performance
+between hosts nor application reuse.
 
 ## Qualify a selected artifact client
 

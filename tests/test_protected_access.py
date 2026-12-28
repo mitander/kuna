@@ -115,16 +115,46 @@ def save_observations(test_id: str, measurements: dict[str, float]) -> None:
         (directory / f"{leaf}.json").write_text(json.dumps(record, indent=2) + "\n")
 
 
+def _request(
+    proxy: ProtectedNginx,
+    method: str,
+    path: str,
+    body: bytes | None = None,
+    *,
+    role: str | None = "writer",
+    operator: bool = False,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, bytes]:
+    request_headers = dict(headers or {})
+    if role is not None:
+        request_headers["Authorization"] = proxy.authorization(role)
+    if method == "PROPFIND":
+        request_headers.setdefault("Depth", "0")
+    with closing(proxy.connection(operator=operator)) as connection:
+        connection.request(method, path, body, request_headers)
+        with connection.getresponse() as response:
+            return response.status, response.read()
+
+
+def _writer_headers(proxy: ProtectedNginx, method: str, path: str) -> bytes:
+    # Leave framing and the header terminator to each raw probe.
+    return (
+        f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        f"Authorization: {proxy.authorization('writer')}\r\n"
+    ).encode()
+
+
 @unittest.skipUnless(os.environ.get("NGINX_BINARY"), "explicit NGINX_BINARY required")
 class ProtectedAccessTests(unittest.TestCase):
     def setUp(self) -> None:
         self.resources = FixtureResources()
         self.addCleanup(self.resources.close)
         self.root = self.resources.directory(prefix="kuna-transport-", parent=Path("/tmp"))
+        self.upstream_count = 0
         self.measurements: dict[str, float] = {}
         self.addCleanup(save_observations, self.id(), self.measurements)
 
-    def daemon(self) -> Daemon:
+    def _daemon(self) -> Daemon:
         store = self.root / "store"
         store.mkdir(mode=0o700)
         daemon = Daemon(
@@ -136,58 +166,39 @@ class ProtectedAccessTests(unittest.TestCase):
         daemon.start()
         return daemon
 
-    def upstream(self, mode: Mode) -> Upstream:
-        upstream_socket = (
-            self.root / f"upstream-{len(list(self.root.glob('upstream-*.sock')))}.sock"
-        )
-        upstream = Upstream(mode, unix_socket=upstream_socket)
-        self.resources.callback(upstream.close)
-        upstream.start()
-        return upstream
-
-    def proxy(self, endpoint: Path | None, operator_socket: Path | None = None) -> ProtectedNginx:
+    def _new_proxy(self, endpoint: Path | None, operator: Path | None = None) -> ProtectedNginx:
         if endpoint is None:
             raise RuntimeError("protected tests require a Unix upstream")
-        proxy = ProtectedNginx(
-            Path(os.environ["NGINX_BINARY"]),
-            endpoint,
-            operator_socket=operator_socket,
-        )
+        proxy = ProtectedNginx(Path(os.environ["NGINX_BINARY"]), endpoint, operator_socket=operator)
         self.resources.callback(proxy.stop)
-        proxy.start()
         return proxy
 
-    def request(
-        self,
-        proxy: ProtectedNginx,
-        method: str,
-        path: str,
-        body: bytes | None = None,
-        *,
-        role: str | None = "writer",
-        operator: bool = False,
-        headers: dict[str, str] | None = None,
-    ) -> tuple[int, bytes]:
-        request_headers = dict(headers or {})
-        if role is not None:
-            request_headers["Authorization"] = proxy.authorization(role)
-        connection = proxy.connection(operator=operator)
-        try:
-            if method == "PROPFIND":
-                request_headers.setdefault("Depth", "0")
-            connection.request(method, path, body=body, headers=request_headers)
-            response = connection.getresponse()
-            return response.status, response.read()
-        finally:
-            connection.close()
+    def _protected_daemon(self) -> tuple[Daemon, ProtectedNginx]:
+        daemon = self._daemon()
+        proxy = self._new_proxy(daemon.unix_socket, daemon.operator_socket)
+        proxy.start()
+        return daemon, proxy
+
+    def _raw_upstream(self, mode: Mode) -> tuple[Upstream, ProtectedNginx]:
+        endpoint = self.root / f"upstream-{self.upstream_count}.sock"
+        self.upstream_count += 1
+        upstream = Upstream(self.resources, mode, unix_socket=endpoint)
+        proxy = self._new_proxy(endpoint)
+        proxy.start()
+        return upstream, proxy
+
+    def _wait_for_upload_cleanup(self, store: Path) -> None:
+        deadline = time.monotonic() + 3
+        while any(store.glob(".upload-*")):
+            self.assertLess(time.monotonic(), deadline, "private uploads did not settle")
+            time.sleep(0.01)
 
     def test_complete_bytes_roles_routes_framing_and_replacement(self) -> None:
-        daemon = self.daemon()
-        proxy = self.proxy(daemon.unix_socket, daemon.operator_socket)
+        daemon, proxy = self._protected_daemon()
         path = object_path("a" * 64)
         for body in (b"first", b"replacement" * 16384):
-            self.assertEqual(self.request(proxy, "PUT", path, body)[0], 201)
-            self.assertEqual(self.request(proxy, "GET", path, role="reader"), (200, body))
+            self.assertEqual(_request(proxy, "PUT", path, body)[0], 201)
+            self.assertEqual(_request(proxy, "GET", path, role="reader"), (200, body))
             self.assertEqual((daemon.root / ("a" * 64)).read_bytes()[48:], body)
 
         role_cases = [
@@ -203,16 +214,10 @@ class ProtectedAccessTests(unittest.TestCase):
             ("GET", "/_inspect", "writer", True, 401),
             ("GET", path, "operator", True, 404),
         ]
-        for method, route, role, operator_listener, expected_status in role_cases:
-            with self.subTest(method=method, target=route, role=role, operator=operator_listener):
-                status, _ = self.request(
-                    proxy,
-                    method,
-                    route,
-                    b"refused" if method == "PUT" else None,
-                    role=role,
-                    operator=operator_listener,
-                )
+        for method, route, role, operator, expected_status in role_cases:
+            with self.subTest(method=method, target=route, role=role, operator=operator):
+                payload = b"refused" if method == "PUT" else None
+                status, _ = _request(proxy, method, route, payload, role=role, operator=operator)
                 self.assertEqual(status, expected_status)
 
         for target in (
@@ -223,52 +228,32 @@ class ProtectedAccessTests(unittest.TestCase):
             "/rust-ci/v1//a",
             "/_ready",
         ):
-            self.assertEqual(self.request(proxy, "GET", target)[0], 404)
-        self.assertEqual(
-            self.request(
-                proxy, "GET", path, role=None, headers={"Authorization": "Basic d3Jvbmc6d3Jvbmc="}
-            )[0],
-            401,
-        )
-        self.assertEqual(self.request(proxy, "PUT", "/rust-ci/v1/.sccache_check", b"probe")[0], 201)
-        self.assertEqual(self.request(proxy, "GET", "/rust-ci/v1/.sccache_check"), (200, b"probe"))
+            self.assertEqual(_request(proxy, "GET", target)[0], 404)
+        wrong = {"Authorization": "Basic d3Jvbmc6d3Jvbmc="}
+        self.assertEqual(_request(proxy, "GET", path, role=None, headers=wrong)[0], 401)
+        self.assertEqual(_request(proxy, "PUT", "/rust-ci/v1/.sccache_check", b"probe")[0], 201)
+        self.assertEqual(_request(proxy, "GET", "/rust-ci/v1/.sccache_check"), (200, b"probe"))
 
         # Unknown-length/chunked input is not silently buffered into a different cache contract.
-        with proxy.connect() as peer:
+        with proxy.connect() as peer, http.client.HTTPResponse(peer) as response:
             peer.sendall(
-                (
-                    f"PUT {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                    f"Authorization: {proxy.authorization('writer')}\r\n"
-                    "Transfer-Encoding: chunked\r\n\r\n3\r\nnew\r\n0\r\n\r\n"
-                ).encode()
+                _writer_headers(proxy, "PUT", path)
+                + b"Transfer-Encoding: chunked\r\n\r\n3\r\nnew\r\n0\r\n\r\n"
             )
-            response = http.client.HTTPResponse(peer)
             response.begin()
-            # Kuna may return its framing rejection before the proxy's upstream body write fails.
-            # Depending on transport ordering the proxy exposes 400 or 502, never publication.
+            # Kuna may reject the framing before the proxy's upstream body write fails.
             self.assertIn(response.status, (400, 502))
-            response.close()
-        self.assertEqual(self.request(proxy, "GET", path)[1], b"replacement" * 16384)
+        self.assertEqual(_request(proxy, "GET", path)[1], b"replacement" * 16384)
         self.assertEqual((daemon.root / ("a" * 64)).read_bytes()[48:], b"replacement" * 16384)
-        self.assertNotEqual(
-            self.request(proxy, "GET", path, headers={"X-Large": "x" * 20000})[0], 200
-        )
-
-    def gated_proxy(
-        self, stack: ExitStack, endpoint: Path, operator: Path | None = None
-    ) -> DecisionGate:
-        proxy = ProtectedNginx(Path(os.environ["NGINX_BINARY"]), endpoint, operator_socket=operator)
-        self.resources.callback(proxy.stop)
-        gate = DecisionGate(stack, self.root, proxy)
-        gate.start()
-        return gate
+        self.assertNotEqual(_request(proxy, "GET", path, headers={"X-Large": "x" * 20000})[0], 200)
 
     def test_upload_completes_while_another_decision_is_held(self) -> None:
         with ExitStack() as stack:
             endpoint = self.root / "backend.sock"
             backend = listener(stack, endpoint)
-            gate = self.gated_proxy(stack, endpoint)
-            proxy = gate.proxy
+            proxy = self._new_proxy(endpoint)
+            gate = DecisionGate(stack, self.root, proxy)
+            gate.start()
             if proxy.process is None or proxy.verifier is None:
                 self.fail("missing nginx process")
             self.assertNotEqual(proxy.process.pid, proxy.verifier.pid)
@@ -347,12 +332,11 @@ class ProtectedAccessTests(unittest.TestCase):
                 self.assertEqual((response.status, response.read()), (201, b""))
 
     def test_auth_capacity_disconnect_timeout_and_operator_reservation(self) -> None:
-        daemon = self.daemon()
-        if daemon.unix_socket is None:
-            self.fail("missing data endpoint")
+        daemon = self._daemon()
         with ExitStack() as stack:
-            gate = self.gated_proxy(stack, daemon.unix_socket, daemon.operator_socket)
-            proxy = gate.proxy
+            proxy = self._new_proxy(daemon.unix_socket, daemon.operator_socket)
+            gate = DecisionGate(stack, self.root, proxy)
+            gate.start()
             path = object_path("c" * 64)
             requests: list[http.client.HTTPConnection] = []
             checks: list[socket.socket] = []
@@ -370,7 +354,7 @@ class ProtectedAccessTests(unittest.TestCase):
                 self.fail("missing client transport")
             dropped.shutdown(socket.SHUT_RDWR)
             requests[0].close()
-            self.assertEqual(self.request(proxy, "GET", path)[0], 500)
+            self.assertEqual(_request(proxy, "GET", path)[0], 500)
             self.assertFalse(readable(gate.server), "overload issued another cache decision")
             self.assertFalse(readable(checks[0]), "client abort released an outstanding decision")
 
@@ -381,7 +365,7 @@ class ProtectedAccessTests(unittest.TestCase):
                 )
                 check = gate.hold("GET", "operator", operator=True)
                 self.assertEqual(
-                    self.request(proxy, "GET", "/_inspect", role="operator", operator=True)[0], 500
+                    _request(proxy, "GET", "/_inspect", role="operator", operator=True)[0], 500
                 )
                 self.assertFalse(readable(gate.server), "overload issued another operator decision")
                 gate.release(check)
@@ -415,7 +399,8 @@ class ProtectedAccessTests(unittest.TestCase):
         with ExitStack() as stack:
             endpoint = self.root / "backend.sock"
             backend = listener(stack, endpoint)
-            proxy = self.proxy(endpoint)
+            proxy = self._new_proxy(endpoint)
+            proxy.start()
             if proxy.verifier is None:
                 self.fail("missing verifier")
             for operator, path, realm in ((False, "/", "cache"), (True, "/_inspect", "operator")):
@@ -426,42 +411,34 @@ class ProtectedAccessTests(unittest.TestCase):
                         self.assertEqual(
                             response.getheader("WWW-Authenticate"), f'Basic realm="Kuna {realm}"'
                         )
-            self.assertEqual(
-                self.request(
-                    proxy,
-                    "PUT",
-                    object_path("a" * 64),
-                    b"denied",
-                    role="reader",
-                    headers={"X-Kuna-Method": "GET"},
-                )[0],
-                401,
-            )
+            path = object_path("a" * 64)
+            spoofed = {"X-Kuna-Method": "GET"}
+            status, _ = _request(proxy, "PUT", path, b"denied", role="reader", headers=spoofed)
+            self.assertEqual(status, 401)
+
             proxy.verifier.terminate()
             self.assertEqual(proxy.verifier.wait(timeout=5), 0)
-            self.assertEqual(self.request(proxy, "GET", "/verify")[0], 404)
-            self.assertEqual(self.request(proxy, "GET", "/")[0], 500)
+            self.assertEqual(_request(proxy, "GET", "/verify")[0], 404)
+            self.assertEqual(_request(proxy, "GET", "/")[0], 500)
             self.assertEqual(
-                self.request(proxy, "GET", "/_inspect", operator=True, role="operator")[0], 500
+                _request(proxy, "GET", "/_inspect", operator=True, role="operator")[0], 500
             )
             self.assertFalse(readable(backend))
 
     def test_proxy_body_limit_with_independent_upstream_byte_count(self) -> None:
         body_bytes_max = 67108864
-        accepted_upstream = self.upstream("echo")
-        accepted_proxy = self.proxy(accepted_upstream.unix_socket)
+        accepted_upstream, accepted_proxy = self._raw_upstream("echo")
         self.assertEqual(
-            self.request(accepted_proxy, "PUT", object_path("a" * 64), b"x" * body_bytes_max),
+            _request(accepted_proxy, "PUT", object_path("a" * 64), b"x" * body_bytes_max),
             (200, b"ok"),
         )
         self.assertEqual(accepted_upstream.received_body_bytes, body_bytes_max)
 
-        upstream = self.upstream("lost_reply")
-        proxy = self.proxy(upstream.unix_socket)
+        upstream, proxy = self._raw_upstream("lost_reply")
         # One explicit 64-MiB-plus-one allocation challenges the configured boundary. The raw
         # observer counts incoming bytes without retaining a second copy of this payload.
         offered_bytes = body_bytes_max + 1
-        status, _ = self.request(proxy, "PUT", object_path("a" * 64), b"x" * offered_bytes)
+        status, _ = _request(proxy, "PUT", object_path("a" * 64), b"x" * offered_bytes)
         self.assertEqual(status, 413)
         # A known over-limit Content-Length may be refused before opening the upstream.
         # Otherwise the independent observer must still see no more than the accepted bound.
@@ -472,9 +449,8 @@ class ProtectedAccessTests(unittest.TestCase):
 
     def test_upstream_headers_keepalive_and_lost_reply_are_not_retried(self) -> None:
         for method in ("GET", "PUT", "PROPFIND", "MKCOL"):
-            upstream = self.upstream("lost_reply")
-            proxy = self.proxy(upstream.unix_socket)
-            status, _ = self.request(
+            upstream, proxy = self._raw_upstream("lost_reply")
+            status, _ = _request(
                 proxy, method, object_path("b" * 64), b"abc" if method == "PUT" else None
             )
             self.assertEqual(status, 502)
@@ -490,96 +466,69 @@ class ProtectedAccessTests(unittest.TestCase):
             upstream.close()
 
     def test_absent_stalled_and_incomplete_upstream_have_distinct_outcomes(self) -> None:
-        proxy = self.proxy(self.root / "absent.sock")
+        proxy = self._new_proxy(self.root / "absent.sock")
+        proxy.start()
         started = time.monotonic()
-        self.assertEqual(self.request(proxy, "GET", object_path("c" * 64))[0], 502)
+        self.assertEqual(_request(proxy, "GET", object_path("c" * 64))[0], 502)
         elapsed_seconds = time.monotonic() - started
         self.assertLessEqual(elapsed_seconds, 5)
         self.measurements["absent_seconds"] = elapsed_seconds
 
-        upstream = self.upstream("stall_headers")
-        proxy = self.proxy(upstream.unix_socket)
+        upstream, proxy = self._raw_upstream("stall_headers")
         started = time.monotonic()
-        status, _ = self.request(proxy, "GET", object_path("c" * 64))
+        status, _ = _request(proxy, "GET", object_path("c" * 64))
         elapsed_seconds = time.monotonic() - started
         self.assertEqual(status, 504)
         self.assertLess(elapsed_seconds, 4)
         self.assertTrue(upstream.cancelled.wait(1))
         self.measurements["stalled_headers_seconds"] = elapsed_seconds
 
-        upstream = self.upstream("short_get")
-        proxy = self.proxy(upstream.unix_socket)
+        upstream, proxy = self._raw_upstream("short_get")
         with self.assertRaises((http.client.IncompleteRead, http.client.RemoteDisconnected)):
-            self.request(proxy, "GET", object_path("c" * 64))
+            _request(proxy, "GET", object_path("c" * 64))
 
     def test_partial_downstream_upload_streams_and_cleans_up_without_traffic(self) -> None:
-        daemon = self.daemon()
-        proxy = self.proxy(daemon.unix_socket, daemon.operator_socket)
+        daemon, proxy = self._protected_daemon()
         path = object_path("f" * 64)
-        self.assertEqual(self.request(proxy, "PUT", path, b"old complete value")[0], 201)
+        self.assertEqual(_request(proxy, "PUT", path, b"old complete value")[0], 201)
 
         with proxy.connect() as peer:
             peer.sendall(
-                (
-                    f"PUT {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                    f"Authorization: {proxy.authorization('writer')}\r\n"
-                    "Content-Length: 100000\r\n\r\npart"
-                ).encode()
+                _writer_headers(proxy, "PUT", path) + b"Content-Length: 100000\r\n\r\npart"
             )
             deadline = time.monotonic() + 2
             while not list(daemon.root.glob(".upload-*")) and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertTrue(list(daemon.root.glob(".upload-*")), "body must stream before EOF")
 
-        deadline = time.monotonic() + 3
-        while list(daemon.root.glob(".upload-*")) and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertEqual(list(daemon.root.glob(".upload-*")), [])
+        self._wait_for_upload_cleanup(daemon.root)
         self.assertEqual((daemon.root / ("f" * 64)).read_bytes()[48:], b"old complete value")
-        self.assertEqual(self.request(proxy, "GET", path), (200, b"old complete value"))
+        self.assertEqual(_request(proxy, "GET", path), (200, b"old complete value"))
 
     def test_downstream_closure_and_stalled_response_body(self) -> None:
-        upstream = self.upstream("echo")
-        proxy = self.proxy(upstream.unix_socket)
-        # HTTPConnection can silently reconnect. Open each raw connection explicitly because the
-        # protected profile closes responses. The TLS suite separately observes physical peer EOF.
+        upstream, proxy = self._raw_upstream("echo")
+        path = object_path("b" * 64)
         for _ in range(2):
-            with proxy.connect() as peer:
-                peer.sendall(
-                    (
-                        f"GET {object_path('b' * 64)} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                        f"Authorization: {proxy.authorization('writer')}\r\n\r\n"
-                    ).encode()
-                )
-                response = http.client.HTTPResponse(peer)
-                try:
-                    response.begin()
-                    self.assertTrue(response.will_close)
-                    self.assertEqual((response.status, response.read()), (200, b"ok"))
-                finally:
-                    response.close()
+            with proxy.connect() as peer, http.client.HTTPResponse(peer) as response:
+                peer.sendall(_writer_headers(proxy, "GET", path) + b"\r\n")
+                response.begin()
+                self.assertTrue(response.will_close)
+                self.assertEqual((response.status, response.read()), (200, b"ok"))
         self.assertEqual(upstream.attempts, 2)
 
-        upstream = self.upstream("cancel")
-        proxy = self.proxy(upstream.unix_socket)
+        upstream, proxy = self._raw_upstream("cancel")
         started = time.monotonic()
         with self.assertRaises(http.client.IncompleteRead):
-            self.request(proxy, "GET", object_path("b" * 64))
+            _request(proxy, "GET", path)
         elapsed_seconds = time.monotonic() - started
         self.assertLess(elapsed_seconds, 4)
         self.assertTrue(upstream.cancelled.wait(1))
         self.measurements["stalled_response_body_seconds"] = elapsed_seconds
 
     def test_downstream_disconnect_closes_upstream(self) -> None:
-        upstream = self.upstream("cancel")
-        proxy = self.proxy(upstream.unix_socket)
+        upstream, proxy = self._raw_upstream("cancel")
         with proxy.connect() as peer:
-            peer.sendall(
-                (
-                    f"GET {object_path('d' * 64)} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                    f"Authorization: {proxy.authorization('writer')}\r\n\r\n"
-                ).encode()
-            )
+            peer.sendall(_writer_headers(proxy, "GET", object_path("d" * 64)) + b"\r\n")
             self.assertTrue(upstream.started.wait(3))
             self.assertIn(b"200", peer.recv(4096))
         started = time.monotonic()
@@ -587,13 +536,14 @@ class ProtectedAccessTests(unittest.TestCase):
         self.measurements["upstream_cancel_seconds"] = time.monotonic() - started
 
     def test_interrupted_upload_and_lost_publication_reply_preserve_physical_truth(self) -> None:
-        daemon = self.daemon()
+        daemon = self._daemon()
         key = "e" * 64
         path = object_path(key)
         endpoint = self.root / "relay.sock"
         with ExitStack() as stack:
             server = listener(stack, endpoint)
-            proxy = self.proxy(endpoint)
+            proxy = self._new_proxy(endpoint)
+            proxy.start()
 
             # These requests fit in the socket buffers. Send first, run the relay on this
             # thread, then read the client response. Closing the gateway peer drops its reply.
@@ -623,10 +573,7 @@ class ProtectedAccessTests(unittest.TestCase):
                 with client.getresponse() as response:
                     self.assertEqual(response.status, 502)
             self.assertFalse(readable(server), "interrupted PUT retried")
-            deadline = time.monotonic() + 3
-            while list(daemon.root.glob(".upload-*")) and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertEqual(list(daemon.root.glob(".upload-*")), [])
+            self._wait_for_upload_cleanup(daemon.root)
             self.assertFalse((daemon.root / key).exists())
 
             published = b"published despite lost reply"
@@ -650,64 +597,44 @@ class ProtectedAccessTests(unittest.TestCase):
             self.assertFalse(readable(server), "unexpected gateway retry")
 
     def test_tls_trust_operator_paging_and_credential_stripping(self) -> None:
-        daemon = self.daemon()
-        proxy = self.proxy(daemon.unix_socket, daemon.operator_socket)
-        untrusted = http.client.HTTPSConnection("127.0.0.1", proxy.port, timeout=5)
-        try:
+        daemon, proxy = self._protected_daemon()
+        with closing(http.client.HTTPSConnection("127.0.0.1", proxy.port, timeout=5)) as untrusted:
             with self.assertRaises(ssl.SSLCertVerificationError):
                 untrusted.request("GET", "/")
-        finally:
-            untrusted.close()
-        plaintext = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5)
-        try:
+        with closing(http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5)) as plaintext:
             plaintext.request("GET", "/")
             self.assertEqual(plaintext.getresponse().status, 400)
-        finally:
-            plaintext.close()
 
         path = object_path("c" * 64)
         payload = b"private fixture payload"
-        self.assertEqual(self.request(proxy, "PUT", path, payload)[0], 201)
+        self.assertEqual(_request(proxy, "PUT", path, payload)[0], 201)
         received = request_with_deadline(
             proxy.connection(), "GET", path, None, {"Authorization": proxy.authorization("reader")}
         )
         self.assertEqual(received, (200, len(payload), hashlib.sha256(payload).digest()))
 
-        status, body = self.request(
-            proxy, "GET", "/_inspect?slot=0", role="operator", operator=True
-        )
+        status, body = _request(proxy, "GET", "/_inspect?slot=0", role="operator", operator=True)
         self.assertEqual(status, 200)
         capture = _inspection_record(
             body, [str(daemon.root), "c" * 64, payload.decode(), *proxy.sensitive_values()]
         )
         self.assertEqual(count(capture["schema_version"]), 4)
         for target in ("/_inspect?slot=0", "/_inspect?slot=0&alias=1", "/%5finspect", "/_ready"):
-            self.assertEqual(self.request(proxy, "GET", target)[0], 404)
+            self.assertEqual(_request(proxy, "GET", target)[0], 404)
         for target in ("/_inspect/0", "/_inspect?slot=-1", "/_inspect?slot=0&alias=1"):
-            self.assertEqual(
-                self.request(proxy, "GET", target, role="operator", operator=True)[0], 404
-            )
+            self.assertEqual(_request(proxy, "GET", target, role="operator", operator=True)[0], 404)
 
-        upstream = self.upstream("echo")
-        proxy_with_raw_upstream = self.proxy(upstream.unix_socket)
-        self.assertEqual(
-            self.request(
-                proxy_with_raw_upstream,
-                "GET",
-                path,
-                headers={"Proxy-Authorization": proxy_with_raw_upstream.authorization("operator")},
-            ),
-            (200, b"ok"),
-        )
+        upstream, raw_proxy = self._raw_upstream("echo")
+        headers = {"Proxy-Authorization": raw_proxy.authorization("operator")}
+        self.assertEqual(_request(raw_proxy, "GET", path, headers=headers), (200, b"ok"))
         self.assertFalse(upstream.has_authorization)
         self.assertFalse(upstream.has_accept_encoding)
 
     def test_saturated_operator_authentication_and_healthy_reuse(self) -> None:
-        daemon = self.daemon()
-        proxy = self.proxy(daemon.unix_socket, daemon.operator_socket)
+        daemon, proxy = self._protected_daemon()
         self.assertNotEqual(proxy.upstream_socket, proxy.operator_socket)
         started = time.monotonic()
-        status, body = self.request(proxy, "GET", "/_inspect", role="operator", operator=True)
+        status, body = _request(proxy, "GET", "/_inspect", role="operator", operator=True)
         baseline_seconds = time.monotonic() - started
         self.assertEqual(status, 200)
         baseline = _inspection_record(body, proxy.sensitive_values())
@@ -719,7 +646,7 @@ class ProtectedAccessTests(unittest.TestCase):
             # cannot release the pressure before the control request. Operator observations still
             # traverse the real TLS/authentication/Unix route at bcrypt cost 12.
             for index in range(16):
-                peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                peer = socket.socket(socket.AF_UNIX)
                 data_peers.append(peer)
                 peer.settimeout(1)
                 peer.connect(str(daemon.unix_socket))
@@ -738,7 +665,7 @@ class ProtectedAccessTests(unittest.TestCase):
                     time.sleep(0.002)
 
             def inspect(role: str | None, operator: bool) -> tuple[int, bytes]:
-                return self.request(proxy, "GET", "/_inspect", role=role, operator=operator)
+                return _request(proxy, "GET", "/_inspect", role=role, operator=operator)
 
             saturation = observe_saturated_operator(
                 inspect, daemon.root, proxy.sensitive_values(), baseline_seconds
@@ -748,18 +675,14 @@ class ProtectedAccessTests(unittest.TestCase):
             for peer in data_peers:
                 peer.close()
 
-        deadline = time.monotonic() + 3
-        while list(daemon.root.glob(".upload-*")):
-            self.assertLess(time.monotonic(), deadline, "private uploads did not settle")
-            time.sleep(0.01)
+        self._wait_for_upload_cleanup(daemon.root)
         path = object_path("b" * 64)
-        self.assertEqual(self.request(proxy, "PUT", path, b"healthy")[0], 201)
-        self.assertEqual(self.request(proxy, "GET", path), (200, b"healthy"))
+        self.assertEqual(_request(proxy, "PUT", path, b"healthy")[0], 201)
+        self.assertEqual(_request(proxy, "GET", path), (200, b"healthy"))
         self.assertEqual((daemon.root / ("b" * 64)).read_bytes()[48:], b"healthy")
 
     def test_explicit_response_closure_on_both_listeners(self) -> None:
-        daemon = self.daemon()
-        proxy = self.proxy(daemon.unix_socket, daemon.operator_socket)
+        _, proxy = self._protected_daemon()
         path = object_path("e" * 64)
         cases = (
             ("writer", False, "PUT", path, b"complete value", 201),
@@ -769,42 +692,35 @@ class ProtectedAccessTests(unittest.TestCase):
             (None, False, "GET", path, b"", 401),
             ("operator", True, "GET", "/_inspect", b"", 200),
         )
-        for role, operator_listener, method, route, payload, expected_status in cases:
-            with self.subTest(role=role, method=method, operator=operator_listener):
-                connection = proxy.connection(operator=operator_listener)
-                try:
-                    connection.connect()
-                    stream = connection.sock
-                    if stream is None:
-                        raise RuntimeError("fixture TLS connection did not open")
-                    headers = (
-                        f"{method} {route} HTTP/1.1\r\n"
-                        "Host: localhost\r\n"
-                        "Connection: keep-alive\r\n"
-                        "Depth: 0\r\n"
-                        f"Content-Length: {len(payload)}\r\n"
-                    )
-                    if role is not None:
-                        headers += f"Authorization: {proxy.authorization(role)}\r\n"
-                    stream.sendall(headers.encode() + b"\r\n" + payload)
-                    # HTTPConnection.getresponse would close its own socket when it sees the
-                    # response header. Keep this raw TLS peer open to observe nginx's actual EOF.
-                    response = http.client.HTTPResponse(stream)
-                    try:
-                        response.begin()
-                        self.assertEqual(response.status, expected_status)
-                        self.assertEqual(response.getheader("Connection"), "close")
-                        response.read()
-                    finally:
-                        response.close()
-                    stream.settimeout(1)
-                    self.assertEqual(stream.recv(1), b"")
-                finally:
-                    connection.close()
+        for role, operator, method, route, payload, expected_status in cases:
+            with (
+                self.subTest(role=role, method=method, operator=operator),
+                closing(proxy.connection(operator=operator)) as connection,
+            ):
+                connection.connect()
+                peer = connection.sock
+                if peer is None:
+                    self.fail("fixture TLS connection did not open")
+                headers = (
+                    f"{method} {route} HTTP/1.1\r\nHost: localhost\r\n"
+                    "Connection: keep-alive\r\nDepth: 0\r\n"
+                    f"Content-Length: {len(payload)}\r\n"
+                )
+                if role is not None:
+                    headers += f"Authorization: {proxy.authorization(role)}\r\n"
+                peer.sendall(headers.encode() + b"\r\n" + payload)
+
+                # getresponse() could close the socket before we observe nginx's actual EOF.
+                with http.client.HTTPResponse(peer) as response:
+                    response.begin()
+                    self.assertEqual(response.status, expected_status)
+                    self.assertEqual(response.getheader("Connection"), "close")
+                    response.read()
+                peer.settimeout(1)
+                self.assertEqual(peer.recv(1), b"")
 
     def test_stalled_upstream_writes_close_without_consuming_the_full_body(self) -> None:
-        upstream = self.upstream("write_stall")
-        proxy = self.proxy(upstream.unix_socket)
+        upstream, proxy = self._raw_upstream("write_stall")
         offered_bytes = 8 * 1024 * 1024
         client_statuses: list[int] = []
         client_errors: list[str] = []
@@ -831,11 +747,10 @@ class ProtectedAccessTests(unittest.TestCase):
         self.assertTrue(
             upstream.cancelled.wait(4), "proxy write inactivity must close the Unix peer"
         )
-        upload_thread.join(8)
+        retire_thread(upload_thread, timeout_seconds=8)
 
-        self.assertFalse(upload_thread.is_alive())
-        self.assertIsNotNone(upstream.close_seconds)
-        assert upstream.close_seconds is not None
+        if upstream.close_seconds is None:
+            self.fail("missing Unix peer closure time")
         self.assertGreater(upstream.close_seconds, 1.5)
         self.assertLess(upstream.close_seconds, 4)
         self.assertLess(upstream.received_body_bytes, offered_bytes)
@@ -848,29 +763,19 @@ class ProtectedAccessTests(unittest.TestCase):
         self.measurements["upstream_read_bytes"] = upstream.received_body_bytes
 
     def test_rotation_rejects_previous_credentials_at_the_same_endpoints(self) -> None:
-        daemon = self.daemon()
-        proxy = self.proxy(daemon.unix_socket, daemon.operator_socket)
+        _, proxy = self._protected_daemon()
         old_authorization = proxy.authorization("writer")
-        self.assertEqual(self.request(proxy, "GET", "/")[0], 405)
+        self.assertEqual(_request(proxy, "GET", "/")[0], 405)
         ports = proxy.port, proxy.operator_port
         proxy.stop()
 
-        replacement = ProtectedNginx(
-            Path(os.environ["NGINX_BINARY"]),
-            proxy.upstream_socket,
-            operator_socket=proxy.operator_socket,
-        )
+        replacement = self._new_proxy(proxy.upstream_socket, proxy.operator_socket)
         replacement.port, replacement.operator_port = ports
-        self.resources.callback(replacement.stop)
         replacement.start()
 
-        self.assertEqual(self.request(replacement, "GET", "/")[0], 405)
-        self.assertEqual(
-            self.request(
-                replacement, "GET", "/", role=None, headers={"Authorization": old_authorization}
-            )[0],
-            401,
-        )
+        self.assertEqual(_request(replacement, "GET", "/")[0], 405)
+        previous = {"Authorization": old_authorization}
+        self.assertEqual(_request(replacement, "GET", "/", role=None, headers=previous)[0], 401)
 
 
 def main() -> int:

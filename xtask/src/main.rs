@@ -5,7 +5,6 @@
 //! sockets. Fetch locked workspace dependencies before invoking xtask. `setup` installs tools.
 //! Client qualification and measurement commands forward to the maintained Python tooling.
 
-mod documentation;
 mod markdown;
 mod package;
 mod terminal;
@@ -318,12 +317,11 @@ fn format_commands(mode: FormatMode, tools: &tools::Tools) -> Vec<(&'static str,
 
 fn check_documentation() -> Result<(), String> {
     run(
-        "Markdown links and diagrams",
+        "Markdown links and fences",
         Command::new("python3")
             .args(["-IB", "tests/kuna_tooling/markdown.py"])
             .arg(env::current_exe().map_err(|error| error.to_string())?),
     )?;
-    documentation::check(Path::new("."))?;
     run(
         "rustdoc",
         Command::new("cargo")

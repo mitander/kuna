@@ -125,6 +125,11 @@ impl OperationTarget {
     }
 }
 
+enum Pause {
+    BeforeIo,
+    BeforeReturn,
+}
+
 struct PollFixture {
     fixture: Fixture,
     listener: Listener,
@@ -162,6 +167,18 @@ impl PollFixture {
         }
     }
 
+    // Select the operation before offering it. Drop the returned guard to resume the worker.
+    fn paused(fixture: Fixture, at: Pause) -> (Self, OperationTarget, Release) {
+        let target = OperationTarget::default();
+        let gate = Arc::new(Gate::default());
+        let mut controls = Controls::default();
+        match at {
+            Pause::BeforeIo => controls.after_started = Some(target.hold(&gate)),
+            Pause::BeforeReturn => controls.after_execute = Some(target.hold(&gate)),
+        }
+        (Self::start(fixture, controls), target, Release(gate))
+    }
+
     fn turn(&mut self) {
         self.fixture
             .server
@@ -179,6 +196,27 @@ impl PollFixture {
             );
             self.turn();
         }
+    }
+
+    fn active(&self, slot: usize) -> &Request {
+        self.connections[slot].request.as_ref().unwrap()
+    }
+
+    fn view(&self, slot: usize) -> ConnectionView {
+        self.fixture
+            .server
+            .connection_view(slot, &self.connections[slot])
+            .unwrap()
+    }
+
+    fn wait_for_phase(&mut self, matches: impl Fn(&Phase) -> bool) -> usize {
+        let position = |p: &Self| {
+            p.connections
+                .iter()
+                .position(|c| phase(c).is_some_and(&matches))
+        };
+        self.until(|p| position(p).is_some());
+        position(self).unwrap()
     }
 
     fn request(&self, method: &str, key: u8, declared: usize, body: &[u8]) -> TcpStream {
@@ -201,42 +239,58 @@ impl PollFixture {
         peer.set_nonblocking(true).unwrap();
         peer
     }
+
     fn response(&mut self, mut peer: TcpStream) -> Vec<u8> {
         let mut result = Vec::new();
-        let mut done = false;
         self.until(|_| {
             loop {
                 let mut bytes = [0; 65536];
                 match peer.read(&mut bytes) {
-                    Ok(0) => {
-                        done = true;
-                        break;
-                    }
+                    Ok(0) => return true,
                     Ok(count) => result.extend_from_slice(&bytes[..count]),
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return false,
                     Err(error) => panic!("HTTP response failed: {error}"),
                 }
             }
-            done
         });
         result
     }
-    fn settled(&self, stored_bytes: u64) -> Result<(), &'static str> {
-        let server = &self.fixture.server;
-        let operations = server.engine.operations();
-        let core = server.engine.inspect(0);
-        let private_count = fs::read_dir(&self.fixture.directory.0)
+
+    #[track_caller]
+    fn assert_get(&mut self, key: u8, expected: &[u8]) {
+        let peer = self.request("GET", key, 0, b"");
+        assert_download(&self.response(peer), expected);
+    }
+
+    fn object_path(&self, key: char) -> PathBuf {
+        self.fixture.directory.0.join(key.to_string().repeat(64))
+    }
+
+    #[track_caller]
+    fn assert_stored(&self, key: char, body: &[u8]) {
+        let file = fs::read(self.object_path(key)).unwrap();
+        assert_body_bytes("stored PUT", &file[48..], body);
+    }
+
+    fn private_files(&self) -> impl Iterator<Item = PathBuf> {
+        fs::read_dir(&self.fixture.directory.0)
             .unwrap()
-            .filter(|entry| {
+            .filter_map(|entry| {
+                let entry = entry.unwrap();
                 entry
-                    .as_ref()
-                    .unwrap()
                     .file_name()
                     .to_str()
                     .unwrap()
                     .starts_with(".upload-")
+                    .then(|| entry.path())
             })
-            .count();
+    }
+
+    fn settled(&self, stored_bytes: u64) -> Result<(), &'static str> {
+        let server = &self.fixture.server;
+        let operations = server.engine.operations();
+        let core = server.engine.inspect(0);
+        let private_count = self.private_files().count();
         if operations.available == 8
             && operations.buffers_available == 8
             && operations.namespace_owners.iter().all(Option::is_none)
@@ -254,6 +308,23 @@ impl PollFixture {
             Err("temporary owners or physical private files remain")
         }
     }
+}
+
+fn phase(connection: &Connection) -> Option<&Phase> {
+    Some(&connection.request.as_ref()?.phase)
+}
+
+#[track_caller]
+fn assert_no_reply(peer: &mut impl io::Read) {
+    assert_eq!(
+        peer.read(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+fn wait_for_input(request: &Request) {
+    let mut fds = [PollFd::new(&request.socket, PollFlags::IN)];
+    assert_eq!(poll(&mut fds, Some(&WAIT.try_into().unwrap())).unwrap(), 1);
 }
 
 fn sample_poll(poller: &mut PollFixture, slot: usize, omit_read_interest: bool) -> PollSample {
@@ -309,28 +380,12 @@ fn native_worker_fenced_get_serves_open_and_half_closed_clients_and_retires_wait
     for state in [Waiter::Open, Waiter::WriteClosed, Waiter::Dropped, Waiter::Expired] {
         let mut fixture = Fixture::new(4096);
         fixture.put(b"old");
-        let gate = Arc::new(Gate::default());
-        let target = OperationTarget::default();
-        let mut poller = PollFixture::start(
-            fixture,
-            Controls {
-                after_started: Some(target.hold(&gate)),
-                ..Controls::default()
-            },
-        );
-        let _release = Release(Arc::clone(&gate));
+        let (mut poller, target, gate) = PollFixture::paused(fixture, Pause::BeforeIo);
         target.select_key(&mut poller, OperationKind::ReadOpen, key());
         let first = poller.request("GET", b'a', 0, b"");
-        poller.until(|_| gate.entered());
+        poller.until(|_| gate.0.entered());
         let waiting = poller.request("GET", b'a', 0, b"");
-        let opening_read = |connection: &Connection| {
-            matches!(
-                connection.request.as_ref().map(|request| &request.phase),
-                Some(Phase::OpeningRead(_))
-            )
-        };
-        poller.until(|poller| poller.connections.iter().any(opening_read));
-        let slot = poller.connections.iter().position(opening_read).unwrap();
+        let slot = poller.wait_for_phase(|phase| matches!(phase, Phase::OpeningRead(_)));
         assert_eq!(poller.fixture.server.engine.operations().available, 7);
         assert_eq!(poller.fixture.server.engine.readers().count(), 1);
         assert_eq!(poller.fixture.server.engine.inspect(0).stored_bytes, 51);
@@ -340,8 +395,7 @@ fn native_worker_fenced_get_serves_open_and_half_closed_clients_and_retires_wait
             Waiter::Open => Some(waiting),
             Waiter::WriteClosed => {
                 waiting.shutdown(Shutdown::Write).unwrap();
-                let mut fds = [PollFd::new(&request.socket, PollFlags::IN)];
-                assert_eq!(poll(&mut fds, Some(&WAIT.try_into().unwrap())).unwrap(), 1);
+                wait_for_input(request);
                 assert_eq!(request.socket.peek(&mut [0; 1]).unwrap(), 0);
                 Some(waiting)
             }
@@ -362,16 +416,9 @@ fn native_worker_fenced_get_serves_open_and_half_closed_clients_and_retires_wait
         assert_eq!(poller.fixture.server.engine.operations().available, 7);
         assert_eq!(poller.fixture.server.engine.readers().count(), 1);
         if surviving.is_some() {
-            assert_eq!(
-                poller.connections[slot]
-                    .request
-                    .as_ref()
-                    .unwrap()
-                    .deadline_ms,
-                deadline
-            );
+            assert_eq!(poller.active(slot).deadline_ms, deadline);
         }
-        gate.release();
+        drop(gate);
 
         assert_download(&poller.response(first), b"old");
         if let Some(peer) = surviving {
@@ -380,67 +427,49 @@ fn native_worker_fenced_get_serves_open_and_half_closed_clients_and_retires_wait
         poller.until(|poller| {
             poller.connections.iter().all(|c| c.request.is_none()) && poller.settled(51).is_ok()
         });
-        assert_eq!(
-            &fs::read(poller.fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
-            b"old"
-        );
+        poller.assert_stored('a', b"old");
     }
+}
+
+fn held_partial_put() -> (PollFixture, TcpStream, Release) {
+    let (mut poller, target, release) = PollFixture::paused(Fixture::new(4096), Pause::BeforeIo);
+    target.select_key(&mut poller, OperationKind::Setup, key());
+    let peer = poller.request("PUT", b'a', 100, b"part");
+    poller.until(|_| release.0.entered());
+    (poller, peer, release)
 }
 
 #[test]
 #[ignore = "real workers and HTTP: cargo xtask native"]
 fn native_worker_held_setup_allows_other_http_then_disconnect_settles_without_traffic() {
-    let gate = Arc::new(Gate::default());
-    let target = OperationTarget::default();
-    let mut poller = PollFixture::new(Controls {
-        after_started: Some(target.hold(&gate)),
-        ..Controls::default()
-    });
-    target.select_key(&mut poller, OperationKind::Setup, key());
-    let _release = Release(Arc::clone(&gate));
-    let a = poller.request("PUT", b'a', 100, b"part");
-    poller.until(|_| gate.entered());
+    let (mut poller, a, release) = held_partial_put();
     assert_eq!(poller.fixture.server.engine.inspect(0).reserved_bytes, 148);
     assert_eq!(poller.fixture.server.engine.operations().available, 7);
 
     let b = poller.request("PUT", b'b', 7, b"healthy");
     assert!(poller.response(b).starts_with(b"HTTP/1.1 201 "));
-    let b = poller.request("GET", b'b', 0, b"");
-    assert_download(&poller.response(b), b"healthy");
-    assert!(!*gate.released.lock().unwrap());
+    poller.assert_get(b'b', b"healthy");
+    assert!(!*release.0.released.lock().unwrap());
 
     drop(a);
     poller.until(|poller| poller.fixture.server.engine.uploads().next().is_none());
     assert_eq!(poller.fixture.server.engine.inspect(0).stored_bytes, 203);
     assert_eq!(poller.fixture.server.engine.operations().available, 7);
-    gate.release();
+    drop(release);
 
     // No more HTTP requests. Actual poll-loop maintenance must close and unlink A's file.
     poller.until(|poller| poller.settled(55).is_ok());
-    assert_eq!(
-        &fs::read(poller.fixture.directory.0.join("b".repeat(64))).unwrap()[48..],
-        b"healthy"
-    );
+    poller.assert_stored('b', b"healthy");
     let a = poller.request("PUT", b'a', 6, b"suffix");
     assert!(poller.response(a).starts_with(b"HTTP/1.1 201 "));
-    let a = poller.request("GET", b'a', 0, b"");
-    assert_download(&poller.response(a), b"suffix");
+    poller.assert_get(b'a', b"suffix");
     poller.until(|poller| poller.settled(109).is_ok());
 }
 
 #[test]
 #[ignore = "real workers and reused HTTP ownership: cargo xtask native"]
 fn native_worker_late_setup_cannot_deliver_into_a_reused_connection_and_upload_slot() {
-    let gate = Arc::new(Gate::default());
-    let target = OperationTarget::default();
-    let mut poller = PollFixture::new(Controls {
-        after_started: Some(target.hold(&gate)),
-        ..Controls::default()
-    });
-    target.select_key(&mut poller, OperationKind::Setup, key());
-    let _release = Release(Arc::clone(&gate));
-    let mut a = poller.request("PUT", b'a', 100, b"part");
-    poller.until(|_| gate.entered());
+    let (mut poller, mut a, release) = held_partial_put();
     let slot = poller
         .connections
         .iter()
@@ -448,23 +477,17 @@ fn native_worker_late_setup_cannot_deliver_into_a_reused_connection_and_upload_s
         .unwrap();
     poller.fixture.server.started -= Duration::from_millis(1500);
     a.write_all(b"obsolete").unwrap();
-    poller.until(|p| p.connections[slot].request.as_ref().unwrap().suffix.len() >= 8);
-    let old = poller
-        .fixture
-        .server
-        .connection_view(slot, &poller.connections[slot])
-        .unwrap()
-        .upload
-        .unwrap();
+    poller.until(|p| p.active(slot).suffix.len() >= 8);
+    let old = poller.view(slot).upload.unwrap();
     drop(a);
     poller.until(|poller| poller.connections[slot].request.is_none());
 
     let mut c = poller.request("PUT", b'c', 20, b"fresh");
     poller.until(|poller| {
-        matches!(poller.connections[slot].request.as_ref().map(|request| &request.phase),
+        matches!(phase(&poller.connections[slot]),
             Some(Phase::Upload(upload)) if upload.progress.written_bytes == 5)
     });
-    let Phase::Upload(upload) = &poller.connections[slot].request.as_ref().unwrap().phase else {
+    let Phase::Upload(upload) = &poller.active(slot).phase else {
         panic!("replacement request must own its private file")
     };
     let replacement = upload.progress.id;
@@ -472,7 +495,7 @@ fn native_worker_late_setup_cannot_deliver_into_a_reused_connection_and_upload_s
     assert_ne!(old.generation(), replacement.generation());
     let private = poller.fixture.private_path(upload.progress.entry);
     let descriptor = DescriptorObservation::new(upload.file.file(), &private);
-    gate.release();
+    drop(release);
     poller.until(|poller| {
         poller.fixture.server.engine.operations().available == 8
             && poller.fixture.server.engine.inspect(0).stored_bytes == 0
@@ -480,24 +503,12 @@ fn native_worker_late_setup_cannot_deliver_into_a_reused_connection_and_upload_s
 
     // No client traffic follows release until the obsolete completion has fully settled.
     descriptor.assert_open();
-    let view = poller
-        .fixture
-        .server
-        .connection_view(slot, &poller.connections[slot])
-        .unwrap();
+    let view = poller.view(slot);
     assert_eq!(view.upload, Some(replacement));
     assert_eq!(view.transferred_bytes, 5);
-    assert_eq!(
-        poller
-            .fixture
-            .server
-            .engine
-            .upload(replacement)
-            .unwrap()
-            .written_bytes(),
-        5
-    );
-    assert_eq!(poller.fixture.server.engine.inspect(0).reserved_bytes, 68);
+    let engine = &poller.fixture.server.engine;
+    assert_eq!(engine.upload(replacement).unwrap().written_bytes(), 5);
+    assert_eq!(engine.inspect(0).reserved_bytes, 68);
     assert_eq!(&fs::read(&private).unwrap()[48..], b"fresh");
     assert_eq!(
         fs::read_dir(&poller.fixture.directory.0).unwrap().count(),
@@ -505,8 +516,7 @@ fn native_worker_late_setup_cannot_deliver_into_a_reused_connection_and_upload_s
     );
     c.write_all(b"0123456789abcde").unwrap();
     assert!(poller.response(c).starts_with(b"HTTP/1.1 201 "));
-    let c = poller.request("GET", b'c', 0, b"");
-    assert_download(&poller.response(c), b"fresh0123456789abcde");
+    poller.assert_get(b'c', b"fresh0123456789abcde");
     poller.until(|poller| poller.settled(68).is_ok());
 }
 
@@ -515,20 +525,11 @@ fn native_worker_late_setup_cannot_deliver_into_a_reused_connection_and_upload_s
 fn native_worker_late_publication_settles_without_responding_to_the_reused_slot() {
     let mut fixture = Fixture::new(4096);
     let old = fixture.put(b"old");
-    let gate = Arc::new(Gate::default());
-    let target = OperationTarget::default();
-    let mut poller = PollFixture::start(
-        fixture,
-        Controls {
-            after_execute: Some(target.hold(&gate)),
-            ..Controls::default()
-        },
-    );
-    let _release = Release(Arc::clone(&gate));
+    let (mut poller, target, gate) = PollFixture::paused(fixture, Pause::BeforeReturn);
     let (upload, file) = poller.fixture.written_upload(b"fresh");
     let entry = poller.fixture.server.engine.upload(upload).unwrap().entry();
     let descriptor = DescriptorObservation::new(file.file(), &poller.fixture.private_path(entry));
-    let visible = poller.fixture.directory.0.join("a".repeat(64));
+    let visible = poller.object_path('a');
     target.select(&mut poller, move |op, _| {
         op.kind == Some(OperationKind::Publish) && op.upload == Some(upload)
     });
@@ -546,28 +547,21 @@ fn native_worker_late_publication_settles_without_responding_to_the_reused_slot(
     });
     poller.fixture.server.publish_upload(request).unwrap();
     poller.connections[0] = connection;
-    poller.until(|_| gate.entered());
+    poller.until(|_| gate.0.entered());
 
     // The worker renamed and closed the file, but no result has reached the driver yet.
     descriptor.assert_closed();
     assert_eq!(&fs::read(&visible).unwrap()[48..], b"fresh");
     poller.fixture.assert_charges(53, 51);
     assert_eq!(poller.fixture.server.engine.lookup(key()), Some(old));
-    let view = poller
-        .fixture
-        .server
-        .connection_view(0, &poller.connections[0])
-        .unwrap();
+    let view = poller.view(0);
     assert_eq!(view.phase, ConnectionPhase::Upload);
     assert_eq!(
         (view.upload, view.reader, view.transferred_bytes),
         (None, None, 5)
     );
     peer.set_nonblocking(true).unwrap();
-    assert_eq!(
-        peer.read(&mut [0; 1]).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
+    assert_no_reply(&mut peer);
 
     drop(peer);
     poller
@@ -576,32 +570,28 @@ fn native_worker_late_publication_settles_without_responding_to_the_reused_slot(
         .close_connection(&mut poller.connections[0])
         .unwrap();
     let replacement = poller.request("GET", b'a', 0, b"");
-    poller.until(|p| {
-        matches!(
-            p.connections[0]
-                .request
-                .as_ref()
-                .map(|request| &request.phase),
-            Some(Phase::OpeningRead(_))
-        )
-    });
+    poller.until(|p| matches!(phase(&p.connections[0]), Some(Phase::OpeningRead(_))));
 
     // The reused slot still cannot open the new name until the old operation is applied.
     poller.fixture.assert_charges(53, 51);
-    gate.release();
+    drop(gate);
     assert_download(&poller.response(replacement), b"fresh");
     poller.until(|p| p.settled(53).is_ok());
     assert_eq!(poller.fixture.server.engine.lookup(key()), Some(entry));
 }
 
-#[test]
-#[ignore = "real workers and filesystem: cargo xtask native"]
-fn native_worker_partial_failure_passive_unlink_retry_and_negative_cleanup_control() {
-    let injected = Arc::new(Mutex::new(Faults {
+fn partial_write_faults() -> Arc<Mutex<Faults>> {
+    Arc::new(Mutex::new(Faults {
         private_write_bytes_before_failure: Some(3),
         should_fail_private_unlink: true,
         ..Faults::default()
-    }));
+    }))
+}
+
+#[test]
+#[ignore = "real workers and filesystem: cargo xtask native"]
+fn native_worker_partial_failure_passive_unlink_retry_and_negative_cleanup_control() {
+    let injected = partial_write_faults();
     let mut poller = PollFixture::new(Controls {
         faults: Some(Arc::clone(&injected)),
         ..Controls::default()
@@ -613,17 +603,7 @@ fn native_worker_partial_failure_passive_unlink_retry_and_negative_cleanup_contr
         "failed private writes cannot become successful responses"
     );
     poller.until(|poller| poller.fixture.server.io_failure_count >= 2);
-    let private = fs::read_dir(&poller.fixture.directory.0)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with(".upload-")
-        })
-        .unwrap();
+    let private = poller.private_files().next().unwrap();
     assert_eq!(&fs::read(&private).unwrap()[48..], b"abc");
     assert_eq!(poller.fixture.server.engine.inspect(0).stored_bytes, 56);
 
@@ -648,8 +628,7 @@ fn native_worker_partial_failure_passive_unlink_retry_and_negative_cleanup_contr
     poller.fixture.server.cleanup_next_ms = 0;
     poller.until(|poller| poller.settled(55).is_ok());
     assert!(!private.exists());
-    let b = poller.request("GET", b'b', 0, b"");
-    assert_download(&poller.response(b), b"healthy");
+    poller.assert_get(b'b', b"healthy");
 }
 
 #[test]
@@ -682,8 +661,7 @@ fn native_worker_envelope_io_failure_allows_fresh_read_of_unchanged_value() {
     assert_eq!(fs::read(&path).unwrap(), before);
 
     *injected.lock().unwrap() = Faults::default();
-    let peer = poller.request("GET", b'a', 0, b"");
-    assert_download(&poller.response(peer), b"old");
+    poller.assert_get(b'a', b"old");
     poller.until(|poller| poller.settled(51).is_ok());
     assert_eq!(poller.fixture.server.engine.lookup(key()), Some(entry));
     assert_eq!(fs::read(&path).unwrap(), before);
@@ -707,28 +685,12 @@ fn native_worker_close_holds_pin_and_credit_before_and_after_physical_closure() 
     let a = poller.request("PUT", b'a', 3, b"old");
     assert!(poller.response(a).starts_with(b"HTTP/1.1 201 "));
     let a = poller.request("GET", b'a', 0, b"");
-    poller.until(|poller| {
-        poller.connections.iter().any(|connection| {
-            matches!(
-                connection.request.as_ref().map(|request| &request.phase),
-                Some(Phase::Send(_))
-            )
-        })
-    });
-    let read = poller
-        .connections
-        .iter()
-        .find_map(
-            |connection| match connection.request.as_ref().map(|request| &request.phase) {
-                Some(Phase::Send(download)) => Some(&download.read),
-                _ => None,
-            },
-        )
-        .unwrap();
-    let descriptor = DescriptorObservation::new(
-        read.file().unwrap(),
-        &poller.fixture.directory.0.join("a".repeat(64)),
-    );
+    let slot = poller.wait_for_phase(|phase| matches!(phase, Phase::Send(_)));
+    let Phase::Send(download) = &poller.active(slot).phase else {
+        unreachable!()
+    };
+    let read = &download.read;
+    let descriptor = DescriptorObservation::new(read.file().unwrap(), &poller.object_path('a'));
     let reader = read.reader();
     target.select(&mut poller, move |op, _| {
         op.kind == Some(OperationKind::Close) && op.reader == Some(reader)
@@ -758,10 +720,7 @@ fn native_worker_close_holds_pin_and_credit_before_and_after_physical_closure() 
     assert_eq!(poller.fixture.server.engine.inspect(0).stored_bytes, 104);
     after.release();
     poller.until(|poller| poller.settled(53).is_ok());
-    assert_eq!(
-        &fs::read(poller.fixture.directory.0.join("a".repeat(64))).unwrap()[48..],
-        b"newer"
-    );
+    poller.assert_stored('a', b"newer");
 }
 
 #[test]

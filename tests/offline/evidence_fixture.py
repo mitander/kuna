@@ -1,147 +1,119 @@
-"""Test evidence verification with independent saved files, without Linux lanes or clients."""
+"""Independent inputs for the runner and retained-file checker. No Linux tools required."""
 
 import hashlib
 import json
-import tempfile
-import unittest
-from contextlib import ExitStack
 from pathlib import Path
 
-from kuna_tooling.evidence_json import object_record
 from kuna_tooling.run import Suite
 
-# Test both dispatch and acceptance against the same independently specified phases.
-COMMON_PHASES = ("setup", "ci", "native", "replay", "replay-again", "versions")
+COMMON = ("setup", "ci", "native", "replay", "replay-again", "versions")
 _PREPARE = ("client-clone", "client-identity", "client-prepare")
-SUITE_PHASES: dict[Suite | None, tuple[str, ...]] = {
-    None: (),
-    "client": (*_PREPARE, "client-journey"),
-    "capacity": ("protected-transport", "capacity"),
-    "transport": ("protected-transport",),
-    "protected": ("protected-transport", *_PREPARE, "protected-client"),
+PHASES: dict[Suite | None, tuple[str, ...]] = {
+    None: COMMON,
+    "client": (*COMMON, *_PREPARE, "client-journey"),
+    "transport": (*COMMON, "protected-transport"),
+    "protected": (*COMMON, "protected-transport", *_PREPARE, "protected-client"),
+    "capacity": (*COMMON, "protected-transport", "capacity"),
 }
+WORKLOAD_FILES: dict[Suite, tuple[str, str, str]] = {
+    "client": (
+        "client/client-identity.json",
+        "client/client-completed.json",
+        "client/results.json",
+    ),
+    "protected": (
+        "protected/client/identity.json",
+        "protected/client/completed.json",
+        "protected/client/results.json",
+    ),
+    "capacity": (
+        "capacity/capacity-identity.json",
+        "capacity/capacity-completed.json",
+        "capacity/capacity-0-byte.json",
+    ),
+}
+
+# Bookmark order compares components (main/extra.rs before main.rs), not whole paths.
+_REPLAY = (
+    ".cargo/config.toml",
+    "Cargo.lock",
+    "Cargo.toml",
+    "clippy.toml",
+    "crates/kuna-server/Cargo.toml",
+    "crates/kuna-server/src/main/extra.rs",
+    "crates/kuna-server/src/main.rs",
+    "dprint.json",
+    "ruff.toml",
+    "rust-toolchain.toml",
+    "rustfmt.toml",
+)
+_INPUTS = (
+    *_REPLAY,
+    "pytest.ini",
+    ".cargo/mutants.toml",
+    ".coveragerc",
+    "pyrightconfig.json",
+    "config/kuna.service",
+    "config/protected.nginx.conf",
+    "config/verifier.conf",
+    "xtask/Cargo.toml",
+    "xtask/src/main.rs",
+    "xtask/src/package/README.md.in",
+    "README.md",
+    "STYLE.md",
+    "docs/configuration.md",
+    "docs/testing/evidence.md",
+    "tests/fixture.py",
+    "tests/kuna_tooling/client/journey.py",
+    "tests/kuna_tooling/benchmark/capacity/trial.py",
+    "tests/kuna_tooling/verify_evidence.py",
+    "tests/offline/test_evidence.py",
+    ".github/workflows/check.yml",
+    ".github/actions/replay/action.yml",
+)
+BINARY = b"tested executable"
 
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-class EvidenceFixture(unittest.TestCase):
-    def setUp(self) -> None:
-        cleanup = ExitStack()
-        self.addCleanup(cleanup.close)
-        self.directory = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
-        self.source_root = self.directory / "source"
-        self.artifacts = self.directory / "artifacts"
-        self.artifacts.mkdir()
+def contents(name: str) -> bytes:
+    return f"fixture: {name}\n".encode()
 
-        self.inputs = {
-            path: (path + " contents\n").encode()
-            for path in [
-                "Cargo.toml",
-                "Cargo.lock",
-                "rust-toolchain.toml",
-                "rustfmt.toml",
-                "clippy.toml",
-                "dprint.json",
-                "ruff.toml",
-                "pytest.ini",
-                ".cargo/config.toml",
-                ".cargo/mutants.toml",
-                ".coveragerc",
-                "config/kuna.service",
-                "config/protected.nginx.conf",
-                "config/verifier.conf",
-                "xtask/Cargo.toml",
-                "xtask/src/main.rs",
-                "xtask/src/package/README.md.in",
-                "README.md",
-                "STYLE.md",
-                "docs/configuration.md",
-                "docs/testing/evidence.md",
-                "crates/kuna-server/Cargo.toml",
-                "crates/kuna-server/src/main.rs",
-                "crates/kuna-server/src/main/extra.rs",
-                "tests/fixture.py",
-                ".github/workflows/check.yml",
-            ]
-        }
-        self.inputs["pyrightconfig.json"] = b'{"typeCheckingMode":"strict"}\n'
 
-        for relative_path, source_bytes in self.inputs.items():
-            path = self.source_root / relative_path
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(source_bytes)
-
-        manifest_bytes = "".join(
-            f"{sha256(source_bytes)}  {relative_path}\n"
-            for relative_path, source_bytes in sorted(self.inputs.items())
-        ).encode()
-        self.source_manifest_sha256 = sha256(manifest_bytes)
-
-        # List the bookmark order independently: a file and directory share a name prefix.
-        replay_hasher = hashlib.sha256()
-        for relative_path in [
-            ".cargo/config.toml",
-            "Cargo.lock",
-            "Cargo.toml",
-            "clippy.toml",
-            "crates/kuna-server/Cargo.toml",
-            "crates/kuna-server/src/main/extra.rs",
-            "crates/kuna-server/src/main.rs",
-            "dprint.json",
-            "ruff.toml",
-            "rust-toolchain.toml",
-            "rustfmt.toml",
-        ]:
-            replay_hasher.update(
-                relative_path.encode() + b"\0" + self.inputs[relative_path] + b"\0"
-            )
-
-        self.binary_sha256 = sha256(b"retained executable")
-        self.write_bytes("source-sha256.txt", manifest_bytes)
-        self.write_bytes("kuna", b"retained executable")
-        self.write_bytes("binary-sha256.txt", f"{self.binary_sha256}  kuna\n".encode())
-
-        self.replay: dict[str, object] = {
-            "status": "passed",
-            "bookmark": {
-                "schema_version": 2,
-                "source_sha256": replay_hasher.hexdigest(),
-                "compiler_version": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
-                "target": "x86_64-unknown-linux-gnu",
-                "seed": 7,
-                "event_prefix": 1000,
-                "debug_stage": "complete",
-            },
-        }
-        self.write_replays(self.replay)
-
-    def write_bytes(self, relative_path: str, data: bytes) -> None:
-        path = self.artifacts / relative_path
+def make_source(root: Path) -> bytes:
+    for name in _INPUTS:
+        path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        path.write_bytes(contents(name))
+    return manifest(root)
 
-    def write_json(self, relative_path: str, value: object) -> None:
-        self.write_bytes(relative_path, json.dumps(value).encode())
 
-    def write_replays(self, capture: object) -> None:
-        for relative_path in ("replay.json", "replay-again.json"):
-            self.write_json(relative_path, capture)
+def manifest(root: Path) -> bytes:
+    return "".join(f"{sha256((root / p).read_bytes())}  {p}\n" for p in sorted(_INPUTS)).encode()
 
-    def read_json(self, relative_path: str) -> object:
-        return json.loads((self.artifacts / relative_path).read_bytes())
 
-    def read_record(self, relative_path: str) -> dict[str, object]:
-        return object_record(self.read_json(relative_path))
+def replay() -> dict[str, object]:
+    inputs = b"".join(name.encode() + b"\0" + contents(name) + b"\0" for name in _REPLAY)
+    return {
+        "status": "passed",
+        "bookmark": {
+            "schema_version": 2,
+            "source_sha256": sha256(inputs),
+            "compiler_version": "rustc 1.98.0",
+            "target": "x86_64-unknown-linux-gnu",
+            "seed": 7,
+            "event_prefix": 1000,
+            "debug_stage": "complete",
+        },
+    }
 
-    def write_identity(self, relative_path: str, configuration: dict[str, object]) -> None:
-        self.write_json(
-            relative_path,
-            {
-                "binary_sha256": self.binary_sha256,
-                "source_manifest_sha256": self.source_manifest_sha256,
-                "configuration": configuration,
-                "configuration_sha256": sha256(json.dumps(configuration, sort_keys=True).encode()),
-            },
-        )
+
+def identity(source_digest: str, profile: dict[str, object]) -> dict[str, object]:
+    return {
+        "binary_sha256": sha256(BINARY),
+        "source_manifest_sha256": source_digest,
+        "configuration": profile,
+        "configuration_sha256": sha256(json.dumps(profile, sort_keys=True).encode()),
+    }

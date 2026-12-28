@@ -90,7 +90,12 @@ fn native_restart_serves_the_value_named_at_replacement_crash() {
         // after wait has confirmed that the worker and the lock owner are both gone.
         let status = wait_for_child(spawn(restart), || false);
         assert!(status.success(), "{restart}: {status}");
-        assert!(directory.0.join("store/.kuna").is_file());
+        let store = directory.0.join("store");
+        assert!(store.join(".kuna").is_file());
+
+        // The marker predates the crash. Only the restart child publishes C.
+        let published = fs::read(store.join("a".repeat(64))).unwrap();
+        assert_eq!(&published[48..], b"C", "{restart}");
     }
 }
 

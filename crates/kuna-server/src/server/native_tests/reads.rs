@@ -1,6 +1,72 @@
 //! Real-file observations at held read-open, verification and victim-unlink boundaries.
 
+use kuna_engine::ReadCompletion;
+
 use super::*;
+
+impl Fixture {
+    fn with_one_buffer(disk_bytes_max: u64, operations_max: usize) -> Self {
+        Self::with_limits(
+            disk_bytes_max,
+            TestDirectory::new(),
+            Limits { operations_max, buffers_max: 1 },
+        )
+    }
+
+    #[track_caller]
+    fn assert_pinned(&self, entry: EntryId, readers: u32, stored_bytes: u64) {
+        assert_eq!(
+            self.server.engine.entry(entry).unwrap().reader_count(),
+            readers
+        );
+        self.assert_charges(0, stored_bytes);
+    }
+
+    #[track_caller]
+    fn apply_read(
+        &mut self,
+        completion: ReadCompletion<fs::File>,
+        read_bytes: usize,
+        failure: Option<ReadFailure>,
+    ) -> PinnedRead<fs::File> {
+        let applied = self.server.engine.apply_read(completion, &mut []).unwrap();
+        assert_eq!(applied.outcome.read_bytes(), read_bytes);
+        assert_eq!(applied.outcome.failure(), failure);
+        applied.read
+    }
+
+    /// Check both sides of notification while the retired file's last close is unapplied.
+    fn close_retired_read(
+        &mut self,
+        read: PinnedRead<fs::File>,
+        descriptor: &DescriptorObservation,
+        old: EntryId,
+        stored_bytes: u64,
+        replacement_bytes: u64,
+    ) {
+        let job = self
+            .server
+            .engine
+            .prepare_close(Closing::Read(read))
+            .unwrap()
+            .unwrap();
+        let job = issue_job(&mut self.server.engine, job);
+        descriptor.assert_open();
+        let completion = job.close();
+        descriptor.assert_closed();
+        self.assert_pinned(old, 1, stored_bytes);
+        self.assert_credits(7, 8);
+
+        self.notify(completion.receipt());
+        self.assert_pinned(old, 1, stored_bytes);
+        self.assert_credits(7, 8);
+
+        self.server.engine.apply_close(completion).unwrap();
+        assert!(self.server.engine.entry(old).is_none());
+        self.assert_charges(0, replacement_bytes);
+        self.assert_credits(8, 8);
+    }
+}
 
 #[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
@@ -13,119 +79,40 @@ fn native_owned_read_keeps_open_fence_and_cancelled_verification_descriptor_unti
 
     let open_completion = open_job.open(|value| fixture.server.storage.open_value(value));
     fixture.assert_namespace_fenced();
-    assert_eq!(fixture.server.engine.operations().available, 7);
-    assert_eq!(fixture.server.engine.operations().buffers_available, 8);
+    fixture.assert_credits(7, 8);
 
-    fixture
-        .server
-        .engine
-        .finished(open_completion.receipt())
-        .unwrap();
+    fixture.notify(open_completion.receipt());
     fixture.assert_namespace_fenced();
 
-    let read = fixture
-        .server
-        .engine
-        .apply_read(open_completion, &mut [])
-        .unwrap()
-        .read;
-    let original = read.file().unwrap().metadata().unwrap();
-    let descriptor = DescriptorObservation::new(
-        read.file().unwrap(),
-        &fixture.directory.0.join("a".repeat(64)),
-    );
+    let read = fixture.apply_read(open_completion, 0, None);
+    let file = read.file().unwrap();
+    let original = file.metadata().unwrap();
+    let descriptor = DescriptorObservation::new(file, &fixture.visible_path());
 
     fixture.put(b"next");
-    let named = fs::metadata(fixture.directory.0.join("a".repeat(64))).unwrap();
+    let named = fs::metadata(fixture.visible_path()).unwrap();
     assert_ne!(original.ino(), named.ino());
     descriptor.assert_open();
-    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 103);
+    fixture.assert_pinned(old_entry, 1, 103);
 
-    let verification_job = fixture.server.engine.prepare_verification(read).unwrap();
-    let verification_job = issue_job(&mut fixture.server.engine, verification_job);
-    let verification_completion = verification_job
-        .read(|file, bytes, offset_bytes| files::read_at(file, bytes, offset_bytes));
-    let verification_receipt = verification_completion.receipt();
+    let job = fixture.server.engine.prepare_verification(read).unwrap();
+    let job = issue_job(&mut fixture.server.engine, job);
+    let completion = job.read(|file, bytes, offset| files::read_at(file, bytes, offset));
+    let receipt = completion.receipt();
 
     fixture.server.engine.cancel_read(reader).unwrap();
-    fixture
-        .server
-        .engine
-        .finished(verification_receipt)
-        .unwrap();
+    fixture.notify(receipt);
     descriptor.assert_open();
-    assert_eq!(
-        fixture
-            .server
-            .engine
-            .entry(old_entry)
-            .unwrap()
-            .reader_count(),
-        1
-    );
+    fixture.assert_pinned(old_entry, 1, 103);
     assert_eq!(fixture.server.engine.operations().buffers_available, 7);
 
-    let applied = fixture
-        .server
-        .engine
-        .apply_read(verification_completion, &mut [])
-        .unwrap();
-    let read = applied.read;
+    let read = fixture.apply_read(completion, 3, None);
     descriptor.assert_open();
-    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 103);
-    assert_eq!(fixture.server.engine.operations().available, 8);
-    assert_eq!(applied.outcome.read_bytes(), 3);
-    assert_eq!(applied.outcome.failure(), None);
+    fixture.assert_pinned(old_entry, 1, 103);
+    fixture.assert_credits(8, 8);
 
-    let close_job = fixture
-        .server
-        .engine
-        .prepare_close(Closing::Read(read))
-        .unwrap()
-        .unwrap();
-    let close_job = issue_job(&mut fixture.server.engine, close_job);
-    let close_completion = close_job.close();
-    descriptor.assert_closed();
-    assert_eq!(
-        fixture
-            .server
-            .engine
-            .entry(old_entry)
-            .unwrap()
-            .reader_count(),
-        1
-    );
-    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 103);
-    assert_eq!(fixture.server.engine.operations().available, 7);
-
-    fixture
-        .server
-        .engine
-        .finished(close_completion.receipt())
-        .unwrap();
-    assert_eq!(
-        fixture
-            .server
-            .engine
-            .entry(old_entry)
-            .unwrap()
-            .reader_count(),
-        1
-    );
-    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 103);
-    assert_eq!(fixture.server.engine.operations().available, 7);
-
-    fixture.server.engine.apply_close(close_completion).unwrap();
-    assert!(fixture.server.engine.entry(old_entry).is_none());
-    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 52);
-    assert_eq!(fixture.server.engine.operations().buffers_available, 8);
-    assert!(
-        !fixture
-            .server
-            .engine
-            .finished(verification_receipt)
-            .unwrap()
-    );
+    fixture.close_retired_read(read, &descriptor, old_entry, 103, 52);
+    assert!(!fixture.server.engine.finished(receipt).unwrap());
 
     fixture.put(b"healthy");
 }
@@ -138,7 +125,7 @@ fn native_envelope_failures_preserve_classification_and_ownership_until_close_ap
     for failure in [ReadFailure::Io, ReadFailure::Corrupt] {
         let mut fixture = Fixture::new(4096);
         let entry = fixture.put(b"old");
-        let path = fixture.directory.0.join("a".repeat(64));
+        let path = fixture.visible_path();
         if failure == ReadFailure::Corrupt {
             // Literal malformed bytes must not be repaired by the production envelope encoder.
             fs::write(&path, b"broken").unwrap();
@@ -164,70 +151,19 @@ fn native_envelope_failures_preserve_classification_and_ownership_until_close_ap
         let descriptor = descriptor.unwrap();
         descriptor.assert_open();
         fixture.assert_namespace_fenced();
-        fixture
-            .server
-            .engine
-            .finished(completion.receipt())
-            .unwrap();
+        fixture.notify(completion.receipt());
         descriptor.assert_open();
-        assert_eq!(
-            fixture.server.engine.entry(entry).unwrap().reader_count(),
-            1
-        );
-        fixture.assert_charges(0, 51);
+        fixture.assert_pinned(entry, 1, 51);
 
-        let applied = fixture
-            .server
-            .engine
-            .apply_read(completion, &mut [])
-            .unwrap();
-        assert_eq!(applied.outcome.failure(), Some(failure));
-        assert_eq!(applied.outcome.read_bytes(), 0);
-        let read = applied.read;
+        let read = fixture.apply_read(completion, 0, Some(failure));
         assert!(!read.is_verified());
         descriptor.assert_open();
-        assert_eq!(
-            fixture.server.engine.entry(entry).unwrap().reader_count(),
-            1
-        );
-        fixture.assert_charges(0, 51);
+        fixture.assert_pinned(entry, 1, 51);
 
         // Replacing the name makes the old charge depend on this failed reader's closure.
         fixture.put(b"newer");
-        assert_eq!(
-            fixture.server.engine.entry(entry).unwrap().reader_count(),
-            1
-        );
-        fixture.assert_charges(0, 104);
-        let job = fixture
-            .server
-            .engine
-            .prepare_close(Closing::Read(read))
-            .unwrap()
-            .unwrap();
-        let job = issue_job(&mut fixture.server.engine, job);
-        descriptor.assert_open();
-        let completion = job.close();
-        descriptor.assert_closed();
-        assert_eq!(
-            fixture.server.engine.entry(entry).unwrap().reader_count(),
-            1
-        );
-        fixture.assert_charges(0, 104);
-        fixture
-            .server
-            .engine
-            .finished(completion.receipt())
-            .unwrap();
-        assert_eq!(
-            fixture.server.engine.entry(entry).unwrap().reader_count(),
-            1
-        );
-        fixture.assert_charges(0, 104);
-        fixture.server.engine.apply_close(completion).unwrap();
-        assert!(fixture.server.engine.entry(entry).is_none());
-        fixture.assert_charges(0, 53);
-        assert_eq!(fixture.server.engine.operations().available, 8);
+        fixture.assert_pinned(entry, 1, 104);
+        fixture.close_retired_read(read, &descriptor, entry, 104, 53);
 
         // The independent hard link retains the failed file's bytes, not its descriptor or pin.
         assert_eq!(
@@ -237,8 +173,8 @@ fn native_envelope_failures_preserve_classification_and_ownership_until_close_ap
     }
 }
 
-fn checksum_failure(fixture: &mut Fixture) -> kuna_engine::ReadCompletion<fs::File> {
-    let path = fixture.directory.0.join("a".repeat(64));
+fn checksum_failure(fixture: &mut Fixture) -> ReadCompletion<fs::File> {
+    let path = fixture.visible_path();
     let read = fixture.open_read();
     fs::OpenOptions::new()
         .write(true)
@@ -259,7 +195,7 @@ fn checksum_failure(fixture: &mut Fixture) -> kuna_engine::ReadCompletion<fs::Fi
 fn native_corrupt_cleanup_waits_for_unapplied_rename() {
     let mut fixture = Fixture::new(4096);
     let old = fixture.put(b"old");
-    let failure = checksum_failure(&mut fixture);
+    let completion = checksum_failure(&mut fixture);
     let (upload, file) = fixture.written_upload(b"next");
     let job = fixture
         .server
@@ -271,16 +207,12 @@ fn native_corrupt_cleanup_waits_for_unapplied_rename() {
             job.publish(|file, entry, value| storage.try_publish(file, entry, value).unwrap())
         })
         .unwrap();
-    let path = fixture.directory.0.join("a".repeat(64));
+    let path = fixture.visible_path();
     assert_eq!(&fs::read(&path).unwrap()[48..], b"next");
     assert_eq!(fixture.server.engine.lookup(key()), Some(old));
 
-    let applied = fixture.server.engine.apply_read(failure, &mut []).unwrap();
-    assert_eq!(
-        applied.outcome.failure(),
-        Some(ReadFailure::ChecksumMismatch)
-    );
-    fixture.finish_read(applied.read);
+    let read = fixture.apply_read(completion, 3, Some(ReadFailure::ChecksumMismatch));
+    fixture.finish_read(read);
     fixture.cleanup_step().unwrap();
     assert_eq!(
         fixture.server.engine.entry(old).unwrap().state(),
@@ -293,11 +225,7 @@ fn native_corrupt_cleanup_waits_for_unapplied_rename() {
     fixture.cleanup_step().unwrap();
     assert!(fixture.server.engine.entry(old).is_none());
     fixture.assert_charges(0, 52);
-    let read = fixture.open_read();
-    let mut bytes = [0; 4];
-    read.file().unwrap().read_exact_at(&mut bytes, 48).unwrap();
-    assert_eq!(&bytes, b"next");
-    fixture.finish_read(read);
+    fixture.assert_read_body(b"next");
 }
 
 #[test]
@@ -307,15 +235,7 @@ fn native_delayed_corruption_result_cannot_unlink_replacement() {
     let old = fixture.put(b"old");
     let completion = checksum_failure(&mut fixture);
     let replacement = fixture.put(b"new");
-    let applied = fixture
-        .server
-        .engine
-        .apply_read(completion, &mut [])
-        .unwrap();
-    assert_eq!(
-        applied.outcome.failure(),
-        Some(ReadFailure::ChecksumMismatch)
-    );
+    let read = fixture.apply_read(completion, 3, Some(ReadFailure::ChecksumMismatch));
     fixture.cleanup_step().unwrap();
     assert_eq!(fixture.server.engine.lookup(key()), Some(replacement));
     assert!(
@@ -327,14 +247,10 @@ fn native_delayed_corruption_result_cannot_unlink_replacement() {
             .is_none()
     );
     fixture.assert_charges(0, 102);
-    fixture.finish_read(applied.read);
+    fixture.finish_read(read);
     fixture.cleanup_step().unwrap();
     fixture.assert_charges(0, 51);
-    let read = fixture.open_read();
-    let mut body = [0; 3];
-    read.file().unwrap().read_exact_at(&mut body, 48).unwrap();
-    assert_eq!(&body, b"new");
-    fixture.finish_read(read);
+    fixture.assert_read_body(b"new");
 }
 
 #[test]
@@ -342,7 +258,7 @@ fn native_delayed_corruption_result_cannot_unlink_replacement() {
 fn native_corrupt_name_stays_charged_until_cleanup_succeeds() {
     let mut fixture = Fixture::new(4096);
     let entry = fixture.put(b"old");
-    let path = fixture.directory.0.join("a".repeat(64));
+    let path = fixture.visible_path();
     fs::write(&path, b"broken").unwrap();
     let read = fixture.open_read();
     let descriptor = DescriptorObservation::new(read.file().unwrap(), &path);
@@ -382,7 +298,7 @@ fn native_owned_eviction_keeps_charge_and_fence_after_unlink_and_observed_failur
     for succeeds in [false, true] {
         let mut fixture = Fixture::new(4096);
         let old_entry = fixture.put(b"old");
-        let path = fixture.directory.0.join("a".repeat(64));
+        let path = fixture.visible_path();
         let preserved = fixture.directory.0.join("preserved-fixture");
         if !succeeds {
             fs::rename(&path, &preserved).unwrap();
@@ -395,18 +311,14 @@ fn native_owned_eviction_keeps_charge_and_fence_after_unlink_and_observed_failur
         let completion = job.evict(|key| fixture.server.storage.evict(key).is_ok());
         namespace::progress_other_key(&mut fixture, owner);
         assert_eq!(path.exists(), !succeeds);
-        assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 51);
+        fixture.assert_charges(0, 51);
         assert_eq!(fixture.server.engine.lookup(key()), Some(old_entry));
         assert_eq!(
             fixture.server.engine.prepare_read::<fs::File>(key()).err(),
             Some(OperationError::Core(Failure::Busy))
         );
-        fixture
-            .server
-            .engine
-            .finished(completion.receipt())
-            .unwrap();
-        assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 51);
+        fixture.notify(completion.receipt());
+        fixture.assert_charges(0, 51);
         assert_eq!(
             fixture.server.engine.begin_upload(key(), 1),
             Err(Failure::Busy)
@@ -417,10 +329,7 @@ fn native_owned_eviction_keeps_charge_and_fence_after_unlink_and_observed_failur
             fixture.server.engine.apply_eviction(completion).unwrap(),
             succeeds
         );
-        assert_eq!(
-            fixture.server.engine.inspect(0).stored_bytes,
-            if succeeds { 0 } else { 51 }
-        );
+        fixture.assert_charges(0, if succeeds { 0 } else { 51 });
         if !succeeds {
             fs::remove_dir(&path).unwrap();
             fs::rename(&preserved, &path).unwrap();
@@ -446,12 +355,7 @@ fn native_owned_eviction_keeps_charge_and_fence_after_unlink_and_observed_failur
 #[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
 fn native_operation_pressure_rejects_new_reads_and_defers_setup_and_cleanup() {
-    let mut fixture = Fixture::new(4096);
-    fixture.server.engine = Engine::new(
-        fixture.server.engine.config(),
-        Limits { operations_max: 1, buffers_max: 1 },
-    )
-    .unwrap();
+    let mut fixture = Fixture::with_one_buffer(4096, 1);
     fixture.put(b"old");
     let upload = fixture.server.engine.begin_upload(Key::Probe, 1).unwrap();
     let held_setup = fixture
@@ -473,27 +377,22 @@ fn native_operation_pressure_rejects_new_reads_and_defers_setup_and_cleanup() {
         Phase::CreatingUpload(_)
     ));
     fixture.close_connection(&mut connection).unwrap();
-    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 100);
+    fixture.assert_charges(49, 100);
     fixture.cleanup_step().unwrap();
-    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 100);
+    fixture.assert_charges(49, 100);
 
     fixture.server.engine.rollback_setup(held_setup).unwrap();
     fixture.server.engine.cancel_upload(upload).unwrap();
     fixture.cleanup_step().unwrap();
     fixture.cleanup_step().unwrap();
-    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 51);
+    fixture.assert_charges(0, 51);
     fixture.put(b"healthy");
 }
 
 #[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
 fn native_buffer_pressure_defers_verification_without_losing_pins() {
-    let mut fixture = Fixture::new(4096);
-    fixture.server.engine = Engine::new(
-        fixture.server.engine.config(),
-        Limits { operations_max: 2, buffers_max: 1 },
-    )
-    .unwrap();
+    let mut fixture = Fixture::with_one_buffer(4096, 2);
     fixture.put(b"old");
     let read = fixture.open_read();
     let held_verification = fixture.server.engine.prepare_verification(read).unwrap();
@@ -526,12 +425,7 @@ fn native_buffer_pressure_defers_verification_without_losing_pins() {
 #[ignore = "real filesystem and sockets: cargo xtask native"]
 fn native_get_closes_on_the_last_write_without_a_close_credit() {
     for body_bytes in [0, 65_543] {
-        let mut fixture = Fixture::new(1024 * 1024);
-        fixture.server.engine = Engine::new(
-            fixture.server.engine.config(),
-            Limits { operations_max: 1, buffers_max: 1 },
-        )
-        .unwrap();
+        let mut fixture = Fixture::with_one_buffer(1024 * 1024, 1);
         fixture.server.fixed_now_ms = Some(0);
         let body: Vec<_> = (0_u8..251).cycle().take(body_bytes).collect();
         let old = fixture.put(&body);
@@ -541,10 +435,7 @@ fn native_get_closes_on_the_last_write_without_a_close_credit() {
             panic!("expected a pinned read before verification");
         };
         let reader = read.reader();
-        let descriptor = DescriptorObservation::new(
-            read.file().unwrap(),
-            &fixture.directory.0.join("a".repeat(64)),
-        );
+        let descriptor = DescriptorObservation::new(read.file().unwrap(), &fixture.visible_path());
         fixture.put(b"new");
         fixture.connections[0] = connection;
 
@@ -580,9 +471,7 @@ fn native_get_closes_on_the_last_write_without_a_close_credit() {
         peer.set_nonblocking(false).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         peer.read_to_end(&mut received).unwrap();
-        let head =
-            format!("HTTP/1.1 200 OK\r\nContent-Length: {body_bytes}\r\nConnection: close\r\n\r\n");
-        assert_eq!(received, [head.as_bytes(), &body].concat());
+        assert_download(&received, &body);
 
         assert!(fixture.server.has_close_debt());
         descriptor.assert_open();
@@ -617,14 +506,9 @@ fn native_get_closes_on_the_last_write_without_a_close_credit() {
 #[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
 fn native_stream_buffer_exhaustion_retains_file_and_retired_charge_until_close() {
-    let mut fixture = Fixture::new(4096);
-    fixture.server.engine = Engine::new(
-        fixture.server.engine.config(),
-        Limits { operations_max: 2, buffers_max: 1 },
-    )
-    .unwrap();
+    let mut fixture = Fixture::with_one_buffer(4096, 2);
     let old = fixture.put(b"old");
-    let path = fixture.directory.0.join("a".repeat(64));
+    let path = fixture.visible_path();
     let old_metadata = fs::metadata(&path).unwrap();
     let (mut connection, mut peer) = connected_pair();
     peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
@@ -685,8 +569,7 @@ fn native_stream_buffer_exhaustion_retains_file_and_retired_charge_until_close()
         fixture.server.engine.entry(old).unwrap().state(),
         EntryState::Retired
     );
-    assert_eq!(fixture.server.engine.entry(old).unwrap().reader_count(), 2);
-    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 104);
+    fixture.assert_pinned(old, 2, 104);
     fixture.close_connection(&mut connection).unwrap();
     let mut received = Vec::new();
     peer.read_to_end(&mut received).unwrap();
@@ -694,12 +577,11 @@ fn native_stream_buffer_exhaustion_retains_file_and_retired_charge_until_close()
         received,
         b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"
     );
-    assert_eq!(fixture.server.engine.entry(old).unwrap().reader_count(), 1);
-    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 104);
+    fixture.assert_pinned(old, 1, 104);
 
     fixture.finish_read(read);
     assert!(fixture.server.engine.entry(old).is_none());
-    assert_eq!(fixture.server.engine.inspect(0).stored_bytes, 53);
+    fixture.assert_charges(0, 53);
     assert_eq!(&fs::read(path).unwrap()[48..], b"newer");
     fixture.put(b"healthy");
 }

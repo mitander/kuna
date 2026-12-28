@@ -4,22 +4,18 @@ import hashlib
 import http.client
 import io
 import signal
-import tempfile
 import threading
 import time
-import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import Mock, patch
 
-from kuna_tooling.benchmark.capacity.fixture import (
-    Window,
-    capacity_interrupt_checkpoints,
-    check_split_put,
-    require_store,
-)
-from kuna_tooling.benchmark.capacity.records import Operation, Value
+import pytest
+from kuna_tooling.benchmark.capacity import fixture
+from kuna_tooling.benchmark.capacity.evidence import check_body_digests, check_operations
+from kuna_tooling.benchmark.capacity.fixture import Window
+from kuna_tooling.benchmark.capacity.records import Value, Work
 from kuna_tooling.benchmark.capacity.trial import exercise_recovered_store
 from kuna_tooling.http_wire import ResponseObservation, request_connection
 from kuna_tooling.protected_access import ProtectedNginx
@@ -29,326 +25,312 @@ def wire_response(status: int, body: bytes = b"") -> ResponseObservation:
     return ResponseObservation(status, len(body), hashlib.sha256(body).digest())
 
 
-class InterruptTests(unittest.TestCase):
-    def test_both_handlers_are_restored_before_ctrl_c_is_delivered(self) -> None:
-        self.check_interrupted_restore(signal.SIGINT)
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGALRM])
+def test_interrupt_between_restores_cannot_leak_a_handler(signum: signal.Signals) -> None:
+    alarm = Mock(side_effect=KeyboardInterrupt("alarm"))
+    interrupt = Mock(side_effect=KeyboardInterrupt("interrupt"))
+    set_handler = signal.signal
+    previous_alarm = set_handler(signal.SIGALRM, alarm)
+    previous_interrupt = set_handler(signal.SIGINT, interrupt)
+    fired = False
 
-    def test_one_shot_alarm_between_restores_cannot_leak_the_ctrl_c_handler(self) -> None:
-        self.check_interrupted_restore(signal.SIGALRM)
-
-    def check_interrupted_restore(self, signum: signal.Signals) -> None:
-        alarm = Mock(side_effect=KeyboardInterrupt("alarm"))
-        interrupt = Mock(side_effect=KeyboardInterrupt("interrupt"))
-        set_handler = signal.signal
-        previous_alarm = set_handler(signal.SIGALRM, alarm)
-        previous_interrupt = set_handler(signal.SIGINT, interrupt)
-        restored: list[int] = []
-
-        def signal_during_restore(number: int, handler: Callable[..., object]) -> object:
-            previous = set_handler(number, handler)
-            if handler in (alarm, interrupt):
-                restored.append(number)
-                if len(restored) == 1:
-                    self.assertIs(signal.getsignal(signal.SIGALRM), alarm)
-                    self.assertIsNot(signal.getsignal(signal.SIGINT), interrupt)
-                    signal.raise_signal(signum)
-            return previous
-
-        try:
-            with (
-                patch.object(signal, "signal", signal_during_restore),
-                self.assertRaisesRegex(
-                    KeyboardInterrupt, "alarm" if signum == signal.SIGALRM else "interrupt"
-                ),
-                capacity_interrupt_checkpoints(),
-            ):
-                pass
-            self.assertIs(signal.getsignal(signal.SIGALRM), alarm)
-            self.assertIs(signal.getsignal(signal.SIGINT), interrupt)
-            self.assertEqual(restored[0], signal.SIGALRM)
-            self.assertEqual(restored[-1], signal.SIGINT)
-        finally:
-            set_handler(signal.SIGALRM, previous_alarm)
-            set_handler(signal.SIGINT, previous_interrupt)
-
-
-class WireTests(unittest.TestCase):
-    def test_split_put_keeps_the_507_distinction_without_saving_the_body(self) -> None:
-        for body, outcome in ((b"upload rejected\n", "rejection"), (b"storage failed\n", "error")):
-            record: dict[str, object] = {}
-            response = Mock(status=507, length=0)
-            response.read.return_value = body
-            with self.assertRaisesRegex(ValueError, "multi-victim PUT failed"):
-                check_split_put(response, "key", record)
-            self.assertEqual(
-                record["split_put"],
-                {
-                    "method": "PUT",
-                    "key": "key",
-                    "status": 507,
-                    "outcome": outcome,
-                    "response_bytes": len(body),
-                    "response_sha256": hashlib.sha256(body).hexdigest(),
-                },
-            )
-
-    def test_truncated_response_cannot_pass_even_if_expected_bytes_arrived(self) -> None:
-        sock = Mock()
-        sock.makefile.return_value = io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc")
-        response = http.client.HTTPResponse(sock)
-        response.begin()
-        connection = Mock()
-        connection.getresponse.return_value = response
-        with self.assertRaises(http.client.IncompleteRead):
-            request_connection(connection, "GET", "/", None)
-        connection.close.assert_called_once()
-
-    def test_request_counts_and_hashes_streamed_bytes(self) -> None:
-        source = io.BytesIO(b"abc")
-
-        def short_read(size: int) -> bytes:
-            self.assertGreater(size, 0)
-            self.assertLessEqual(size, 64 * 1024)
-            return source.read(min(size, 1))
-
-        connection = Mock()
-        response = connection.getresponse.return_value
-        response.status, response.length = 200, 0
-        response.read.side_effect = short_read
-        self.assertEqual(
-            request_connection(connection, "GET", "/", None), wire_response(200, b"abc")
-        )
-        connection.close.assert_called_once()
-
-
-class WindowTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.rows: list[Operation] = []
-        self.proxy = Mock(spec=ProtectedNginx)
-        self.window = Window(self.proxy, "trial", time.monotonic() + 5, self.rows)
-        transport = patch("kuna_tooling.benchmark.capacity.fixture.request_with_deadline")
-        self.request = transport.start()
-        self.addCleanup(transport.stop)
-
-    def test_wrong_length_and_same_length_wrong_bytes_fail_the_live_window(self) -> None:
-        value = Value(1, 4)
-        for body in (b"", b"xxxx"):
-            with self.subTest(body=body):
-                self.rows.clear()
-                self.request.return_value = wire_response(200, body)
-                with self.assertRaisesRegex(RuntimeError, "required successful work"):
-                    self.window.batch([("GET", value)], 1)
-                self.assertEqual([row["outcome"] for row in self.rows], ["error"])
-
-    def test_requests_use_planned_version_and_role_and_record_the_wire_outcome(self) -> None:
-        value = Value(7, 4, version=2)
-        key = hashlib.sha256(b"standalone-v1/7").hexdigest()
-        payload = hashlib.shake_256(b"standalone-v1/7/2").digest(4)
-        self.proxy.authorization.side_effect = {
-            "reader": "read credential",
-            "writer": "write credential",
-        }.__getitem__
-
-        for method, status, body, outcome in (
-            ("GET", 200, payload, "success"),
-            ("PUT", 201, b"", "success"),
-            ("PUT", 201, b"unexpected", "error"),
-            ("GET", 206, payload, "error"),
-            ("GET", 404, b"", "miss"),
-            ("PUT", 200, b"", "error"),
-            ("PUT", 404, b"", "error"),
-            ("PUT", 409, b"", "rejection"),
-            ("PUT", 413, b"", "rejection"),
-            ("GET", 503, b"", "rejection"),
-            ("PUT", 504, b"", "error"),
-            ("PUT", 507, b"upload rejected\n", "rejection"),
-            ("PUT", 507, b"storage failed\n", "error"),
-        ):
-            with self.subTest(method=method, status=status, body=body):
-                self.request.reset_mock()
-                self.request.return_value = wire_response(status, body)
-                row = self.window.operation((method, value))
-                self.request.assert_called_once_with(
-                    self.proxy.connection.return_value,
-                    method,
-                    f"/rust-ci/v1/b/a/2/{key}",
-                    payload if method == "PUT" else None,
-                    {"Authorization": "write credential" if method == "PUT" else "read credential"},
-                    timeout_seconds=ANY,
-                )
-                self.assertEqual(
-                    (row["key"], row["version"], row["request_sha256"]),
-                    (key, 2, hashlib.sha256(payload).hexdigest() if method == "PUT" else None),
-                )
-                self.assertEqual(
-                    (row["status"], row["response_bytes"], row["response_sha256"], row["outcome"]),
-                    (status, len(body), hashlib.sha256(body).hexdigest(), outcome),
-                )
-
-    def test_batch_preserves_both_completed_siblings_of_a_raised_operation(self) -> None:
-        first, middle, last = (Value(i, 4) for i in range(3))
-        self.request.side_effect = [
-            wire_response(201),
-            ValueError("middle operation"),
-            wire_response(201),
-        ]
-        with self.assertRaisesRegex(ValueError, "middle operation"):
-            self.window.batch([("PUT", value) for value in (first, middle, last)], 1)
-        self.assertEqual(
-            [(row["key"], row["outcome"]) for row in self.rows],
-            [(first.key, "success"), (last.key, "success")],
-        )
-
-    def test_interrupted_submission_keeps_only_returned_rows_after_workers_retire(self) -> None:
-        participants: set[threading.Thread] = set()
-        submit = ThreadPoolExecutor.submit
-        submitted = 0
-
-        def interrupt_second(
-            pool: ThreadPoolExecutor, job: Callable[..., None], *args: object
-        ) -> Future[None]:
-            nonlocal submitted
-            if not submitted:
-                self.addCleanup(pool.shutdown)
-            future = submit(pool, job, *args)
-            submitted += 1
-            if submitted == 2:
-                raise KeyboardInterrupt("submission interrupted")
-            return future
-
-        def receive(*_args: object, **_kwargs: object) -> ResponseObservation:
-            participants.add(threading.current_thread())
-            return wire_response(201)
-
-        self.request.side_effect = receive
-        values = [Value(i, 4) for i in range(3)]
-        with (
-            patch.object(ThreadPoolExecutor, "submit", interrupt_second),
-            self.assertRaisesRegex(KeyboardInterrupt, "submission interrupted"),
-        ):
-            self.window.batch([("PUT", value) for value in values], 1)
-        self.assertEqual([row["key"] for row in self.rows], [value.key for value in values[:2]])
-        self.assertFalse(any(thread.is_alive() for thread in participants))
-
-    def test_campaign_alarm_during_worker_start(self) -> None:
-        self.check_interrupted_start(signal.SIGALRM)
-
-    def test_ctrl_c_during_worker_start(self) -> None:
-        self.check_interrupted_start(signal.SIGINT)
-
-    def check_interrupted_start(self, signum: signal.Signals) -> None:
-        entered, release = threading.Event(), threading.Event()
-        threads: list[threading.Thread] = []
-        start = threading.Thread.start
-
-        def hold_request(*_args: object, **_kwargs: object) -> ResponseObservation:
-            entered.set()
-            if not release.wait(5):
-                raise RuntimeError("control did not release the request")
-            return wire_response(201)
-
-        def start_with_signal(thread: threading.Thread) -> None:
-            threads.append(thread)
-            start(thread)
-            self.assertTrue(entered.wait(2))
-            # Interrupt before the executor has registered the live thread for shutdown.
+    def signal_during_restore(number: int, handler: Callable[..., object]) -> object:
+        nonlocal fired
+        previous = set_handler(number, handler)
+        if handler is alarm and not fired:
+            fired = True
+            assert signal.getsignal(signal.SIGINT) is not interrupt
             signal.raise_signal(signum)
-            release.set()
+        return previous
 
-        self.request.side_effect = hold_request
-        interrupt = Mock(side_effect=KeyboardInterrupt("batch interrupted"))
-        previous = signal.signal(signum, interrupt)
-        try:
-            value = Value(1, 4)
-            with (
-                patch.object(threading.Thread, "start", start_with_signal),
-                self.assertRaisesRegex(KeyboardInterrupt, "batch interrupted"),
-            ):
-                self.window.batch([("PUT", value), ("GET", value)], 1)
-            self.assertIs(signal.getsignal(signum), interrupt)
-            self.assertEqual(
-                [(row["method"], row["outcome"]) for row in self.rows], [("PUT", "success")]
-            )
-            self.assertFalse(threads[0].is_alive())
-        finally:
-            signal.signal(signum, previous)
-            release.set()
-            for thread in threads:
-                thread.join(timeout=2)
-                self.assertFalse(thread.is_alive())
-
-    def test_recovery_requires_the_settled_inventory_then_fresh_publication_and_read(self) -> None:
-        values = [Value(index, 4) for index in range(5)]
-        by_key = {value.key: value for value in values}
-        bodies = {value.key: value.payload() for value in values}
-        stored: dict[str, object] = {
-            key: {"body_bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
-            for key, body in bodies.items()
-        }
-        fresh = Value(99, 4)
-
-        def exchange(
-            _connection: object,
-            method: str,
-            target: str,
-            body: bytes | None,
-            *_args: object,
-            **_kwargs: object,
-        ) -> ResponseObservation:
-            key = target.rsplit("/", 1)[1]
-            if method == "PUT":
-                self.assertEqual((key, body), (fresh.key, fresh.payload()))
-                bodies[key] = body or b""
-                return wire_response(201)
-            self.assertEqual(method, "GET")
-            return wire_response(200, bodies[key])
-
-        self.request.side_effect = exchange
-        exercise_recovered_store(self.window, stored, by_key, fresh)
-        self.assertCountEqual([row["key"] for row in self.rows[:-2]], by_key.keys())
-        self.assertEqual(
-            [(row["method"], row["key"]) for row in self.rows[-2:]],
-            [("PUT", fresh.key), ("GET", fresh.key)],
-        )
-
-        # Five successful GETs aren't enough if two read the same key.
-        first, *_, last = sorted(by_key)
-        self.rows.clear()
-        with self.assertRaisesRegex(ValueError, "recovery GETs differ from settled inventory"):
-            exercise_recovered_store(self.window, stored, {**by_key, last: by_key[first]}, fresh)
-        self.assertEqual([row["outcome"] for row in self.rows], ["success"] * 5)
-
-        batch = self.window.batch
-
-        def skip_fresh_read(items: list[tuple[str, Value]], concurrency: int) -> None:
-            if items != [("GET", fresh)]:
-                batch(items, concurrency)
-
+    try:
+        expected = "alarm" if signum == signal.SIGALRM else "interrupt"
         with (
-            patch.object(self.window, "batch", skip_fresh_read),
-            self.assertRaisesRegex(ValueError, "missing required work"),
+            patch.object(signal, "signal", signal_during_restore),
+            pytest.raises(KeyboardInterrupt, match=expected),
+            fixture.capacity_interrupt_checkpoints(),
         ):
-            exercise_recovered_store(self.window, stored, by_key, fresh)
+            pass
+        assert signal.getsignal(signal.SIGALRM) is alarm
+        assert signal.getsignal(signal.SIGINT) is interrupt
+    finally:
+        set_handler(signal.SIGALRM, previous_alarm)
+        set_handler(signal.SIGINT, previous_interrupt)
 
 
-class CapacityFixtureTests(unittest.TestCase):
-    def test_physical_store_requires_the_independently_expected_version(self) -> None:
-        value = Value(5, 32)
-        wrong_version = Value(5, 32, 1)
-        payload = wrong_version.payload()
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / value.key).write_bytes(
-                b"KUNA0001"
-                + len(payload).to_bytes(8, "little")
-                + hashlib.sha256(payload).digest()
-                + payload
-            )
-
-            with self.assertRaisesRegex(RuntimeError, "independently expected bytes"):
-                require_store(root, {value.key: value})
-            require_store(root, {wrong_version.key: wrong_version})
+def test_split_put_keeps_the_507_distinction_without_saving_the_body() -> None:
+    for body, outcome in ((b"upload rejected\n", "rejection"), (b"storage failed\n", "error")):
+        record: dict[str, object] = {}
+        response = Mock(status=507, length=0)
+        response.read.return_value = body
+        with pytest.raises(ValueError, match="multi-victim PUT failed"):
+            fixture.check_split_put(response, "key", record)
+        assert record["split_put"] == {
+            "method": "PUT",
+            "key": "key",
+            "status": 507,
+            "outcome": outcome,
+            "response_bytes": len(body),
+            "response_sha256": hashlib.sha256(body).hexdigest(),
+        }
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_truncated_response_cannot_pass_even_if_expected_bytes_arrived() -> None:
+    sock = Mock()
+    sock.makefile.return_value = io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc")
+    response = http.client.HTTPResponse(sock)
+    response.begin()
+    connection = Mock()
+    connection.getresponse.return_value = response
+    with pytest.raises(http.client.IncompleteRead):
+        request_connection(connection, "GET", "/", None)
+    connection.close.assert_called_once()
+
+
+def test_request_counts_and_hashes_streamed_bytes() -> None:
+    source = io.BytesIO(b"abc")
+
+    def short_read(size: int) -> bytes:
+        assert 0 < size <= 64 * 1024
+        return source.read(1)
+
+    connection = Mock()
+    response = connection.getresponse.return_value
+    response.status, response.length = 200, 0
+    response.read.side_effect = short_read
+    assert request_connection(connection, "GET", "/", None) == wire_response(200, b"abc")
+    connection.close.assert_called_once()
+
+
+@pytest.fixture
+def wire() -> Iterator[Mock]:
+    with patch.object(fixture, "request_with_deadline") as transport:
+        yield transport
+
+
+@pytest.fixture
+def window() -> Window:
+    proxy = Mock(spec=ProtectedNginx)
+    proxy.authorization.side_effect = "token:{}".format
+    return Window(proxy, "trial", time.monotonic() + 5, [])
+
+
+def test_planned_version_and_role_and_independent_digest_checks(window: Window, wire: Mock) -> None:
+    value = Value(7, 4, version=2)
+    key = hashlib.sha256(b"standalone-v1/7").hexdigest()
+    path = f"/rust-ci/v1/b/a/2/{key}"
+    payload = hashlib.shake_256(b"standalone-v1/7/2").digest(4)
+    plan: list[Work] = [("PUT", value), ("GET", value)]
+    wire.side_effect = [wire_response(201), wire_response(200, payload)]
+    window.batch(plan, 1)
+    assert [call.args[1:] for call in wire.call_args_list] == [
+        ("PUT", path, payload, {"Authorization": "token:writer"}),
+        ("GET", path, None, {"Authorization": "token:reader"}),
+    ]
+    rows = window.observations
+    check_operations(plan, rows)
+    with patch.object(Value, "payload", side_effect=AssertionError("producer recipe called")):
+        check_body_digests(plan, rows)
+
+    put, get = rows
+    with pytest.raises(ValueError, match="wrong HTTP response"):
+        check_operations(plan, [put, {**get, "status": 500}])
+    stale = hashlib.sha256(hashlib.shake_256(b"standalone-v1/7/0").digest(4)).hexdigest()
+    with pytest.raises(ValueError, match="wrong response digest"):
+        check_body_digests(plan, [put, {**get, "response_sha256": stale}])
+    with pytest.raises(ValueError, match="wrong request digest"):
+        check_body_digests(plan, [{**put, "request_sha256": stale}, get])
+
+
+def test_sixteen_reads_of_one_retained_object_do_not_qualify(window: Window, wire: Mock) -> None:
+    # Only the keys distinguish these reads, not their versions or lengths.
+    plan: list[Work] = [("GET", Value(i, 4)) for i in range(16)]
+    wire.return_value = wire_response(200, plan[0][1].payload())
+    row = window.operation(plan[0])
+    check_operations(plan[:1], [row])
+    with pytest.raises(ValueError, match="wrong or unsuccessful"):
+        check_operations(plan, [row] * 16)
+
+
+def test_failed_batch_retains_the_wire_outcome(window: Window, wire: Mock) -> None:
+    value = Value(1, 4)
+    for method, status, body, outcome in (
+        ("GET", 200, b"", "error"),
+        ("GET", 200, b"xxxx", "error"),
+        ("GET", 206, value.payload(), "error"),
+        ("GET", 404, b"", "miss"),
+        ("GET", 503, b"", "rejection"),
+        ("PUT", 201, b"unexpected", "error"),
+        ("PUT", 200, b"", "error"),
+        ("PUT", 404, b"", "error"),
+        ("PUT", 409, b"", "rejection"),
+        ("PUT", 413, b"", "rejection"),
+        ("PUT", 504, b"", "error"),
+        ("PUT", 507, b"upload rejected\n", "rejection"),
+        ("PUT", 507, b"storage failed\n", "error"),
+    ):
+        wire.return_value = wire_response(status, body)
+        with pytest.raises(RuntimeError, match="required successful work"):
+            window.batch([(method, value)], 1)
+        (row,) = window.observations
+        window.observations.clear()
+        assert (row["status"], row["outcome"]) == (status, outcome)
+        assert row["response_bytes"] == len(body)
+        assert row["response_sha256"] == hashlib.sha256(body).hexdigest()
+
+
+def test_batch_preserves_completed_siblings_of_a_raised_operation(
+    window: Window, wire: Mock
+) -> None:
+    first, middle, last = (Value(i, 4) for i in range(3))
+    wire.side_effect = [wire_response(201), ValueError("middle operation"), wire_response(201)]
+    with pytest.raises(ValueError, match="middle operation"):
+        window.batch([("PUT", value) for value in (first, middle, last)], 1)
+    assert [(row["key"], row["outcome"]) for row in window.observations] == [
+        (first.key, "success"),
+        (last.key, "success"),
+    ]
+
+
+def test_interrupted_submission_keeps_returned_rows_after_retirement(
+    window: Window, wire: Mock, request: pytest.FixtureRequest
+) -> None:
+    participants: set[threading.Thread] = set()
+    submit = ThreadPoolExecutor.submit
+    submitted = 0
+
+    def interrupt_second(
+        pool: ThreadPoolExecutor, job: Callable[..., None], *args: object
+    ) -> Future[None]:
+        nonlocal submitted
+        if not submitted:
+            request.addfinalizer(pool.shutdown)
+        future = submit(pool, job, *args)
+        submitted += 1
+        if submitted == 2:
+            raise KeyboardInterrupt("submission interrupted")
+        return future
+
+    def receive(*_args: object, **_kwargs: object) -> ResponseObservation:
+        participants.add(threading.current_thread())
+        return wire_response(201)
+
+    wire.side_effect = receive
+    plan: list[Work] = [("PUT", Value(i, 4)) for i in range(3)]
+    with (
+        patch.object(ThreadPoolExecutor, "submit", interrupt_second),
+        pytest.raises(KeyboardInterrupt, match="submission interrupted"),
+    ):
+        window.batch(plan, 1)
+    assert [row["key"] for row in window.observations] == [value.key for _, value in plan[:2]]
+    assert participants and not any(thread.is_alive() for thread in participants)
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGALRM])
+def test_interrupt_during_worker_start(window: Window, wire: Mock, signum: signal.Signals) -> None:
+    entered, release = threading.Event(), threading.Event()
+    threads: list[threading.Thread] = []
+    start = threading.Thread.start
+
+    def hold_request(*_args: object, **_kwargs: object) -> ResponseObservation:
+        entered.set()
+        if not release.wait(5):
+            raise RuntimeError("control did not release the request")
+        return wire_response(201)
+
+    def start_with_signal(thread: threading.Thread) -> None:
+        threads.append(thread)
+        start(thread)
+        assert entered.wait(2)
+        # Interrupt before the executor has registered the live thread for shutdown.
+        signal.raise_signal(signum)
+        release.set()
+
+    wire.side_effect = hold_request
+    interrupt = Mock(side_effect=KeyboardInterrupt("batch interrupted"))
+    previous = signal.signal(signum, interrupt)
+    try:
+        value = Value(1, 4)
+        with (
+            patch.object(threading.Thread, "start", start_with_signal),
+            pytest.raises(KeyboardInterrupt, match="batch interrupted"),
+        ):
+            window.batch([("PUT", value), ("GET", value)], 1)
+        assert signal.getsignal(signum) is interrupt
+        assert [(row["method"], row["outcome"]) for row in window.observations] == [
+            ("PUT", "success")
+        ]
+        assert threads and not any(thread.is_alive() for thread in threads)
+    finally:
+        signal.signal(signum, previous)
+        release.set()
+        for thread in threads:
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+
+
+def test_recovery_requires_settled_inventory_then_fresh_put_and_get(
+    window: Window, wire: Mock
+) -> None:
+    values = [Value(i, 4) for i in range(5)]
+    by_key = {v.key: v for v in values}
+    stored: dict[str, object] = {
+        v.key: {"body_bytes": 4, "sha256": hashlib.sha256(v.payload()).hexdigest()} for v in values
+    }
+    fresh = Value(99, 4)
+    responses = {v.key: wire_response(200, v.payload()) for v in values}
+
+    def exchange(
+        _conn: object,
+        method: str,
+        target: str,
+        body: bytes | None,
+        *_args: object,
+        **_kwargs: object,
+    ) -> ResponseObservation:
+        key = target.rsplit("/", 1)[1]
+        if method == "PUT":
+            assert key == fresh.key and body is not None and body == fresh.payload()
+            responses[key] = wire_response(200, body)
+            return wire_response(201)
+        assert method == "GET"
+        return responses[key]
+
+    wire.side_effect = exchange
+    exercise_recovered_store(window, stored, by_key, fresh)
+    assert sorted(row["key"] for row in window.observations[:-2]) == sorted(by_key)
+    check_operations([("PUT", fresh), ("GET", fresh)], window.observations[-2:])
+
+    # Five successful GETs aren't enough if two read the same key.
+    first, *_, last = sorted(by_key)
+    window.observations.clear()
+    with pytest.raises(ValueError, match="recovery GETs differ from settled inventory"):
+        exercise_recovered_store(window, stored, {**by_key, last: by_key[first]}, fresh)
+    assert [row["outcome"] for row in window.observations] == ["success"] * 5
+
+    batch = window.batch
+
+    def skip_fresh_read(items: list[Work], concurrency: int) -> None:
+        if items != [("GET", fresh)]:
+            batch(items, concurrency)
+
+    with (
+        patch.object(window, "batch", skip_fresh_read),
+        pytest.raises(ValueError, match="missing required work"),
+    ):
+        exercise_recovered_store(window, stored, by_key, fresh)
+
+
+def test_physical_store_requires_the_independently_expected_version(tmp_path: Path) -> None:
+    value = Value(5, 32)
+    wrong_version = Value(5, 32, 1)
+    payload = wrong_version.payload()
+    (tmp_path / value.key).write_bytes(
+        b"KUNA0001"
+        + len(payload).to_bytes(8, "little")
+        + hashlib.sha256(payload).digest()
+        + payload
+    )
+    with pytest.raises(RuntimeError, match="independently expected bytes"):
+        fixture.require_store(tmp_path, {value.key: value})
+    fixture.require_store(tmp_path, {wrong_version.key: wrong_version})
