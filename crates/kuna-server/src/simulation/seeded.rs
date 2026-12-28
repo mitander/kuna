@@ -314,13 +314,9 @@ struct History {
     model: Model,
     result: RunResult,
     #[cfg(test)]
-    suppress_cleanup: bool,
+    suppressed_cleanup_attempts: Option<u32>,
     #[cfg(test)]
-    suppressed_cleanup_attempts: u32,
-    #[cfg(test)]
-    suppress_close_application: bool,
-    #[cfg(test)]
-    suppressed_close_attempts: u32,
+    suppressed_close_attempts: Option<u32>,
     #[cfg(test)]
     suppressed_eviction_attempts: Option<u32>,
 }
@@ -380,13 +376,9 @@ impl History {
                 semantic_coverage: SemanticCoverage::default(),
             },
             #[cfg(test)]
-            suppress_cleanup: false,
+            suppressed_cleanup_attempts: None,
             #[cfg(test)]
-            suppressed_cleanup_attempts: 0,
-            #[cfg(test)]
-            suppress_close_application: false,
-            #[cfg(test)]
-            suppressed_close_attempts: 0,
+            suppressed_close_attempts: None,
             #[cfg(test)]
             suppressed_eviction_attempts: None,
         })
@@ -1152,8 +1144,8 @@ impl History {
             return Ok(false);
         }
         #[cfg(test)]
-        if self.suppress_close_application {
-            self.suppressed_close_attempts += 1;
+        if let Some(attempts) = &mut self.suppressed_close_attempts {
+            *attempts += 1;
             return Ok(false);
         }
         let completion = self.execution.reads[index]
@@ -1250,8 +1242,8 @@ impl History {
             return Ok(false);
         }
         #[cfg(test)]
-        if self.suppress_cleanup {
-            self.suppressed_cleanup_attempts += 1;
+        if let Some(attempts) = &mut self.suppressed_cleanup_attempts {
+            *attempts += 1;
             return Ok(false);
         }
         drop(self.execution.uploads[index].private.take());
@@ -1515,7 +1507,16 @@ mod tests {
     use super::scheduler::{FAULT_WINDOW_EVENTS, WORKLOAD_WINDOW_EVENTS};
     use super::*;
     use crate::simulation::operations::{close_model_read, open_model_read, publish};
-    use kuna_engine::inspection::NamespaceOwner;
+    use kuna_engine::inspection::{EngineSnapshot, NamespaceOwner};
+
+    #[track_caller]
+    pub(super) fn assert_rejected<T>(result: Result<T, Error>, expected: &str) {
+        match result {
+            Err(Error::Check(reason)) => assert_eq!(reason, expected),
+            Err(error) => panic!("expected {expected}, got {error:?}"),
+            Ok(_) => panic!("accepted observation despite {expected}"),
+        }
+    }
 
     #[test]
     fn sim_cancelled_write_holds_entry_not_upload_slot() -> Result<(), Error> {
@@ -1604,17 +1605,14 @@ mod tests {
         let mut signature = 0;
 
         publish(&mut state, key_for(0), 3, value_digest(wrong)).unwrap();
-        assert!(matches!(
-            model.check(&state, &mut signature),
-            Err(Error::Check("lookup value"))
-        ));
+        assert_rejected(model.check(&state, &mut signature), "lookup value");
 
         publish(&mut state, key_for(0), 3, value_digest(expected)).unwrap();
         let reader = open_model_read(&mut state, key_for(0)).unwrap().unwrap();
-        assert!(matches!(
+        assert_rejected(
             model.check(&state, &mut signature),
-            Err(Error::Check("reader/model bijection"))
-        ));
+            "reader/model bijection",
+        );
         close_model_read(&mut state, reader).unwrap();
         model.check(&state, &mut signature).unwrap();
     }
@@ -1624,10 +1622,7 @@ mod tests {
         let mut history = History::new(0, 0).unwrap();
         history.check().unwrap();
         history.execution.uploads[0].private = Some(PrivateFile::new(ModelFile::new(Vec::new())));
-        assert!(matches!(
-            history.check(),
-            Err(Error::Check("private resource owners"))
-        ));
+        assert_rejected(history.check(), "private resource owners");
         drop(history.execution.uploads[0].private.take());
 
         let upload = Selection {
@@ -1641,10 +1636,7 @@ mod tests {
         assert!(history.begin_upload(&upload, &mut Random(0)).unwrap());
         history.check().unwrap();
         let private = history.execution.uploads[0].private.take();
-        assert!(matches!(
-            history.check(),
-            Err(Error::Check("private resource owners"))
-        ));
+        assert_rejected(history.check(), "private resource owners");
         history.execution.uploads[0].private = private;
         history.check().unwrap();
 
@@ -1656,10 +1648,7 @@ mod tests {
         assert!(history.begin_read(&read).unwrap());
         history.check().unwrap();
         let file = history.execution.reads[0].read.take();
-        assert!(matches!(
-            history.check(),
-            Err(Error::Check("read resource owners"))
-        ));
+        assert_rejected(history.check(), "read resource owners");
         history.execution.reads[0].read = file;
         history.check().unwrap();
 
@@ -1677,10 +1666,7 @@ mod tests {
         let closing_pin = history.model.pinned[closing_slot].take();
         history.execution.reads[idle_slot].completion =
             history.execution.reads[closing_slot].completion.take();
-        assert!(matches!(
-            history.check(),
-            Err(Error::Check("read resource owners"))
-        ));
+        assert_rejected(history.check(), "read resource owners");
         history.execution.reads[closing_slot].completion =
             history.execution.reads[idle_slot].completion.take();
         history.model.pinned[closing_slot] = closing_pin;
@@ -1749,35 +1735,26 @@ mod tests {
 
         // Equal-length files cannot identify this mistake. The callback's actual entry must match
         // the independently retained intent, even when both jobs are otherwise legal.
-        assert!(matches!(
+        assert_rejected(
             history.execute_publication(0, true),
-            Err(Error::Check("publication physical entry"))
-        ));
+            "publication physical entry",
+        );
     }
 
     #[test]
     fn sim_publication_resource_checks_reject_missing_and_extra_owners() {
         let mut history = publication_history();
         let publication = history.execution.uploads[0].publication.take();
-        assert!(matches!(
-            history.check(),
-            Err(Error::Check("private resource owners"))
-        ));
+        assert_rejected(history.check(), "private resource owners");
         history.execution.uploads[0].publication = publication;
         history.check().unwrap();
 
         let intent = history.model.pending[0].take();
-        assert!(matches!(
-            history.check(),
-            Err(Error::Check("private resource owners"))
-        ));
+        assert_rejected(history.check(), "private resource owners");
 
         // The extra job stays extra even alongside the other upload's expected idle file.
         history.execution.uploads[1].publication = history.execution.uploads[0].publication.take();
-        assert!(matches!(
-            history.check(),
-            Err(Error::Check("private resource owners"))
-        ));
+        assert_rejected(history.check(), "private resource owners");
         history.execution.uploads[0].publication = history.execution.uploads[1].publication.take();
         history.model.pending[0] = intent;
         history.check().unwrap();
@@ -1794,20 +1771,14 @@ mod tests {
         });
 
         // A queued publication cannot supply its own expectation when intent is an idle file.
-        assert!(matches!(
-            history.check(),
-            Err(Error::Check("private resource owners"))
-        ));
+        assert_rejected(history.check(), "private resource owners");
         history.model.pending[0] = Some(intent);
         history.check().unwrap();
 
         history.execution.uploads.swap(0, 1);
 
         // Totals and bytes match, but the publication belongs to the idle record.
-        assert!(matches!(
-            history.check(),
-            Err(Error::Check("private resource owners"))
-        ));
+        assert_rejected(history.check(), "private resource owners");
         history.execution.uploads.swap(0, 1);
         history.check().unwrap();
     }
@@ -1820,15 +1791,9 @@ mod tests {
             usize::try_from(history.model.pending[0].unwrap().physical_bytes).unwrap();
         history.execution.uploads[0].private =
             Some(PrivateFile::new(ModelFile::new(vec![0; physical_bytes])));
-        assert!(matches!(
-            history.check(),
-            Err(Error::Check("private resource owners"))
-        ));
+        assert_rejected(history.check(), "private resource owners");
         history.execution.uploads[0].publication = publication;
-        assert!(matches!(
-            history.check(),
-            Err(Error::Check("private resource owners"))
-        ));
+        assert_rejected(history.check(), "private resource owners");
         drop(history.execution.uploads[0].private.take());
         history.check().unwrap();
     }
@@ -1840,26 +1805,24 @@ mod tests {
         history.model.check_credits(&capture).unwrap();
 
         // Both forged views conserve the credit total. Publication owns no transfer buffer.
-        let mut released = capture;
-        released.available += 1;
-        released.queued -= 1;
-        assert!(matches!(
+        let released = return_credit(capture, OperationPhase::Queued);
+        assert_rejected(
             history.model.check_credits(&released),
-            Err(Error::Check("operation credit owners"))
-        ));
+            "operation credit owners",
+        );
         let mut extra = capture;
         extra.available -= 1;
         extra.queued += 1;
-        assert!(matches!(
+        assert_rejected(
             history.model.check_credits(&extra),
-            Err(Error::Check("operation credit owners"))
-        ));
+            "operation credit owners",
+        );
         let mut buffered = capture;
         buffered.buffers_available -= 1;
-        assert!(matches!(
+        assert_rejected(
             history.model.check_credits(&buffered),
-            Err(Error::Check("transfer buffer owners"))
-        ));
+            "transfer buffer owners",
+        );
 
         // The real queued credit is also extra when independent intent expects an idle file.
         let intent = history.model.pending[0].unwrap();
@@ -1868,10 +1831,10 @@ mod tests {
             pending_io: None,
             ..intent
         });
-        assert!(matches!(
+        assert_rejected(
             history.model.check_credits(&capture),
-            Err(Error::Check("operation credit owners"))
-        ));
+            "operation credit owners",
+        );
         history.model.check_credits(&released).unwrap();
         history.model.pending[0] = Some(intent);
         history.check().unwrap();
@@ -1909,371 +1872,264 @@ mod tests {
         history.check().unwrap();
     }
 
-    #[test]
-    fn sim_generated_results_reject_early_fences_and_credits() {
-        let mut reached = [0; 2];
-        let mut rejected = [0; 2];
-        for seed in 0..32 {
-            reproduction::before(seed, 1000, || -> Result<(), Error> {
-                let mut history = History::new(seed, 1000)?;
-                let mut random = Random(seed);
-                for event in 0..1000 {
-                    history.advance(&mut random, event)?;
-                    for request in history.model.pending.iter().flatten() {
-                        let Some(PendingIo::Publish { operation, stage }) = request.pending_io
-                        else {
-                            continue;
-                        };
-                        let phase = match stage {
-                            PublicationStage::Queued => continue,
-                            PublicationStage::Executed { .. } => 0,
-                            PublicationStage::Notified { .. } => 1,
-                        };
-                        reached[phase] += 1;
-                        let capture = history.execution.state.operations();
-                        let mut unfenced = capture;
-                        let owner = unfenced
-                            .namespace_owners
-                            .iter_mut()
-                            .find(|owner| **owner == Some(NamespaceOwner::Publication(operation)))
-                            .expect("baseline independently checked the expected owner");
-                        *owner = None;
-                        assert!(
-                            matches!(
-                                history.model.check_namespace(&unfenced),
-                                Err(Error::Check("publication namespace owners"))
-                            ),
-                            "seed {seed}, event {event}"
-                        );
-
-                        // Same total, wrong lifetime. A publication result does not return a buffer.
-                        let mut released = capture;
-                        released.available += 1;
-                        if phase == 0 {
-                            released.executing -= 1;
-                        } else {
-                            released.awaiting_application -= 1;
-                        }
-                        assert!(
-                            matches!(
-                                history.model.check_credits(&released),
-                                Err(Error::Check("operation credit owners"))
-                            ),
-                            "seed {seed}, event {event}"
-                        );
-                        rejected[phase] += 1;
-                    }
-                }
-                history.settle()?;
-                Ok(())
-            })
-            .unwrap()
-            .unwrap();
+    /// Forges an early return while keeping the credit total balanced.
+    pub(super) fn return_credit(mut view: EngineSnapshot, phase: OperationPhase) -> EngineSnapshot {
+        view.available += 1;
+        match phase {
+            OperationPhase::Preparing => view.preparing -= 1,
+            OperationPhase::Queued => view.queued -= 1,
+            OperationPhase::Executing => view.executing -= 1,
+            OperationPhase::AwaitingApplication => view.awaiting_application -= 1,
         }
-        assert!(
-            reached.iter().all(|&count| count > 0),
-            "unexercised control: {reached:?}"
-        );
-        assert_eq!(
-            reached, rejected,
-            "exercised mistake accepted by the oracle"
-        );
-        eprintln!("passed   publication controls  reached={reached:?}  rejected={rejected:?}");
+        view
+    }
+
+    #[derive(Debug, Default)]
+    struct CloseChecks {
+        owners: usize,
+        stale_readers: usize,
+        extra_buffers: usize,
+    }
+
+    const OWNER_EVENTS: u32 = 1000;
+
+    // Challenge only copies of the observations. Return the first prefix that needs
+    // a separate settlement run, since draining it would change subsequent events.
+    fn challenge_owners(
+        seed: u64,
+        publications: &mut [usize; 2],
+        closes: &mut [CloseChecks; 3],
+    ) -> Option<u32> {
+        let mut history = History::new(seed, OWNER_EVENTS).unwrap();
+        let mut random = Random(seed);
+        let mut earlier_readers = Vec::new();
+        let mut first_pressure = None;
+        for event in 0..OWNER_EVENTS {
+            history.advance(&mut random, event).unwrap();
+            if history.result.semantic_coverage.close_credit_pressure > 0 {
+                first_pressure.get_or_insert(event + 1);
+            }
+
+            let model = &history.model;
+            let state = &history.execution.state;
+            let reject = |result: Result<(), Error>, expected: &str| {
+                assert!(
+                    matches!(result, Err(Error::Check(reason)) if reason == expected),
+                    "seed {seed}, event {event}: expected {expected}, got {result:?}"
+                );
+            };
+
+            for request in model.pending.iter().flatten() {
+                let Some(PendingIo::Publish { operation, stage }) = request.pending_io else {
+                    continue;
+                };
+                let (index, phase) = match stage {
+                    PublicationStage::Queued => continue,
+                    PublicationStage::Executed { .. } => (0, OperationPhase::Executing),
+                    PublicationStage::Notified { .. } => (1, OperationPhase::AwaitingApplication),
+                };
+                let view = state.operations();
+                let mut unfenced = view;
+                let fence = unfenced
+                    .namespace_owners
+                    .iter_mut()
+                    .find(|owner| **owner == Some(NamespaceOwner::Publication(operation)))
+                    .unwrap();
+                *fence = None;
+                reject(
+                    model.check_namespace(&unfenced),
+                    "publication namespace owners",
+                );
+                reject(
+                    model.check_credits(&return_credit(view, phase)),
+                    "operation credit owners",
+                );
+                publications[index] += 1;
+            }
+
+            for pin in model.pinned.iter().flatten() {
+                let Some((operation, phase)) = pin.close.and_then(CloseIntent::operation) else {
+                    continue;
+                };
+                let checks = match phase {
+                    OperationPhase::Preparing => &mut closes[0],
+                    OperationPhase::Executing => &mut closes[1],
+                    OperationPhase::AwaitingApplication => &mut closes[2],
+                    OperationPhase::Queued => unreachable!(),
+                };
+                let mut core = state.inspect(0);
+                let reader = core
+                    .readers
+                    .iter_mut()
+                    .find(|reader| reader.is_some_and(|reader| reader.request_id == pin.request))
+                    .unwrap();
+                *reader = None;
+                reject(model.check_pins(&core), "reader/model bijection");
+
+                let view = state.operations();
+                reject(
+                    model.check_credits(&return_credit(view, phase)),
+                    "operation credit owners",
+                );
+                let wrong_owner = |reader| {
+                    let mut wrong = view;
+                    let close = wrong
+                        .operations
+                        .iter_mut()
+                        .flatten()
+                        .find(|v| v.operation == operation)
+                        .unwrap();
+                    close.reader = reader;
+                    reject(model.check_operations(&wrong), "close operation identity");
+                };
+                wrong_owner(None);
+                checks.owners += 1;
+                if let Some(&stale) = earlier_readers
+                    .iter()
+                    .find(|&&id| state.reader(id).is_none())
+                {
+                    wrong_owner(Some(stale));
+                    checks.stale_readers += 1;
+                }
+                if view.buffers_available > 0 {
+                    let mut buffered = view;
+                    buffered.buffers_available -= 1;
+                    reject(model.check_credits(&buffered), "transfer buffer owners");
+                    checks.extra_buffers += 1;
+                }
+            }
+
+            for pin in model.pinned.iter().flatten() {
+                if !earlier_readers.contains(&pin.reader) {
+                    earlier_readers.push(pin.reader);
+                }
+            }
+        }
+        history.settle().unwrap();
+        first_pressure
     }
 
     #[test]
-    fn sim_generated_close_observers_reject_early_release_and_wrong_incarnations() {
-        const EARLY_PIN_RELEASE: usize = 0;
-        const EARLY_CREDIT_RELEASE: usize = 1;
-        const WRONG_CLOSE_OWNER: usize = 2;
-        const STALE_READER: usize = 3;
-        const SPURIOUS_BUFFER: usize = 4;
-
-        // Counts are grouped by close phase and exclude the recovery tail.
-        let mut reached = [[0; 5]; 3];
-        let mut rejected = [[0; 5]; 3];
+    fn sim_generated_results_reject_early_release_and_wrong_owners() {
+        let mut publications = [0; 2];
+        let mut closes = Default::default();
+        let mut recoveries = Vec::new();
         for seed in 0..32 {
-            reproduction::before(seed, 1000, || -> Result<(), Error> {
-                let mut history = History::new(seed, 1000)?;
-                let mut random = Random(seed);
-                let mut earlier_readers = Vec::new();
-                for event in 0..1000 {
-                    history.advance(&mut random, event)?;
-                    for pin in history.model.pinned.iter().flatten() {
-                        let Some((operation, phase)) = pin.close.and_then(CloseIntent::operation)
-                        else {
-                            continue;
-                        };
-                        let stage = match phase {
-                            OperationPhase::Preparing => 0,
-                            OperationPhase::Executing => 1,
-                            OperationPhase::AwaitingApplication => 2,
-                            OperationPhase::Queued => unreachable!(),
-                        };
-                        let core = history.execution.state.inspect(0);
-                        let capture = history.execution.state.operations();
-
-                        let mut released_pin = core;
-                        let reader = released_pin
-                            .readers
-                            .iter_mut()
-                            .find(|reader| {
-                                reader.is_some_and(|reader| reader.request_id == pin.request)
-                            })
-                            .unwrap();
-                        *reader = None;
-                        reached[stage][EARLY_PIN_RELEASE] += 1;
-                        assert!(
-                            history.model.check_pins(&released_pin).is_err(),
-                            "seed {seed}, event {event}, phase {phase:?}: early pin release accepted"
-                        );
-                        rejected[stage][EARLY_PIN_RELEASE] += 1;
-
-                        let mut released_credit = capture;
-                        released_credit.available += 1;
-                        match phase {
-                            OperationPhase::Preparing => released_credit.preparing -= 1,
-                            OperationPhase::Executing => released_credit.executing -= 1,
-                            OperationPhase::AwaitingApplication => {
-                                released_credit.awaiting_application -= 1
-                            }
-                            OperationPhase::Queued => unreachable!(),
-                        }
-                        reached[stage][EARLY_CREDIT_RELEASE] += 1;
-                        assert!(
-                            matches!(
-                                history.model.check_credits(&released_credit),
-                                Err(Error::Check("operation credit owners"))
-                            ),
-                            "seed {seed}, event {event}, phase {phase:?}: early credit release accepted"
-                        );
-                        rejected[stage][EARLY_CREDIT_RELEASE] += 1;
-
-                        let mut wrong_owner = capture;
-                        let view = wrong_owner
-                            .operations
-                            .iter_mut()
-                            .flatten()
-                            .find(|view| view.operation == operation)
-                            .unwrap();
-                        view.reader = None;
-                        reached[stage][WRONG_CLOSE_OWNER] += 1;
-                        assert!(
-                            matches!(
-                                history.model.check_operations(&wrong_owner),
-                                Err(Error::Check("close operation identity"))
-                            ),
-                            "seed {seed}, event {event}, phase {phase:?}: wrong close owner accepted"
-                        );
-                        rejected[stage][WRONG_CLOSE_OWNER] += 1;
-
-                        if let Some(&stale) = earlier_readers
-                            .iter()
-                            .find(|&&reader| history.execution.state.reader(reader).is_none())
-                        {
-                            let mut wrong_incarnation = capture;
-                            let view = wrong_incarnation
-                                .operations
-                                .iter_mut()
-                                .flatten()
-                                .find(|view| view.operation == operation)
-                                .unwrap();
-                            view.reader = Some(stale);
-                            reached[stage][STALE_READER] += 1;
-                            assert!(
-                                matches!(
-                                    history.model.check_operations(&wrong_incarnation),
-                                    Err(Error::Check("close operation identity"))
-                                ),
-                                "seed {seed}, event {event}, phase {phase:?}: stale close incarnation accepted"
-                            );
-                            rejected[stage][STALE_READER] += 1;
-                        }
-
-                        let mut buffered = capture;
-                        if buffered.buffers_available > 0 {
-                            buffered.buffers_available -= 1;
-                            reached[stage][SPURIOUS_BUFFER] += 1;
-                            assert!(
-                                matches!(
-                                    history.model.check_credits(&buffered),
-                                    Err(Error::Check("transfer buffer owners"))
-                                ),
-                                "seed {seed}, event {event}, phase {phase:?}: spurious close buffer accepted"
-                            );
-                            rejected[stage][SPURIOUS_BUFFER] += 1;
-                        }
-                    }
-                    for pin in history.model.pinned.iter().flatten() {
-                        if !earlier_readers.contains(&pin.reader) {
-                            earlier_readers.push(pin.reader);
-                        }
-                    }
-                }
-                history.settle()?;
-                Ok(())
+            let pressure = reproduction::before(seed, OWNER_EVENTS, || {
+                challenge_owners(seed, &mut publications, &mut closes)
             })
-            .unwrap()
             .unwrap();
+            if let Some(events) = pressure {
+                recoveries.push((seed, events));
+            }
         }
+
+        // Count only completed challenges in the prefix. The recovery tail cannot satisfy one.
         assert!(
-            reached.iter().flatten().all(|&count| count > 0),
-            "unexercised close control: {reached:?}"
+            publications.iter().all(|&count| count > 0),
+            "{publications:?}"
         );
-        assert_eq!(
-            reached, rejected,
-            "exercised close mistake accepted by oracle"
+        for checks in &closes {
+            assert!(
+                checks.owners > 0 && checks.stale_readers > 0 && checks.extra_buffers > 0,
+                "{closes:?}"
+            );
+        }
+        eprintln!("passed   rejected publication={publications:?} close={closes:?}");
+
+        assert!(
+            !recoveries.is_empty(),
+            "unexercised close pressure recovery"
         );
-        eprintln!("passed   close controls  reached={reached:?}  rejected={rejected:?}");
+        for &(seed, events) in &recoveries {
+            let mut history = prefix(seed, events);
+            assert!(history.result.semantic_coverage.close_credit_pressure > 0);
+            assert!(history.model.pinned.iter().flatten().any(|pin| {
+                pin.was_pressure_rejected && matches!(pin.close, Some(CloseIntent::Waiting))
+            }));
+            assert!(!history.model.has_credit());
+            assert!(history.model.pending.iter().any(Option::is_some));
+            let closed = history.result.semantic_coverage.close_after_pressure;
+            history.settle().unwrap();
+            assert!(history.result.semantic_coverage.close_after_pressure > closed);
+            history.check_settled().unwrap();
+        }
+        eprintln!("passed   close pressure recovery  settled={recoveries:?}");
     }
 
-    #[test]
-    fn sim_generated_credit_pressure_retains_idle_owner_for_interleaved_recovery() {
-        let mut reached = 0;
-        for seed in 0..32 {
-            reproduction::before(seed, 1000, || -> Result<(), Error> {
-                let mut history = History::new(seed, 1000)?;
-                let mut random = Random(seed);
-                for event in 0..1000 {
-                    history.advance(&mut random, event)?;
-                    if history.result.semantic_coverage.close_credit_pressure > 0 {
-                        reached += 1;
-                        assert!(
-                            history
-                                .model
-                                .pinned
-                                .iter()
-                                .flatten()
-                                .any(|pin| pin.was_pressure_rejected
-                                    && matches!(pin.close, Some(CloseIntent::Waiting)))
-                        );
-                        assert!(!history.model.has_credit());
-                        assert!(history.model.pending.iter().any(Option::is_some));
-                        let closed_after_pressure =
-                            history.result.semantic_coverage.close_after_pressure;
-                        history.settle()?;
-                        assert!(
-                            history.result.semantic_coverage.close_after_pressure
-                                > closed_after_pressure
-                        );
-                        history.check_settled()?;
-                        break;
-                    }
-                }
-                Ok(())
-            })
-            .unwrap()
-            .unwrap();
-        }
-        assert!(reached > 0, "unexercised close pressure recovery");
-        eprintln!("passed   close pressure recovery  reached={reached}  settled={reached}");
+    /// Replays exactly the recorded prefix, leaving settlement to the caller.
+    pub(super) fn prefix(seed: u64, events: u32) -> History {
+        reproduction::before(seed, events, || {
+            let mut history = History::new(seed, events).unwrap();
+            let mut random = Random(seed);
+            for index in 0..events {
+                history.advance(&mut random, index).unwrap();
+            }
+            history
+        })
+        .unwrap()
     }
 
     const FAULT_WINDOW_END: u32 = WORKLOAD_WINDOW_EVENTS + FAULT_WINDOW_EVENTS;
 
-    fn at_fault_window_end(seed: u64) -> Result<History, Error> {
-        let mut history = History::new(seed, FAULT_WINDOW_END)?;
-        let mut random = Random(seed);
-        for event in 0..FAULT_WINDOW_END {
-            history.advance(&mut random, event)?;
-        }
-        Ok(history)
-    }
-
     #[test]
     fn sim_generated_settlement_rejects_missing_close_application() {
-        let mut reached = 0;
         let mut rejected = 0;
         for seed in 0..32 {
-            reproduction::before(seed, FAULT_WINDOW_END, || -> Result<(), Error> {
-                let mut history = at_fault_window_end(seed)?;
-                if history.model.pinned.iter().any(Option::is_some) {
-                    reached += 1;
-                    history.suppress_close_application = true;
-                    assert!(
-                        matches!(
-                            history.settle(),
-                            Err(Error::Check("settlement event allowance exhausted"))
-                        ),
-                        "seed {seed}"
-                    );
-                    assert!(
-                        history.suppressed_close_attempts > 0,
-                        "unexercised close suppression"
-                    );
-                    assert!(history.execution.state.readers().count() > 0);
-                    assert!(history.execution.state.operations().awaiting_application > 0);
-                    history.check()?;
-                    rejected += 1;
-                    history.suppress_close_application = false;
-                }
-                history.settle()?;
-                Ok(())
-            })
-            .unwrap()
-            .unwrap();
+            let mut history = prefix(seed, FAULT_WINDOW_END);
+            if history.model.pinned.iter().any(Option::is_some) {
+                history.suppressed_close_attempts = Some(0);
+                assert_rejected(history.settle(), "settlement event allowance exhausted");
+                assert!(history.suppressed_close_attempts.take().unwrap() > 0);
+                assert!(history.execution.state.readers().count() > 0);
+                assert!(history.execution.state.operations().awaiting_application > 0);
+                history.check().unwrap();
+                rejected += 1;
+            }
+            history.settle().unwrap();
         }
-        assert!(reached > 0, "unexercised close settlement control");
-        assert_eq!(reached, rejected, "exercised missing closure accepted");
-        eprintln!("passed   close settlement control  reached={reached}  rejected={rejected}");
+        assert!(rejected > 0, "unexercised close settlement control");
+        eprintln!("passed   close settlement control  rejected={rejected}");
     }
 
     #[test]
     fn sim_generated_settlement_rejects_suppressed_cleanup_after_credits_return() {
-        let mut reached = 0;
         let mut rejected = 0;
-
         for seed in 0..32 {
-            reproduction::before(seed, FAULT_WINDOW_END, || -> Result<(), Error> {
-                let mut history = at_fault_window_end(seed)?;
-                if history.model.pending.iter().flatten().any(|request| {
-                    request.phase == Phase::Cancelled && request.pending_io.is_none()
-                }) {
-                    reached += 1;
-                    history.suppress_cleanup = true;
-                    assert!(
-                        matches!(
-                            history.settle(),
-                            Err(Error::Check("settlement event allowance exhausted"))
-                        ),
-                        "seed {seed}: cleanup suppression accepted"
-                    );
-                    assert!(
-                        history.suppressed_cleanup_attempts > 0,
-                        "unexercised suppression"
-                    );
-                    let credits = history.execution.state.operations();
-                    assert_eq!(credits.available, 3, "seed {seed}: I/O did not return");
-                    assert_eq!(credits.buffers_available, 3);
-                    assert!(
-                        history
-                            .model
-                            .pending
-                            .iter()
-                            .flatten()
-                            .any(|request| request.phase == Phase::Cancelled)
-                    );
-                    assert!(
-                        history
-                            .execution
-                            .state
-                            .entries()
-                            .any(|entry| entry.state() == kuna_core::EntryState::Garbage)
-                    );
-                    rejected += 1;
-
-                    // Retire the challenged history too. Restoring fair cleanup must settle it.
-                    history.suppress_cleanup = false;
-                }
-                history.settle()?;
-                Ok(())
-            })
-            .unwrap()
-            .unwrap();
+            let mut history = prefix(seed, FAULT_WINDOW_END);
+            if history
+                .model
+                .pending
+                .iter()
+                .flatten()
+                .any(|request| request.phase == Phase::Cancelled && request.pending_io.is_none())
+            {
+                history.suppressed_cleanup_attempts = Some(0);
+                assert_rejected(history.settle(), "settlement event allowance exhausted");
+                assert!(history.suppressed_cleanup_attempts.take().unwrap() > 0);
+                let credits = history.execution.state.operations();
+                assert_eq!((credits.available, credits.buffers_available), (3, 3));
+                assert!(
+                    history
+                        .model
+                        .pending
+                        .iter()
+                        .flatten()
+                        .any(|request| request.phase == Phase::Cancelled)
+                );
+                assert!(
+                    history
+                        .execution
+                        .state
+                        .entries()
+                        .any(|entry| entry.state() == kuna_core::EntryState::Garbage)
+                );
+                rejected += 1;
+            }
+            history.settle().unwrap();
         }
-        assert!(reached > 0, "unexercised cleanup control");
-        assert_eq!(reached, rejected, "exercised cleanup suppression accepted");
-        eprintln!("passed   cleanup control  reached={reached}  rejected={rejected}");
+        assert!(rejected > 0, "unexercised cleanup control");
+        eprintln!("passed   cleanup control  rejected={rejected}");
     }
 
     #[derive(Default)]

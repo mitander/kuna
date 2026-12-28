@@ -248,28 +248,19 @@ impl History {
 mod tests {
     use kuna_engine::inspection::NamespaceOwner;
 
-    use super::super::{RESTART_INTERVAL_EVENTS, Random, reproduction, run};
+    use super::super::{
+        RESTART_INTERVAL_EVENTS, run,
+        tests::{assert_rejected, prefix, return_credit},
+    };
     use super::*;
 
     // Scheduler v7 seed 16 cancels between execution and notification of the second unlink.
-    fn prefix(events: u32) -> History {
-        reproduction::before(16, events, || {
-            let mut history = History::new(16, events).unwrap();
-            let mut random = Random(16);
-            for index in 0..events {
-                history.advance(&mut random, index).unwrap();
-            }
-            history
-        })
-        .unwrap()
-    }
-
     #[test]
     fn sim_generated_pressure_rejects_early_release_before_and_after_notification() {
         for (events, phase) in
             [(40, OperationPhase::Executing), (42, OperationPhase::AwaitingApplication)]
         {
-            let mut history = prefix(events);
+            let mut history = prefix(16, events);
             let admission = history.model.admission.unwrap();
             assert!(admission.cancelled);
             let victim = admission.unlink.unwrap();
@@ -288,10 +279,10 @@ mod tests {
             let capture = state.operations();
             let mut released = capture;
             released.pressure_admission = None;
-            assert!(matches!(
+            assert_rejected(
                 history.model.check_operations(&released),
-                Err(Error::Check("pressure admission owner"))
-            ));
+                "pressure admission owner",
+            );
 
             let mut unfenced = capture;
             let fence = unfenced
@@ -300,28 +291,19 @@ mod tests {
                 .find(|owner| **owner == Some(NamespaceOwner::Eviction(victim.operation)))
                 .unwrap();
             *fence = None;
-            assert!(matches!(
+            assert_rejected(
                 history.model.check_operations(&unfenced),
-                Err(Error::Check("eviction namespace owner"))
-            ));
+                "eviction namespace owner",
+            );
 
-            let mut returned = capture;
-            returned.available += 1;
-            if phase == OperationPhase::Executing {
-                returned.executing -= 1;
-            } else {
-                returned.awaiting_application -= 1;
-            }
-            assert!(matches!(
+            let returned = return_credit(capture, phase);
+            assert_rejected(
                 history.model.check_operations(&returned),
-                Err(Error::Check("operation credit owners"))
-            ));
+                "operation credit owners",
+            );
 
             let completion = history.execution.eviction.take();
-            assert!(matches!(
-                history.check(),
-                Err(Error::Check("eviction resource owner"))
-            ));
+            assert_rejected(history.check(), "eviction resource owner");
             history.execution.eviction = completion;
             history.settle().unwrap();
         }
@@ -329,12 +311,9 @@ mod tests {
 
     #[test]
     fn sim_generated_pressure_requires_application_and_excludes_tail_from_witness() {
-        let mut history = prefix(47);
+        let mut history = prefix(16, 47);
         history.suppressed_eviction_attempts = Some(0);
-        assert!(matches!(
-            history.settle(),
-            Err(Error::Check("settlement event allowance exhausted"))
-        ));
+        assert_rejected(history.settle(), "settlement event allowance exhausted");
         assert!(history.suppressed_eviction_attempts.take().unwrap() > 0);
         assert!(history.model.admission.unwrap().cancelled);
         assert_eq!(history.execution.state.operations().awaiting_application, 1);
@@ -350,7 +329,7 @@ mod tests {
                 expected
             );
         }
-        let admitted = prefix(48);
+        let admitted = prefix(16, 48);
         let state = &admitted.execution.state;
         assert_eq!(state.inspect(0).reserved_bytes, 368);
         assert_eq!(state.inspect(0).stored_bytes, 0);
@@ -360,7 +339,7 @@ mod tests {
     #[test]
     fn sim_generated_pressure_restart_keeps_only_physical_values() {
         for (events, stored) in [(20, 80), (40, 0), (42, 0)] {
-            let mut history = prefix(events);
+            let mut history = prefix(16, events);
             assert!(history.model.admission.unwrap().unlink.is_some());
             assert!(history.restart(RESTART_INTERVAL_EVENTS).unwrap());
             history.check_settled().unwrap();
