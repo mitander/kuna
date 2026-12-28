@@ -15,7 +15,7 @@ from types import FrameType
 from typing import Protocol
 
 from kuna_tooling.benchmark.capacity.records import Operation, Value, Work
-from kuna_tooling.evidence_json import object_record, require
+from kuna_tooling.evidence_json import count, object_record, require
 from kuna_tooling.http_wire import ResponseObservation, bounded_connection, request_with_deadline
 from kuna_tooling.measurement import store_snapshot
 from kuna_tooling.protected_access import ProtectedNginx
@@ -58,11 +58,10 @@ class ProtectedRoute(Protocol):
     def connection(self, *, operator: bool = False) -> http.client.HTTPConnection: ...
 
 
-def protected_inspection_seconds(
-    route: ProtectedRoute, backend_pid: int, scheduled_at_seconds: float
-) -> float:
-    started_at_seconds = time.monotonic()
-    with bounded_connection(route.connection(operator=True), 2) as conn:
+def _protected_inspection(
+    route: ProtectedRoute, backend_pid: int, timeout_seconds: float
+) -> dict[str, object]:
+    with bounded_connection(route.connection(operator=True), timeout_seconds) as conn:
         conn.request("GET", "/_inspect", headers={"Authorization": route.authorization("operator")})
         with conn.getresponse() as response:
             require(response.status == 200, "protected inspection failed")
@@ -74,12 +73,43 @@ def protected_inspection_seconds(
             )
             report = object_record(json.loads(body))
 
-    elapsed_seconds = time.monotonic() - started_at_seconds
     require(
-        report["process_id"] == backend_pid
-        and object_record(report["core"])["disk_bytes_max"] == 1024**3,
+        count(report["process_id"]) == backend_pid
+        and count(object_record(report["core"])["disk_bytes_max"]) == 1024**3,
         "wrong protected inspection",
     )
+    return report
+
+
+def restart_seconds(daemon: Daemon, route: ProtectedRoute) -> float:
+    """Time startup and protected readiness against one deadline, before any readback."""
+    started_at_seconds = time.monotonic()
+    deadline_at_seconds = started_at_seconds + 30
+    daemon.start()
+    if daemon.process is None:
+        raise RuntimeError("missing restarted daemon")
+
+    while (remaining_seconds := deadline_at_seconds - time.monotonic()) > 0:
+        report = _protected_inspection(route, daemon.process.pid, remaining_seconds)
+        core = object_record(report["core"])
+        count(core["reserved_bytes"])
+        count(core["stored_bytes"])
+        ready = report["readiness"] == "ready" and report["data_admission_open"] is True
+        observed_at_seconds = time.monotonic()
+        if observed_at_seconds > deadline_at_seconds:
+            break
+        if ready:
+            return observed_at_seconds - started_at_seconds
+        time.sleep(min(0.05, deadline_at_seconds - observed_at_seconds))
+    raise TimeoutError("restart missed the 30-second readiness budget")
+
+
+def protected_inspection_seconds(
+    route: ProtectedRoute, backend_pid: int, scheduled_at_seconds: float
+) -> float:
+    started_at_seconds = time.monotonic()
+    _protected_inspection(route, backend_pid, 2)
+    elapsed_seconds = time.monotonic() - started_at_seconds
     require(
         elapsed_seconds <= 2 and time.monotonic() < scheduled_at_seconds + 3,
         "late round/operator observation",

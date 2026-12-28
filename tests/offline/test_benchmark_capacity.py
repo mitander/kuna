@@ -10,7 +10,7 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import TypeVar
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 from kuna_tooling.benchmark.capacity import fixture, steady, trial
@@ -201,6 +201,60 @@ class ManualClock:
 
     def sleep(self, seconds: float) -> None:
         self.now += seconds
+
+
+@pytest.mark.parametrize(
+    ("changes", "remaining_bytes", "reply_seconds", "failure"),
+    [
+        ({}, 0, 0.5, None),
+        ({}, 0, 1, "readiness budget"),
+        ({"readiness": "degraded"}, 0, 0.95, "readiness budget"),
+        ({"data_admission_open": False}, 0, 0.95, "readiness budget"),
+        ({"data_admission_open": 1}, 0, 0.95, "readiness budget"),
+        ({"process_id": 24681}, 0, 0.5, "wrong protected inspection"),
+        ({}, 1, 0.5, "incomplete operator response"),
+    ],
+)
+def test_restart_times_complete_owned_readiness_from_launch(
+    changes: dict[str, object], remaining_bytes: int, reply_seconds: float, failure: str | None
+) -> None:
+    clock = ManualClock()
+    daemon = Mock()
+    daemon.start.side_effect = lambda: clock.sleep(28)
+    daemon.process.pid = 24680
+    route = Mock()
+    connection = MagicMock()
+    response = connection.getresponse.return_value.__enter__.return_value
+    response.status, response.length = 200, 0
+
+    ready: dict[str, object] = {
+        "process_id": 24680,
+        "core": {"reserved_bytes": 0, "stored_bytes": 51, "disk_bytes_max": 1024**3},
+        "readiness": "ready",
+        "data_admission_open": True,
+    }
+
+    def reply(_limit: int) -> bytes:
+        if response.read.call_count == 1:
+            clock.sleep(1)
+            return json.dumps({**ready, "readiness": "saturated"}).encode()
+        clock.sleep(reply_seconds)
+        response.length = remaining_bytes
+        return json.dumps({**ready, **changes}).encode()
+
+    response.read.side_effect = reply
+    with patch.object(fixture, "time", clock), patch.object(fixture, "bounded_connection") as bound:
+        bound.return_value.__enter__.return_value = connection
+        if failure is None:
+            assert fixture.restart_seconds(daemon, route) == pytest.approx(29.55)
+        else:
+            with pytest.raises((TimeoutError, ValueError), match=failure):
+                fixture.restart_seconds(daemon, route)
+    assert route.connection.call_args_list == [call(operator=True)] * 2
+    assert bound.call_args_list == [
+        call(route.connection.return_value, 2),
+        call(route.connection.return_value, pytest.approx(0.95)),
+    ]
 
 
 T = TypeVar("T")

@@ -30,6 +30,7 @@ from kuna_tooling.benchmark.capacity.fixture import (
     profile,
     protected_inspection_seconds,
     require_store,
+    restart_seconds,
 )
 from kuna_tooling.benchmark.capacity.records import Operation, Pressure, Value, Work, Workload
 from kuna_tooling.benchmark.capacity.steady import OFFER_INTERVAL_SECONDS, steady
@@ -623,13 +624,8 @@ def trial(
         require(count(before["metadata_records"]) > 0, "no settled inventory to recover")
 
         daemon.stop(crash=True, remove_socket=True)
-        restart_started_at_seconds = time.monotonic()
-        daemon.start()
-        restart_durations_seconds.append(time.monotonic() - restart_started_at_seconds)
-        require(
-            restart_durations_seconds[-1] <= 30 and require_store(daemon.root, expected) == before,
-            "restart lost inventory or missed readiness budget",
-        )
+        restart_durations_seconds.append(restart_seconds(daemon, proxy))
+        require(require_store(daemon.root, expected) == before, "restart lost inventory")
 
         recovery = Window(proxy, "recovered", campaign_deadline_at_seconds, auxiliary_operations)
         # File equality alone would pass if the rebuilt live index were empty.

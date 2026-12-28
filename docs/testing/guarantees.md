@@ -336,10 +336,13 @@ in `qualify capacity` times inspection with all 16 data slots full but eight cre
 [operator criterion](artifact-qualification.md#standalone-final-qualification-criteria) also covers
 exhausted credits and drain. Run the
 [separate protected exercise](service-qualification.md#practice-diagnosing-resource-pressure) to
-check those conditions. For restarts, the trial times
-[`Daemon.start`](../../tests/kuna_tooling/server.py) through an inspection with the expected process
-ID and integer Core byte counters. It doesn't require `readiness` to be `ready` within that
-interval.
+check those conditions.
+
+After each settled-store crash, the
+[restart timer](../../tests/kuna_tooling/benchmark/capacity/fixture.py) starts before launching
+Kuna. Within 30 seconds, a complete protected operator response must identify the restarted process
+and report `readiness: "ready"` and `data_admission_open: true` together. The trial then checks the
+files, rebuilt index and readback separately.
 
 **Compiler interoperability.** Run both the
 [plain client](../../tests/kuna_tooling/client/journey.py) and
