@@ -2,7 +2,7 @@
 
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Protocol
+from typing import Protocol, TypedDict
 
 from kuna_tooling.benchmark.capacity.evidence import (
     check_resources,
@@ -15,6 +15,22 @@ from kuna_tooling.benchmark.capacity.records import Operation, Pressure, Work
 from kuna_tooling.evidence_json import object_record, require
 
 OFFER_INTERVAL_SECONDS = 0.5
+
+
+class _Outcome(TypedDict, total=False):
+    result: Operation
+    worker_failure: str
+
+
+class _Offer(_Outcome):
+    sequence: int
+    scheduled: float
+    offered: float
+    submitted: float | None
+    method: str
+    key: str
+    version: int
+    bytes: int
 
 
 class Consumer(Protocol):
@@ -50,11 +66,10 @@ def steady(
     initial_cpu_seconds = check_resources(initial, previous=before)
     window_started_at_seconds = time.monotonic()
 
-    offers: list[dict[str, object]] = []
+    offers: list[_Offer] = []
     samples: list[dict[str, object]] = []
-    uncollected_operations: dict[Future[Operation], int] = {}
+    active: dict[Future[None], _Offer] = {}
     round_sample: Future[dict[str, object]] | None = None
-    completed_operations: dict[int, Operation] = {}
     record.update(initial=initial, offered=offers, samples=samples)
 
     def sample_round(
@@ -73,15 +88,14 @@ def steady(
             "received_seconds": received_at_seconds - window_started_at_seconds,
         }
 
-    def collect_completed(future: Future[Operation], sequence: int) -> Operation | None:
-        # Only collect after completion or executor retirement. Never copy exception text.
-        if future.cancelled() or future.exception() is not None:
-            offers[sequence]["worker_failure"] = "cancelled" if future.cancelled() else "exception"
-            return None
-        result = future.result()
-        completed_operations[sequence] = result
-        offers[sequence]["result"] = result
-        return result
+    def observe(offer: _Offer, item: Work, scheduled_at_seconds: float) -> None:
+        # As in Window.batch, submit can raise after enqueueing work. Only the worker
+        # can record what happened if the scheduler never receives its future.
+        try:
+            offer["result"] = consumer.operation(item, scheduled_at_seconds=scheduled_at_seconds)
+        except BaseException:
+            offer["worker_failure"] = "exception"
+            raise
 
     # Keep handlers installed until both executors have joined. The observation
     # worker is separate so it cannot occupy a data slot.
@@ -98,16 +112,18 @@ def steady(
                     time.sleep(max(0, scheduled_at_seconds - time.monotonic()))
                     check_interrupt()
 
-                    for future in list(uncollected_operations):
+                    for future, completed in list(active.items()):
                         if future.done():
-                            completed_sequence = uncollected_operations.pop(future)
-                            result = collect_completed(future, completed_sequence)
+                            result = completed.get("result")
                             require(
-                                result is not None
+                                not future.cancelled()
+                                and future.exception() is None
+                                and result is not None
                                 and result["outcome"] == "success"
                                 and result["elapsed_ms"] <= 5000,
-                                f"required operation {completed_sequence} failed",
+                                f"required operation {completed['sequence']} failed",
                             )
+                            del active[future]
 
                     if round_sample is not None and round_sample.done():
                         samples.append(round_sample.result())
@@ -126,7 +142,7 @@ def steady(
 
                     method, value = plan[sequence]
                     offered_at_seconds = time.monotonic()
-                    offer: dict[str, object] = {
+                    offer: _Offer = {
                         "sequence": sequence,
                         "scheduled": scheduled_offset_seconds,
                         "offered": offered_at_seconds - window_started_at_seconds,
@@ -142,7 +158,7 @@ def steady(
                     # A missed slot is a failure, not work to queue for a later slot.
                     require(
                         offered_at_seconds < offer_deadline_at_seconds
-                        and len(uncollected_operations) < data_workers_max,
+                        and len(active) < data_workers_max,
                         f"missed offer {sequence}",
                     )
                     if method == "PUT" and value.version:
@@ -156,22 +172,27 @@ def steady(
                         submitted_at_seconds < offer_deadline_at_seconds, f"missed offer {sequence}"
                     )
                     future = data_workers.submit(
-                        consumer.operation,
-                        plan[sequence],
-                        scheduled_at_seconds=scheduled_at_seconds,
+                        observe, offer, plan[sequence], scheduled_at_seconds
                     )
                     offer["submitted"] = submitted_at_seconds - window_started_at_seconds
-                    uncollected_operations[future] = sequence
+                    active[future] = offer
                     check_interrupt()
         finally:
-            # The data executor has retired even if the schedule failed mid-window.
-            for future, sequence in uncollected_operations.items():
-                collect_completed(future, sequence)
+            # The executor can cancel or fail work before observe runs. Don't mask the
+            # initiating failure or retain exception text.
+            for future, offer in active.items():
+                if future.cancelled():
+                    offer["worker_failure"] = "cancelled"
+                elif future.exception() is not None:
+                    offer["worker_failure"] = "exception"
 
         check_interrupt()
-        require(
-            len(completed_operations) == len(plan), "required operation failed during retirement"
-        )
+        results = [
+            offer["result"]
+            for offer in offers
+            if "result" in offer and "worker_failure" not in offer
+        ]
+        require(len(results) == len(plan), "required operation failed during retirement")
         require(
             time.monotonic() - window_started_at_seconds <= 605, "window did not complete by 605 s"
         )
@@ -187,12 +208,11 @@ def steady(
         check_resources(final, previous=samples[-1]), baseline_seconds=initial_cpu_seconds
     )
 
-    results = [completed_operations[sequence] for sequence in sorted(completed_operations)]
     check_service(plan, results)
 
     last_completed_at_seconds = window_started_at_seconds + max(
         sequence * OFFER_INTERVAL_SECONDS + result["elapsed_ms"] / 1000
-        for sequence, result in completed_operations.items()
+        for sequence, result in enumerate(results)
     )
     observer.quiet(last_completed_at_seconds + 5)
     return results

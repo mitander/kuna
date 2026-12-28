@@ -42,7 +42,11 @@ question.
 
 Under `capacity/`, compare `capacity-workload.json` with the observations for the failed phase, for
 example `capacity-multi-victim.json` or `capacity-0-byte.json`. These files record partial attempts
-too. The trial writes `capacity-completed.json` only after all six windows pass and their fixtures
+too. In a failed window, `submitted: null` means the scheduler didn't receive a future. An existing
+worker can still run a queued PUT if starting another worker fails. Check the offer's `result`. A
+missing result doesn't prove that the server received nothing.
+
+The trial writes `capacity-completed.json` only after all six windows pass and their fixtures
 retire. A file alone doesn't establish [completion](evidence.md#read-completed-results).
 
 Count Kuna, the gateway and the password verifier separately. Check distinct live PIDs, working

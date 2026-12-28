@@ -225,27 +225,29 @@ class ImmediateWorkers:
 
 
 class HeldWorkers:
-    def __init__(self, failures: tuple[int, ...]) -> None:
-        self.failures = failures
+    def __init__(self) -> None:
         self.completed = 0
-        self.issued: list[tuple[Future[Operation], Operation]] = []
+        self.issued: list[tuple[Future[None], Exception | None]] = []
 
     def __enter__(self) -> "HeldWorkers":
         return self
 
-    def submit(
-        self, job: Callable[..., Operation], item: Work, *, scheduled_at_seconds: float
-    ) -> Future[Operation]:
-        future: Future[Operation] = Future()
-        self.issued.append((future, job(item, scheduled_at_seconds=scheduled_at_seconds)))
+    def submit(self, job: Callable[..., None], *args: object) -> Future[None]:
+        future: Future[None] = Future()
+        try:
+            job(*args)
+        except Exception as error:
+            self.issued.append((future, error))
+        else:
+            self.issued.append((future, None))
         return future
 
     def complete_first(self) -> None:
-        future, observation = self.issued[self.completed]
-        if self.completed in self.failures:
-            future.set_exception(RuntimeError("synthetic-worker-text"))
+        future, error = self.issued[self.completed]
+        if error is not None:
+            future.set_exception(error)
         else:
-            future.set_result(observation.copy())
+            future.set_result(None)
         self.completed += 1
 
     def __exit__(self, *_exception: object) -> None:
@@ -265,6 +267,9 @@ class _SteadyWindow:
         self.replacement_delay_seconds = replacement_delay_seconds
         self.record: dict[str, object] = {}
         self.starts: list[tuple[float, float]] = []
+        self.failures: tuple[int, ...] = ()
+        self.consumer = fixture.Window(Mock(), "steady", 1000, [])
+        self.returned: dict[float, Operation] = {}
         self.rounds: list[tuple[Pressure, float, float]] = []
         self.replacements: list[tuple[str, float]] = []
         self.quiet_deadline_at_seconds: float | None = None
@@ -274,7 +279,15 @@ class _SteadyWindow:
     ) -> ResponseObservation:
         self.starts.append((self.clock.now, timeout_seconds))
         self.clock.now += 0.125
+        if len(self.starts) - 1 in self.failures:
+            raise ValueError("synthetic-worker-text")
         return ResponseObservation(200 if method == "GET" else 201, 0, hashlib.sha256(b"").digest())
+
+    def operation(self, item: Work, *, scheduled_at_seconds: float | None = None) -> Operation:
+        assert scheduled_at_seconds is not None
+        row = self.consumer.operation(item, scheduled_at_seconds=scheduled_at_seconds)
+        self.returned[scheduled_at_seconds] = row.copy()
+        return row
 
     def run(
         self,
@@ -283,14 +296,13 @@ class _SteadyWindow:
         data: HeldWorkers | ThreadPoolExecutor | None = None,
     ) -> list[Operation]:
         workers = [observation or ImmediateWorkers(), data or ImmediateWorkers()]
-        consumer = fixture.Window(Mock(), "steady", 1000, [])
         with (
             patch.object(steady, "time", self.clock),
             patch.object(fixture, "time", self.clock),
             patch.object(fixture, "request_with_deadline", self.request),
             patch.object(steady, "ThreadPoolExecutor", side_effect=workers),
         ):
-            return steady.steady(consumer, self, self.pressure, self.plan, self.record)
+            return steady.steady(self, self, self.pressure, self.plan, self.record)
 
     def resources(self) -> dict[str, object]:
         return round_sample()
@@ -408,8 +420,9 @@ def test_late_replacement_observation_cannot_move_the_offer() -> None:
 def test_four_busy_workers_retain_every_outcome_and_the_initiating_failure(
     release_first: bool, failures: tuple[int, ...], submitted: list[float | None], error: str
 ) -> None:
-    data = HeldWorkers(failures)
+    data = HeldWorkers()
     window = _SteadyWindow()
+    window.failures = failures
     sleep = window.clock.sleep
 
     def advance(seconds: float) -> None:
@@ -430,8 +443,53 @@ def test_four_busy_workers_retain_every_outcome_and_the_initiating_failure(
         if i in failures or submitted[i] is None:
             assert "result" not in row
         else:
-            assert row["result"] == data.issued[i][1]
+            assert row["result"] == window.returned[10 + i / 2]
     assert "synthetic-worker-text" not in json.dumps(window.record)
+    assert "final" not in window.record
+    assert window.quiet_deadline_at_seconds is None
+
+
+@pytest.mark.parametrize("fail_put", [False, True], ids=["created", "worker-exception"])
+def test_failed_worker_start_keeps_the_queued_put_after_retirement(fail_put: bool) -> None:
+    window = _SteadyWindow()
+    release = threading.Event()
+    threads: list[threading.Thread] = []
+    start = threading.Thread.start
+    request = window.request
+
+    def fail_third_start(thread: threading.Thread) -> None:
+        if len(threads) == 2:
+            release.set()
+            raise RuntimeError("cannot start PUT worker")
+        start(thread)
+        threads.append(thread)
+
+    def hold_reads(
+        connection: object, method: str, *args: object, timeout_seconds: float
+    ) -> ResponseObservation:
+        assert release.wait(3)
+        if method == "PUT" and fail_put:
+            raise ValueError("synthetic-put-worker-text")
+        return request(connection, method, *args, timeout_seconds=timeout_seconds)
+
+    with (
+        patch.object(window, "request", hold_reads),
+        patch.object(threading.Thread, "start", fail_third_start),
+        pytest.raises(RuntimeError, match="cannot start PUT worker"),
+    ):
+        window.run(data=ThreadPoolExecutor(4))
+
+    assert len(threads) == 2 and not any(thread.is_alive() for thread in threads)
+    first, second, put = records(window.record["offered"])
+    assert put["submitted"] is None
+    assert [first["result"], second["result"]] == [window.returned[10], window.returned[10.5]]
+    if fail_put:
+        assert put["worker_failure"] == "exception"
+        assert "result" not in put
+        assert "synthetic-put-worker-text" not in json.dumps(window.record)
+    else:
+        assert put["result"] == window.returned[11]
+        assert window.returned[11]["status"] == 201
     assert "final" not in window.record
     assert window.quiet_deadline_at_seconds is None
 
