@@ -112,6 +112,11 @@ def test_writer_samples_allocation_after_writeback(tmp_path: Path) -> None:
         assert before["allocated_file_bytes"] == 2 * 16 * 512
         retire_reader(Mock(), root, before)
 
+        # Change only the key's reported block count, not its contents or logical charge.
+        settled.remove(os.stat(key).st_ino)
+        with pytest.raises(RuntimeError, match="changed independently observed"):
+            retire_reader(Mock(), root, before)
+
 
 def test_store_comparison_includes_changes_during_reader_shutdown(tmp_path: Path) -> None:
     def publish(body: bytes) -> None:

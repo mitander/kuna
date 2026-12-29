@@ -113,6 +113,10 @@ def test_trial_requires_all_six_retired_windows() -> None:
         with pytest.raises(ValueError, match="missing or duplicate"):
             check_windows([w for w in windows if w != missing])
 
+    # Six windows, three of each pressure, but the last entry trial repeats the first.
+    with pytest.raises(ValueError, match="missing or duplicate"):
+        check_windows([*windows[:-1], (0, "entry")])
+
 
 def round_sample(*, kuna: int = 14, verifier: int = 14) -> dict[str, object]:
     return {
@@ -418,6 +422,12 @@ def test_service_p99_uses_fourth_slowest_put_and_eighth_slowest_get() -> None:
         with pytest.raises(ValueError, match=f"{method} inventory or latency"):
             check_service(window.plan, results)
         boundary["elapsed_ms"] = p99_ms_max
+
+        # The p99 still passes when a single slower request exceeds the absolute limit.
+        slower[0]["elapsed_ms"] = 5001
+        with pytest.raises(ValueError, match=f"{method} inventory or latency"):
+            check_service(window.plan, results)
+        slower[0]["elapsed_ms"] = 5000
 
 
 def test_window_stops_on_missing_or_below_floor_sample() -> None:
