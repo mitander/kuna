@@ -47,7 +47,7 @@ def populate(writer: ClientFixture, backend: Daemon) -> StoreSnapshot:
     backend.root.mkdir(mode=0o700)
     backend.start()
     workload.build("populate")
-    stored = store_snapshot(backend.root)
+    stored = store_snapshot(backend.root, settle_allocation=True)
     if not stored["objects"]:
         raise RuntimeError("no compiler objects in the writer's store")
     return stored

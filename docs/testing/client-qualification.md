@@ -10,7 +10,7 @@ The fixture builds
 [ripgrep 15.2.0](https://github.com/BurntSushi/ripgrep/tree/e89fff89ac9af12e8d4ce9d5fd07beb408ca730f)
 with its checked lockfile, checksum-pinned
 [sccache 0.18.0](https://github.com/mozilla/sccache/releases/tag/v0.18.0) and Rust 1.98.0. The
-[fixture setup](../../tests/kuna_tooling/client/ripgrep_profile.py) refuses an existing
+[fixture setup](../../tests/kuna_tooling/client/ripgrep.py) refuses an existing
 `.build/client-fixture`, clones ripgrep there and verifies its revision and lockfile.
 [`setup-client.sh`](../../tests/setup-client.sh) then prepares tools and dependencies for offline
 builds.

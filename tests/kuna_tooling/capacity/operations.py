@@ -14,7 +14,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Protocol
 
-from kuna_tooling.benchmark.capacity.records import Operation, Value, Work
+from kuna_tooling.capacity.records import Operation, Value, Work
 from kuna_tooling.evidence_json import count, object_record, require
 from kuna_tooling.http_wire import ResponseObservation, bounded_connection, request_with_deadline
 from kuna_tooling.measurement import store_snapshot
@@ -215,7 +215,7 @@ class Window:
 
         method, value = item
         payload = value.payload()
-        expected_sha256 = hashlib.sha256(payload).digest()
+        payload_sha256 = hashlib.sha256(payload).digest()
         # Time scheduled work from its slot, including pre-start delay and payload preparation.
         # Auxiliary requests time only the request path.
         latency_origin_at_seconds = (
@@ -248,7 +248,7 @@ class Window:
             expected = (
                 PUT_CREATED
                 if method == "PUT"
-                else ResponseObservation(200, value.size_bytes, expected_sha256)
+                else ResponseObservation(200, value.size_bytes, payload_sha256)
             )
             outcome = response_outcome(response, expected)
         except TimeoutError:
@@ -263,7 +263,7 @@ class Window:
             "version": value.version,
             "body_bytes": value.size_bytes,
             "status": status,
-            "request_sha256": expected_sha256.hex() if method == "PUT" else None,
+            "request_sha256": payload_sha256.hex() if method == "PUT" else None,
             "response_bytes": response_bytes,
             "response_sha256": response_sha256,
             "outcome": outcome,

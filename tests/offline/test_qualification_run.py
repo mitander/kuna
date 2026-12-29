@@ -15,7 +15,7 @@ from kuna_tooling import cli
 from kuna_tooling.evidence_json import array, object_record, records, text
 from kuna_tooling.run import QualificationRun, Suite
 
-from offline.evidence_fixture import (
+from offline.qualification_fixture import (
     BINARY,
     PHASES,
     WORKLOAD_FILES,
@@ -43,8 +43,8 @@ def source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
-@pytest.mark.parametrize("suite", PHASES)
-def test_selected_phases_and_exact_binary_replay(
+@pytest.mark.parametrize("suite", PHASES, ids=[suite or "common-only" for suite in PHASES])
+def test_run_selects_suite_phases_and_replays_retained_binary(
     source: Path, tmp_path: Path, suite: Suite | None
 ) -> None:
     run = QualificationRun(source, tmp_path, suite)
@@ -65,6 +65,8 @@ def test_selected_phases_and_exact_binary_replay(
     }
     for gate in ("ci", "native"):
         assert commands[gate] == ["cargo", "xtask", gate]
+    if suite == "capacity":
+        assert commands["capacity"] == [sys.executable, "-m", "kuna_tooling.capacity"]
     for name in ("replay", "replay-again"):
         assert commands[name] == [
             str(tmp_path / "kuna"),
@@ -77,7 +79,7 @@ def test_selected_phases_and_exact_binary_replay(
 
 
 @pytest.mark.parametrize("completed", [True, False], ids=["complete", "missing-completion"])
-def test_zero_exit_client_requires_completion_at_verification(
+def test_client_requires_completion_even_after_zero_exit(
     source: Path, tmp_path: Path, completed: bool
 ) -> None:
     artifacts = tmp_path / "artifacts"
@@ -152,7 +154,7 @@ for name, record in json.loads(sys.argv[1]).items():
         ("protected", "protected-client"),
     ],
 )
-def test_failure_cannot_complete_and_retains_command_observations(
+def test_phase_failure_preserves_log_and_prevents_verification(
     source: Path, tmp_path: Path, suite: Suite, failure: str
 ) -> None:
     artifacts = tmp_path / "artifacts"
@@ -190,7 +192,7 @@ def test_failure_cannot_complete_and_retains_command_observations(
 
 
 @pytest.mark.parametrize("error", [KeyboardInterrupt, ValueError])
-def test_interrupted_or_rejected_verification_fails(
+def test_verification_failure_marks_run_failed(
     source: Path, tmp_path: Path, error: type[BaseException]
 ) -> None:
     artifacts = tmp_path / "artifacts"
@@ -220,7 +222,7 @@ def test_replay_mismatch_stops_before_suites(source: Path, tmp_path: Path) -> No
     assert "versions" not in [phase["name"] for phase in run.summary["phases"]]
 
 
-def test_nonempty_evidence_and_existing_fixture_are_preserved(source: Path, tmp_path: Path) -> None:
+def test_run_preserves_existing_evidence_and_fixtures(source: Path, tmp_path: Path) -> None:
     marker = tmp_path / "summary.json"
     marker.write_text("retained evidence")
     with pytest.raises(SystemExit):
@@ -256,7 +258,7 @@ def workflow_job(workflow: str, job: str) -> dict[str, object]:
     return object_record(json.loads(raw))
 
 
-def test_required_jobs_still_select_both_compiler_journeys() -> None:
+def test_required_jobs_select_both_compiler_journeys() -> None:
     for suite in ("client", "protected"):
         job = workflow_job("check.yml", suite)
         assert job["uses"] == "./.github/workflows/qualify.yml"
@@ -293,7 +295,7 @@ def test_required_verdict_rejects_any_missing_or_unsuccessful_job(tmp_path: Path
     assert object_record(verdict["env"])["NEEDS_JSON"] == "${{ toJSON(needs) }}"
     healthy = {job: {"result": "success"} for job in ("macos", "client", "protected")}
 
-    def check(results: dict[str, dict[str, str]], expected_exit: int) -> None:
+    def check(results: dict[str, dict[str, str]], exit_code_expected: int) -> None:
         result = subprocess.run(
             ["bash", "-ec", text(verdict["run"])],
             cwd=ROOT,
@@ -305,7 +307,7 @@ def test_required_verdict_rejects_any_missing_or_unsuccessful_job(tmp_path: Path
             text=True,
             capture_output=True,
         )
-        assert result.returncode == expected_exit, result.stderr
+        assert result.returncode == exit_code_expected, result.stderr
 
     check(healthy, 0)
     for name in healthy:

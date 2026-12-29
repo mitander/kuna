@@ -25,8 +25,8 @@ def child() -> Iterator[subprocess.Popen[bytes]]:
             process.wait(timeout=5)
 
 
-@pytest.mark.parametrize("fail_scenario", [False, True])
-def test_every_owner_retires_before_any_directory_is_removed(
+@pytest.mark.parametrize("fail_scenario", [False, True], ids=["success", "scenario-failure"])
+def test_cleanup_retires_all_owners_before_removing_directories(
     tmp_path: Path, child: subprocess.Popen[bytes], fail_scenario: bool
 ) -> None:
     resources = FixtureResources()
@@ -55,7 +55,7 @@ def test_every_owner_retires_before_any_directory_is_removed(
     assert not any(root.exists() for root in roots)
 
 
-def test_failed_start_reaps_the_peer_and_repeats_redaction_until_the_child_retires(
+def test_cleanup_reaps_peers_and_retries_redaction_until_child_retires(
     tmp_path: Path, child: subprocess.Popen[bytes], capsys: pytest.CaptureFixture[str]
 ) -> None:
     resources = FixtureResources()
@@ -106,10 +106,8 @@ def test_failed_start_reaps_the_peer_and_repeats_redaction_until_the_child_retir
             resources.close()
 
 
-@pytest.mark.parametrize("closed_stderr", [False, True])
-def test_failed_removal_retains_only_the_unresolved_root(
-    tmp_path: Path, closed_stderr: bool
-) -> None:
+@pytest.mark.parametrize("stderr_closed", [False, True], ids=["stderr-open", "stderr-closed"])
+def test_cleanup_retains_only_roots_it_cannot_remove(tmp_path: Path, stderr_closed: bool) -> None:
     resources = FixtureResources()
     independent, failed = [resources.directory(prefix="owned-", parent=tmp_path) for _ in range(2)]
     remove = shutil.rmtree
@@ -120,7 +118,7 @@ def test_failed_removal_retains_only_the_unresolved_root(
         remove(root)
 
     errors = io.StringIO()
-    if closed_stderr:
+    if stderr_closed:
         errors.close()
     with (
         redirect_stderr(errors),
@@ -129,7 +127,7 @@ def test_failed_removal_retains_only_the_unresolved_root(
     ):
         resources.close()
     assert failed.is_dir() and not independent.exists()
-    if not closed_stderr:
+    if not stderr_closed:
         assert f"retained root: {failed}" in errors.getvalue()
         assert errors.getvalue().count("retained root:") == 1
     resources.close()

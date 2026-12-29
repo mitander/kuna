@@ -1,14 +1,38 @@
 # Testing
 
-Use the [check table](#required-checks-for-a-change) to find the commands for your change. Find
-[which tests check a guarantee](testing/guarantees.md) before adding a regression
-[where the failure is visible](#what-the-tests-establish). A GET can return the right bytes even if
-the server leaks a descriptor, releases the wrong reader's pin or counts the old version as free
-space too soon.
+[Find a test by behavior](testing/guarantees.md#find-a-test),
+[run one case](DEVELOPMENT.md#run-focused-tests) or
+[choose the required checks](#required-checks-for-a-change). A GET can return the right bytes even
+if the server leaks a descriptor, releases the wrong reader's pin or counts the old version as free
+space too soon. Add a regression [where the failure is visible](#what-the-tests-establish).
 
 Run checkout commands from the repository root after [setup](DEVELOPMENT.md#setup). If you're
 reading someone else's result, [check what they ran](testing/evidence.md#read-completed-results)
 before drawing conclusions.
+
+## How the suite fits together
+
+Start with the behavior, then choose what you need to observe. For example, on replacement the
+[simulator](../crates/kuna-server/src/simulation/operations.rs) can pause a rename result before
+Engine applies it. A [native worker test](../crates/kuna-server/src/server/native_tests/workers.rs)
+can check the actual inode. In [the executable suite](../tests/test_server.py), `PublicationTests`
+holds an HTTP response open across a PUT and checks the old and new bytes. None of those tests can
+replace the other two.
+
+Rust units live beside their implementation. Under [`tests/`](../tests), the Python files separate
+running a scenario from checking the tools that run it:
+
+- **Top-level programs** exercise a binary, a socket peer, a protected gateway or an installed
+  archive. Select the program explicitly. For example, `native` doesn't install a service.
+- **[`offline/`](../tests/offline)** checks the tooling with pytest. Look for `test_<capability>_*`,
+  such as `test_client_builds.py` for build failures or `test_client_evidence.py` for incorrect
+  results that must fail verification. The socket guard applies to the pytest process, not to
+  disposable child programs in [`fixtures/`](../tests/fixtures).
+- **[`kuna_tooling/`](../tests/kuna_tooling)** contains shared fixtures and the Linux workloads.
+  [The runner](../tests/kuna_tooling/run.py) selects the phases. The client and capacity packages
+  each keep their
+  [acceptance checks](testing/evidence.md#keep-acceptance-independent-of-the-workload) separate from
+  the code that generates the work.
 
 ## Required checks for a change
 

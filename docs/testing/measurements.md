@@ -33,11 +33,11 @@ matches the Kuna and nginx executables and both nginx templates across transport
 Transport covers absent upstream, incomplete delivery and lost replies. No compiler workload or
 installed service is involved.
 
-The [trial](../../tests/kuna_tooling/benchmark/capacity/trial.py) starts with admission requiring
-several victims. In each of three repetitions it fills one store with 124 × 8 MiB plus one value
-each of 1 MiB, 64 KiB and 4 KiB. That puts pressure on bytes. For entry pressure it fills all 256
-slots of another store with 64-KiB values. Each of the six windows schedules 1,200 requests. A late
-offer, wrong body or missing round sample fails the trial. Slowing the offered rate would change the
+The [trial](../../tests/kuna_tooling/capacity/trial.py) starts with admission requiring several
+victims. In each of three repetitions it fills one store with 124 × 8 MiB plus one value each of 1
+MiB, 64 KiB and 4 KiB. That puts pressure on bytes. For entry pressure it fills all 256 slots of
+another store with 64-KiB values. Each of the six windows schedules 1,200 requests. A late offer,
+wrong body or missing round sample fails the trial. Slowing the offered rate would change the
 question.
 
 Under `capacity/`, compare `capacity-workload.json` with the observations for the failed phase, for
@@ -63,7 +63,7 @@ Choose a fresh results directory:
 ```sh
 prepared="$PWD/.build/capacity-results"
 KUNA_BINARY="$prepared/kuna" KUNA_SOURCE_MANIFEST="$prepared/source-sha256.txt" \
-KUNA_ARTIFACT_DIR="$PWD/.build/repeat" PYTHONPATH=tests python3 -m kuna_tooling.benchmark.capacity
+KUNA_ARTIFACT_DIR="$PWD/.build/repeat" PYTHONPATH=tests python3 -m kuna_tooling.capacity
 ```
 
 This checks the checkout against the manifest. It doesn't rerun native checks, replay or transport.

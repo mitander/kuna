@@ -44,8 +44,8 @@ def main() -> None:
             (store / f".upload-{index}").write_bytes(private_detail.encode() + b"a")
 
         def inspect(role: str | None, operator: bool) -> tuple[int, bytes]:
-            expected_role, expected_listener, status, body = next(replies)
-            if (role, operator) != (expected_role, expected_listener):
+            role_expected, operator_expected, status, body = next(replies)
+            if (role, operator) != (role_expected, operator_expected):
                 raise RuntimeError("unexpected inspection role or listener")
             if control == "changed-upload" and role is None:
                 (store / ".upload-0").write_bytes(private_detail.encode() + b"b")

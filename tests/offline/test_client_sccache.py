@@ -33,7 +33,7 @@ def proc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def test_exact_marker_and_new_birth_required_even_for_reused_pid(proc: Path) -> None:
+def test_process_inventory_checks_socket_marker_and_start_time_on_pid_reuse(proc: Path) -> None:
     _process(proc / "1", ticks=99)
     (_process(proc / "2") / "environ").write_bytes(b"SCCACHE_SERVER_UDS=/owned.sock-extra\0")
     (_process(proc / "3") / "environ").write_bytes(b"OTHER=SCCACHE_SERVER_UDS=/owned.sock\0")
@@ -45,8 +45,10 @@ def test_exact_marker_and_new_birth_required_even_for_reused_pid(proc: Path) -> 
     assert client_processes("/owned.sock") == [1]
 
 
-@pytest.mark.parametrize("ticks", [100, 101])
-def test_unreadable_candidate_fails_closed_by_deadline(proc: Path, ticks: int) -> None:
+@pytest.mark.parametrize("ticks", [100, 101], ids=["same-start-tick", "later-start-tick"])
+def test_process_inventory_fails_on_unreadable_candidate_at_deadline(
+    proc: Path, ticks: int
+) -> None:
     candidate = _process(proc / "1", ticks=99)
     read = Path.read_bytes
 
@@ -66,7 +68,9 @@ def test_unreadable_candidate_fails_closed_by_deadline(proc: Path, ticks: int) -
 
 
 @pytest.mark.parametrize("outcome", ["matching", "unrelated", "gone", "older", "other-user"])
-def test_permission_retry_recollects_the_whole_inventory(proc: Path, outcome: str) -> None:
+def test_process_inventory_rescans_all_candidates_after_permission_error(
+    proc: Path, outcome: str
+) -> None:
     first = _process(proc / "1")
     denied = _process(proc / "2")
     read = Path.read_bytes
@@ -95,16 +99,22 @@ def test_permission_retry_recollects_the_whole_inventory(proc: Path, outcome: st
 
 @pytest.mark.parametrize(
     ("name", "content"),
-    [("self/stat", b"malformed"), ("1/stat", b"1 (unterminated"), ("1/status", b"Uid:\t0\n")],
+    [
+        pytest.param("self/stat", b"malformed", id="malformed-observer-stat"),
+        pytest.param("1/stat", b"1 (unterminated", id="unterminated-process-name"),
+        pytest.param("1/status", b"Uid:\t0\n", id="incomplete-uid"),
+    ],
 )
-def test_malformed_identity_cannot_establish_absence(proc: Path, name: str, content: bytes) -> None:
+def test_process_inventory_rejects_malformed_identity(
+    proc: Path, name: str, content: bytes
+) -> None:
     _process(proc / "1")
     (proc / name).write_bytes(content)
     with pytest.raises(RuntimeError, match="process observation"):
         client_processes("/owned.sock")
 
 
-def test_observer_must_be_identifiable(proc: Path) -> None:
+def test_process_inventory_requires_observer_identity(proc: Path) -> None:
     _process(proc / "self", ticks=-1)
     with pytest.raises(RuntimeError, match="start identity"):
         client_processes("/owned.sock")
@@ -151,9 +161,11 @@ def test_session_owns_configuration_and_credentials(session: SccacheSession) -> 
 
 
 @pytest.mark.parametrize(
-    "failure", [RuntimeError(), subprocess.TimeoutExpired("start", 1), KeyboardInterrupt(), None]
+    "failure",
+    [RuntimeError(), subprocess.TimeoutExpired("start", 1), KeyboardInterrupt(), None],
+    ids=["command-error", "timeout", "keyboard-interrupt", "daemon-not-found"],
 )
-def test_failed_or_unseen_start_still_requires_shutdown(
+def test_session_requires_shutdown_after_uncertain_start(
     session: SccacheSession, failure: BaseException | None
 ) -> None:
     with (
@@ -171,7 +183,7 @@ def test_failed_or_unseen_start_still_requires_shutdown(
         assert command.call_args.args[0] == [session.binary, "--stop-server"]
 
 
-def test_only_observed_absence_releases_the_session(session: SccacheSession) -> None:
+def test_session_requires_observed_daemon_absence_before_release(session: SccacheSession) -> None:
     with patch.object(session.commands, "run") as command:
         with patch.object(sccache, "client_processes", side_effect=PermissionError):
             with pytest.raises(PermissionError):
@@ -196,7 +208,7 @@ def test_only_observed_absence_releases_the_session(session: SccacheSession) -> 
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="physical sccache identity uses /proc")
-def test_failed_startup_retires_the_observed_daemon_process(session: SccacheSession) -> None:
+def test_session_retires_live_daemon_after_startup_timeout(session: SccacheSession) -> None:
     process: subprocess.Popen[bytes] | None = None
 
     def command(

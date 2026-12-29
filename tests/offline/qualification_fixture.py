@@ -65,9 +65,9 @@ _INPUTS = (
     "docs/testing/evidence.md",
     "tests/fixture.py",
     "tests/kuna_tooling/client/journey.py",
-    "tests/kuna_tooling/benchmark/capacity/trial.py",
+    "tests/kuna_tooling/capacity/trial.py",
     "tests/kuna_tooling/verify_evidence.py",
-    "tests/offline/test_evidence.py",
+    "tests/offline/test_qualification_evidence.py",
     ".github/workflows/check.yml",
     ".github/actions/replay/action.yml",
 )

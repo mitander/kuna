@@ -98,11 +98,13 @@ commands as written too, including the terminal and directory instructions.
 
 ### Run focused tests
 
-`cargo test --workspace` runs units, simulation and tooling. For the offline Python suite or one
-named case, run:
+`cargo test --workspace` runs units, simulation and Rust tooling tests. Use the
+[coverage map](testing/guarantees.md#find-a-test) to find the Python file or class. For the whole
+offline suite, a list of client cases without running them, or one named case:
 
 ```sh
 .dev-tools/python/bin/python -IBm pytest -c pytest.ini --confcutdir=tests tests/offline
+.dev-tools/python/bin/python -IBm pytest --collect-only -q tests/offline/test_client_*.py
 .dev-tools/python/bin/python -IBm pytest 'tests/offline/test_terminal.py::test_subprocess_failure_does_not_echo_arguments_or_streams[signal]'
 ```
 
@@ -112,6 +114,17 @@ pytest-socket explicitly and blocks Python socket creation during tests. It does
 subprocesses. Unexpected thread failures and unraisable exceptions fail the run. The Markdown tests
 build xtask offline to exercise the parser from `docs-check`. Use `cargo xtask native` for
 executable and socket tests.
+
+To run one group or a single case against the release executable from `ci`, pass the class or
+`Class.test_method` to the server program. For example:
+
+```sh
+python3 -B tests/test_server.py RecoveryTests
+python3 -B tests/test_server.py PublicationTests.test_open_get_finishes_old_value_after_same_length_replacement
+```
+
+These open real loopback sockets. To select a different executable, see
+[testing an existing binary](testing/service-qualification.md#test-an-existing-binary).
 
 ## Native checks
 
@@ -204,9 +217,9 @@ names are relative to the output directory. Read `summary.json` for the recorded
 named log for the command's output.
 
 The [client journey](../tests/kuna_tooling/client/journey.py) and
-[capacity scheduler](../tests/kuna_tooling/benchmark/capacity/steady.py) schedule the builds and
-requests. [Separate checks](testing/evidence.md#keep-acceptance-independent-of-the-workload) specify
-which results to expect. If the driver skips a build, the checker still expects its outputs.
+[capacity scheduler](../tests/kuna_tooling/capacity/steady.py) schedule the builds and requests.
+[Separate checks](testing/evidence.md#keep-acceptance-independent-of-the-workload) specify which
+results to expect. If the driver skips a build, the checker still expects its outputs.
 
 ### Print a human-readable report
 

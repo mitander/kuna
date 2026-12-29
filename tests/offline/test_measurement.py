@@ -9,7 +9,7 @@ import pytest
 from kuna_tooling.measurement import measurement_identity, process_usage, store_snapshot
 
 
-def test_measurement_identity_hashes_selected_binary_manifest_and_configuration(
+def test_identity_hashes_selected_binary_manifest_and_configuration(
     tmp_path: Path,
 ) -> None:
     evidence = tmp_path / "capacity"
@@ -32,9 +32,9 @@ def test_measurement_identity_hashes_selected_binary_manifest_and_configuration(
             return "fixture host metadata"
         return read_text(path)
 
-    def check_identity(expected_manifest: bytes) -> None:
+    def check_identity(manifest_expected: bytes) -> None:
         identity = measurement_identity(evidence, configuration)
-        assert identity["source_manifest_sha256"] == hashlib.sha256(expected_manifest).hexdigest()
+        assert identity["source_manifest_sha256"] == hashlib.sha256(manifest_expected).hexdigest()
         assert identity["binary_sha256"] == hashlib.sha256(b"selected executable").hexdigest()
         assert identity["configuration"] == configuration
         assert identity["configuration_sha256"] == hashlib.sha256(configuration_bytes).hexdigest()
@@ -51,7 +51,7 @@ def test_measurement_identity_hashes_selected_binary_manifest_and_configuration(
         check_identity(b"parent manifest")
 
 
-def test_process_observer_preserves_cpu_and_memory() -> None:
+def test_process_usage_separates_child_cpu_and_converts_rss_to_bytes() -> None:
     stat_line = "42 (compiler with spaces) " + " ".join(["0"] * 11 + ["100", "50", "30", "20"])
     status_text = "VmRSS: 3 kB\nVmHWM: 7 kB\n"
     with (
@@ -81,7 +81,7 @@ _ABC_ENVELOPE = b"KUNA0001" + (3).to_bytes(8, "little") + _ABC_DIGEST
         pytest.param(b"wrong!!!" + _ABC_ENVELOPE[8:] + b"abc", id="wrong-magic"),
     ],
 )
-def test_store_observer_checks_literal_envelopes_and_body_corruption(
+def test_store_snapshot_rejects_invalid_envelopes_and_bodies(
     tmp_path: Path, invalid_contents: bytes
 ) -> None:
     (tmp_path / ".kuna").write_bytes(b"not an object")
@@ -98,7 +98,7 @@ def test_store_observer_checks_literal_envelopes_and_body_corruption(
         store_snapshot(tmp_path)
 
 
-def test_private_upload_is_not_a_settled_store(tmp_path: Path) -> None:
+def test_store_snapshot_rejects_pending_uploads(tmp_path: Path) -> None:
     (tmp_path / ".kuna").touch()
     (tmp_path / ".upload-0-1").touch()
     with pytest.raises(RuntimeError, match="unsettled or unexpected files"):

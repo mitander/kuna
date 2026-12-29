@@ -284,13 +284,14 @@ To diagnose one case with the same provisioned tools, run, for example:
 PYTHONPATH=tests python3 -m unittest test_protected_access.ProtectedAccessTests.test_downstream_disconnect_closes_upstream
 ```
 
-Only a successful run of the full inventory qualifies the transport. A private relay holds a second
-authentication after the upstream has received a first upload's prefix. The upstream must receive
-the exact suffix and the first client must get 201 before that decision is released. Stopping the
-gateway must suppress progress in the same interval. The relay checks the metadata sent for
-verification and observes the four cache slots and one operator slot independently, including a
-disconnected client and timed-out decisions. This controls the decision boundary, not bcrypt timing.
-Separate real-verifier requests check challenges, roles, rotation and failure.
+Only a successful run of the full inventory qualifies the transport. A
+[private relay](../../tests/kuna_tooling/transport_peers.py) holds a second authentication after the
+upstream has received a first upload's prefix. The upstream must receive the exact suffix and the
+first client must get 201 before that decision is released. Stopping the gateway must suppress
+progress in the same interval. The relay checks the metadata sent for verification and observes the
+four cache slots and one operator slot independently, including a disconnected client and timed-out
+decisions. This controls the decision boundary, not bcrypt timing. Separate real-verifier requests
+check challenges, roles, rotation and failure.
 
 Independent upstream and file observers check TLS trust, roles/routes, credential stripping,
 framing, incomplete transfers, inactivity, disconnects, no retries, explicit downstream closure and
@@ -304,10 +305,10 @@ before protected inspection. Inspection must finish within two seconds including
 Compare the full Core record and every private upload's bytes across the role checks. After pressure
 clears, require a healthy protected PUT and GET.
 
-The [offline controls](../../tests/offline/test_access_config.py) feed the same observer synthetic
-replies and change one upload without changing its size. Check the phase log and saved results for
-leaks even when inspection fails. These controls don't exercise TLS or measure response time. The
-live suite doesn't qualify authentication floods or an installed service.
+The [offline controls](../../tests/offline/test_protected_redaction.py) feed the same observer
+synthetic replies and change one upload without changing its size. Check the phase log and saved
+results for leaks even when inspection fails. These controls don't exercise TLS or measure response
+time. The live suite doesn't qualify authentication floods or an installed service.
 
 <a id="released-client-journey"></a>
 
@@ -339,9 +340,11 @@ Compare the resulting files with a separate uncached build using the same flag.
 
 Check `protected/client/results.json` and `protected/client/reader/results.json` for the usernames,
 modes, outputs and counts. Neither reader build may report a cache write. On misses sccache reports
-local read-only refusals as `cache_write_errors`. The writer must report none.
-`reader-store-observation.json` records the separate check that the populated store still matches
-its snapshot after the reader exits.
+local read-only refusals as `cache_write_errors`. The writer must report none. Before taking the
+baseline, the fixture flushes each populated file so delayed allocation can't change its block count
+during the reader builds. This is a measurement step, not a server durability guarantee.
+`reader-store-observation.json` records whether the store still matches the full snapshot, including
+allocated bytes, after the reader exits.
 
 The [transport tests](#check-transport-and-roles) check inspection on separate instances. The
 compiler run doesn't check whether its own server answers operator requests after the builds.

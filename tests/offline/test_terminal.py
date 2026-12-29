@@ -23,7 +23,7 @@ def test_progress_flushes_one_plain_line_even_on_a_terminal() -> None:
     assert len(output.splitlines()) == 1
 
 
-def test_closed_stderr_preserves_usage_exit_status() -> None:
+def test_stderr_closure_preserves_usage_exit_status() -> None:
     stream = StringIO()
     stream.close()
     with redirect_stderr(stream), pytest.raises(SystemExit) as error:
@@ -31,7 +31,7 @@ def test_closed_stderr_preserves_usage_exit_status() -> None:
     assert error.value.code == 2
 
 
-def test_broken_stderr_preserves_exit_status_through_interpreter_shutdown() -> None:
+def test_stderr_failure_preserves_exit_status_through_shutdown() -> None:
     reader, writer = os.pipe()
     os.close(reader)
     with os.fdopen(writer, "wb") as errors:

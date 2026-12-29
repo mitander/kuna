@@ -11,8 +11,10 @@ Name what a value actually holds. A request-prefix buffer can already contain pa
 slot. Use the same [terms](docs/DESIGN.md#keys-and-operation-identities) in Core, Engine and the
 adapter. Name a helper for its job, not its current caller.
 
-Put units and bounds last: `body_bytes`, `reader_count`, `disk_bytes_max`. Distinguish durations
-from timestamps and counts from limits. A boolean should read as a predicate
+Start with the subject so related names sort together. Put units before bounds and other qualifiers:
+`body_bytes`, `disk_bytes_max`, `cpu_seconds_initial`, `cpu_seconds_total`. Use the same stem for
+pairs like `inspection_before` and `inspection_after`. Distinguish durations from timestamps and
+counts from limits. Omit context the reader already has. A boolean should read as a predicate
 (`has_pending_verification`). Keep external spellings at the adapter.
 
 Use a method chain for a transformation. Use a local when it names a useful intermediate result or
@@ -88,10 +90,12 @@ allocation ban.
 
 ## Tests and review
 
-Name a test for the behavior it checks. Choose a
-[test boundary](docs/TESTING.md#what-the-tests-establish) where the failure is visible. Separate
-setup, action, observation and cleanup. Fixtures should remove incidental setup, not the sequence
-that makes the bug possible. If the order matters, keep the events together.
+Name a test for the subject, what it does and the condition that matters. For example,
+`test_eviction_preserves_storage_charge_on_unlink_failure` names both the failing operation and the
+charge that must survive it. Choose a [test boundary](docs/TESTING.md#what-the-tests-establish)
+where the failure is visible. Separate setup, action, observation and cleanup. Fixtures should
+remove incidental setup, not the sequence that makes the bug possible. If the order matters, keep
+the events together.
 
 Production facts should have one definition. Expected results sometimes need their own: the storage
 encoder uses `kuna_core::ENVELOPE_BYTES`, but the model calculates its expected charge with a
@@ -141,12 +145,18 @@ cleanup code keeps retirement and directory removal in separate phases, and its 
 why callbacks must be safe to retry. [`evidence_json.py`](tests/kuna_tooling/evidence_json.py) shows
 how to check a value before returning it with a narrower type.
 
-Write new [offline tests](docs/DEVELOPMENT.md#run-focused-tests) as typed pytest functions with
-plain assertions. Name independent variations as in
-[terminal failures](tests/offline/test_terminal.py). Keep ordered steps together, like the
-[manifest selection checks](tests/offline/test_measurement.py). Use `tmp_path` for disposable files,
-not roots a live worker may still need. Keep acceptance checks in standalone commands explicit,
-independent of pytest and Python's assertion settings.
+Write [offline tests](docs/DEVELOPMENT.md#run-focused-tests) as typed pytest functions with plain
+assertions. Put the capability first in related filenames, such as `test_client_commands.py` and
+`test_client_evidence.py`. Group executable tests by behavior in `unittest` classes so a contributor
+can run one group without installing pytest. Keep the protected transport case names in sync with
+the [independent inventory](tests/kuna_tooling/verify_evidence.py).
+
+Read the collected pytest name as a failure report. Keep a generated ID if it names the case, like
+`[client]`. Give opaque values a short `ids=` label or put `pytest.param(..., id="wrong-pid")` next
+to the row it describes, as in the [restart checks](tests/offline/test_capacity_trial.py). Keep
+ordered steps together, like the [manifest selection checks](tests/offline/test_measurement.py). Use
+`tmp_path` for disposable files, not roots a live worker may still need. Keep acceptance checks in
+standalone commands explicit, independent of pytest and Python's assertion settings.
 
 ## Formatting and lints
 

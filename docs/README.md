@@ -48,7 +48,9 @@ specific operation:
 [Contributing](../CONTRIBUTING.md) covers a change from setup to review. Use
 [Development](DEVELOPMENT.md) for commands, [Testing](TESTING.md#required-checks-for-a-change) to
 choose checks and [Style](../STYLE.md) for code and documentation. To trace a guarantee to a
-specific assertion, see [which tests check it and what they miss](testing/guarantees.md).
+specific assertion, [find a test by behavior](testing/guarantees.md#find-a-test). See
+[how the suite fits together](TESTING.md#how-the-suite-fits-together) for the difference between an
+offline check of a tool and a live run.
 
 To investigate a failure, [replay a simulation](testing/simulation.md#replay-a-failure),
 [interpret a PUT timeout](testing/measurements.md#how-a-storage-stall-produced-two-put-504s) or

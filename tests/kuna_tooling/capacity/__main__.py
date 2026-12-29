@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 
-from kuna_tooling.benchmark.capacity.trial import capacity
+from kuna_tooling.capacity.trial import capacity
 from kuna_tooling.evidence_files import EvidenceFiles
 from kuna_tooling.source import ROOT, source_manifest
 

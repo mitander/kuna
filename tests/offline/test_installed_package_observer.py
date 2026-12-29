@@ -37,21 +37,23 @@ def _archive(path: Path, name: str, kind: bytes = tarfile.REGTYPE) -> str:
 @pytest.mark.parametrize(
     ("name", "kind"),
     [
-        ("../escape", tarfile.REGTYPE),
-        ("kuna-linux-x86_64/../escape", tarfile.REGTYPE),
-        ("/absolute", tarfile.REGTYPE),
-        ("kuna-linux-x86_64/link", tarfile.SYMTYPE),
-        ("kuna-linux-x86_64/hardlink", tarfile.LNKTYPE),
+        pytest.param("../escape", tarfile.REGTYPE, id="parent-path"),
+        pytest.param("kuna-linux-x86_64/../escape", tarfile.REGTYPE, id="nested-parent-path"),
+        pytest.param("/absolute", tarfile.REGTYPE, id="absolute-path"),
+        pytest.param("kuna-linux-x86_64/link", tarfile.SYMTYPE, id="symlink"),
+        pytest.param("kuna-linux-x86_64/hardlink", tarfile.LNKTYPE, id="hardlink"),
     ],
 )
-def test_hostile_members_with_correct_digest(tmp_path: Path, name: str, kind: bytes) -> None:
+def test_archive_rejects_hostile_members_despite_valid_digest(
+    tmp_path: Path, name: str, kind: bytes
+) -> None:
     archive = tmp_path / "package.tar.gz"
     digest = _archive(archive, name, kind)
     with pytest.raises(RuntimeError, match="unsupported archive"):
         installed.check_archive(archive, digest)
 
 
-def test_private_archive_is_rechecked_before_use(
+def test_archive_digest_is_rechecked_after_private_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = tmp_path / "package.tar.gz"
@@ -86,7 +88,7 @@ def test_private_archive_is_rechecked_before_use(
     assert output.stat().st_mode & 0o777 == 0o700
 
 
-def test_reserved_output_rejected_before_preflight(
+def test_install_rejects_reserved_output_before_preflight(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = tmp_path / "reserved"
@@ -102,7 +104,7 @@ def test_reserved_output_rejected_before_preflight(
         assert not store.exists()
 
 
-def test_rotated_credentials_are_redacted_from_the_journal(trial: InstalledTrial) -> None:
+def test_journal_redacts_rotated_credentials(trial: InstalledTrial) -> None:
     secrets: list[bytes] = []
     for password, hashed in (("first", "$2y$12$one"), ("second", "$2b$12$two")):
         line = f"operator:{hashed}\n"
@@ -135,7 +137,7 @@ def test_verifier_refusal_needs_a_fresh_scoped_journal_entry() -> None:
 
     def refusal() -> str:
         return installed.require_start_refusal(
-            "kuna-verifier.service", state, previous=old, uid=123, expected_message=message
+            "kuna-verifier.service", state, previous=old, uid=123, message_expected=message
         )
 
     with patch.object(installed, "command", return_value=message.encode()) as journal:
@@ -153,7 +155,7 @@ def test_verifier_refusal_needs_a_fresh_scoped_journal_entry() -> None:
             refusal()
 
 
-def test_saturation_waits_for_last_exact_prefix(tmp_path: Path) -> None:
+def test_saturation_waits_for_all_upload_prefixes(tmp_path: Path) -> None:
     envelope = b"KUNA0001" + bytes(40)
     prefix = envelope + b"x"
     for slot in range(15):
@@ -185,7 +187,14 @@ def lifecycle(trial: InstalledTrial, monkeypatch: pytest.MonkeyPatch) -> Install
     return trial
 
 
-@pytest.mark.parametrize("contents", [(), (".kuna", "a" * 64), (".kuna", ".upload-0-1")])
+@pytest.mark.parametrize(
+    "contents",
+    [
+        pytest.param((), id="missing-marker"),
+        pytest.param((".kuna", "a" * 64), id="published-value"),
+        pytest.param((".kuna", ".upload-0-1"), id="private-upload"),
+    ],
+)
 def test_empty_restart_rejects_wrong_inventory(
     lifecycle: InstalledTrial, contents: tuple[str, ...]
 ) -> None:
@@ -229,9 +238,12 @@ def test_recovery_rejects_extra_published_file(lifecycle: InstalledTrial) -> Non
     assert lifecycle.observations["stop_restart_and_interruption_recovery"] is True
 
 
-@pytest.mark.parametrize("old_release", [True, False])
+@pytest.mark.parametrize("runs_old_release", [True, False], ids=["old-inode", "value-lost-on-stop"])
 def test_replacement_checks_running_inode_and_pre_stop_inventory(
-    lifecycle: InstalledTrial, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, old_release: bool
+    lifecycle: InstalledTrial,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runs_old_release: bool,
 ) -> None:
     current = tmp_path / "current"
     monkeypatch.setattr(installed, "CURRENT", current)
@@ -248,7 +260,7 @@ def test_replacement_checks_running_inode_and_pre_stop_inventory(
 
     proc = tmp_path / "proc/321"
     proc.mkdir(parents=True)
-    (proc / "exe").symlink_to(binary if old_release else current / "bin/kuna")
+    (proc / "exe").symlink_to(binary if runs_old_release else current / "bin/kuna")
     options = (
         "--unix-socket /run/kuna/data.sock --operator-socket /run/kuna/operator.sock "
         "--entries-max 32 --disk-bytes-max 16777216 --core-pool-bytes-max 8388608"
@@ -264,15 +276,15 @@ def test_replacement_checks_running_inode_and_pre_stop_inventory(
 
     monkeypatch.setattr(installed, "stop_and_clear", lose_value)
     evidence: dict[str, object] = {}
-    error = "running release differs" if old_release else "final stop changed storage"
+    error = "running release differs" if runs_old_release else "final stop changed storage"
     with pytest.raises(RuntimeError, match=error):
         lifecycle.replace_and_remove(evidence)
-    assert value.exists() is old_release
-    assert bool(evidence) is not old_release
+    assert value.exists() is runs_old_release
+    assert bool(evidence) is not runs_old_release
     assert not (tmp_path / "unrelated.keep").exists()
 
 
-def test_uncertain_retirement_blocks_restoration(
+def test_retirement_blocks_restoration_while_service_is_live(
     lifecycle: InstalledTrial, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     capacity = tmp_path / "capacity.env"
@@ -291,7 +303,7 @@ def test_uncertain_retirement_blocks_restoration(
 INACTIVE = {"MainPID": "0", "ControlGroup": "", "ActiveState": "inactive"}
 
 
-def test_no_main_pid_does_not_prove_retirement(
+def test_retirement_checks_descendants_even_without_main_pid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(installed, "unit_state", {"kuna.service": INACTIVE}.__getitem__)
@@ -313,8 +325,12 @@ def test_no_main_pid_does_not_prove_retirement(
     installed.retired("kuna.service")
 
 
-@pytest.mark.parametrize("failure", [None, "removal failed", "retirement unresolved"])
-def test_final_retirement_retries_only_owned_units_and_preserves_every_attempt(
+@pytest.mark.parametrize(
+    "failure",
+    [None, "removal failed", "retirement unresolved"],
+    ids=["clean-stop", "removal-failed", "retirement-unresolved"],
+)
+def test_retirement_retries_only_owned_units_and_keeps_each_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
 ) -> None:
     proxy = "kuna-proxy.service"
@@ -371,8 +387,8 @@ def test_final_retirement_retries_only_owned_units_and_preserves_every_attempt(
     assert json.loads(report.read_bytes())["final_retirement"] == expected
 
 
-@pytest.mark.parametrize("blocked", [False, True])
-def test_failed_install_keeps_retirement_evidence(
+@pytest.mark.parametrize("blocked", [False, True], ids=["observations-file", "stderr-fallback"])
+def test_install_failure_preserves_retirement_evidence(
     trial: InstalledTrial, tmp_path: Path, capsys: pytest.CaptureFixture[str], blocked: bool
 ) -> None:
     observations = tmp_path / "observations.json"
@@ -414,11 +430,29 @@ ROUTES: dict[Route, int] = {
 }
 
 
+def _route_id(route: Route) -> str:
+    method, path, role, operator = route
+    listener = "operator" if operator else "data"
+    target = "object" if path == TARGET else "inspection"
+    return f"{listener}-{method}-{target}-as-{role or 'anonymous'}"
+
+
 @pytest.mark.parametrize(
     ("scenario", "fault"),
-    [("installed", None), ("post-boot", None)]
-    + [("grant", route) for route, status in ROUTES.items() if status != 200]
-    + [("hidden-write", route) for route in ROUTES if route[0] == "PUT"],
+    [
+        pytest.param("installed", None, id="installed"),
+        pytest.param("post-boot", None, id="post-boot"),
+    ]
+    + [
+        pytest.param("grant", route, id=f"grant-{_route_id(route)}")
+        for route, status in ROUTES.items()
+        if status != 200
+    ]
+    + [
+        pytest.param("hidden-write", route, id=f"hidden-write-{_route_id(route)}")
+        for route in ROUTES
+        if route[0] == "PUT"
+    ],
 )
 def test_routes_require_exact_grants_and_no_hidden_writes(
     trial: InstalledTrial, scenario: str, fault: Route | None

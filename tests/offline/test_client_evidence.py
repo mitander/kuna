@@ -47,7 +47,7 @@ def builds(artifacts: dict[str, str]) -> list[dict[str, object]]:
     return [control, populate, warm]
 
 
-def test_plain_requires_matching_outputs_and_real_reuse(
+def test_plain_build_requires_matching_outputs_and_warm_hits(
     builds: list[dict[str, object]], artifacts: dict[str, str]
 ) -> None:
     control, populate, warm = builds
@@ -80,7 +80,7 @@ def test_plain_requires_matching_outputs_and_real_reuse(
             verify_plain(builds)
 
 
-def test_reader_requires_its_own_role_changed_control_and_no_writes(
+def test_reader_requires_read_only_hits_and_a_distinct_miss_control(
     builds: list[dict[str, object]], artifacts: dict[str, str]
 ) -> None:
     control, writer, warm = builds

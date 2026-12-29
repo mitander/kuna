@@ -9,13 +9,32 @@ This map points to assertions in this checkout, not results from a particular ru
 files for the named tests or functions. [Design](../DESIGN.md) explains the contracts.
 [Testing](../TESTING.md#required-checks-for-a-change) selects the required commands and review.
 
-- **`ci`** runs Rust units, simulation and offline tests of the Python tools. The simulator drives
-  production Engine jobs and transitions, not HTTP, the kernel or the worker scheduler.
-- **`native`** runs native Rust tests, the release executable suite and Unix transport fixture
-  tests. Some cases control completion order with real files. Others use worker threads or process
-  exit.
-- **Linux and installed checks** exercise [specific routes](#access-and-installation). Neither a
-  local pass nor a saved completion record qualifies an archive.
+## Find a test
+
+Follow the behavior link for what the tests establish and where they stop. The file links take you
+to the checks themselves. Use [focused tests](../DEVELOPMENT.md#run-focused-tests) to run one group
+or method.
+
+| Behavior                                                                      | Start here                                                                                                                                             | Also check                                                                                                                                                                                                                      |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Eviction and limits](#storage-limits-and-victim-selection)                   | [Admission](../../crates/kuna-engine/src/admission/tests.rs) and [retention histories](../../crates/kuna-server/src/simulation/operations.rs)          | [StorageLimitTests](../../tests/test_server.py)                                                                                                                                                                                 |
+| [Replacement and cancellation](#publication-and-reader-lifetime)              | [Readers](../../crates/kuna-server/src/simulation/reads.rs) and [workers](../../crates/kuna-server/src/server/native_tests/workers.rs)                 | [PublicationTests and UploadCancellationTests](../../tests/test_server.py)                                                                                                                                                      |
+| [Deadlines](#deadlines-and-progress)                                          | [Server deadlines](../../crates/kuna-server/src/server/native_tests/deadlines.rs)                                                                      | [RequestDeadlineTests](../../tests/test_server.py) for the client watchdog                                                                                                                                                      |
+| [HTTP and Unix sockets](#request-and-response-bytes)                          | [Parser](../../crates/kuna-server/src/protocol.rs)                                                                                                     | [ProtocolTests and UnixServingTests](../../tests/test_server.py)                                                                                                                                                                |
+| [Recovery](#worker-failure-and-recovery)                                      | [Crash during replacement](../../crates/kuna-server/src/server/native_tests/workers/replacement.rs)                                                    | [RecoveryTests and PublicationTests](../../tests/test_server.py)                                                                                                                                                                |
+| [Inspection and replay](#inspection-and-replay)                               | [InspectionTests, ReplayEvidenceTests and ReplayHandoffTests](../../tests/test_server.py)                                                              | [Readiness and counters](../../tests/offline/test_server_inspection.py)                                                                                                                                                         |
+| [TLS, roles and disconnects](#access-and-installation)                        | [ProtectedAccessTests](../../tests/test_protected_access.py) and [Unix peers](../../tests/test_transport_backend.py)                                   | [Gateway](../../tests/offline/test_protected_gateway.py), [redaction](../../tests/offline/test_protected_redaction.py) and [case selection](../../tests/offline/test_protected_entrypoint.py)                                   |
+| [Installation and reboot](#access-and-installation)                           | [Archive](../../tests/test_installed_package.py), [permissions](../../tests/test_access_permissions.py) and [boot](../../tests/test_installed_boot.py) | [Pre-start policy](../../tests/offline/test_installed_runtime.py), [package](../../tests/offline/test_installed_package_observer.py) and [boot observers](../../tests/offline/test_installed_boot_observer.py)                  |
+| [Compiler reuse](#service-cost-and-reuse)                                     | [Plain](../../tests/kuna_tooling/client/journey.py) and [protected builds](../../tests/kuna_tooling/protected_client.py)                               | [Builds](../../tests/offline/test_client_builds.py), [evidence](../../tests/offline/test_client_evidence.py), [commands](../../tests/offline/test_client_commands.py) and [sccache](../../tests/offline/test_client_sccache.py) |
+| [Sustained capacity](#service-cost-and-reuse)                                 | [Trial](../../tests/kuna_tooling/capacity/trial.py) and [scheduler](../../tests/kuna_tooling/capacity/steady.py)                                       | [Timing and limits](../../tests/offline/test_capacity_trial.py), [operations](../../tests/offline/test_capacity_operations.py) and [measurements](../../tests/offline/test_measurement.py)                                      |
+| [Missing work or incorrect results](#can-a-check-pass-without-doing-the-work) | [Runner](../../tests/kuna_tooling/run.py) and [checker](../../tests/kuna_tooling/verify_evidence.py)                                                   | [Dispatch](../../tests/offline/test_qualification_run.py), [results](../../tests/offline/test_qualification_evidence.py) and [file reads](../../tests/offline/test_qualification_files.py)                                      |
+| Contributor tools                                                             | [CommandLineTests and ReadmeTests](../../tests/test_server.py)                                                                                         | [Markdown](../../tests/offline/test_markdown.py) and [terminal output](../../tests/offline/test_terminal.py)                                                                                                                    |
+| Fixture startup and cleanup                                                   | [FixtureReadinessTests](../../tests/test_server.py)                                                                                                    | [Resource retirement](../../tests/offline/test_resources.py)                                                                                                                                                                    |
+
+`ci` runs Rust units, simulation and offline tests of the Python tools. `native` runs the Rust
+adapter tests, the executable suite and Unix peer tests.
+[Linux qualification](../TESTING.md#run-linux-qualification) exercises specific routes. Neither a
+local pass nor a saved completion record qualifies an archive.
 
 ## Storage limits and victim selection
 
@@ -75,13 +94,12 @@ survived the failure.
 
 - [Option tests](../../crates/kuna-server/src/configuration.rs) check startup limits. In the
   [executable suite](../../tests/test_server.py),
-  `test_invalid_startup_limits_preserve_storage_before_recovery_and_bind` expects a limit error even
-  with the port occupied. The unmarked directory and the marked store's private file must be
-  unchanged.
+  `test_startup_rejects_invalid_limits_before_recovery_and_bind` expects a limit error even with the
+  port occupied. The unmarked directory and the marked store's private file must be unchanged.
 - [Core](../../crates/kuna-core/src/lib.rs) checks literal charges in
   `unit_upload_empty_store_charge_boundaries`. An empty body costs 48 bytes. In
-  `test_impossible_upload_preserves_values_before_pressure_eviction`, a charge of 105 bytes in a
-  104-byte store must not displace either file. Exceeding the object limit gives a different error.
+  `test_upload_exceeding_disk_budget_skips_eviction`, a charge of 105 bytes in a 104-byte store must
+  not displace either file. Exceeding the object limit gives a different error.
 - `test_entry_and_byte_limits_are_independent_and_survive_restart` predicts the newest keys that fit
   before the crash. It checks the exact filenames, stored bytes, charges and GETs on both sides of
   restart. `test_pressure_admission_reclaims_the_three_oldest_values` checks a single PUT that needs
@@ -131,8 +149,8 @@ publication settles without replying to a reused connection. A failed private un
 charge.
 
 **Does cleanup need another client?** The executable's
-`test_cancelled_upload_cleanup_progresses_without_request_traffic` observes private-file removal
-without new traffic. It checks charges only after requesting inspection. For settlement without that
+`test_upload_cancellation_cleans_up_without_request_traffic` observes private-file removal without
+new traffic. It checks charges only after requesting inspection. For settlement without that
 request, see `native_worker_held_setup_allows_other_http_then_disconnect_settles_without_traffic` in
 the worker tests.
 
@@ -164,9 +182,9 @@ would catch a leak of that descriptor, but not a close delayed until application
 **Corrupt or unavailable?**
 [Native read cases](../../crates/kuna-server/src/server/native_tests/reads.rs) check the envelope,
 cleanup and delayed corruption after replacement. The worker I/O case retries a fresh read of an
-unchanged value. `test_publication_replacement_restart_and_corruption` in the executable suite
-distinguishes 500 then 404 from an incomplete body after 200. Verification before headers doesn't
-establish complete delivery.
+unchanged value. `test_replacement_survives_restart_but_corrupt_values_are_discarded` in the
+executable suite distinguishes 500 then 404 from an incomplete body after 200. Verification before
+headers doesn't establish complete delivery.
 
 ## Deadlines and progress
 
@@ -223,10 +241,10 @@ turn. This doesn't test a completion arriving during the wait or measure service
   literal envelope bytes and canonical private names.
   [Startup I/O tests](../../crates/kuna-server/src/server/native_tests.rs) distinguish failure from
   corruption. The [executable](../../tests/test_server.py)
-  `test_retained_envelope_and_fail_closed_startup` supplies independently encoded bytes, checks
-  exclusion of a second process and preserves an unknown file. An unknown name can stop startup even
-  if the server wrongly claimed the directory first. For an unmarked store, the test checks that
-  every filename and byte remains unchanged and no marker appears. See
+  `test_recovery_accepts_valid_envelopes_and_refuses_unowned_storage` supplies independently encoded
+  bytes, checks exclusion of a second process and preserves an unknown file. An unknown name can
+  stop startup even if the server wrongly claimed the directory first. For an unmarked store, the
+  test checks that every filename and byte remains unchanged and no marker appears. See
   [recovery limits](../DESIGN.md#storage-ownership-and-recovery).
 
 ## Request and response bytes
@@ -237,14 +255,14 @@ turn. This doesn't test a completion arriving during the wait or measure service
   [Response units](../../crates/kuna-server/src/server/response.rs) independently check encoded
   bytes, collection output and short buffers.
 - In the [executable suite](../../tests/test_server.py),
-  `test_malformed_framing_oversize_and_traversal` distinguishes an invalid target from a miss by the
-  two 404 bodies. Parsed bodies alone don't prove framing or EOF.
+  `test_server_rejects_malformed_framing_oversized_uploads_and_traversal` distinguishes an invalid
+  target from a miss by the two 404 bodies. Parsed bodies alone don't prove framing or EOF.
   `test_rejected_requests_preserve_cached_bytes_and_storage_charges` compares the store and
   inspection before a healthy retry.
-- `test_upload_charge_exact_fit_and_empty_body_boundaries` exercises empty and exact-fit uploads.
-  `test_maximum_object_round_trip` puts 64 MiB through the executable and checks the length and
-  digest of the streamed GET. The malformed-framing case declares one byte over the limit.
-  `test_proxy_body_limit_with_independent_upstream_byte_count` in the
+- `test_upload_charge_includes_envelope_even_for_empty_bodies` exercises empty and exact-fit
+  uploads. `test_object_round_trips_at_maximum_size` puts 64 MiB through the executable and checks
+  the length and digest of the streamed GET. The malformed-framing case declares one byte over the
+  limit. `test_proxy_limits_upload_bytes_reaching_upstream` in the
   [protected suite](../../tests/test_protected_access.py) tests the gateway with a controlled
   upstream, not Kuna. Neither measures latency. The
   [qualification workload](artifact-qualification.md#standalone-final-qualification-criteria) has a
@@ -258,7 +276,8 @@ turn. This doesn't test a completion arriving during the wait or measure service
 [Core paging](../../crates/kuna-core/src/inspection.rs),
 [server captures](../../crates/kuna-server/src/inspection.rs) and
 [JSON encoding](../../crates/kuna-server/src/diagnostic.rs) check bounded, nonmutating pages,
-literal fields, redaction and readiness. `test_bounded_buffers_and_redacted_steady_inspection` in
+literal fields, redaction and readiness.
+`test_inspection_redacts_secrets_and_reports_bounded_allocations` in
 [the executable suite](../../tests/test_server.py) checks allocation deltas and sensitive markers. A
 page describes applied state. In the [driver](../../crates/kuna-server/src/server/jobs.rs),
 `unit_pending_request_mapping_retains_cancellation_and_progress` checks that four applied bytes and
@@ -274,7 +293,8 @@ without another server turn. The two-second guard bounds the test, not service l
 [protected diagnosis](../../crates/kuna-server/src/server/native_tests/workers/operator/protected.rs)
 is opt-in, not part of `native`. It checks a complete authenticated response with all eight credits
 held (C) and during drain with a setup job held (D). For all 16 data slots occupied with credits
-free, run `test_saturated_operator_authentication_and_healthy_reuse` in `qualify transport`.
+free, run `test_operator_access_remains_authenticated_during_data_saturation` in
+`qualify transport`.
 
 [Seeded checks](../../crates/kuna-server/src/simulation/seeded.rs) compare independent values and
 owners, require named overlaps during exploration and bound settlement.
@@ -309,25 +329,25 @@ qualify this checkout.
 
 **Sustained service.** The
 [numerical criteria](artifact-qualification.md#standalone-final-qualification-criteria) apply to
-every window. The [trial](../../tests/kuna_tooling/benchmark/capacity/trial.py) owns population,
-faults, retained values and crash recovery. The
-[scheduler](../../tests/kuna_tooling/benchmark/capacity/steady.py) must record a missed offer rather
-than slow down. The [checker](../../tests/kuna_tooling/benchmark/capacity/evidence.py) checks the
-declared plan, digests, outcome inventory, separate GET and PUT tails, occupancy and resources
-including the verifier. [Offline controls](../../tests/offline/test_benchmark_capacity.py) run the
-scheduler and consumer against a manual clock and substitute the HTTP exchange. They check that a
-replacement delay spends part of the slot's request budget, a fifth offer with four outstanding
-fails and the final CPU sample can still fail the window. They don't measure service.
+every window. The [trial](../../tests/kuna_tooling/capacity/trial.py) owns population, faults,
+retained values and crash recovery. The [scheduler](../../tests/kuna_tooling/capacity/steady.py)
+must record a missed offer rather than slow down. The
+[checker](../../tests/kuna_tooling/capacity/evidence.py) checks the declared plan, digests, outcome
+inventory, separate GET and PUT tails, occupancy and resources including the verifier.
+[Offline controls](../../tests/offline/test_capacity_trial.py) run the scheduler and consumer
+against a manual clock and substitute the HTTP exchange. They check that a replacement delay spends
+part of the slot's request budget, a fifth offer with four outstanding fails and the final CPU
+sample can still fail the window. They don't measure service.
 
-The [consumer](../../tests/kuna_tooling/benchmark/capacity/fixture.py) times scheduled operations
-from the slot, including preparation. Auxiliary requests start timing after preparation. The offline
-checks vary how many requests exceed the limit by 1 ms. The fourth slowest of 400 PUTs and eighth
-slowest of 800 GETs decide. Separate controls lower free space by one byte or one inode at the
-population and steady floors.
+The [consumer](../../tests/kuna_tooling/capacity/operations.py) times scheduled operations from the
+slot, including preparation. Auxiliary requests start timing after preparation. The offline checks
+vary how many requests exceed the limit by 1 ms. The fourth slowest of 400 PUTs and eighth slowest
+of 800 GETs decide. Separate controls lower free space by one byte or one inode at the population
+and steady floors.
 
-[Response controls](../../tests/offline/test_benchmark_capacity_fixture.py) challenge truncated
-responses and same-length wrong values. They also distinguish a rejected PUT from a later storage
-failure with the same 507 status. The [executable suite](../../tests/test_server.py) checks the
+[Response controls](../../tests/offline/test_capacity_operations.py) challenge truncated responses
+and same-length wrong values. They also distinguish a rejected PUT from a later storage failure with
+the same 507 status. The [executable suite](../../tests/test_server.py) checks the
 [total allocation allowance](../DESIGN.md#memory-accounting) across concurrent PUTs and GETs.
 Allocation counters don't measure RSS or latency.
 
@@ -338,19 +358,18 @@ exhausted credits and drain. Run the
 [separate protected exercise](service-qualification.md#practice-diagnosing-resource-pressure) to
 check those conditions.
 
-After each settled-store crash, the
-[restart timer](../../tests/kuna_tooling/benchmark/capacity/fixture.py) starts before launching
-Kuna. Within 30 seconds, a complete protected operator response must identify the restarted process
-and report `readiness: "ready"` and `data_admission_open: true` together. The trial then checks the
-files, rebuilt index and readback separately.
+After each settled-store crash, the [restart timer](../../tests/kuna_tooling/capacity/operations.py)
+starts before launching Kuna. Within 30 seconds, a complete protected operator response must
+identify the restarted process and report `readiness: "ready"` and `data_admission_open: true`
+together. The trial then checks the files, rebuilt index and readback separately.
 
 **Compiler interoperability.** Run both the
 [plain client](../../tests/kuna_tooling/client/journey.py) and
 [protected client](../../tests/kuna_tooling/protected_client.py) on Linux. The
 [observer](../../tests/kuna_tooling/client/evidence.py) checks complete outputs against uncached
 references and requires actual hits. The protected reader must also miss on changed inputs without
-writing. [Offline client checks](../../tests/offline/test_client.py) exercise command failure and a
-store change during reader shutdown. The
+writing. [Offline client checks](../../tests/offline/test_client_builds.py) exercise command failure
+and a store change during reader shutdown. The
 [observer tests](../../tests/offline/test_client_evidence.py) reject a clean rebuild with the right
 bytes but no hits. Hits don't establish a faster build or the
 [whole-build outage allowance](client-qualification.md#whole-build-outage-qualification).
@@ -367,13 +386,13 @@ bytes but no hits. Hits don't establish a faster build or the
 - [Runner tests](../../tests/offline/test_qualification_run.py) distinguish a child that exits 17
   from one that exits zero but omits completion. The first stops the run at the failed phase. The
   second must fail [verification](../../tests/kuna_tooling/verify_evidence.py) after every phase
-  passed. [Evidence tests](../../tests/offline/test_evidence.py) challenge the checker directly with
-  missing or mismatched files. Both use
-  [one phase inventory](../../tests/offline/evidence_fixture.py) independent of the runner and
-  checker. [File controls](../../tests/offline/test_evidence_files.py) check bounded reads of
+  passed. [Evidence tests](../../tests/offline/test_qualification_evidence.py) challenge the checker
+  directly with missing or mismatched files. Both use
+  [one phase inventory](../../tests/offline/qualification_fixture.py) independent of the runner and
+  checker. [File controls](../../tests/offline/test_qualification_files.py) check bounded reads of
   stationary files.
 - [Resource tests](../../tests/offline/test_resources.py),
-  [daemon tests](../../tests/offline/test_server_fixture.py) and
+  [daemon tests](../../tests/offline/test_server_inspection.py) and
   [transport backend tests](../../tests/test_transport_backend.py) check failure paths. For example,
   an inspection returning 503 with malformed JSON must fail on status first. A receiving socket
   checks that the interrupted PUT really carries a prefix under the original Content-Length. Check

@@ -14,7 +14,7 @@ from typing import BinaryIO, TypedDict, TypeGuard
 
 from kuna_tooling.resources import FixtureResources
 
-_DEFAULT_DISK_BYTES_MAX = 1024 * 1024 * 1024
+_DISK_BYTES_MAX_DEFAULT = 1024 * 1024 * 1024
 
 
 class CoreSnapshot(TypedDict):
@@ -92,7 +92,7 @@ class Daemon:
     def __init__(
         self,
         root: Path,
-        disk_bytes_max: int | None = _DEFAULT_DISK_BYTES_MAX,
+        disk_bytes_max: int | None = _DISK_BYTES_MAX_DEFAULT,
         *,
         entries_max: int | None = None,
         startup_attempts: int = 100,
@@ -268,7 +268,7 @@ def start_daemon(
     resources: FixtureResources,
     root: Path,
     *,
-    disk_bytes_max: int = _DEFAULT_DISK_BYTES_MAX,
+    disk_bytes_max: int = _DISK_BYTES_MAX_DEFAULT,
     entries_max: int | None = None,
 ) -> Daemon:
     """Keep this daemon registered even if startup fails after spawning the child."""

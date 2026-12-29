@@ -26,9 +26,15 @@ from kuna_tooling.protected_access import CONFIG, VERIFIER_CONFIG, ProtectedNgin
 from kuna_tooling.resources import FixtureResources, retire_thread
 from kuna_tooling.server import Daemon, binary_path, object_path
 from kuna_tooling.terminal import event, printable
+from kuna_tooling.transport_peers import (
+    DecisionGate,
+    Mode,
+    Upstream,
+    forward_request,
+    listener,
+    readable,
+)
 from kuna_tooling.verify_evidence import TRANSPORT_CASES
-from transport_backend_fixture import Mode, Upstream, forward_request
-from verification_fixture import DecisionGate, listener, readable
 
 
 def _inspection_record(body: bytes, sensitive_values: list[str]) -> dict[str, object]:
@@ -52,9 +58,9 @@ def observe_saturated_operator(
 ) -> dict[str, float]:
     deadline = time.monotonic() + 2
     while True:
-        started = time.monotonic()
+        started_at_seconds = time.monotonic()
         status, body = inspect("operator", True)
-        saturated_seconds = time.monotonic() - started
+        saturated_seconds = time.monotonic() - started_at_seconds
         require(status == 200, "protected inspection failed")
         capture = _inspection_record(body, sensitive_values)
         credits = count(object_record(capture["engine"])["available"])
@@ -193,7 +199,7 @@ class ProtectedAccessTests(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, "private uploads did not settle")
             time.sleep(0.01)
 
-    def test_complete_bytes_roles_routes_framing_and_replacement(self) -> None:
+    def test_gateway_enforces_roles_and_preserves_complete_replacements(self) -> None:
         daemon, proxy = self._protected_daemon()
         path = object_path("a" * 64)
         for body in (b"first", b"replacement" * 16384):
@@ -214,11 +220,11 @@ class ProtectedAccessTests(unittest.TestCase):
             ("GET", "/_inspect", "writer", True, 401),
             ("GET", path, "operator", True, 404),
         ]
-        for method, route, role, operator, expected_status in role_cases:
+        for method, route, role, operator, status_expected in role_cases:
             with self.subTest(method=method, target=route, role=role, operator=operator):
                 payload = b"refused" if method == "PUT" else None
                 status, _ = _request(proxy, method, route, payload, role=role, operator=operator)
-                self.assertEqual(status, expected_status)
+                self.assertEqual(status, status_expected)
 
         for target in (
             "/%5finspect",
@@ -331,7 +337,7 @@ class ProtectedAccessTests(unittest.TestCase):
             with second.getresponse() as response:
                 self.assertEqual((response.status, response.read()), (201, b""))
 
-    def test_auth_capacity_disconnect_timeout_and_operator_reservation(self) -> None:
+    def test_auth_keeps_cache_slots_on_disconnect_and_reserves_operator_slot(self) -> None:
         daemon = self._daemon()
         with ExitStack() as stack:
             proxy = self._new_proxy(daemon.unix_socket, daemon.operator_socket)
@@ -358,7 +364,7 @@ class ProtectedAccessTests(unittest.TestCase):
             self.assertFalse(readable(gate.server), "overload issued another cache decision")
             self.assertFalse(readable(checks[0]), "client abort released an outstanding decision")
 
-            started = time.monotonic()
+            started_at_seconds = time.monotonic()
             with bounded_connection(proxy.connection(operator=True), 2) as operator:
                 operator.request(
                     "GET", "/_inspect", headers={"Authorization": proxy.authorization("operator")}
@@ -375,9 +381,9 @@ class ProtectedAccessTests(unittest.TestCase):
                         _inspection_record(response.read(), proxy.sensitive_values())["readiness"],
                         "ready",
                     )
-            elapsed = time.monotonic() - started
-            self.assertLessEqual(elapsed, 2)
-            self.measurements["operator_seconds"] = elapsed
+            operator_seconds = time.monotonic() - started_at_seconds
+            self.assertLessEqual(operator_seconds, 2)
+            self.measurements["operator_seconds"] = operator_seconds
 
             # A completed decision releases its slot even while other checks remain outstanding.
             gate.release(checks[1])
@@ -425,14 +431,14 @@ class ProtectedAccessTests(unittest.TestCase):
             )
             self.assertFalse(readable(backend))
 
-    def test_proxy_body_limit_with_independent_upstream_byte_count(self) -> None:
+    def test_proxy_limits_upload_bytes_reaching_upstream(self) -> None:
         body_bytes_max = 67108864
         accepted_upstream, accepted_proxy = self._raw_upstream("echo")
         self.assertEqual(
             _request(accepted_proxy, "PUT", object_path("a" * 64), b"x" * body_bytes_max),
             (200, b"ok"),
         )
-        self.assertEqual(accepted_upstream.received_body_bytes, body_bytes_max)
+        self.assertEqual(accepted_upstream.body_bytes_received, body_bytes_max)
 
         upstream, proxy = self._raw_upstream("lost_reply")
         # One explicit 64-MiB-plus-one allocation challenges the configured boundary. The raw
@@ -444,10 +450,10 @@ class ProtectedAccessTests(unittest.TestCase):
         # Otherwise the independent observer must still see no more than the accepted bound.
         if not upstream.started.wait(1):
             self.assertEqual(upstream.attempts, 0)
-        self.assertLessEqual(upstream.received_body_bytes, body_bytes_max)
-        self.measurements["upstream_bytes"] = upstream.received_body_bytes
+        self.assertLessEqual(upstream.body_bytes_received, body_bytes_max)
+        self.measurements["upstream_bytes"] = upstream.body_bytes_received
 
-    def test_upstream_headers_keepalive_and_lost_reply_are_not_retried(self) -> None:
+    def test_proxy_strips_credentials_and_never_retries_a_lost_reply(self) -> None:
         for method in ("GET", "PUT", "PROPFIND", "MKCOL"):
             upstream, proxy = self._raw_upstream("lost_reply")
             status, _ = _request(
@@ -459,25 +465,25 @@ class ProtectedAccessTests(unittest.TestCase):
             self.assertEqual(upstream.attempts, 1)
             self.assertFalse(upstream.has_authorization)
             self.assertFalse(upstream.has_accept_encoding)
-            expected_body_bytes = 3 if method == "PUT" else 0
-            self.assertEqual(upstream.declared_body_bytes, expected_body_bytes)
-            self.assertEqual(upstream.received_body_bytes, expected_body_bytes)
+            body_bytes_expected = 3 if method == "PUT" else 0
+            self.assertEqual(upstream.body_bytes_declared, body_bytes_expected)
+            self.assertEqual(upstream.body_bytes_received, body_bytes_expected)
             proxy.stop()
             upstream.close()
 
-    def test_absent_stalled_and_incomplete_upstream_have_distinct_outcomes(self) -> None:
+    def test_proxy_distinguishes_unavailable_stalled_and_truncated_upstreams(self) -> None:
         proxy = self._new_proxy(self.root / "absent.sock")
         proxy.start()
-        started = time.monotonic()
+        started_at_seconds = time.monotonic()
         self.assertEqual(_request(proxy, "GET", object_path("c" * 64))[0], 502)
-        elapsed_seconds = time.monotonic() - started
+        elapsed_seconds = time.monotonic() - started_at_seconds
         self.assertLessEqual(elapsed_seconds, 5)
         self.measurements["absent_seconds"] = elapsed_seconds
 
         upstream, proxy = self._raw_upstream("stall_headers")
-        started = time.monotonic()
+        started_at_seconds = time.monotonic()
         status, _ = _request(proxy, "GET", object_path("c" * 64))
-        elapsed_seconds = time.monotonic() - started
+        elapsed_seconds = time.monotonic() - started_at_seconds
         self.assertEqual(status, 504)
         self.assertLess(elapsed_seconds, 4)
         self.assertTrue(upstream.cancelled.wait(1))
@@ -505,7 +511,7 @@ class ProtectedAccessTests(unittest.TestCase):
         self.assertEqual((daemon.root / ("f" * 64)).read_bytes()[48:], b"old complete value")
         self.assertEqual(_request(proxy, "GET", path), (200, b"old complete value"))
 
-    def test_downstream_closure_and_stalled_response_body(self) -> None:
+    def test_proxy_closes_responses_and_cancels_stalled_bodies(self) -> None:
         upstream, proxy = self._raw_upstream("echo")
         path = object_path("b" * 64)
         for _ in range(2):
@@ -517,10 +523,10 @@ class ProtectedAccessTests(unittest.TestCase):
         self.assertEqual(upstream.attempts, 2)
 
         upstream, proxy = self._raw_upstream("cancel")
-        started = time.monotonic()
+        started_at_seconds = time.monotonic()
         with self.assertRaises(http.client.IncompleteRead):
             _request(proxy, "GET", path)
-        elapsed_seconds = time.monotonic() - started
+        elapsed_seconds = time.monotonic() - started_at_seconds
         self.assertLess(elapsed_seconds, 4)
         self.assertTrue(upstream.cancelled.wait(1))
         self.measurements["stalled_response_body_seconds"] = elapsed_seconds
@@ -531,11 +537,11 @@ class ProtectedAccessTests(unittest.TestCase):
             peer.sendall(_writer_headers(proxy, "GET", object_path("d" * 64)) + b"\r\n")
             self.assertTrue(upstream.started.wait(3))
             self.assertIn(b"200", peer.recv(4096))
-        started = time.monotonic()
+        started_at_seconds = time.monotonic()
         self.assertTrue(upstream.cancelled.wait(1), "downstream closure must propagate upstream")
-        self.measurements["upstream_cancel_seconds"] = time.monotonic() - started
+        self.measurements["upstream_cancel_seconds"] = time.monotonic() - started_at_seconds
 
-    def test_interrupted_upload_and_lost_publication_reply_preserve_physical_truth(self) -> None:
+    def test_put_survives_reply_loss_but_not_upload_interruption(self) -> None:
         daemon = self._daemon()
         key = "e" * 64
         path = object_path(key)
@@ -596,7 +602,7 @@ class ProtectedAccessTests(unittest.TestCase):
                     self.assertEqual((response.status, response.read()), (200, published))
             self.assertFalse(readable(server), "unexpected gateway retry")
 
-    def test_tls_trust_operator_paging_and_credential_stripping(self) -> None:
+    def test_gateway_requires_tls_and_restricts_inspection_to_operators(self) -> None:
         daemon, proxy = self._protected_daemon()
         with closing(http.client.HTTPSConnection("127.0.0.1", proxy.port, timeout=5)) as untrusted:
             with self.assertRaises(ssl.SSLCertVerificationError):
@@ -630,12 +636,12 @@ class ProtectedAccessTests(unittest.TestCase):
         self.assertFalse(upstream.has_authorization)
         self.assertFalse(upstream.has_accept_encoding)
 
-    def test_saturated_operator_authentication_and_healthy_reuse(self) -> None:
+    def test_operator_access_remains_authenticated_during_data_saturation(self) -> None:
         daemon, proxy = self._protected_daemon()
         self.assertNotEqual(proxy.upstream_socket, proxy.operator_socket)
-        started = time.monotonic()
+        started_at_seconds = time.monotonic()
         status, body = _request(proxy, "GET", "/_inspect", role="operator", operator=True)
-        baseline_seconds = time.monotonic() - started
+        baseline_seconds = time.monotonic() - started_at_seconds
         self.assertEqual(status, 200)
         baseline = _inspection_record(body, proxy.sensitive_values())
         self.assertTrue(baseline["readiness"] == "ready", "expected ready operator view")
@@ -681,7 +687,7 @@ class ProtectedAccessTests(unittest.TestCase):
         self.assertEqual(_request(proxy, "GET", path), (200, b"healthy"))
         self.assertEqual((daemon.root / ("b" * 64)).read_bytes()[48:], b"healthy")
 
-    def test_explicit_response_closure_on_both_listeners(self) -> None:
+    def test_listeners_close_connections_after_each_response(self) -> None:
         _, proxy = self._protected_daemon()
         path = object_path("e" * 64)
         cases = (
@@ -692,7 +698,7 @@ class ProtectedAccessTests(unittest.TestCase):
             (None, False, "GET", path, b"", 401),
             ("operator", True, "GET", "/_inspect", b"", 200),
         )
-        for role, operator, method, route, payload, expected_status in cases:
+        for role, operator, method, route, payload, status_expected in cases:
             with (
                 self.subTest(role=role, method=method, operator=operator),
                 closing(proxy.connection(operator=operator)) as connection,
@@ -713,7 +719,7 @@ class ProtectedAccessTests(unittest.TestCase):
                 # getresponse() could close the socket before we observe nginx's actual EOF.
                 with http.client.HTTPResponse(peer) as response:
                     response.begin()
-                    self.assertEqual(response.status, expected_status)
+                    self.assertEqual(response.status, status_expected)
                     self.assertEqual(response.getheader("Connection"), "close")
                     response.read()
                 peer.settimeout(1)
@@ -753,18 +759,18 @@ class ProtectedAccessTests(unittest.TestCase):
             self.fail("missing Unix peer closure time")
         self.assertGreater(upstream.close_seconds, 1.5)
         self.assertLess(upstream.close_seconds, 4)
-        self.assertLess(upstream.received_body_bytes, offered_bytes)
+        self.assertLess(upstream.body_bytes_received, offered_bytes)
         self.assertEqual(upstream.attempts, 1)
         self.assertTrue(
             client_statuses or client_errors, "client must report its transport outcome"
         )
         self.assertTrue(all(status in (502, 504) for status in client_statuses))
         self.measurements["upstream_close_seconds"] = upstream.close_seconds
-        self.measurements["upstream_read_bytes"] = upstream.received_body_bytes
+        self.measurements["upstream_read_bytes"] = upstream.body_bytes_received
 
     def test_rotation_rejects_previous_credentials_at_the_same_endpoints(self) -> None:
         _, proxy = self._protected_daemon()
-        old_authorization = proxy.authorization("writer")
+        authorization_old = proxy.authorization("writer")
         self.assertEqual(_request(proxy, "GET", "/")[0], 405)
         ports = proxy.port, proxy.operator_port
         proxy.stop()
@@ -774,7 +780,7 @@ class ProtectedAccessTests(unittest.TestCase):
         replacement.start()
 
         self.assertEqual(_request(replacement, "GET", "/")[0], 405)
-        previous = {"Authorization": old_authorization}
+        previous = {"Authorization": authorization_old}
         self.assertEqual(_request(replacement, "GET", "/", role=None, headers=previous)[0], 401)
 
 

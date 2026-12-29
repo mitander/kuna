@@ -17,19 +17,19 @@ from kuna_tooling.evidence_json import object_record, require
 
 JSON_BYTES_MAX = 4 * 1024 * 1024
 RETAINED_BINARY_BYTES_MAX = 128 * 1024 * 1024
-TOTAL_BYTES_MAX = 512 * 1024 * 1024
-FILES_MAX = 4000
+FILE_READ_BYTES_TOTAL_MAX = 512 * 1024 * 1024
+FILE_READ_COUNT_MAX = 4000
 
 
 class EvidenceFiles:
     def __init__(self, root: Path) -> None:
         self.root = root
-        self.budgeted_bytes = 0
+        self.file_read_bytes_total = 0
         self.file_read_count = 0
 
     @contextmanager
     def file(
-        self, relative: str, limit_bytes: int = JSON_BYTES_MAX
+        self, relative: str, file_size_bytes_max: int = JSON_BYTES_MAX
     ) -> Generator[tuple[BinaryIO, int], None, None]:
         require(0 < len(relative.encode()) <= 4096, "invalid evidence path")
         path_parts = relative.split("/")
@@ -41,7 +41,7 @@ class EvidenceFiles:
         )
 
         self.file_read_count += 1
-        require(self.file_read_count <= FILES_MAX, "evidence file count exceeds bound")
+        require(self.file_read_count <= FILE_READ_COUNT_MAX, "evidence file count exceeds bound")
 
         with ExitStack() as opened_descriptors:
             directory_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -61,10 +61,13 @@ class EvidenceFiles:
                 stat.S_ISREG(file_stat_before.st_mode) and file_stat_before.st_nlink == 1,
                 "evidence must be standalone regular files",
             )
-            require(file_stat_before.st_size <= limit_bytes, "evidence file exceeds byte bound")
-            self.budgeted_bytes += file_stat_before.st_size
             require(
-                self.budgeted_bytes <= TOTAL_BYTES_MAX, "evidence reads exceed total byte bound"
+                file_stat_before.st_size <= file_size_bytes_max, "evidence file exceeds byte bound"
+            )
+            self.file_read_bytes_total += file_stat_before.st_size
+            require(
+                self.file_read_bytes_total <= FILE_READ_BYTES_TOTAL_MAX,
+                "evidence reads exceed total byte bound",
             )
 
             # The stream closes its duplicate; the original descriptor still identifies
@@ -93,8 +96,8 @@ class EvidenceFiles:
             require(len(contents_bytes) == file_size_bytes, "evidence file size changed")
             return contents_bytes
 
-    def sha256(self, relative: str, limit_bytes: int = JSON_BYTES_MAX) -> str:
-        with self.file(relative, limit_bytes) as (stream, file_size_bytes):
+    def sha256(self, relative: str, file_size_bytes_max: int = JSON_BYTES_MAX) -> str:
+        with self.file(relative, file_size_bytes_max) as (stream, file_size_bytes):
             hasher = hashlib.sha256()
             remaining_bytes = file_size_bytes
             while remaining_bytes:

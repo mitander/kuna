@@ -1,27 +1,19 @@
-"""Check protected fixture refusals, cleanup and redaction without starting nginx."""
+"""Check gateway configuration, startup and cleanup without starting nginx."""
 
-import json
 import subprocess
-import sys
 import tempfile
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
 import test_access_permissions as access
-from kuna_tooling import protected_access
-from kuna_tooling.cli import main
+from kuna_tooling import protected_access, transport_peers
 from kuna_tooling.protected_access import CONFIG, VERIFIER_CONFIG, ProtectedNginx, render_config
-from kuna_tooling.protected_client import reject_retained_credentials
-from kuna_tooling.run import QualificationRun
-from verification_fixture import DecisionGate
-
-ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_only_literal_profile_values_are_substituted(tmp_path: Path) -> None:
+def test_profile_substitutes_only_safe_literals(tmp_path: Path) -> None:
     profile = tmp_path / "profile"
     profile.write_text("$host @@CERTIFICATE@@")
     assert render_config({"CERTIFICATE": "/tls.crt"}, profile) == "$host /tls.crt"
@@ -69,23 +61,23 @@ def test_guest_profiles_keep_gateway_and_verifier_accounts_separate(tmp_path: Pa
         "@@CACHE_ACCOUNTS@@ @@WRITER_ACCOUNTS@@ @@OPERATOR_ACCOUNTS@@ $host $request_uri"
     )
     names = ("cert", "key", "data", "inspect", "cache", "writers", "operators")
-    expected_paths = " ".join(str(tmp_path / name) for name in names)
-    assert render(profile) == expected_paths + " $host $request_uri"
+    paths_expected = " ".join(str(tmp_path / name) for name in names)
+    assert render(profile) == paths_expected + " $host $request_uri"
     profile.write_text("@@UNKNOWN@@")
     with pytest.raises(RuntimeError, match="unresolved"):
         render(profile)
 
 
-def test_failed_verifier_start_does_not_leave_a_relay_waiting() -> None:
+def test_relay_waits_for_verifier_readiness_before_starting() -> None:
     proxy = Mock(spec=ProtectedNginx)
     proxy.start.side_effect = RuntimeError("verifier not ready")
     with (
         ExitStack() as stack,
-        patch("verification_fixture.listener"),
-        patch("verification_fixture.ThreadPoolExecutor") as pool,
+        patch.object(transport_peers, "listener"),
+        patch.object(transport_peers, "ThreadPoolExecutor") as pool,
         pytest.raises(RuntimeError, match="verifier not ready"),
     ):
-        DecisionGate(stack, Path("/fixture"), proxy).start()
+        transport_peers.DecisionGate(stack, Path("/fixture"), proxy).start()
     pool.return_value.__enter__.return_value.submit.assert_not_called()
 
 
@@ -94,9 +86,9 @@ def _proxy(workspace: Path | None = None) -> ProtectedNginx:
         return ProtectedNginx(Path("nginx"), Path("/data"), workspace=workspace)
 
 
-@pytest.mark.parametrize("gateway_started", [False, True])
-@pytest.mark.parametrize("leak", [False, True])
-def test_shared_log_stays_private_and_caller_files_survive_partial_startup(
+@pytest.mark.parametrize("gateway_started", [False, True], ids=["verifier-only", "both-started"])
+@pytest.mark.parametrize("leak", [False, True], ids=["clean-log", "credential-leak"])
+def test_gateway_cleanup_keeps_logs_private_and_preserves_caller_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gateway_started: bool, leak: bool
 ) -> None:
     monkeypatch.setenv("KUNA_ACCESS_RESULTS", str(tmp_path))
@@ -128,13 +120,13 @@ def test_shared_log_stays_private_and_caller_files_survive_partial_startup(
 @pytest.mark.parametrize(
     ("stuck", "failure", "other_status"),
     [
-        ("process", subprocess.TimeoutExpired("nginx", 5), 0),
-        ("process", OSError("wait"), 0),
-        ("verifier", OSError("wait"), 0),
-        ("verifier", OSError("wait"), 2),
+        pytest.param("process", subprocess.TimeoutExpired("nginx", 5), 0, id="gateway-timeout"),
+        pytest.param("process", OSError("wait"), 0, id="gateway-wait-error"),
+        pytest.param("verifier", OSError("wait"), 0, id="verifier-wait-error"),
+        pytest.param("verifier", OSError("wait"), 2, id="verifier-wait-error-and-gateway-failure"),
     ],
 )
-def test_unconfirmed_child_retains_handle_log_and_owned_workspace_until_retry(
+def test_gateway_cleanup_retains_live_child_log_and_workspace_for_retry(
     tmp_path: Path, stuck: str, failure: Exception, other_status: int
 ) -> None:
     proxy = _proxy()
@@ -164,92 +156,10 @@ def test_unconfirmed_child_retains_handle_log_and_owned_workspace_until_retry(
         assert log.closed and not root.exists()
 
 
-def test_nonzero_exits_are_reported_after_both_children_are_reaped() -> None:
+def test_gateway_cleanup_reaps_both_children_before_reporting_errors() -> None:
     proxy = _proxy()
     proxy.process = Mock(wait=Mock(return_value=2))
     proxy.verifier = Mock(wait=Mock(return_value=3))
     with pytest.raises(RuntimeError, match=r"gateway.*2.*verifier.*3"):
         proxy.stop()
     assert proxy.process is proxy.verifier is None
-
-
-def test_leaked_credentials_are_rejected_without_destroying_clean_evidence(tmp_path: Path) -> None:
-    log = tmp_path / "client.log"
-    log.write_bytes(b"ordinary observation")
-    reject_retained_credentials(tmp_path, ["synthetic-password"])
-    assert log.read_bytes() == b"ordinary observation"
-    log.write_bytes(b"before synthetic-password after")
-    with pytest.raises(RuntimeError, match="redacted"):
-        reject_retained_credentials(tmp_path, ["synthetic-password"])
-    assert log.read_bytes() == b"before [REDACTED FIXTURE SECRET] after"
-
-
-@pytest.mark.parametrize(
-    ("control", "failure"),
-    [
-        ("unchanged", None),
-        ("escaped-value", "protected inspection contained sensitive data"),
-        ("escaped-key", "protected inspection contained sensitive data"),
-        ("changed-core", "operator changed core"),
-        ("changed-upload", "operator changed private uploads"),
-    ],
-)
-def test_saturation_never_copies_raw_inspection_into_results_or_phase_log(
-    tmp_path: Path, control: str, failure: str | None
-) -> None:
-    fixture = str(ROOT / "tests/fixtures/saturated_inspection.py")
-    sentinel = "synthetic-inspection-secret"
-    output = tmp_path / "transport"
-    with pytest.raises(subprocess.CalledProcessError) if failure else nullcontext():
-        QualificationRun(ROOT, tmp_path, "protected").phase(
-            "protected-transport",
-            [sys.executable, fixture],
-            environment={
-                "INSPECTION_CONTROL": control,
-                "SENTINEL": sentinel,
-                "KUNA_ACCESS_RESULTS": str(output),
-                "KUNA_BINARY": fixture,
-                "NGINX_BINARY": fixture,
-            },
-        )
-
-    (result_path,) = output.glob("*.json")
-    result = result_path.read_text()
-    phase_log = (tmp_path / "protected-transport.log").read_text()
-    assert sentinel not in result and sentinel not in phase_log
-    if failure:
-        assert failure in phase_log
-    else:
-        measured = json.loads(result)["measurements"]
-        assert measured and "capture" not in measured
-
-
-def test_failed_command_keeps_credentials_out_of_console_logs_and_evidence(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    sentinel = "synthetic-test-password"
-    evidence = tmp_path / "protected-client"
-
-    def exercise(qualification: QualificationRun) -> None:
-        qualification.phase(
-            "protected-client",
-            [sys.executable, str(ROOT / "tests/fixtures/protected_command_failure.py")],
-            evidence=evidence,
-            environment={"SENTINEL": sentinel, "SCCACHE_BINARY": "/fixture/sccache"},
-        )
-
-    with (
-        patch.object(QualificationRun, "execute", exercise),
-        patch("kuna_tooling.cli.platform.system", return_value="Linux"),
-        patch("kuna_tooling.cli.platform.machine", return_value="x86_64"),
-    ):
-        assert main(["qualify", "protected", "--output", str(tmp_path)]) == 1
-    out, err = capsys.readouterr()
-    assert sentinel not in out + err
-    assert json.loads((tmp_path / "summary.json").read_text())["status"] == "failed"
-    assert "compile exited with status 7" in (tmp_path / "protected-client.log").read_text()
-    for name in ("results.json", "compile.log"):
-        assert "REDACTED" in (evidence / name).read_text()
-    for path in tmp_path.rglob("*"):
-        if path.is_file():
-            assert sentinel.encode() not in path.read_bytes(), path

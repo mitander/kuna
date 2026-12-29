@@ -80,7 +80,7 @@ def require_gateway_refusal() -> dict[str, str]:
 
 
 def require_start_refusal(
-    name: str, state: dict[str, str], *, previous: str, uid: int, expected_message: str
+    name: str, state: dict[str, str], *, previous: str, uid: int, message_expected: str
 ) -> str:
     """An unrelated failure or an old journal entry cannot prove the pre-start check ran."""
     invocation = state["InvocationID"]
@@ -95,7 +95,7 @@ def require_start_refusal(
     filters = (f"_SYSTEMD_INVOCATION_ID={invocation}", f"_SYSTEMD_UNIT={name}", f"_UID={uid}")
     messages = command(["journalctl", "-b", "--no-pager", "-o", "cat", *filters])
     access.require(
-        expected_message.encode() in messages.splitlines(),
+        message_expected.encode() in messages.splitlines(),
         f"{name} did not report the expected pre-start refusal",
     )
     return invocation
@@ -586,7 +586,7 @@ class InstalledTrial:
             verifier,
             previous=previous,
             uid=pwd.getpwnam("kunaproxy").pw_uid,
-            expected_message="verifier endpoint occupied",
+            message_expected="verifier endpoint occupied",
         )
         access.require(
             unit_state(BACKEND)["ActiveState"] == "active"
@@ -615,25 +615,25 @@ class InstalledTrial:
         self.observations["empty_store_restart"] = True
 
     def rotate_operator(self) -> None:
-        old_credential = self.credentials["operator"]
+        credential_old = self.credentials["operator"]
         stop(UNITS[:2])
         access.require(
             not os.path.lexists(INSTANCE / "verifier/check.sock"), "verifier socket retained"
         )
         line = self.new_password("operator")
         (INSTANCE / "operators.htpasswd").write_text(line)
-        new_credential = self.credentials["operator"]
+        credential_new = self.credentials["operator"]
         self.start()  # nginx pre-start validates the exact configuration.
 
         try:
-            self.credentials["operator"] = old_credential
-            old_status, _ = self.request("GET", "/_inspect", role="operator", operator=True)
-            access.require(old_status == 401, "rotated operator credential still works")
+            self.credentials["operator"] = credential_old
+            status_old, _ = self.request("GET", "/_inspect", role="operator", operator=True)
+            access.require(status_old == 401, "rotated operator credential still works")
         finally:
-            self.credentials["operator"] = new_credential
+            self.credentials["operator"] = credential_new
         self.ready()
         self.check_value()
-        self.observations["operator_rotation"] = {"old_status": old_status, "new_status": 200}
+        self.observations["operator_rotation"] = {"old_status": status_old, "new_status": 200}
 
     def check_access(self) -> None:
         self.start()
@@ -655,9 +655,9 @@ class InstalledTrial:
         access.require(len({backend, proxy, verifier}) == 3, "service PIDs overlap")
         backend_uid, proxy_uid, verifier_uid = map(access.effective_uid, (backend, proxy, verifier))
         access.require(backend_uid == pwd.getpwnam("kuna").pw_uid, "wrong backend identity")
-        expected_uid = pwd.getpwnam("kunaproxy").pw_uid
-        access.require(proxy_uid == expected_uid, "wrong proxy identity")
-        access.require(verifier_uid == expected_uid, "wrong verifier identity")
+        uid_expected = pwd.getpwnam("kunaproxy").pw_uid
+        access.require(proxy_uid == uid_expected, "wrong proxy identity")
+        access.require(verifier_uid == uid_expected, "wrong verifier identity")
         access.check_verifier(endpoint, verifier)
         backend_listeners = access.tcp_listeners(backend)
         proxy_listeners = access.tcp_listeners(proxy)
@@ -677,7 +677,7 @@ class InstalledTrial:
     def check_running_binary(self, pid: int, release: Path) -> list[str]:
         process = Path(f"/proc/{pid}")
         arguments = (process / "cmdline").read_bytes().rstrip(b"\x00").decode().split("\x00")
-        expected_arguments = [
+        arguments_expected = [
             str(CURRENT / "bin/kuna"),
             str(STORE),
             "--unix-socket",
@@ -691,7 +691,7 @@ class InstalledTrial:
             "--core-pool-bytes-max",
             str(CORE_POOL_BYTES_MAX),
         ]
-        access.require(arguments == expected_arguments, "running service arguments differ")
+        access.require(arguments == arguments_expected, "running service arguments differ")
         access.require(
             digest(process / "exe") == self.observations["binary_sha256"],
             "running service is not the installed binary",

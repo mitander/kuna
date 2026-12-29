@@ -8,7 +8,7 @@ import test_installed_boot as boot
 import test_installed_package as installed
 
 
-def test_same_boot_cannot_begin_observation(
+def test_boot_observation_requires_a_new_kernel_boot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(boot, "STATE", tmp_path)
@@ -21,7 +21,7 @@ def test_same_boot_cannot_begin_observation(
     assert not (tmp_path / "boot-observed.json").exists()
 
 
-def test_access_entries_cannot_hide_default_acl() -> None:
+def test_runtime_acl_check_rejects_default_acl_despite_valid_access_entries() -> None:
     directory = b"user::rwx\ngroup::r-x\nother::---\n"
     default = directory
 
@@ -39,7 +39,9 @@ def test_access_entries_cannot_hide_default_acl() -> None:
         boot.check_runtime_acls()
 
 
-@pytest.mark.parametrize(("boot_id", "inode"), [("new", 11), ("old", 10)])
+@pytest.mark.parametrize(
+    ("boot_id", "inode"), [("new", 11), ("old", 10)], ids=["changed-inode", "changed-boot"]
+)
 def test_conflict_requires_original_inode_and_boot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boot_id: str, inode: int
 ) -> None:

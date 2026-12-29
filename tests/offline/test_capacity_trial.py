@@ -13,8 +13,8 @@ from typing import TypeVar
 from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
-from kuna_tooling.benchmark.capacity import fixture, steady, trial
-from kuna_tooling.benchmark.capacity.evidence import (
+from kuna_tooling.capacity import operations, steady, trial
+from kuna_tooling.capacity.evidence import (
     check_plan,
     check_resources,
     check_round,
@@ -22,12 +22,12 @@ from kuna_tooling.benchmark.capacity.evidence import (
     check_steady_cpu,
     check_windows,
 )
-from kuna_tooling.benchmark.capacity.records import Operation, Pressure, Value, Work, Workload
+from kuna_tooling.capacity.records import Operation, Pressure, Value, Work, Workload
 from kuna_tooling.evidence_json import object_record, records
 from kuna_tooling.http_wire import ResponseObservation
 
 
-def test_entry_plan_requires_the_declared_keys_versions_sizes_and_lengths() -> None:
+def test_entry_plan_requires_exact_keys_versions_sizes_and_counts() -> None:
     seed, plan, retained = trial.workload("entry")
     method, first = plan[0]
     for wrong in (
@@ -48,12 +48,12 @@ def test_entry_plan_requires_the_declared_keys_versions_sizes_and_lengths() -> N
             check_plan("entry", incomplete)
 
 
-def test_invalid_second_plan_stops_before_any_consumer_call(tmp_path: Path) -> None:
+def test_trial_validates_both_plans_before_issuing_requests(tmp_path: Path) -> None:
     seed, plan, retained = trial.workload("entry")
     plans = [trial.workload("byte"), (seed, plan[:-1], retained)]
     with (
         patch.object(trial, "workload", side_effect=plans),
-        patch.object(fixture.Window, "operation") as operation,
+        patch.object(operations.Window, "operation") as operation,
         pytest.raises(ValueError, match="wrong workload lengths"),
     ):
         trial.capacity(tmp_path)
@@ -61,7 +61,7 @@ def test_invalid_second_plan_stops_before_any_consumer_call(tmp_path: Path) -> N
     assert not (tmp_path / "capacity-completed.json").exists()
 
 
-def test_declared_windows_and_saved_schedule(tmp_path: Path) -> None:
+def test_saved_workload_preserves_window_schedule_and_versions(tmp_path: Path) -> None:
     plans: dict[Pressure, Workload] = {
         "byte": trial.workload("byte"),
         "entry": trial.workload("entry"),
@@ -99,7 +99,7 @@ def test_declared_windows_and_saved_schedule(tmp_path: Path) -> None:
     assert (tiny["body_bytes"], tiny["version"]) == (4, 2)
 
 
-def test_all_six_retired_windows_are_required() -> None:
+def test_trial_requires_all_six_retired_windows() -> None:
     windows: list[tuple[int, Pressure]] = [
         (0, "byte"),
         (0, "entry"),
@@ -133,24 +133,24 @@ def round_sample(*, kuna: int = 14, verifier: int = 14) -> dict[str, object]:
     }
 
 
-def test_steady_cpu_budget_counts_only_time_since_the_window_started() -> None:
-    check_steady_cpu(937, baseline_seconds=37)
-    for total in (937.01, 36.99):
+def test_cpu_budget_excludes_usage_before_window_start() -> None:
+    check_steady_cpu(937, cpu_seconds_initial=37)
+    for cpu_seconds_total in (937.01, 36.99):
         with pytest.raises(ValueError, match="steady CPU breach"):
-            check_steady_cpu(total, baseline_seconds=37)
+            check_steady_cpu(cpu_seconds_total, cpu_seconds_initial=37)
 
 
-def test_cpu_breach_stops_sampling_before_inventory() -> None:
+def test_cpu_budget_breach_stops_sampling_before_inventory() -> None:
     with (
         patch.object(trial, "resources", return_value={"cpu": 938}),
         patch.object(trial, "inventory") as inventory,
         pytest.raises(ValueError, match="steady CPU breach"),
     ):
-        trial.sample(Mock(), Mock(), "entry", scheduled_at_seconds=13, initial_cpu_seconds=37)
+        trial.sample(Mock(), Mock(), "entry", scheduled_at_seconds=13, cpu_seconds_initial=37)
     inventory.assert_not_called()
 
 
-def test_service_identity_and_combined_limits_include_the_verifier() -> None:
+def test_service_limits_and_process_identity_include_verifier() -> None:
     row = round_sample()
     processes = object_record(row["processes"])
     verifier = object_record(processes["verifier"])
@@ -172,7 +172,7 @@ def test_service_identity_and_combined_limits_include_the_verifier() -> None:
         check_resources({**row, "cpu": 28})
 
 
-def test_headroom_requires_both_space_and_inodes_at_each_floor() -> None:
+def test_headroom_requires_free_space_and_inodes() -> None:
     for population, free_bytes, inodes in ((True, 2304 * 2**20, 2000), (False, 1280 * 2**20, 1000)):
         row = {**round_sample(), "free_bytes": free_bytes, "free_inodes": inodes}
         check_resources(row, population=population)
@@ -206,16 +206,20 @@ class ManualClock:
 @pytest.mark.parametrize(
     ("changes", "remaining_bytes", "reply_seconds", "failure"),
     [
-        ({}, 0, 0.5, None),
-        ({}, 0, 1, "readiness budget"),
-        ({"readiness": "degraded"}, 0, 0.95, "readiness budget"),
-        ({"data_admission_open": False}, 0, 0.95, "readiness budget"),
-        ({"data_admission_open": 1}, 0, 0.95, "readiness budget"),
-        ({"process_id": 24681}, 0, 0.5, "wrong protected inspection"),
-        ({}, 1, 0.5, "incomplete operator response"),
+        pytest.param({}, 0, 0.5, None, id="ready"),
+        pytest.param({}, 0, 1, "readiness budget", id="deadline-expired"),
+        pytest.param({"readiness": "degraded"}, 0, 0.95, "readiness budget", id="degraded"),
+        pytest.param(
+            {"data_admission_open": False}, 0, 0.95, "readiness budget", id="admission-closed"
+        ),
+        pytest.param(
+            {"data_admission_open": 1}, 0, 0.95, "readiness budget", id="invalid-admission-type"
+        ),
+        pytest.param({"process_id": 24681}, 0, 0.5, "wrong protected inspection", id="wrong-pid"),
+        pytest.param({}, 1, 0.5, "incomplete operator response", id="truncated-response"),
     ],
 )
-def test_restart_times_complete_owned_readiness_from_launch(
+def test_restart_requires_owned_readiness_by_launch_deadline(
     changes: dict[str, object], remaining_bytes: int, reply_seconds: float, failure: str | None
 ) -> None:
     clock = ManualClock()
@@ -243,13 +247,16 @@ def test_restart_times_complete_owned_readiness_from_launch(
         return json.dumps({**ready, **changes}).encode()
 
     response.read.side_effect = reply
-    with patch.object(fixture, "time", clock), patch.object(fixture, "bounded_connection") as bound:
+    with (
+        patch.object(operations, "time", clock),
+        patch.object(operations, "bounded_connection") as bound,
+    ):
         bound.return_value.__enter__.return_value = connection
         if failure is None:
-            assert fixture.restart_seconds(daemon, route) == pytest.approx(29.55)
+            assert operations.restart_seconds(daemon, route) == pytest.approx(29.55)
         else:
             with pytest.raises((TimeoutError, ValueError), match=failure):
-                fixture.restart_seconds(daemon, route)
+                operations.restart_seconds(daemon, route)
     assert route.connection.call_args_list == [call(operator=True)] * 2
     assert bound.call_args_list == [
         call(route.connection.return_value, 2),
@@ -322,7 +329,7 @@ class _SteadyWindow:
         self.record: dict[str, object] = {}
         self.starts: list[tuple[float, float]] = []
         self.failures: tuple[int, ...] = ()
-        self.consumer = fixture.Window(Mock(), "steady", 1000, [])
+        self.consumer = operations.Window(Mock(), "steady", 1000, [])
         self.returned: dict[float, Operation] = {}
         self.rounds: list[tuple[Pressure, float, float]] = []
         self.replacements: list[tuple[str, float]] = []
@@ -352,8 +359,8 @@ class _SteadyWindow:
         workers = [observation or ImmediateWorkers(), data or ImmediateWorkers()]
         with (
             patch.object(steady, "time", self.clock),
-            patch.object(fixture, "time", self.clock),
-            patch.object(fixture, "request_with_deadline", self.request),
+            patch.object(operations, "time", self.clock),
+            patch.object(operations, "request_with_deadline", self.request),
             patch.object(steady, "ThreadPoolExecutor", side_effect=workers),
         ):
             return steady.steady(self, self, self.pressure, self.plan, self.record)
@@ -362,10 +369,10 @@ class _SteadyWindow:
         return round_sample()
 
     def sample(
-        self, pressure: Pressure, scheduled_at_seconds: float, initial_cpu_seconds: float
+        self, pressure: Pressure, scheduled_at_seconds: float, cpu_seconds_initial: float
     ) -> dict[str, object]:
         assert self.clock.now == scheduled_at_seconds
-        self.rounds.append((pressure, scheduled_at_seconds, initial_cpu_seconds))
+        self.rounds.append((pressure, scheduled_at_seconds, cpu_seconds_initial))
         return round_sample()
 
     def observe_replacement_offer(self, key: str, deadline_at_seconds: float) -> None:
@@ -376,7 +383,7 @@ class _SteadyWindow:
         self.quiet_deadline_at_seconds = deadline_at_seconds
 
 
-def test_observer_and_consumer_share_slots_not_fresh_deadlines() -> None:
+def test_window_keeps_original_deadlines_when_observation_delays_requests() -> None:
     window = _SteadyWindow()
     results = window.run()
     assert [(row["method"], row["key"], row["version"]) for row in results] == [
@@ -396,24 +403,24 @@ def test_observer_and_consumer_share_slots_not_fresh_deadlines() -> None:
     assert window.quiet_deadline_at_seconds == 614.625
 
 
-def test_service_p99_uses_the_fourth_slowest_put_and_eighth_slowest_get() -> None:
+def test_service_p99_uses_fourth_slowest_put_and_eighth_slowest_get() -> None:
     window = _SteadyWindow()
     results = window.run()
     with pytest.raises(ValueError, match="missing required work"):
         check_service(window.plan, [])
-    for method, rank, limit_ms in (("PUT", 4, 2000), ("GET", 8, 4000)):
+    for method, rank, p99_ms_max in (("PUT", 4, 2000), ("GET", 8, 4000)):
         boundary, *slower = [row for row in results if row["method"] == method][:rank]
         for row in slower:
             row["elapsed_ms"] = 5000
-        boundary["elapsed_ms"] = limit_ms
+        boundary["elapsed_ms"] = p99_ms_max
         check_service(window.plan, results)
         boundary["elapsed_ms"] += 1
         with pytest.raises(ValueError, match=f"{method} inventory or latency"):
             check_service(window.plan, results)
-        boundary["elapsed_ms"] = limit_ms
+        boundary["elapsed_ms"] = p99_ms_max
 
 
-def test_missing_or_below_floor_sample_fails_the_running_window() -> None:
+def test_window_stops_on_missing_or_below_floor_sample() -> None:
     for row, reason in (
         ({}, "expected JSON"),
         ({**round_sample(), "live_entries": 243}, "insufficient steady occupancy"),
@@ -428,7 +435,7 @@ def test_missing_or_below_floor_sample_fails_the_running_window() -> None:
         assert window.quiet_deadline_at_seconds is None
 
 
-def test_final_cpu_sample_can_fail_after_all_rounds_pass() -> None:
+def test_window_checks_cpu_budget_after_last_round() -> None:
     window = _SteadyWindow()
     samples = [round_sample(), round_sample(kuna=900, verifier=29)]
     with (
@@ -440,7 +447,7 @@ def test_final_cpu_sample_can_fail_after_all_rounds_pass() -> None:
     assert window.quiet_deadline_at_seconds is None
 
 
-def test_rising_total_cpu_cannot_hide_a_verifier_regression_between_rounds() -> None:
+def test_cpu_sampling_rejects_verifier_counter_regression() -> None:
     window = _SteadyWindow()
     # All counters start at 14. Only comparison with the previous round catches 15 → 14.
     samples = [round_sample(verifier=15), *(round_sample(kuna=16) for _ in range(199))]
@@ -452,7 +459,7 @@ def test_rising_total_cpu_cannot_hide_a_verifier_regression_between_rounds() -> 
     assert sample.call_count == 2
 
 
-def test_late_replacement_observation_cannot_move_the_offer() -> None:
+def test_window_rejects_late_replacement_without_shifting_offer() -> None:
     window = _SteadyWindow("byte", replacement_delay_seconds=0.5)
     with pytest.raises(ValueError, match="missed offer 3"):
         window.run()
@@ -465,13 +472,19 @@ def test_late_replacement_observation_cannot_move_the_offer() -> None:
 @pytest.mark.parametrize(
     ("release_first", "failures", "submitted", "error"),
     [
-        (False, (), [0, 0.5, 1, 1.625, None], "missed offer 4"),
-        (True, (), [0, 0.5, 1, 1.625, 2, None], "missed offer 5"),
-        (False, (1,), [0, 0.5, 1, 1.625, None], "missed offer 4"),
-        (True, (0, 1), [0, 0.5, 1, 1.625], "required operation 0 failed"),
+        pytest.param(False, (), [0, 0.5, 1, 1.625, None], "missed offer 4", id="all-workers-busy"),
+        pytest.param(
+            True, (), [0, 0.5, 1, 1.625, 2, None], "missed offer 5", id="one-worker-released"
+        ),
+        pytest.param(
+            False, (1,), [0, 0.5, 1, 1.625, None], "missed offer 4", id="miss-before-worker-error"
+        ),
+        pytest.param(
+            True, (0, 1), [0, 0.5, 1, 1.625], "required operation 0 failed", id="two-worker-errors"
+        ),
     ],
 )
-def test_four_busy_workers_retain_every_outcome_and_the_initiating_failure(
+def test_window_preserves_worker_outcomes_and_first_failure_at_capacity(
     release_first: bool, failures: tuple[int, ...], submitted: list[float | None], error: str
 ) -> None:
     data = HeldWorkers()
@@ -504,7 +517,7 @@ def test_four_busy_workers_retain_every_outcome_and_the_initiating_failure(
 
 
 @pytest.mark.parametrize("fail_put", [False, True], ids=["created", "worker-exception"])
-def test_failed_worker_start_keeps_the_queued_put_after_retirement(fail_put: bool) -> None:
+def test_window_keeps_queued_put_outcome_when_worker_start_fails(fail_put: bool) -> None:
     window = _SteadyWindow()
     release = threading.Event()
     threads: list[threading.Thread] = []
@@ -548,8 +561,8 @@ def test_failed_worker_start_keeps_the_queued_put_after_retirement(fail_put: boo
     assert window.quiet_deadline_at_seconds is None
 
 
-@pytest.mark.parametrize("interrupt_observer", [False, True])
-def test_interrupt_after_thread_start_retires_each_executor(interrupt_observer: bool) -> None:
+@pytest.mark.parametrize("interrupt_observer", [False, True], ids=["consumer", "observer"])
+def test_window_joins_threads_on_start_interrupt(interrupt_observer: bool) -> None:
     window = _SteadyWindow()
     start_thread = threading.Thread.start
     started: list[threading.Thread] = []
@@ -584,7 +597,7 @@ def test_interrupt_after_thread_start_retires_each_executor(interrupt_observer: 
             thread.join(timeout=2)
 
 
-def test_alarm_at_shutdown_entry_cannot_skip_a_held_observation() -> None:
+def test_window_finishes_pending_observation_before_delivering_alarm() -> None:
     window = _SteadyWindow()
     sampling, release, finished = threading.Event(), threading.Event(), threading.Event()
     pool = ThreadPoolExecutor(1)

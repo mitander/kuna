@@ -27,9 +27,7 @@ def _setup(root: Path, source: Path, *, fail_apt: str = "") -> subprocess.Comple
 
 
 @pytest.mark.parametrize("failure", ["update", "download"])
-def test_index_refresh_is_private_and_failures_stop_provisioning(
-    tmp_path: Path, failure: str
-) -> None:
+def test_provisioning_isolates_apt_and_stops_on_failure(tmp_path: Path, failure: str) -> None:
     (tmp_path / "mkdir").symlink_to("/bin/mkdir")
     apt = tmp_path / "apt-get"
     apt.write_text(
@@ -57,7 +55,7 @@ def test_index_refresh_is_private_and_failures_stop_provisioning(
     }
 
 
-def test_invalid_sources_fail_before_creating_the_tool_root(tmp_path: Path) -> None:
+def test_provisioning_rejects_invalid_sources_before_creating_tools(tmp_path: Path) -> None:
     tools = tmp_path / "tools"
     (tmp_path / "mkdir").symlink_to("/bin/mkdir")
     unsafe = tmp_path / 'source"; injected'
@@ -70,8 +68,8 @@ def test_invalid_sources_fail_before_creating_the_tool_root(tmp_path: Path) -> N
         assert not tools.exists()
 
 
-@pytest.mark.parametrize("problem", [*_TOOLS, "OpenSSL 3"])
-def test_tool_failure_prevents_test_execution(problem: str) -> None:
+@pytest.mark.parametrize("problem", [*_TOOLS, pytest.param("OpenSSL 3", id="openssl-version")])
+def test_transport_requires_working_tools_before_running_cases(problem: str) -> None:
     version = subprocess.CompletedProcess([], 0, "OpenSSL 1.1.1\n")
     available = {name: path for name, path in _TOOLS.items() if name != problem}
     with (
@@ -83,7 +81,7 @@ def test_tool_failure_prevents_test_execution(problem: str) -> None:
         main()
 
 
-_CONTROL = "test_upstream_headers_keepalive_and_lost_reply_are_not_retried"
+_CONTROL = "test_proxy_strips_credentials_and_never_retries_a_lost_reply"
 _CONTROL_ID = f"test_protected_access.ProtectedAccessTests.{_CONTROL}"
 _MISSING = f"missing: {_CONTROL_ID}"
 _UNEXPECTED = "unexpected: test_protected_access.ProtectedAccessTests.test_extra"
@@ -92,17 +90,21 @@ _UNEXPECTED = "unexpected: test_protected_access.ProtectedAccessTests.test_extra
 @pytest.mark.parametrize(
     ("state", "selection", "mismatches"),
     [
-        ("passed", [_CONTROL], []),
-        ("missing", [], [_MISSING]),
-        ("added", [_CONTROL, "test_extra"], [_UNEXPECTED]),
-        ("duplicate", [_CONTROL, _CONTROL], [f"duplicate: {_CONTROL_ID}"]),
-        ("substituted", [_CONTROL], [_MISSING, "unexpected: unrelated.case"]),
-        ("skipped", [_CONTROL], [_MISSING]),
-        ("failed", [_CONTROL], [_MISSING]),
-        ("retirement-failed", [_CONTROL], [_MISSING]),
+        pytest.param("passed", [_CONTROL], [], id="complete"),
+        pytest.param("missing", [], [_MISSING], id="missing-case"),
+        pytest.param("added", [_CONTROL, "test_extra"], [_UNEXPECTED], id="extra-case"),
+        pytest.param(
+            "duplicate", [_CONTROL, _CONTROL], [f"duplicate: {_CONTROL_ID}"], id="duplicate-case"
+        ),
+        pytest.param(
+            "substituted", [_CONTROL], [_MISSING, "unexpected: unrelated.case"], id="wrong-identity"
+        ),
+        pytest.param("skipped", [_CONTROL], [_MISSING], id="skipped-case"),
+        pytest.param("failed", [_CONTROL], [_MISSING], id="failed-case"),
+        pytest.param("retirement-failed", [_CONTROL], [_MISSING], id="failed-retirement"),
     ],
 )
-def test_only_the_complete_successful_inventory_qualifies(
+def test_transport_requires_every_case_to_pass_exactly_once(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     state: str,

@@ -14,20 +14,20 @@ from kuna_tooling.evidence_json import digest, require
 
 # The live runner checks successful cases against this inventory, never against discovery.
 TRANSPORT_CASES = (
-    "test_complete_bytes_roles_routes_framing_and_replacement",
+    "test_gateway_enforces_roles_and_preserves_complete_replacements",
     "test_upload_completes_while_another_decision_is_held",
-    "test_auth_capacity_disconnect_timeout_and_operator_reservation",
+    "test_auth_keeps_cache_slots_on_disconnect_and_reserves_operator_slot",
     "test_verifier_loss_fails_closed_before_backend_access",
-    "test_proxy_body_limit_with_independent_upstream_byte_count",
-    "test_upstream_headers_keepalive_and_lost_reply_are_not_retried",
-    "test_absent_stalled_and_incomplete_upstream_have_distinct_outcomes",
+    "test_proxy_limits_upload_bytes_reaching_upstream",
+    "test_proxy_strips_credentials_and_never_retries_a_lost_reply",
+    "test_proxy_distinguishes_unavailable_stalled_and_truncated_upstreams",
     "test_partial_downstream_upload_streams_and_cleans_up_without_traffic",
-    "test_downstream_closure_and_stalled_response_body",
+    "test_proxy_closes_responses_and_cancels_stalled_bodies",
     "test_downstream_disconnect_closes_upstream",
-    "test_interrupted_upload_and_lost_publication_reply_preserve_physical_truth",
-    "test_tls_trust_operator_paging_and_credential_stripping",
-    "test_saturated_operator_authentication_and_healthy_reuse",
-    "test_explicit_response_closure_on_both_listeners",
+    "test_put_survives_reply_loss_but_not_upload_interruption",
+    "test_gateway_requires_tls_and_restricts_inspection_to_operators",
+    "test_operator_access_remains_authenticated_during_data_saturation",
+    "test_listeners_close_connections_after_each_response",
     "test_stalled_upstream_writes_close_without_consuming_the_full_body",
     "test_rotation_rejects_previous_credentials_at_the_same_endpoints",
 )
@@ -42,10 +42,10 @@ def verify_assembled_data(
     File readers remain bounded because subprocess observations are still inputs.
     """
     suite = summary["suite"]
-    expected_phase_names = _expected_phase_names(suite)
+    phase_names_expected = _expected_phase_names(suite)
 
     files = EvidenceFiles(artifacts)
-    binary_sha256 = verify_run_files(files, source_root, summary, expected_phase_names)
+    binary_sha256 = verify_run_files(files, source_root, summary, phase_names_expected)
     source_manifest_sha256 = digest(summary["source_manifest_sha256"])
 
     if suite == "client":

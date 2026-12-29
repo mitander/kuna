@@ -1,4 +1,4 @@
-"""Challenge live capacity byte observations without sockets."""
+"""Check request bytes, batch retirement and recovered values without sockets."""
 
 import hashlib
 import http.client
@@ -12,11 +12,11 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
-from kuna_tooling.benchmark.capacity import fixture
-from kuna_tooling.benchmark.capacity.evidence import check_body_digests, check_operations
-from kuna_tooling.benchmark.capacity.fixture import Window
-from kuna_tooling.benchmark.capacity.records import Value, Work
-from kuna_tooling.benchmark.capacity.trial import exercise_recovered_store
+from kuna_tooling.capacity import operations
+from kuna_tooling.capacity.evidence import check_body_digests, check_operations
+from kuna_tooling.capacity.operations import Window
+from kuna_tooling.capacity.records import Value, Work
+from kuna_tooling.capacity.trial import exercise_recovered_store
 from kuna_tooling.http_wire import ResponseObservation, request_connection
 from kuna_tooling.protected_access import ProtectedNginx
 
@@ -25,13 +25,13 @@ def wire_response(status: int, body: bytes = b"") -> ResponseObservation:
     return ResponseObservation(status, len(body), hashlib.sha256(body).digest())
 
 
-@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGALRM])
-def test_interrupt_between_restores_cannot_leak_a_handler(signum: signal.Signals) -> None:
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGALRM], ids=["SIGINT", "SIGALRM"])
+def test_signal_handlers_survive_interruption_during_restore(signum: signal.Signals) -> None:
     alarm = Mock(side_effect=KeyboardInterrupt("alarm"))
     interrupt = Mock(side_effect=KeyboardInterrupt("interrupt"))
     set_handler = signal.signal
-    previous_alarm = set_handler(signal.SIGALRM, alarm)
-    previous_interrupt = set_handler(signal.SIGINT, interrupt)
+    alarm_previous = set_handler(signal.SIGALRM, alarm)
+    interrupt_previous = set_handler(signal.SIGINT, interrupt)
     fired = False
 
     def signal_during_restore(number: int, handler: Callable[..., object]) -> object:
@@ -48,23 +48,23 @@ def test_interrupt_between_restores_cannot_leak_a_handler(signum: signal.Signals
         with (
             patch.object(signal, "signal", signal_during_restore),
             pytest.raises(KeyboardInterrupt, match=expected),
-            fixture.capacity_interrupt_checkpoints(),
+            operations.capacity_interrupt_checkpoints(),
         ):
             pass
         assert signal.getsignal(signal.SIGALRM) is alarm
         assert signal.getsignal(signal.SIGINT) is interrupt
     finally:
-        set_handler(signal.SIGALRM, previous_alarm)
-        set_handler(signal.SIGINT, previous_interrupt)
+        set_handler(signal.SIGALRM, alarm_previous)
+        set_handler(signal.SIGINT, interrupt_previous)
 
 
-def test_split_put_keeps_the_507_distinction_without_saving_the_body() -> None:
+def test_split_put_distinguishes_507_rejection_from_storage_failure() -> None:
     for body, outcome in ((b"upload rejected\n", "rejection"), (b"storage failed\n", "error")):
         record: dict[str, object] = {}
         response = Mock(status=507, length=0)
         response.read.return_value = body
         with pytest.raises(ValueError, match="multi-victim PUT failed"):
-            fixture.check_split_put(response, "key", record)
+            operations.check_split_put(response, "key", record)
         assert record["split_put"] == {
             "method": "PUT",
             "key": "key",
@@ -75,7 +75,7 @@ def test_split_put_keeps_the_507_distinction_without_saving_the_body() -> None:
         }
 
 
-def test_truncated_response_cannot_pass_even_if_expected_bytes_arrived() -> None:
+def test_request_rejects_body_shorter_than_content_length() -> None:
     sock = Mock()
     sock.makefile.return_value = io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc")
     response = http.client.HTTPResponse(sock)
@@ -104,7 +104,7 @@ def test_request_counts_and_hashes_streamed_bytes() -> None:
 
 @pytest.fixture
 def wire() -> Iterator[Mock]:
-    with patch.object(fixture, "request_with_deadline") as transport:
+    with patch.object(operations, "request_with_deadline") as transport:
         yield transport
 
 
@@ -115,7 +115,7 @@ def window() -> Window:
     return Window(proxy, "trial", time.monotonic() + 5, [])
 
 
-def test_planned_version_and_role_and_independent_digest_checks(window: Window, wire: Mock) -> None:
+def test_batch_matches_roles_and_body_digests_to_plan(window: Window, wire: Mock) -> None:
     value = Value(7, 4, version=2)
     key = hashlib.sha256(b"standalone-v1/7").hexdigest()
     path = f"/rust-ci/v1/b/a/2/{key}"
@@ -142,7 +142,7 @@ def test_planned_version_and_role_and_independent_digest_checks(window: Window, 
         check_body_digests(plan, [{**put, "request_sha256": stale}, get])
 
 
-def test_sixteen_reads_of_one_retained_object_do_not_qualify(window: Window, wire: Mock) -> None:
+def test_retention_rejects_repeated_reads_of_one_key(window: Window, wire: Mock) -> None:
     # Only the keys distinguish these reads, not their versions or lengths.
     plan: list[Work] = [("GET", Value(i, 4)) for i in range(16)]
     wire.return_value = wire_response(200, plan[0][1].payload())
@@ -152,7 +152,7 @@ def test_sixteen_reads_of_one_retained_object_do_not_qualify(window: Window, wir
         check_operations(plan, [row] * 16)
 
 
-def test_failed_batch_retains_the_wire_outcome(window: Window, wire: Mock) -> None:
+def test_batch_preserves_wire_outcomes_on_failure(window: Window, wire: Mock) -> None:
     value = Value(1, 4)
     for method, status, body, outcome in (
         ("GET", 200, b"", "error"),
@@ -179,9 +179,7 @@ def test_failed_batch_retains_the_wire_outcome(window: Window, wire: Mock) -> No
         assert row["response_sha256"] == hashlib.sha256(body).hexdigest()
 
 
-def test_batch_preserves_completed_siblings_of_a_raised_operation(
-    window: Window, wire: Mock
-) -> None:
+def test_batch_keeps_completed_results_when_an_operation_raises(window: Window, wire: Mock) -> None:
     first, middle, last = (Value(i, 4) for i in range(3))
     wire.side_effect = [wire_response(201), ValueError("middle operation"), wire_response(201)]
     with pytest.raises(ValueError, match="middle operation"):
@@ -192,7 +190,7 @@ def test_batch_preserves_completed_siblings_of_a_raised_operation(
     ]
 
 
-def test_interrupted_submission_keeps_returned_rows_after_retirement(
+def test_batch_keeps_results_after_interrupted_submission(
     window: Window, wire: Mock, request: pytest.FixtureRequest
 ) -> None:
     participants: set[threading.Thread] = set()
@@ -226,8 +224,10 @@ def test_interrupted_submission_keeps_returned_rows_after_retirement(
     assert participants and not any(thread.is_alive() for thread in participants)
 
 
-@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGALRM])
-def test_interrupt_during_worker_start(window: Window, wire: Mock, signum: signal.Signals) -> None:
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGALRM], ids=["SIGINT", "SIGALRM"])
+def test_batch_retires_workers_on_start_interrupt(
+    window: Window, wire: Mock, signum: signal.Signals
+) -> None:
     entered, release = threading.Event(), threading.Event()
     threads: list[threading.Thread] = []
     start = threading.Thread.start
@@ -321,10 +321,10 @@ def test_recovery_requires_settled_inventory_then_fresh_put_and_get(
         exercise_recovered_store(window, stored, by_key, fresh)
 
 
-def test_physical_store_requires_the_independently_expected_version(tmp_path: Path) -> None:
+def test_store_check_rejects_unexpected_object_versions(tmp_path: Path) -> None:
     value = Value(5, 32)
-    wrong_version = Value(5, 32, 1)
-    payload = wrong_version.payload()
+    value_other = Value(5, 32, 1)
+    payload = value_other.payload()
     (tmp_path / value.key).write_bytes(
         b"KUNA0001"
         + len(payload).to_bytes(8, "little")
@@ -332,5 +332,5 @@ def test_physical_store_requires_the_independently_expected_version(tmp_path: Pa
         + payload
     )
     with pytest.raises(RuntimeError, match="independently expected bytes"):
-        fixture.require_store(tmp_path, {value.key: value})
-    fixture.require_store(tmp_path, {wrong_version.key: wrong_version})
+        operations.require_store(tmp_path, {value.key: value})
+    operations.require_store(tmp_path, {value_other.key: value_other})

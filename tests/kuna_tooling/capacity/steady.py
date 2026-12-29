@@ -4,14 +4,14 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Protocol, TypedDict
 
-from kuna_tooling.benchmark.capacity.evidence import (
+from kuna_tooling.capacity.evidence import (
     check_resources,
     check_round,
     check_service,
     check_steady_cpu,
 )
-from kuna_tooling.benchmark.capacity.fixture import capacity_interrupt_checkpoints
-from kuna_tooling.benchmark.capacity.records import Operation, Pressure, Work
+from kuna_tooling.capacity.operations import capacity_interrupt_checkpoints
+from kuna_tooling.capacity.records import Operation, Pressure, Work
 from kuna_tooling.evidence_json import object_record, require
 
 OFFER_INTERVAL_SECONDS = 0.5
@@ -43,7 +43,7 @@ class SteadyObserver(Protocol):
     def resources(self) -> dict[str, object]: ...
 
     def sample(
-        self, pressure: Pressure, scheduled_at_seconds: float, initial_cpu_seconds: float
+        self, pressure: Pressure, scheduled_at_seconds: float, cpu_seconds_initial: float
     ) -> dict[str, object]: ...
 
     def observe_replacement_offer(self, key: str, deadline_at_seconds: float) -> None: ...
@@ -63,7 +63,7 @@ def steady(
     require(len(plan) == scheduled_operation_count, "missing required work")
     initial = observer.resources()
     before = object_record(record["before_population"]) if "before_population" in record else None
-    initial_cpu_seconds = check_resources(initial, previous=before)
+    cpu_seconds_initial = check_resources(initial, previous=before)
     window_started_at_seconds = time.monotonic()
 
     offers: list[_Offer] = []
@@ -75,13 +75,13 @@ def steady(
     def sample_round(
         sequence: int, scheduled_at_seconds: float, previous: dict[str, object]
     ) -> dict[str, object]:
-        row = observer.sample(pressure, scheduled_at_seconds, initial_cpu_seconds)
+        row = observer.sample(pressure, scheduled_at_seconds, cpu_seconds_initial)
         received_at_seconds = time.monotonic()
         require(
             scheduled_at_seconds <= received_at_seconds < scheduled_at_seconds + 3,
             "late round observation",
         )
-        check_round(row, pressure, initial_cpu_seconds, previous=previous)
+        check_round(row, pressure, cpu_seconds_initial, previous=previous)
         return {
             **row,
             "round": sequence // 6,
@@ -205,7 +205,7 @@ def steady(
         [row.get("round") for row in samples] == list(range(1, 201)), "missing round observations"
     )
     check_steady_cpu(
-        check_resources(final, previous=samples[-1]), baseline_seconds=initial_cpu_seconds
+        check_resources(final, previous=samples[-1]), cpu_seconds_initial=cpu_seconds_initial
     )
 
     check_service(plan, results)

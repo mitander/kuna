@@ -2,7 +2,7 @@
 
 import hashlib
 
-from kuna_tooling.benchmark.capacity.records import Operation, Pressure, Value, Work, Workload
+from kuna_tooling.capacity.records import Operation, Pressure, Value, Work, Workload
 from kuna_tooling.evidence_json import count, number, object_record, require
 
 
@@ -22,8 +22,8 @@ def check_resources(
     require(set(processes) == set(roles), "missing service process")
     prior = object_record(previous.get("processes")) if previous is not None else None
     pids: set[int] = set()
-    total_cpu_seconds = 0.0
-    total_rss_high_water_bytes = 0
+    cpu_seconds_total = 0.0
+    rss_high_water_bytes_total = 0
     for name in roles:
         process = object_record(processes[name])
         pid = count(process.get("pid"))
@@ -40,11 +40,11 @@ def check_resources(
             )
         rss_high_water_bytes = count(process.get("VmHWM_bytes"))
         require(cpu_seconds >= 0 and rss_high_water_bytes > 0, "invalid process sample")
-        total_cpu_seconds += cpu_seconds
-        total_rss_high_water_bytes += rss_high_water_bytes
+        cpu_seconds_total += cpu_seconds
+        rss_high_water_bytes_total += rss_high_water_bytes
 
     require(
-        total_cpu_seconds == number(row.get("cpu")) and total_rss_high_water_bytes <= 256 * 2**20,
+        cpu_seconds_total == number(row.get("cpu")) and rss_high_water_bytes_total <= 256 * 2**20,
         "wrong CPU total or RSS breach",
     )
     free_bytes_min = (2 if population else 1) * 2**30 + 256 * 2**20
@@ -54,12 +54,12 @@ def check_resources(
         and count(row.get("free_inodes")) >= free_inode_count_min,
         "insufficient filesystem headroom",
     )
-    return total_cpu_seconds
+    return cpu_seconds_total
 
 
-def check_steady_cpu(cpu_seconds: float, *, baseline_seconds: float) -> None:
+def check_steady_cpu(cpu_seconds: float, *, cpu_seconds_initial: float) -> None:
     # The ten-minute steady window permits 1.5 cores across all three service processes.
-    require(0 <= cpu_seconds - baseline_seconds <= 900, "steady CPU breach")
+    require(0 <= cpu_seconds - cpu_seconds_initial <= 900, "steady CPU breach")
 
 
 def check_occupancy(pressure: Pressure, live_entry_count: int, live_charge_bytes: int) -> None:
@@ -72,11 +72,13 @@ def check_occupancy(pressure: Pressure, live_entry_count: int, live_charge_bytes
 def check_round(
     row: dict[str, object],
     pressure: Pressure,
-    initial_cpu_seconds: float,
+    cpu_seconds_initial: float,
     *,
     previous: dict[str, object] | None = None,
 ) -> None:
-    check_steady_cpu(check_resources(row, previous=previous), baseline_seconds=initial_cpu_seconds)
+    check_steady_cpu(
+        check_resources(row, previous=previous), cpu_seconds_initial=cpu_seconds_initial
+    )
     check_occupancy(pressure, count(row.get("live_entries")), count(row.get("live_bytes")))
     require(0 <= number(row.get("operator_seconds")) <= 2, "late protected inspection")
 
@@ -123,9 +125,9 @@ def check_plan(pressure: Pressure, workload: Workload) -> None:
     )
     for sequence, (method, value) in enumerate(plan):
         turn, slot = divmod(sequence, 6)
-        expected_method, age_rounds, version = round_slots[slot]
+        method_expected, age_rounds, version = round_slots[slot]
         require(
-            method == expected_method and matches(value, turn - age_rounds, version),
+            method == method_expected and matches(value, turn - age_rounds, version),
             f"{pressure} steady offer {sequence}",
         )
 
@@ -158,12 +160,12 @@ def check_operations(plan: list[Work], results: list[Operation]) -> None:
 def check_service(plan: list[Work], results: list[Operation]) -> None:
     require(len(results) == len(plan) == 1200, "missing required work")
     check_operations(plan, results)
-    for method, expected_count, p99_ms_max in (("GET", 800, 4000), ("PUT", 400, 2000)):
+    for method, request_count_expected, p99_ms_max in (("GET", 800, 4000), ("PUT", 400, 2000)):
         latencies_ms = [result["elapsed_ms"] for result in results if result["method"] == method]
         require(
-            len(latencies_ms) == expected_count
+            len(latencies_ms) == request_count_expected
             and all(0 <= elapsed_ms <= 5000 for elapsed_ms in latencies_ms)
-            and sorted(latencies_ms)[99 * expected_count // 100] <= p99_ms_max,
+            and sorted(latencies_ms)[99 * request_count_expected // 100] <= p99_ms_max,
             f"{method} inventory or latency breach",
         )
 

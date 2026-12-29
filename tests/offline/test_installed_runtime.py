@@ -20,7 +20,7 @@ def service_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(os, "getegid", lambda: group.gr_gid)
 
 
-def test_root_backend_identity_is_never_accepted() -> None:
+def test_backend_rejects_root_identity() -> None:
     with (
         patch.object(check_runtime.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=0)),
         patch.object(os, "geteuid", return_value=0),

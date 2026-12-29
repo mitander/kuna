@@ -1,6 +1,6 @@
-"""Build the pinned parallel workload and observe its complete compiler outputs.
+"""Prepare the pinned ripgrep checkout, then build offline in a fresh target per build.
 
-Every build has a fresh target directory. `cached` selects sccache, not a cache hit.
+Preparation reports phases to the runner. `cached` selects sccache, not a cache hit.
 The executable's literal search result is checked here. Client evidence compares all output bytes
 with uncached references and independently specifies artifact counts, builds and cache outcomes.
 """
@@ -8,12 +8,91 @@ with uncached references and independently specifies artifact counts, builds and
 import hashlib
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
+from kuna_tooling.client.command import CommandResult
 from kuna_tooling.client.fixture import ClientFixture
-from kuna_tooling.client.records import BuildResult
 
 BUILD_JOBS = 4
+
+
+class _PreparationPhase(Protocol):
+    def __call__(
+        self,
+        name: str,
+        command: list[str],
+        *,
+        cwd: Path | None = None,
+        evidence: Path | None = None,
+        environment: dict[str, str] | None = None,
+    ) -> None: ...
+
+
+@dataclass(frozen=True)
+class PreparedRipgrep:
+    source_root: Path
+    environment: dict[str, str]
+
+
+def prepare_ripgrep(root: Path, artifacts: Path, phase: _PreparationPhase) -> PreparedRipgrep:
+    source_root = root / ".build/client-fixture"
+    if source_root.exists():
+        raise RuntimeError("client fixture already exists, use a fresh owned checkout")
+    environment = {"RUSTUP_TOOLCHAIN": "1.98.0", "CARGO_BUILD_JOBS": str(BUILD_JOBS)}
+    phase(
+        "client-clone",
+        [
+            "git",
+            "clone",
+            "--quiet",
+            "--depth",
+            "1",
+            "--branch",
+            "15.2.0",
+            "https://github.com/BurntSushi/ripgrep.git",
+            str(source_root),
+        ],
+    )
+    phase(
+        "client-identity",
+        [
+            "sh",
+            "-ec",
+            'test "$(git rev-parse HEAD)" = e89fff89ac9af12e8d4ce9d5fd07beb408ca730f; '
+            'printf "%s  Cargo.lock\\n" '
+            "7a7d39cda8a03930e578f1dbb724e055771901842eca239e03b01e19da946a64 | sha256sum --check",
+        ],
+        cwd=source_root,
+    )
+    phase(
+        "client-prepare",
+        ["bash", str(root / "tests/setup-client.sh")],
+        cwd=source_root,
+        evidence=artifacts,
+        environment=environment,
+    )
+    return PreparedRipgrep(
+        source_root,
+        {
+            **environment,
+            "SCCACHE_BINARY": str(
+                source_root
+                / ".cache-client-tools/sccache-v0.18.0-x86_64-unknown-linux-musl/sccache"
+            ),
+        },
+    )
+
+
+class _BuildResult(CommandResult, total=False):
+    binary_sha256: str
+    artifact_manifest: dict[str, str]
+    wrapper: str
+    username: str | None
+    read_only: bool
+    rustflags: str | None
+    stats: dict[str, object]
 
 
 def artifact_manifest(target: Path) -> dict[str, str]:
@@ -84,7 +163,7 @@ class RipgrepWorkload:
             environment=environment,
         )
 
-        result: BuildResult = {
+        result: _BuildResult = {
             **command_result,
             "binary_sha256": self.verify_binary(name),
             "artifact_manifest": artifact_manifest(target_root),

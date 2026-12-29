@@ -10,8 +10,13 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from subprocess import Popen
 from types import FrameType
+from typing import TypedDict
 
-from kuna_tooling.client.records import CommandResult
+
+class CommandResult(TypedDict):
+    argv: list[str]
+    exit_code: int
+    seconds: float
 
 
 @contextmanager

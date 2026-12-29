@@ -51,7 +51,7 @@ def write_json(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
-def store_snapshot(root: Path) -> StoreSnapshot:
+def store_snapshot(root: Path, *, settle_allocation: bool = False) -> StoreSnapshot:
     objects: dict[str, StoredObject] = {}
     probe: StoredObject | None = None
     allocated_file_bytes = 0
@@ -68,8 +68,8 @@ def store_snapshot(root: Path) -> StoreSnapshot:
             if len(envelope) != 48:
                 raise RuntimeError("store has a short envelope")
             envelope_magic = envelope[:8]
-            declared_body_bytes = int.from_bytes(envelope[8:16], "little")
-            expected_body_digest = envelope[16:]
+            body_bytes_declared = int.from_bytes(envelope[8:16], "little")
+            body_digest_expected = envelope[16:]
 
             body_digest = hashlib.sha256()
             body_bytes = 0
@@ -77,17 +77,22 @@ def store_snapshot(root: Path) -> StoreSnapshot:
                 body_bytes += len(chunk)
                 body_digest.update(chunk)
 
+            if settle_allocation:
+                # Delayed allocation can change st_blocks after a writer exits, even if the
+                # subsequent reader never changes a byte. Settle it before sampling the baseline.
+                os.fsync(source.fileno())
+
         if (
             envelope_magic != b"KUNA0001"
-            or declared_body_bytes != body_bytes
-            or body_digest.digest() != expected_body_digest
+            or body_bytes_declared != body_bytes
+            or body_digest.digest() != body_digest_expected
         ):
             raise RuntimeError("store has an invalid envelope or body")
 
         file_metadata = path.stat()
         allocated_file_bytes += file_metadata.st_blocks * 512
         stored_object: StoredObject = {
-            "body_bytes": declared_body_bytes,
+            "body_bytes": body_bytes_declared,
             "sha256": body_digest.hexdigest(),
         }
         if path.name == "probe":

@@ -6,9 +6,9 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from kuna_tooling.evidence_files import (
-    FILES_MAX,
+    FILE_READ_BYTES_TOTAL_MAX,
+    FILE_READ_COUNT_MAX,
     RETAINED_BINARY_BYTES_MAX,
-    TOTAL_BYTES_MAX,
     EvidenceFiles,
 )
 from kuna_tooling.evidence_json import digest, object_record, records, require, text
@@ -54,14 +54,16 @@ def verify_source(
         )
         source_sha256_by_path[relative_path] = digest(checksum)
 
-    require(0 < len(source_sha256_by_path) <= FILES_MAX, "source manifest count exceeds bound")
+    require(
+        0 < len(source_sha256_by_path) <= FILE_READ_COUNT_MAX, "source manifest count exceeds bound"
+    )
     require(
         set(source_sha256_by_path) == set(source_paths(source.root)),
         "source path inventory differs",
     )
-    for relative_path, expected_sha256 in source_sha256_by_path.items():
+    for relative_path, sha256_expected in source_sha256_by_path.items():
         require(
-            source.sha256(relative_path) == expected_sha256,
+            source.sha256(relative_path) == sha256_expected,
             "source contents differ: " + relative_path,
         )
 
@@ -127,11 +129,11 @@ def verify_run_files(
     files: EvidenceFiles,
     source_root: Path,
     summary: Mapping[str, object],
-    expected_phase_names: list[str],
+    phase_names_expected: list[str],
 ) -> str:
     phase_records = records(summary["phases"])
     require(
-        [record["name"] for record in phase_records] == expected_phase_names,
+        [record["name"] for record in phase_records] == phase_names_expected,
         "phase inventory differs",
     )
     for record in phase_records:
@@ -144,7 +146,7 @@ def verify_run_files(
                 record.get("output") == text(record["name"]) + ".json",
                 "replay output identity differs",
             )
-        with files.file(text(record["log"]), TOTAL_BYTES_MAX):
+        with files.file(text(record["log"]), FILE_READ_BYTES_TOTAL_MAX):
             pass
 
     source = EvidenceFiles(source_root)

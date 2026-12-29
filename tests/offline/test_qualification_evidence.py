@@ -12,7 +12,7 @@ from kuna_tooling.run import Suite
 from kuna_tooling.source import source_manifest
 from kuna_tooling.verify_evidence import verify_assembled_data
 
-from offline.evidence_fixture import (
+from offline.qualification_fixture import (
     BINARY,
     PHASES,
     WORKLOAD_FILES,
@@ -85,9 +85,7 @@ class Evidence:
 
 
 @pytest.mark.parametrize("suite", WORKLOAD_FILES)
-def test_only_matching_workload_and_retired_completion_qualify(
-    tmp_path: Path, suite: Suite
-) -> None:
+def test_workload_requires_matching_identity_and_completion(tmp_path: Path, suite: Suite) -> None:
     run = Evidence(tmp_path, suite)
     path, completion, diagnostic = (run.files / p for p in WORKLOAD_FILES[suite])
     run.verify()
@@ -130,7 +128,7 @@ def test_transport_binds_every_case_to_the_same_inputs(tmp_path: Path, suite: Su
 
 
 @pytest.mark.parametrize("suite", ["protected", "capacity"])
-def test_rehashing_cannot_hide_a_different_transport(tmp_path: Path, suite: Suite) -> None:
+def test_transport_rejects_rehashed_profile_mismatches(tmp_path: Path, suite: Suite) -> None:
     run = Evidence(tmp_path, suite)
     for field in ("transport", "nginx_sha256", "config_sha256", "verifier_config_sha256"):
         missing = run.profile.copy()
@@ -144,7 +142,7 @@ def test_rehashing_cannot_hide_a_different_transport(tmp_path: Path, suite: Suit
                 run.verify()
 
 
-def test_only_the_selected_phases_and_logs_qualify(tmp_path: Path) -> None:
+def test_phase_inventory_requires_exact_selection_and_logs(tmp_path: Path) -> None:
     run = Evidence(tmp_path, "transport")
     for suite in (None, "client", "protected", "capacity", "../elsewhere", ["client", "capacity"]):
         with pytest.raises(ValueError, match=r"inventory|unknown"):
@@ -163,7 +161,7 @@ def test_only_the_selected_phases_and_logs_qualify(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("suite", ["client", "protected"])
-def test_workload_directory_cannot_be_a_link(tmp_path: Path, suite: Suite) -> None:
+def test_workload_rejects_symlinked_directories(tmp_path: Path, suite: Suite) -> None:
     run = Evidence(tmp_path, suite)
     directory = run.files / suite
     directory.rename(tmp_path / "elsewhere")
@@ -172,11 +170,17 @@ def test_workload_directory_cannot_be_a_link(tmp_path: Path, suite: Suite) -> No
         run.verify()
 
 
-@pytest.mark.parametrize("name,limit_mib", [("kuna", 128), ("source-sha256.txt", 4)])
-def test_size_limit_precedes_digest_check(tmp_path: Path, name: str, limit_mib: int) -> None:
+@pytest.mark.parametrize(
+    "name,file_size_mib_max",
+    [("kuna", 128), ("source-sha256.txt", 4)],
+    ids=["binary", "source-manifest"],
+)
+def test_file_size_limit_is_checked_before_digest(
+    tmp_path: Path, name: str, file_size_mib_max: int
+) -> None:
     run = Evidence(tmp_path)
     with (run.files / name).open("wb") as stream:
-        stream.truncate(limit_mib * 1024**2 + 1)
+        stream.truncate(file_size_mib_max * 1024**2 + 1)
     with pytest.raises(ValueError, match="exceeds byte bound"):
         run.verify()
 
@@ -205,7 +209,7 @@ def test_inventory_requires_packages_and_the_retained_executable(tmp_path: Path)
         run.verify()
 
 
-def test_rehashing_an_incomplete_manifest_cannot_hide_omissions(tmp_path: Path) -> None:
+def test_manifest_rejects_missing_inputs_even_after_rehashing(tmp_path: Path) -> None:
     run = Evidence(tmp_path)
     lines = manifest(run.source).splitlines(keepends=True)
     for name in (
@@ -224,9 +228,9 @@ def test_rehashing_an_incomplete_manifest_cannot_hide_omissions(tmp_path: Path) 
             run.verify()
 
 
-def test_nested_python_inputs_cannot_appear_or_disappear(tmp_path: Path) -> None:
+def test_manifest_detects_added_and_removed_python_inputs(tmp_path: Path) -> None:
     run = Evidence(tmp_path)
-    original = run.source / "tests/offline/test_evidence.py"
+    original = run.source / "tests/offline/test_qualification_evidence.py"
     added = original.with_name("new.py")
     added.touch()
     with pytest.raises(ValueError, match="inventory differs"):
@@ -238,7 +242,7 @@ def test_nested_python_inputs_cannot_appear_or_disappear(tmp_path: Path) -> None
         run.verify()
 
 
-def test_manifest_binds_guides_and_tests_but_only_product_changes_break_replay(
+def test_manifest_includes_guides_and_tests_outside_replay_identity(
     tmp_path: Path,
 ) -> None:
     run = Evidence(tmp_path)

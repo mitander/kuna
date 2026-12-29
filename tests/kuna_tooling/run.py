@@ -16,7 +16,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from kuna_tooling.client.ripgrep_profile import prepare as prepare_ripgrep
+from kuna_tooling.client.ripgrep import prepare_ripgrep
 from kuna_tooling.evidence_files import RETAINED_BINARY_BYTES_MAX, EvidenceFiles
 from kuna_tooling.source import source_manifest
 from kuna_tooling.terminal import event
@@ -234,7 +234,7 @@ class QualificationRun:
         elif suite == "capacity":
             self.phase(
                 "capacity",
-                [sys.executable, "-m", "kuna_tooling.benchmark.capacity"],
+                [sys.executable, "-m", "kuna_tooling.capacity"],
                 evidence=self.artifacts / "capacity",
             )
 

@@ -44,8 +44,12 @@ def _retired(pid: int) -> bool:
     pytest.fail(f"ps omitted existing process {pid}: {observation.stderr}")
 
 
-@pytest.mark.parametrize("interruption", [None, RuntimeError("interrupted"), KeyboardInterrupt()])
-def test_timeout_and_interruption_retire_tree_not_daemon(
+@pytest.mark.parametrize(
+    "interruption",
+    [None, RuntimeError("interrupted"), KeyboardInterrupt()],
+    ids=["timeout", "wait-error", "keyboard-interrupt"],
+)
+def test_command_abort_retires_process_tree_but_spares_daemon(
     client: tuple[ClientFixture, FixtureResources], interruption: BaseException | None
 ) -> None:
     fixture, _ = client
@@ -85,8 +89,15 @@ def test_timeout_and_interruption_retire_tree_not_daemon(
         daemon.wait(timeout=5)
 
 
-@pytest.mark.parametrize(("status", "expect_success"), [(0, True), (7, True), (7, False)])
-def test_leader_exit_retires_child_before_dependent_root_removal(
+@pytest.mark.parametrize(
+    ("status", "expect_success"),
+    [
+        pytest.param(0, True, id="success"),
+        pytest.param(7, True, id="unexpected-failure"),
+        pytest.param(7, False, id="allowed-failure"),
+    ],
+)
+def test_command_retires_child_after_leader_exit(
     client: tuple[ClientFixture, FixtureResources], status: int, expect_success: bool
 ) -> None:
     fixture, _ = client
@@ -111,7 +122,7 @@ def test_leader_exit_retires_child_before_dependent_root_removal(
     assert not record.with_suffix(".witness").exists()
 
 
-def test_sigint_before_registration_reaps_leader(
+def test_command_reaps_leader_on_sigint_before_registration(
     client: tuple[ClientFixture, FixtureResources],
 ) -> None:
     fixture, _ = client
@@ -132,7 +143,7 @@ def test_sigint_before_registration_reaps_leader(
         process.wait(timeout=5)
 
 
-def test_failed_observation_retains_root_and_all_leaders_for_retry(
+def test_command_cleanup_retains_root_and_leaders_on_observation_failure(
     client: tuple[ClientFixture, FixtureResources],
 ) -> None:
     fixture, cleanup = client

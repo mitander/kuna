@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from types import FrameType
 
-from kuna_tooling.benchmark.capacity.evidence import (
+from kuna_tooling.capacity.evidence import (
     check_body_digests,
     check_occupancy,
     check_operations,
@@ -22,7 +22,7 @@ from kuna_tooling.benchmark.capacity.evidence import (
     check_steady_cpu,
     check_windows,
 )
-from kuna_tooling.benchmark.capacity.fixture import (
+from kuna_tooling.capacity.operations import (
     ProtectedRoute,
     Window,
     check_split_put,
@@ -32,8 +32,8 @@ from kuna_tooling.benchmark.capacity.fixture import (
     require_store,
     restart_seconds,
 )
-from kuna_tooling.benchmark.capacity.records import Operation, Pressure, Value, Work, Workload
-from kuna_tooling.benchmark.capacity.steady import OFFER_INTERVAL_SECONDS, steady
+from kuna_tooling.capacity.records import Operation, Pressure, Value, Work, Workload
+from kuna_tooling.capacity.steady import OFFER_INTERVAL_SECONDS, steady
 from kuna_tooling.evidence_json import array, count, number, object_record, require
 from kuna_tooling.http_wire import bounded_connection
 from kuna_tooling.measurement import measurement_identity, process_usage, write_json
@@ -176,7 +176,7 @@ def resources(
     if proxy.directory is None:
         raise RuntimeError("missing protected instance")
     processes: dict[str, dict[str, object]] = {}
-    total_cpu_seconds = 0.0
+    cpu_seconds_total = 0.0
     for name, process, prefix in (
         ("kuna", daemon.process, None),
         ("nginx", proxy.process, proxy.directory),
@@ -198,14 +198,14 @@ def resources(
         usage = process_usage(pid)
         require(process.poll() is None, "service exited during resource sample")
         processes[name] = {"pid": pid, "start_ticks": start_ticks, **usage}
-        total_cpu_seconds += usage["cpu_seconds"]
+        cpu_seconds_total += usage["cpu_seconds"]
 
     filesystem = os.statvfs(daemon.root)
     free_bytes = filesystem.f_bavail * filesystem.f_frsize
     row: dict[str, object] = {
         "time": time.monotonic(),
         "processes": processes,
-        "cpu": total_cpu_seconds,
+        "cpu": cpu_seconds_total,
         "free_bytes": free_bytes,
         "free_inodes": filesystem.f_favail,
     }
@@ -218,10 +218,10 @@ def sample(
     proxy: ProtectedNginx,
     pressure: Pressure,
     scheduled_at_seconds: float,
-    initial_cpu_seconds: float,
+    cpu_seconds_initial: float,
 ) -> dict[str, object]:
     row = resources(daemon, proxy)
-    check_steady_cpu(number(row["cpu"]), baseline_seconds=initial_cpu_seconds)
+    check_steady_cpu(number(row["cpu"]), cpu_seconds_initial=cpu_seconds_initial)
 
     # The next round starts with two reads. Finish the boundary sample before its first write.
     _, live_entry_count, live_charge_bytes, _ = inventory(daemon, scheduled_at_seconds + 1)
@@ -247,9 +247,9 @@ class LoopbackObserver:
         return resources(self.daemon, self.proxy)
 
     def sample(
-        self, pressure: Pressure, scheduled_at_seconds: float, initial_cpu_seconds: float
+        self, pressure: Pressure, scheduled_at_seconds: float, cpu_seconds_initial: float
     ) -> dict[str, object]:
-        return sample(self.daemon, self.proxy, pressure, scheduled_at_seconds, initial_cpu_seconds)
+        return sample(self.daemon, self.proxy, pressure, scheduled_at_seconds, cpu_seconds_initial)
 
     def observe_replacement_offer(self, key: str, deadline_at_seconds: float) -> None:
         require(
@@ -356,13 +356,15 @@ def partial_put(
     return result
 
 
-def _unlinked_allocation_bytes(daemon_pid: int, old_inode: os.stat_result, file_bytes: int) -> int:
+def _unlinked_allocation_bytes(
+    daemon_pid: int, file_stat_before: os.stat_result, file_bytes: int
+) -> int:
     for fd in Path(f"/proc/{daemon_pid}/fd").iterdir():
         try:
             stat = fd.stat()
         except FileNotFoundError:
             continue
-        if os.path.samestat(old_inode, stat) and stat.st_nlink == 0:
+        if os.path.samestat(file_stat_before, stat) and stat.st_nlink == 0:
             allocated_bytes = stat.st_blocks * 512
             require(allocated_bytes >= stat.st_size == file_bytes, "lost pinned blocks")
             return allocated_bytes
@@ -376,7 +378,7 @@ def _pinned_replacement(
     new = replace(old, version=1)
     window.batch([("PUT", old)], 1)
     path = daemon.root / old.key
-    old_inode = path.stat()
+    file_stat_before = path.stat()
 
     proxy = window.proxy
     headers = {"Authorization": proxy.authorization("reader")}
@@ -389,9 +391,12 @@ def _pinned_replacement(
             require(response.status == 200, "pin did not start")
             window.batch([("PUT", new)], 1)
             require(
-                not os.path.samestat(old_inode, path.stat()), "replacement did not change inode"
+                not os.path.samestat(file_stat_before, path.stat()),
+                "replacement did not change inode",
             )
-            allocated_bytes = _unlinked_allocation_bytes(daemon_pid, old_inode, old.size_bytes + 48)
+            allocated_bytes = _unlinked_allocation_bytes(
+                daemon_pid, file_stat_before, old.size_bytes + 48
+            )
             readers = array(object_record(inspection(daemon)["core"])["readers"])
             require(
                 sum(r is not None for r in readers) == 1, "old reader retired before observation"

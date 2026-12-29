@@ -14,7 +14,7 @@ from kuna_tooling.measurement import store_snapshot
 from kuna_tooling.protected_client import retire_reader
 
 
-def test_plain_rerun_refuses_previous_completion_evidence(tmp_path: Path) -> None:
+def test_plain_build_rejects_previous_completion_evidence(tmp_path: Path) -> None:
     marker = tmp_path / "client-completed.json"
     marker.write_text('{"completed": true}')
     with (
@@ -27,7 +27,7 @@ def test_plain_rerun_refuses_previous_completion_evidence(tmp_path: Path) -> Non
     assert list(tmp_path.iterdir()) == [marker]
 
 
-def test_failed_uncached_build_cannot_reuse_old_outputs_or_wrappers(tmp_path: Path) -> None:
+def test_uncached_build_discards_old_outputs_and_inherited_wrappers(tmp_path: Path) -> None:
     target = tmp_path / "target"
     target.mkdir()
     (target / "old").touch()
@@ -68,7 +68,7 @@ def test_manifest_hashes_each_restorable_output(tmp_path: Path) -> None:
         artifact_manifest(tmp_path)
 
 
-def test_binary_requires_expected_count_not_just_success(tmp_path: Path) -> None:
+def test_ripgrep_requires_expected_match_count_even_on_success(tmp_path: Path) -> None:
     executable = tmp_path / "target/debug/rg"
     executable.parent.mkdir(parents=True)
     executable.write_bytes(b"#!/bin/sh\necho 1\n")
@@ -79,6 +79,38 @@ def test_binary_requires_expected_count_not_just_success(tmp_path: Path) -> None
     correct = b"#!/bin/sh\necho 2\n"
     executable.write_bytes(correct)
     assert workload.verify_binary("warm") == hashlib.sha256(correct).hexdigest()
+
+
+def test_writer_samples_allocation_after_writeback(tmp_path: Path) -> None:
+    root = tmp_path / "cache"
+    key = root / ("a" * 64)
+    probe = root / "probe"
+    settled: set[int] = set()
+
+    def populate_store() -> None:
+        for path in (key, probe):
+            body = path.name.encode()
+            path.write_bytes(
+                b"KUNA0001" + len(body).to_bytes(8, "little") + hashlib.sha256(body).digest() + body
+            )
+
+    def flush(fd: int) -> None:
+        settled.add(os.fstat(fd).st_ino)
+
+    def allocation(path: Path) -> os.stat_result:
+        # Model a change in allocated blocks without changing any file contents.
+        return Mock(st_blocks=16 if os.stat(path).st_ino in settled else 8)
+
+    backend = Mock(root=root)
+    backend.start.side_effect = populate_store
+    with (
+        patch.object(RipgrepWorkload, "build"),
+        patch.object(os, "fsync", flush),
+        patch.object(Path, "stat", allocation),
+    ):
+        before = journey.populate(Mock(), backend)
+        assert before["allocated_file_bytes"] == 2 * 16 * 512
+        retire_reader(Mock(), root, before)
 
 
 def test_store_comparison_includes_changes_during_reader_shutdown(tmp_path: Path) -> None:

@@ -120,8 +120,8 @@ def prepare(archive: Path, expected: str) -> None:
     trial.provision()
     for name in installed.UNITS:
         status = installed.command(["systemctl", "is-enabled", name], check=False)
-        expected_status = b"static" if name == installed.VERIFIER else b"disabled"
-        access.require(status.strip() == expected_status, "manual units already enabled")
+        status_expected = b"static" if name == installed.VERIFIER else b"disabled"
+        access.require(status.strip() == status_expected, "manual units already enabled")
     trial.check_access()
     save(STATE / "credentials.private", trial.credentials)
 
@@ -237,7 +237,7 @@ def check_refusals() -> None:
     stored = snapshot(installed.STORE)
     results: dict[str, object] = {}
 
-    def refused(label: str, expected_message: str) -> None:
+    def refused(label: str, message_expected: str) -> None:
         before = snapshot(runtime)
         previous = installed.unit_state(installed.BACKEND)["InvocationID"]
         gateway_refused()
@@ -249,13 +249,13 @@ def check_refusals() -> None:
             installed.unit_state(installed.BACKEND),
             previous=previous,
             uid=uid,
-            expected_message=expected_message,
+            message_expected=message_expected,
         )
         access.require(
             snapshot(runtime) == before and snapshot(installed.STORE) == stored,
             "refusal changed fixture",
         )
-        results[label] = {"runtime": before, "invocation": invocation, "refusal": expected_message}
+        results[label] = {"runtime": before, "invocation": invocation, "refusal": message_expected}
 
     uid = pwd.getpwnam("kuna").pw_uid
     gid = grp.getgrnam("kuna-edge").gr_gid
