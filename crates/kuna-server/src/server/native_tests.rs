@@ -137,22 +137,27 @@ fn descriptor_path(fd: &impl AsFd) -> PathBuf {
 fn descriptor_identity(path: &std::path::Path) -> Option<(u64, u64)> {
     match fs::metadata(path) {
         Ok(file) => Some((file.dev(), file.ino())),
-        Err(error) => {
-            // A vacant /dev/fd slot is a bad descriptor on macOS and a missing link on Linux.
-            let vacant = if cfg!(target_os = "macos") {
-                rustix::io::Errno::BADF
-            } else {
-                rustix::io::Errno::NOENT
-            };
-            assert_eq!(error.raw_os_error(), Some(vacant.raw_os_error()), "{error}");
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(rustix::io::Errno::BADF.raw_os_error()) => None,
+        #[cfg(target_os = "linux")]
+        Err(error) if error.raw_os_error() == Some(rustix::io::Errno::NOENT.raw_os_error()) => {
+            // ENOENT can also mean the descriptor directory disappeared. Check a known live
+            // descriptor through the same route before accepting a vacant slot.
+            let directory = path.parent().unwrap();
+            let probe = fs::File::open(directory)
+                .unwrap_or_else(|error| panic!("cannot observe {}: {error}", directory.display()));
+            let probe_path = directory.join(probe.as_raw_fd().to_string());
+            assert_same_file(&probe.metadata().unwrap(), &probe_path);
             None
         }
+        Err(error) => panic!("cannot observe {}: {error}", path.display()),
     }
 }
 
 // Compare the file's own metadata, not the device reported by /dev/fd on macOS.
 fn assert_same_file(original: &fs::Metadata, path: &std::path::Path) {
-    let named = fs::metadata(path).unwrap();
+    let named = fs::metadata(path)
+        .unwrap_or_else(|error| panic!("cannot observe {}: {error}", path.display()));
     assert_eq!((named.dev(), named.ino()), (original.dev(), original.ino()));
 }
 
@@ -662,14 +667,43 @@ fn native_descriptor_observer_rejects_false_closure_and_wrong_file() {
     // Existence, length and bytes all agree. Only descriptor identity exposes this substitution.
     let original_path = observation.path.clone();
     observation.path = descriptor_path(&other);
+    let other_identity = descriptor_identity(&observation.path).unwrap();
     assert!(std::panic::catch_unwind(|| observation.assert_open()).is_err());
+
     // An observation error such as ENOTDIR is not evidence that the descriptor closed.
     observation.path = path.join("not-a-directory");
     assert!(std::panic::catch_unwind(|| observation.assert_closed()).is_err());
+
+    // Lose only the observation route, not the descriptor or its backing file.
+    let route = directory.0.join("descriptors");
+    std::os::unix::fs::symlink("/dev/fd", &route).unwrap();
+    observation.path = route.join(file.as_raw_fd().to_string());
+    observation.assert_open();
+    fs::remove_file(&route).unwrap();
+    let unavailable = std::panic::catch_unwind(|| observation.assert_closed());
+    fs::create_dir(&route).unwrap();
+    let empty = std::panic::catch_unwind(|| observation.assert_closed());
+    fs::remove_dir(&route).unwrap();
+    std::os::unix::fs::symlink("/dev/fd", &route).unwrap();
+    observation.assert_open();
+    assert!(
+        unavailable.is_err(),
+        "missing descriptor route passed as closure"
+    );
+    assert!(empty.is_err(), "empty directory passed as closure");
+
     observation.path = original_path;
     drop(file);
-    fs::remove_file(path).unwrap();
     observation.assert_closed();
+
+    // Replace an owned slot atomically. Another test could claim it between close and open.
+    let file = fs::File::open(&path).unwrap();
+    let reused = DescriptorObservation::new(&file, &path);
+    fs::remove_file(path).unwrap();
+    let mut slot = file.into();
+    rustix::io::dup2(&other, &mut slot).unwrap();
+    assert_eq!(descriptor_identity(&reused.path), Some(other_identity));
+    reused.assert_closed();
 }
 
 #[test]
