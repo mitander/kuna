@@ -109,6 +109,7 @@ def test_reader_requires_read_only_hits_and_a_distinct_miss_control(
     for build, change in (
         (writer, {"stats": refused}),
         (warm, {"username": "writer"}),
+        (warm, {"stats": _stats(33, 1, 0, 0)}),
         (warm, {"stats": _stats(33, 1, 0, 1)}),
         (miss, {"read_only": False}),
         (miss, {"stats": _stats(0, 33, 1, 32)}),
