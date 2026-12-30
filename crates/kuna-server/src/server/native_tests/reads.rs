@@ -505,6 +505,73 @@ fn native_get_closes_on_the_last_write_without_a_close_credit() {
 
 #[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
+fn native_stream_eof_counts_once_with_or_without_a_waiter_after_headers() {
+    for disconnect in [false, true] {
+        let mut fixture = Fixture::new(4096);
+        let entry = fixture.put(b"old");
+        let (mut connection, mut peer) = connected_pair();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        fixture.begin_read(&mut connection);
+        fixture
+            .step_connection(&mut connection, PollFlags::empty())
+            .unwrap();
+
+        // Truncate only after verification. The stream can read a prefix but not the full body.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(fixture.visible_path())
+            .unwrap()
+            .set_len(49)
+            .unwrap();
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n";
+        for _ in 0..=head.len() {
+            fixture
+                .server
+                .step_connection(&mut connection, PollFlags::OUT)
+                .unwrap();
+            if matches!(
+                connection.request.as_ref().unwrap().phase,
+                Phase::Pending { .. }
+            ) {
+                break;
+            }
+        }
+        fixture.server.executor.execute_next();
+        if disconnect {
+            fixture.server.close_connection(&mut connection).unwrap();
+        }
+        fixture.assert_credits(7, 7);
+        fixture.assert_pinned(entry, 1, 51);
+        assert_eq!(fixture.server.io_failure_count, 0);
+        fixture.progress_connection(&mut connection).unwrap();
+        assert!(connection.request.is_none());
+        assert_eq!(
+            fixture.server.io_failure_count, 1,
+            "disconnect={disconnect}"
+        );
+        assert_eq!(fixture.server.last_io_failure, Some("UnexpectedEof"));
+        assert_eq!(fixture.server.engine.lookup(key()), None);
+        fixture.assert_credits(7, 8);
+        fixture.assert_pinned(entry, 1, 51);
+        let mut reply = Vec::new();
+        peer.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, head);
+
+        fixture.server.executor.execute_next();
+        fixture.progress_connection(&mut connection).unwrap();
+        fixture.assert_pinned(entry, 0, 51);
+        fixture.cleanup_step().unwrap();
+        fixture.server.executor.execute_next();
+        fixture.progress_connection(&mut connection).unwrap();
+        fixture.assert_charges(0, 0);
+        fixture.assert_credits(8, 8);
+        assert!(!fixture.visible_path().try_exists().unwrap());
+        assert_eq!(fixture.server.io_failure_count, 1);
+    }
+}
+
+#[test]
+#[ignore = "real filesystem and sockets: cargo xtask native"]
 fn native_stream_buffer_exhaustion_retains_file_and_retired_charge_until_close() {
     let mut fixture = Fixture::with_one_buffer(4096, 2);
     let old = fixture.put(b"old");

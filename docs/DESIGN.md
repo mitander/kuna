@@ -623,6 +623,11 @@ eviction and retry can count more than once. An upload larger than the byte budg
 `Capacity` rejection (507) without a futile eviction. Exceeding the separate object limit
 returns 413.
 
+The driver counts each known disk failure once when it applies the result, even if the request has
+ended. For example, a failed write and a failed cleanup add two to `io_failure_count`. Closing the
+connection adds nothing by itself. The counter also includes socket I/O errors. It saturates at
+`u64::MAX`, but `last_io_failure` still updates with each recorded failure.
+
 Inspection costs CPU and scheduler time. The data listener spends a data slot on it. The protected
 operator listener has separate buffers and slots. Measure its cost separately from cache traffic.
 

@@ -61,6 +61,12 @@ pub(super) enum Continuation {
     Close,
 }
 
+/// Closing a waiter is a delivery decision, not another I/O failure.
+enum CompletionAction {
+    Done,
+    Close,
+}
+
 impl Continuation {
     fn waiter(&self) -> (ConnectionPhase, Owner, u64) {
         match self {
@@ -180,15 +186,14 @@ impl Server {
                         (request, connection.buffer.as_mut())
                     });
 
-                    if let Err(failure) = self.apply_return(pending.continuation, returned, current)
-                    {
-                        if matches!(failure, Error::Core(_) | Error::State) {
-                            return Err(failure);
-                        }
-                        self.record_io_failure(failure);
-                        if let Some(index) = connection_index {
-                            self.close_connection(&mut connections[index])?;
-                        }
+                    match self.apply_return(pending.continuation, returned, current) {
+                        Ok(CompletionAction::Done) => continue,
+                        Ok(CompletionAction::Close) => {}
+                        Err(error @ (Error::Core(_) | Error::State)) => return Err(error),
+                        Err(error) => self.record_io_failure(error),
+                    }
+                    if let Some(index) = connection_index {
+                        self.close_connection(&mut connections[index])?;
                     }
                 }
             }
@@ -253,49 +258,50 @@ impl Server {
         }
     }
 
+    /// Record the physical outcome at application, before routing the returned owner or reply.
+    /// `Err` reports a separate driver failure, never the disk failure that prompted a close.
     fn apply_return(
         &mut self,
         continuation: Continuation,
         returned: Returned,
         current: Option<(&mut Request, &mut [u8])>,
-    ) -> Result<(), Error> {
+    ) -> Result<CompletionAction, Error> {
         let (completion, _store) = returned.into_parts();
         match (continuation, completion) {
             (Continuation::Setup(progress), DiskCompletion::Setup(completion)) => {
                 let applied = checked(self.engine.apply_setup(completion));
-                let Some((request, buffer)) = current else {
-                    if let Some(file) = applied.private {
-                        self.retire(Closing::Private(progress.entry, file))?;
-                    }
-                    return Ok(());
-                };
-
                 if !applied.succeeded {
-                    let was_created = applied.private.is_some();
+                    self.record_io_failure(Error::Io);
                     if let Some(file) = applied.private {
                         self.retire(Closing::Private(progress.entry, file))?;
+                        return Ok(CompletionAction::Close);
                     }
-                    if was_created {
-                        return Err(Error::Io);
+                    if let Some((request, buffer)) = current {
+                        request.respond(buffer, response::FILE_CREATION_FAILED)?;
                     }
-                    self.record_io_failure(Error::Io);
-                    return request.respond(buffer, response::FILE_CREATION_FAILED);
+                    return Ok(CompletionAction::Done);
                 }
 
-                if !applied.delivered {
-                    fatal_invariant();
+                let file = applied.private.ok_or(Error::State)?;
+                if let Some((request, _)) = current {
+                    if !applied.delivered {
+                        fatal_invariant();
+                    }
+                    request.phase = Phase::Upload(Upload { progress, file });
+                } else {
+                    self.retire(Closing::Private(progress.entry, file))?;
                 }
-                request.phase = Phase::Upload(Upload {
-                    progress,
-                    file: applied.private.ok_or(Error::State)?,
-                });
-
-                Ok(())
             }
             (Continuation::Write(mut progress), DiskCompletion::Write(completion)) => {
                 let applied = checked(self.engine.apply_write(completion));
+                let failed = applied.outcome.failure().is_some();
+                if failed {
+                    self.record_io_failure(Error::Io);
+                }
+
                 let Some((request, _)) = current else {
-                    return self.retire(Closing::Private(progress.entry, applied.private));
+                    self.retire(Closing::Private(progress.entry, applied.private))?;
+                    return Ok(CompletionAction::Done);
                 };
 
                 progress.written_bytes += applied.outcome.written_bytes() as u64;
@@ -305,11 +311,9 @@ impl Server {
                 if !applied.delivered {
                     return Err(Error::State);
                 }
-                if applied.outcome.failure().is_some() {
-                    return Err(Error::Io);
+                if failed {
+                    return Ok(CompletionAction::Close);
                 }
-
-                Ok(())
             }
             (Continuation::Publish { written_bytes }, DiskCompletion::Publication(completion)) => {
                 let succeeded = checked(self.engine.apply_publication(completion));
@@ -324,7 +328,6 @@ impl Server {
                     response.transferred_bytes = written_bytes;
                     request.phase = Phase::Response(response);
                 }
-                Ok(())
             }
             (
                 kind @ (Continuation::Open(_)
@@ -337,12 +340,16 @@ impl Server {
                     .as_mut()
                     .map_or(&mut [][..], |(_, buffer)| &mut **buffer);
                 let applied = checked(self.engine.apply_read(completion, output));
+                let failure = applied.outcome.failure();
+                if let Some(failure) = failure {
+                    self.record_io_failure(read_error(failure));
+                }
+
                 let read = applied.read;
                 let Some((request, buffer)) = current else {
-                    return self.retire(Closing::Read(read));
+                    self.retire(Closing::Read(read))?;
+                    return Ok(CompletionAction::Done);
                 };
-
-                let failure = applied.outcome.failure();
                 if matches!(kind, Continuation::Stream { .. }) {
                     request.phase = Phase::Send(Download {
                         read,
@@ -351,7 +358,11 @@ impl Server {
                             sent_bytes: 0,
                         },
                     });
-                    return failure.map_or(Ok(()), |failure| Err(read_error(failure)));
+                    return Ok(if failure.is_some() {
+                        CompletionAction::Close
+                    } else {
+                        CompletionAction::Done
+                    });
                 }
 
                 let is_verified = read.is_verified();
@@ -359,21 +370,17 @@ impl Server {
                 request.phase = Phase::Verify(read);
 
                 if let Some(failure) = failure {
-                    self.record_io_failure(read_error(failure));
                     let message = match failure {
                         ReadFailure::ChecksumMismatch => response::CHECKSUM_MISMATCH,
                         ReadFailure::MetadataMismatch => response::CORRUPT_METADATA,
                         ReadFailure::Io => response::READ_FAILED,
                         _ => response::CORRUPT_OBJECT,
                     };
-                    return request.respond(buffer, message);
-                }
-
-                if is_verified {
+                    request.respond(buffer, message)?;
+                } else if is_verified {
                     let used_bytes = response::encode_download_head(buffer, body_bytes)?;
                     request.start_send(Output { used_bytes, sent_bytes: 0 })?;
                 }
-                Ok(())
             }
             (Continuation::Admission(admission), DiskCompletion::Eviction(completion)) => {
                 let succeeded = self
@@ -385,34 +392,32 @@ impl Server {
                 }
                 if let Some((request, buffer)) = current {
                     if !succeeded {
-                        return request.respond(buffer, response::UPLOAD_REJECTED);
+                        request.respond(buffer, response::UPLOAD_REJECTED)?;
+                        return Ok(CompletionAction::Done);
                     }
 
                     // Resume on the next connection turn, not recursively while draining returns.
                     // Each turn has one bounded victim scan even when workers complete immediately.
                     request.phase = Phase::Admitting(admission);
                 }
-                Ok(())
             }
             (Continuation::Cleanup, DiskCompletion::Eviction(completion)) => {
                 if !checked(self.engine.apply_eviction(completion)) {
                     self.record_io_failure(Error::Io);
                 }
-                Ok(())
             }
             (Continuation::Cleanup, DiskCompletion::Cleanup(completion)) => {
                 let succeeded = checked(self.engine.apply_cleanup(completion));
                 if !succeeded {
                     self.record_io_failure(Error::Io);
                 }
-                Ok(())
             }
             (Continuation::Close, DiskCompletion::Close(completion)) => {
                 checked(self.engine.apply_close(completion));
-                Ok(())
             }
             _ => fatal_invariant(),
         }
+        Ok(CompletionAction::Done)
     }
 
     /// Transfers the close owner to the driver even if scheduling fails. Credit pressure leaves

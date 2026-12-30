@@ -144,6 +144,85 @@ fn assert_backpressure(poller: &mut PollFixture, slot: usize, expected: u8) -> P
 }
 
 #[test]
+#[ignore = "real workers and reused upload slots: cargo xtask native"]
+fn native_worker_failed_private_io_counts_after_disconnect_without_advancing_reused_slot() {
+    for kind in [Some(OperationKind::Setup), None] {
+        let setup = kind == Some(OperationKind::Setup);
+        let fault = Faults {
+            initial_envelope_prefix_bytes: setup.then_some(7),
+            private_write_bytes_before_failure: (!setup).then_some(3),
+            ..Faults::default()
+        };
+        let target = OperationTarget::default();
+        let gate = Arc::new(Gate::default());
+        let injected = Arc::new(Mutex::new(fault));
+        let mut poller = PollFixture::new(Controls {
+            after_execute: Some(target.hold(&gate)),
+            faults: Some(Arc::clone(&injected)),
+            ..Controls::default()
+        });
+        let release = Release(gate);
+        target.select(&mut poller, move |op, name| {
+            name == key() && op.kind == kind
+        });
+        let peer = begin_tcp_upload(&mut poller, 8, b"abcdefgh");
+        poller.until(|_| release.0.entered());
+        *injected.lock().unwrap() = Faults::default();
+        let old = poller.view(0).upload.unwrap();
+        let private = poller.private_files().next().unwrap();
+        let bytes = fs::read(&private).unwrap();
+        if setup {
+            assert_eq!(bytes.len(), 7);
+        } else {
+            assert_eq!(&bytes[48..], b"abc");
+        }
+        poller
+            .fixture
+            .server
+            .close_connection(&mut poller.connections[0])
+            .unwrap();
+        assert!(poller.response(peer).is_empty());
+        poller.fixture.assert_charges(0, 56);
+        poller.fixture.assert_credits(7, if setup { 8 } else { 7 });
+
+        let mut next = poller.request("PUT", b'b', 6, b"fresh");
+        poller.until(|p| {
+            matches!(phase(&p.connections[0]),
+                Some(Phase::Upload(upload)) if upload.progress.written_bytes == 5)
+        });
+        let replacement = poller.view(0).upload.unwrap();
+        assert_eq!(old.slot(), replacement.slot());
+        assert_ne!(old.generation(), replacement.generation());
+        poller.fixture.assert_charges(54, 56);
+        assert_eq!(fs::read(&private).unwrap(), bytes);
+        assert_eq!(poller.fixture.server.io_failure_count, 0);
+        drop(release);
+
+        poller.until(|p| p.fixture.server.engine.operations().available == 8);
+        let server = &poller.fixture.server;
+        assert_eq!(
+            (server.io_failure_count, server.last_io_failure),
+            (1, Some("Io")),
+            "{kind:?}"
+        );
+        let view = poller.view(0);
+        assert_eq!(view.upload, Some(replacement));
+        assert_eq!(view.transferred_bytes, 5);
+        assert_eq!(
+            server.engine.upload(replacement).unwrap().written_bytes(),
+            5
+        );
+        assert_no_reply(&mut next);
+        next.write_all(b"!").unwrap();
+        assert_eq!(poller.response(next), CREATED);
+        poller.assert_get(b'b', b"fresh!");
+        poller.until(|p| p.settled(54).is_ok());
+        assert!(!private.try_exists().unwrap());
+        assert_eq!(poller.fixture.server.io_failure_count, 1);
+    }
+}
+
+#[test]
 #[ignore = "real workers and descriptor closure: cargo xtask native"]
 fn native_worker_waiting_close_claims_the_setup_credit_before_a_buffered_write() {
     let mut fixture = single_credit_fixture(4096);

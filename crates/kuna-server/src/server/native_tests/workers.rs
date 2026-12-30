@@ -459,6 +459,7 @@ fn native_worker_held_setup_allows_other_http_then_disconnect_settles_without_tr
 
     // No more HTTP requests. Actual poll-loop maintenance must close and unlink A's file.
     poller.until(|poller| poller.settled(55).is_ok());
+    assert_eq!(poller.fixture.server.io_failure_count, 0);
     poller.assert_stored('b', b"healthy");
     let a = poller.request("PUT", b'a', 6, b"suffix");
     assert!(poller.response(a).starts_with(b"HTTP/1.1 201 "));
@@ -615,13 +616,18 @@ fn native_worker_partial_failure_passive_unlink_retry_and_negative_cleanup_contr
         faults: Some(Arc::clone(&injected)),
         ..Controls::default()
     });
+    poller.fixture.server.fixed_now_ms = Some(0);
     let a = poller.request("PUT", b'a', 8, b"abcdefgh");
     let response = poller.response(a);
     assert!(
         response.is_empty(),
         "failed private writes cannot become successful responses"
     );
-    poller.until(|poller| poller.fixture.server.io_failure_count >= 2);
+    assert_eq!(poller.fixture.server.io_failure_count, 1);
+    assert_eq!(poller.fixture.server.last_io_failure, Some("Io"));
+    poller.until(|p| p.fixture.server.pending.iter().all(Option::is_none));
+    poller.fixture.server.fixed_now_ms = Some(100);
+    poller.until(|poller| poller.fixture.server.io_failure_count == 2);
     let private = poller.private_files().next().unwrap();
     assert_eq!(&fs::read(&private).unwrap()[48..], b"abc");
     assert_eq!(poller.fixture.server.engine.inspect(0).stored_bytes, 56);
@@ -649,6 +655,94 @@ fn native_worker_partial_failure_passive_unlink_retry_and_negative_cleanup_contr
     poller.until(|poller| poller.settled(55).is_ok());
     assert!(!private.exists());
     poller.assert_get(b'b', b"healthy");
+    assert_eq!(poller.fixture.server.io_failure_count, 2);
+}
+
+#[test]
+#[ignore = "real workers and HTTP: cargo xtask native"]
+fn native_worker_checksum_failure_counts_once_even_after_disconnect_or_replacement() {
+    #[derive(Debug)]
+    enum Waiter {
+        Connected,
+        Gone,
+        GoneAndValueReplaced,
+    }
+
+    for waiter in [Waiter::Connected, Waiter::Gone, Waiter::GoneAndValueReplaced] {
+        let mut fixture = Fixture::new(4096);
+        let old = fixture.put(b"old");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(fixture.visible_path())
+            .unwrap()
+            .write_all_at(b"bad", 48)
+            .unwrap();
+        let (mut poller, target, gate) = PollFixture::paused(fixture, Pause::BeforeReturn);
+        let operator = operator::enable(&mut poller);
+        target.select_key(&mut poller, OperationKind::Verify, key());
+        let mut peer = poller.request("GET", b'a', 0, b"");
+        poller.until(|_| gate.0.entered());
+        assert_eq!(
+            poller.active(0).pending_operation(),
+            target.id.get().copied()
+        );
+        assert_no_reply(&mut peer);
+
+        if !matches!(waiter, Waiter::Connected) {
+            poller
+                .fixture
+                .server
+                .close_connection(&mut poller.connections[0])
+                .unwrap();
+            assert!(poller.connections[0].request.is_none());
+        }
+        let replacement = if matches!(waiter, Waiter::GoneAndValueReplaced) {
+            let put = poller.request("PUT", b'a', 3, b"new");
+            assert!(poller.response(put).starts_with(b"HTTP/1.1 201 "));
+            let new = poller.fixture.server.engine.lookup(key()).unwrap();
+            assert_ne!(old, new);
+            poller.fixture.assert_charges(0, 102);
+            Some(new)
+        } else {
+            assert_eq!(poller.fixture.server.engine.lookup(key()), Some(old));
+            poller.fixture.assert_charges(0, 51);
+            None
+        };
+        let server = &poller.fixture.server;
+        assert_eq!(server.engine.entry(old).unwrap().reader_count(), 1);
+        poller.fixture.assert_credits(7, 7);
+        let before = operator::capture(&mut poller, &operator);
+        assert_eq!(before["io_failure_count"], 0);
+        assert_eq!(before["last_io_failure"], serde_json::Value::Null);
+        drop(gate);
+
+        poller.until(|p| p.fixture.server.engine.operations().buffers_available == 8);
+        let server = &poller.fixture.server;
+        assert_eq!(server.engine.lookup(key()), replacement, "{waiter:?}");
+        assert_eq!(
+            (server.io_failure_count, server.last_io_failure),
+            (1, Some("ChecksumMismatch")),
+            "{waiter:?}"
+        );
+        let reply = poller.response(peer);
+        if matches!(waiter, Waiter::Connected) {
+            assert!(reply.starts_with(b"HTTP/1.1 500 "));
+            assert!(reply.ends_with(b"checksum mismatch\n"));
+        } else {
+            assert!(reply.is_empty());
+        }
+        if replacement.is_some() {
+            poller.assert_get(b'a', b"new");
+            poller.until(|p| p.settled(51).is_ok());
+        } else {
+            poller.until(|p| p.settled(0).is_ok());
+            assert!(!poller.object_path('a').try_exists().unwrap());
+        }
+        let after = operator::capture(&mut poller, &operator);
+        assert_eq!(after["readiness"], "ready");
+        assert_eq!(after["io_failure_count"], 1);
+        assert_eq!(after["last_io_failure"], "ChecksumMismatch");
+    }
 }
 
 #[test]
@@ -679,6 +773,25 @@ fn native_worker_envelope_io_failure_allows_fresh_read_of_unchanged_value() {
     poller.until(|poller| poller.settled(51).is_ok());
     assert_eq!(poller.fixture.server.engine.lookup(key()), Some(entry));
     assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(poller.fixture.server.io_failure_count, 1);
+
+    // Cancel a second open before the next driver turn can apply its failure.
+    let (mut connection, peer) = connected_pair();
+    peer.set_nonblocking(true).unwrap();
+    let server = &mut poller.fixture.server;
+    server
+        .begin_read(
+            connection.request.as_mut().unwrap(),
+            &mut connection.buffer,
+            key(),
+        )
+        .unwrap();
+    assert!(matches!(phase(&connection), Some(Phase::Pending { .. })));
+    server.close_connection(&mut connection).unwrap();
+    assert!(poller.response(peer).is_empty());
+    poller.until(|p| p.settled(51).is_ok());
+    assert_eq!(poller.fixture.server.io_failure_count, 2);
+    assert_eq!(poller.fixture.server.last_io_failure, Some("Io"));
 
     *injected.lock().unwrap() = Faults::default();
     poller.assert_get(b'a', b"old");

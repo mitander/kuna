@@ -186,8 +186,12 @@ snapshot=$(curl -fsS --max-time 3 http://127.0.0.1:8080/_inspect) &&
 ```
 
 Even `ready` doesn't mean a particular upload fits. Compare `io_failure_count` across captures from
-the same process. `last_io_failure` can still name an earlier error. To see the entries and active
-operations on the same page, run `printf '%s\n' "$snapshot" | jq .` after a successful fetch.
+the same process. It counts [failures, not requests](DESIGN.md#inspection-schema). A disk failure
+can show up after the client disconnects. Socket errors count too, so a rise alone doesn't prove a
+disk problem. `last_io_failure` can still name an earlier error after service returns to normal.
+
+To see the entries and active operations on the same page, run `printf '%s\n' "$snapshot" | jq .`
+after a successful fetch.
 
 ### Why a one-byte PUT can fail
 
