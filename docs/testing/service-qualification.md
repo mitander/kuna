@@ -49,9 +49,10 @@ sustained capacity.
 Use a **fresh**, separately authorized Debian 13 x86-64 KVM guest with owned ext4 storage. Verify
 its architecture, publisher image identity, actual KVM acceleration, SSH host key and transferred
 artifact digests. Don't forward an agent or share writable host directories. Install
-distribution-verified nginx 1.26.3, apache2-utils and OpenSSL 3 before the check. Prevent the vendor
-nginx service from starting during package installation and mask it before any subsequent boot. No
-default or public listener is part of this trial.
+distribution-verified nginx 1.26.3, apache2-utils, iproute2 (`ss -B`), util-linux (`runuser`) and
+OpenSSL 3 before the check. Require cgroup v2 and unrestricted host `/proc` visibility. Prevent the
+vendor nginx service from starting during package installation and mask it before any subsequent
+boot. No default or public listener is part of this trial.
 
 Provision `kuna`, `kunaproxy` and `kunaoutside` as distinct non-root identities and `kuna-edge` as a
 dedicated group. Only `kunaproxy` joins the group. Do not provision the install layout, units or
@@ -97,9 +98,19 @@ proxy listeners. A same-user TLS pass can't establish these properties.
 
 It then drives systemd: restart an empty store, inspect under full data slots, rotate the operator
 credential, and interrupt and recover a populated store. Invalid settings, wrong ownership, a
-foreign endpoint, unavailable storage and a replacement that fails to exec must fail safely.
-Replacing the service with the same artifact and removing it must leave the store intact. A clean
-`systemd-analyze verify` can't establish any of this.
+foreign endpoint, unavailable storage and a replacement that fails to exec must fail safely. Check
+the packaged preflight against valid and insufficient pool settings. Compare service state, paths
+and bytes independently. For a manual stop, require the packaged checker to identify the observer's
+open store directory after all units retire and the lock is free. Close the descriptor, repeat in
+the same checker session and compare paths before clearing any endpoints. Require the first
+authenticated reader GET after restart to return the saved bytes without a PUT.
+
+With the same binary, exercise separate capacity settings and `/var/lib/kuna-next`. Require a cold
+miss, then write a different value on the same key. Check the reader response and the stored bytes.
+Repeat the held-directory refusal and clean stop against this store before rolling back. The first
+read after rollback must return the original bytes, and the cold store must remain unchanged.
+Replacing the service with the same artifact and removing it must leave the original store intact. A
+clean `systemd-analyze verify` can't establish any of this.
 
 Stopping the verifier must also stop the gateway. A foreign entry at `verifier/check.sock` must
 survive an attempted start untouched. Check that the verifier's new invocation logged

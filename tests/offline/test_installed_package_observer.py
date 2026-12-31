@@ -104,6 +104,40 @@ def test_install_rejects_reserved_output_before_preflight(
         assert not store.exists()
 
 
+@pytest.mark.parametrize(
+    ("diagnostic", "expected"),
+    [
+        pytest.param("BLOCKED: PID 57", "BLOCKED", id="owner"),
+        pytest.param(
+            "INCOMPLETE: TCP port 18443: ambiguous listener", "INCOMPLETE", id="ambiguous"
+        ),
+        pytest.param("exception", "no verdict", id="unknown"),
+        pytest.param(
+            "INCOMPLETE: '/proc/12/task/12/fd/8': Permission denied.",
+            "INCOMPLETE: '/proc/12/task/12/fd/8': Permission denied.",
+            id="lookup",
+        ),
+    ],
+)
+def test_failed_capture_neither_stops_units_nor_exports_stderr(
+    trial: InstalledTrial, tmp_path: Path, diagnostic: str, expected: str
+) -> None:
+    output = tmp_path / "checker-output"
+    output.write_text(diagnostic + " do-not-export")
+    with (
+        output.open("rb") as stream,
+        patch.object(trial, "ready", return_value=321),
+        patch.object(installed, "unit_state", return_value={"MainPID": "321"}),
+        patch.object(subprocess, "Popen") as launch,
+        patch.object(installed, "stop") as stop,
+    ):
+        launch.return_value.__enter__.return_value.stdout = stream
+        with pytest.raises(RuntimeError) as failure:
+            trial.check_stop(installed.STORE)
+        stop.assert_not_called()
+        assert str(failure.value) == f"shutdown checker exited during live capture: {expected}"
+
+
 def test_journal_redacts_rotated_credentials(trial: InstalledTrial) -> None:
     secrets: list[bytes] = []
     for password, hashed in (("first", "$2y$12$one"), ("second", "$2b$12$two")):
@@ -293,6 +327,7 @@ def test_retirement_blocks_restoration_while_service_is_live(
     template.parent.mkdir(parents=True)
     template.write_bytes(b"invalid")
     monkeypatch.setattr(installed, "CAPACITY", capacity)
+    monkeypatch.setattr(lifecycle, "check_stop", Mock(return_value=8))
     monkeypatch.setattr(lifecycle, "failed_start", Mock(side_effect=RuntimeError("start failed")))
     monkeypatch.setattr(installed, "unit_state", Mock(return_value={"MainPID": "5"}))
     with pytest.raises(RuntimeError, match="still has a main process"):

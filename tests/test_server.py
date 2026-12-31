@@ -10,6 +10,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -37,6 +38,7 @@ from kuna_tooling.server import (
     start_daemon,
     unused_port,
 )
+from test_access_permissions import render_proxy_profile
 
 
 class RequestDeadlineTests(unittest.TestCase):
@@ -188,6 +190,131 @@ class CommandLineTests(unittest.TestCase):
                     else:
                         self.assertRegex(result.stdout, rb"^kuna \d+\.\d+\.\d+[^\s]*\n$")
             self.assertEqual(list(Path(work).iterdir()), [])
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux Unix socket diagnostics")
+    def test_shutdown_capture_rejects_replaced_name_before_stop(self) -> None:
+        config = Path(__file__).resolve().parents[1] / "config"
+        with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_UNIX) as listener:
+            path = Path(work) / "data.sock"
+            listener.bind(str(path))
+            listener.listen()
+            number = os.fstat(listener.fileno()).st_ino
+            probe = [
+                sys.executable,
+                "-ESB",
+                "-c",
+                "import check_stopped as c, sys; p = c.Path(sys.argv[2]); c.check_binding(int(sys.argv[1]), p, p.lstat())",
+                str(number),
+                str(path),
+            ]
+            subprocess.run(probe, cwd=config, timeout=5, check=True)
+            path.unlink()
+            with socket.socket(socket.AF_UNIX) as replacement:
+                replacement.bind(str(path))
+            before = path.lstat()
+            refused = subprocess.run(probe, cwd=config, timeout=5, capture_output=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(b"listener does not match pinned name", refused.stderr)
+            self.assertEqual(path.lstat(), before)
+
+    def test_check_config_never_recovers_or_binds(self) -> None:
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            store = root / "store"
+            store.mkdir(mode=0o700)
+            (store / ".kuna").touch()
+            private = store / ".upload-1-1"
+            private.write_bytes(b"not yet published")
+            endpoint = root / "data.sock"
+            arguments = [binary_path(), "--check-config", store, "--unix-socket", endpoint]
+            for limit, message in [("67108864", b"valid arguments:"), ("1", b"Core pools require")]:
+                result = subprocess.run(
+                    [*arguments, "--core-pool-bytes-max", limit], capture_output=True, timeout=5
+                )
+                self.assertEqual(result.returncode == 0, limit != "1")
+                self.assertIn(message, result.stdout + result.stderr)
+                self.assertEqual(private.read_bytes(), b"not yet published")
+                self.assertFalse(os.path.lexists(endpoint))
+
+    def test_manual_profile_checks_trial_and_separate_cold_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            templates = root / "source/config"
+            shutil.copytree(Path(__file__).resolve().parents[1] / "config", templates)
+            (root / "bin").mkdir()
+            (root / "bin/kuna").symlink_to(binary_path().resolve())
+            units = root / "etc/systemd/system"
+            units.mkdir(parents=True)
+            for name in ("kuna.service", "kuna-verifier.service", "kuna-proxy.service"):
+                shutil.copyfile(templates / name, units / name)
+            proxy = Path("/etc/kuna/proxy")
+            staged = root / "etc/kuna/proxy"
+            (staged / "verifier").mkdir(parents=True)
+            for template, output in (
+                ("protected.nginx.conf", "nginx.conf"),
+                ("verifier.conf", "verifier/nginx.conf"),
+            ):
+                (staged / output).write_text(
+                    render_proxy_profile(
+                        templates / template,
+                        certificate=proxy / "tls.pem",
+                        key=proxy / "tls.key",
+                        endpoint=Path("/run/kuna/data.sock"),
+                        operator_endpoint=Path("/run/kuna/operator.sock"),
+                        cache_port=18443,
+                        operator_port=19443,
+                        account_paths={
+                            "CACHE_ACCOUNTS": proxy / "cache.htpasswd",
+                            "WRITER_ACCOUNTS": proxy / "writers.htpasswd",
+                            "OPERATOR_ACCOUNTS": proxy / "operators.htpasswd",
+                        },
+                    )
+                )
+            args = ["python3", "-ISB", str(templates / "check_config.py"), "--root", work]
+            capacity = root / "etc/kuna/capacity.env"
+            trial = b"KUNA_ENTRIES_MAX=256\nKUNA_DISK_BYTES_MAX=1073741824\nKUNA_CORE_POOL_BYTES_MAX=67108864\n"
+            for settings, reason in (
+                (None, b"capacity.env"),
+                ((templates / "capacity.env.example").read_bytes(), b"replace the placeholder"),
+                (trial.splitlines(keepends=True)[0], b"missing KUNA_DISK_BYTES_MAX"),
+                (trial.replace(b"256", b"do-not-disclose"), b"KUNA_ENTRIES_MAX"),
+                (trial.replace(b"256", b"0"), b"InvalidConfig"),
+                (trial.replace(b"1073741824", b"47"), b"InvalidConfig"),
+                (trial.replace(b"67108864", b"1"), b"Core pools require"),
+                (trial + trial, b"duplicate"),
+                (trial, b"entries_max=256 disk_bytes_max=1073741824"),
+            ):
+                if settings is not None:
+                    capacity.write_bytes(settings)
+                result = subprocess.run(args, cwd=work, capture_output=True, timeout=5)
+                self.assertIn(reason, result.stdout + result.stderr)
+                self.assertNotIn(b"do-not-disclose", result.stdout + result.stderr)
+                self.assertEqual(result.returncode == 0, settings == trial)
+
+            cold = [*args, "--store", "/var/lib/kuna-next", "--capacity", "/etc/kuna/next.env"]
+            (capacity.parent / "next.env").write_bytes(trial.replace(b"256", b"32"))
+            backend = units / "kuna.service"
+            original = backend.read_text()
+            for count in (1, 3):
+                backend.write_text(
+                    original.replace("/var/lib/kuna", "/var/lib/kuna-next", count).replace(
+                        "capacity.env", "next.env"
+                    )
+                )
+                result = subprocess.run(cold, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode == 0, count == 3)
+                self.assertIn(
+                    b"entries_max=32" if count == 3 else b"ReadWritePaths",
+                    result.stdout + result.stderr,
+                )
+            self.assertEqual(capacity.read_bytes(), trial)
+            (staged / "verifier/nginx.conf").write_bytes(b"@@CHECK_SOCKET@@ do-not-disclose")
+            result = subprocess.run(cold, capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"nginx placeholders", result.stderr)
+            self.assertNotIn(b"do-not-disclose", result.stdout + result.stderr)
+            self.assertFalse((root / "var").exists())
+            self.assertFalse((root / "run").exists())
 
 
 class ReadmeTests(unittest.TestCase):

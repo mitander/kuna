@@ -2,5 +2,11 @@
 
 Read [the operator guide](source/docs/protected-access.md#use-a-prepared-linux-archive) before installation.
 The executable is `bin/kuna`. Configuration templates are in `source/config/`.
+Set [capacity](source/docs/protected-access.md#set-capacity) in `/etc/kuna/capacity.env` and
+[render both profiles](source/docs/protected-access.md#configure-the-two-tls-listeners) under `/etc/kuna/proxy/`.
+[Check the files](source/docs/protected-access.md#check-the-configuration-before-starting) before startup.
+[Capture live owners](source/docs/protected-access.md#record-the-live-owners) before stopping.
+For replacement, [choose the store and settings together](source/docs/protected-access.md#try-a-separate-cold-store-and-roll-back).
+
 Kuna's [license](source/LICENSE) and [third-party notices](licenses/) accompany the executable.
 This archive does not qualify an installed service, client or capacity profile.

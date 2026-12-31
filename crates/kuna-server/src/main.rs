@@ -29,7 +29,8 @@ fn main() -> std::process::ExitCode {
         match option.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "Single-node HTTP artifact cache\n\nUsage:\n  kuna {}\n  kuna explore [--seed N] [--events N] [--debug-stage STAGE]\n  kuna --version\n\nSocket paths must be absolute. The operator socket requires Unix data mode.",
+                    "Single-node HTTP artifact cache\n\nUsage:\n  kuna {}\n  kuna --check-config {}\n  kuna explore [--seed N] [--events N] [--debug-stage STAGE]\n  kuna --version\n\nSocket paths must be absolute. The operator socket requires Unix data mode.",
+                    configuration::ARGUMENTS,
                     configuration::ARGUMENTS
                 );
                 return std::process::ExitCode::SUCCESS;
@@ -42,13 +43,12 @@ fn main() -> std::process::ExitCode {
         }
     }
 
-    let result = if arguments
-        .first()
-        .is_some_and(|argument| argument == "explore")
-    {
-        replay::execute(&arguments[1..])
-    } else {
-        server::execute(&arguments)
+    let result = match arguments.first().map(String::as_str) {
+        Some("explore") => replay::execute(&arguments[1..]),
+        Some("--check-config") => configuration::parse(&arguments[1..])
+            .map(|config| println!("valid arguments: {config}"))
+            .map_err(Into::into),
+        _ => server::execute(&arguments),
     };
 
     match result {

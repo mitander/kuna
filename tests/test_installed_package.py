@@ -8,6 +8,7 @@ and retains the installation for diagnosis. Never deletes the store or its owner
 
 import argparse
 import base64
+import fcntl
 import grp
 import hashlib
 import http.client
@@ -15,7 +16,9 @@ import json
 import os
 import platform
 import pwd
+import re
 import secrets
+import select
 import shutil
 import socket
 import ssl
@@ -41,7 +44,8 @@ INSTANCE = Path("/etc/kuna/proxy")
 CURRENT = Path("/opt/kuna/current")
 CAPACITY = Path("/etc/kuna/capacity.env")
 PRESERVED_STORE = STORE.with_name("kuna-trial-preserved")
-RESERVED_PATHS = (CURRENT.parent, CAPACITY.parent, STORE, RUNTIME, PRESERVED_STORE)
+COLD_STORE = Path("/var/lib/kuna-next")
+RESERVED_PATHS = (CURRENT.parent, CAPACITY.parent, STORE, RUNTIME, PRESERVED_STORE, COLD_STORE)
 UNIT_DIRECTORY = Path("/etc/systemd/system")
 MARKER = Path("/etc/kuna-package-qualification")
 NGINX = Path("/usr/sbin/nginx")
@@ -181,8 +185,61 @@ def _attempt_backend_start() -> None:
     command(["systemctl", "start", BACKEND], check=False)
 
 
-def inventory() -> dict[str, str]:
-    return {path.name: digest(path) for path in STORE.iterdir() if path.is_file()}
+def inventory(store: Path | None = None) -> dict[str, str]:
+    if store is None:
+        store = STORE
+    return {path.name: digest(path) for path in store.iterdir() if path.is_file()}
+
+
+def _path_snapshot(store: Path) -> tuple[dict[str, str], dict[Path, tuple[int, ...]]]:
+    paths: dict[Path, tuple[int, ...]] = {}
+    for parent in (store, RUNTIME, INSTANCE / "verifier"):
+        for path in (parent, *parent.iterdir()):
+            info = path.lstat()
+            paths[path] = (
+                info.st_dev,
+                info.st_ino,
+                info.st_mode,
+                info.st_uid,
+                info.st_gid,
+                info.st_size,
+                info.st_ctime_ns,
+            )
+    return inventory(store), paths
+
+
+def _stop_diagnostic(output: bytes) -> str:
+    # Only export the verdict and a recognized procfs lookup, never arbitrary paths or stderr.
+    verdict = re.search(rb"^(BLOCKED|INCOMPLETE): ", output, re.MULTILINE)
+    if not verdict:
+        return "no verdict"
+    lookup = re.match(
+        rb"'/proc/\d+/task/\d+/(?:fd(?:/\d+)?|root|cwd|maps)': "
+        rb"(?:No such file or directory|Permission denied|Operation not permitted)\.",
+        output[verdict.end() :],
+    )
+    if lookup:
+        return (verdict.group() + lookup.group()).decode("ascii")
+    return verdict.group(1).decode("ascii")
+
+
+def _stop_prompt(child: subprocess.Popen[bytes], phase: str) -> bytes:
+    if child.stdout is None:
+        raise RuntimeError("no checker output")
+    output = bytearray()
+    deadline = time.monotonic() + 30
+    while b"anything else aborts" not in output:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([child.stdout], [], [], remaining)[0]:
+            raise RuntimeError("shutdown checker timed out")
+        chunk = os.read(child.stdout.fileno(), 4096)
+        if not chunk:
+            reason = _stop_diagnostic(bytes(output))
+            raise RuntimeError(f"shutdown checker exited during {phase}: {reason}")
+        if len(output) + len(chunk) > 16384:
+            raise RuntimeError("shutdown checker exceeded output limit")
+        output.extend(chunk)
+    return bytes(output)
 
 
 def wait_for_upload_prefixes(store: Path) -> dict[str, bytes]:
@@ -438,19 +495,21 @@ class InstalledTrial:
             )
         self.observations["roles"] = roles
 
-    def check_value(self) -> None:
+    def check_value(self, *, store: Path | None = None, payload: bytes = PAYLOAD) -> None:
+        if store is None:
+            store = STORE
         access.require(
-            self.request("GET", TARGET, role="reader") == (200, PAYLOAD),
+            self.request("GET", TARGET, role="reader") == (200, payload),
             "retrieved bytes differ",
         )
         # Specify the disk format independently of both the GET and the production encoder.
         envelope = (
-            b"KUNA0001" + len(PAYLOAD).to_bytes(8, "little") + hashlib.sha256(PAYLOAD).digest()
+            b"KUNA0001" + len(payload).to_bytes(8, "little") + hashlib.sha256(payload).digest()
         )
-        stored = (STORE / ("a" * 64)).read_bytes()
-        access.require(stored == envelope + PAYLOAD, "physical envelope/body differs")
+        stored = (store / ("a" * 64)).read_bytes()
+        access.require(stored == envelope + payload, "physical envelope/body differs")
 
-    def ready(self) -> None:
+    def ready(self) -> int:
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             try:
@@ -462,7 +521,10 @@ class InstalledTrial:
                         and value.get("readiness") == "ready"
                         and value.get("data_admission_open") is True
                     ):
-                        return
+                        pid = value.get("process_id")
+                        if type(pid) is not int or pid <= 0:
+                            raise RuntimeError("invalid inspection process_id")
+                        return pid
             except (OSError, http.client.HTTPException):
                 pass
             time.sleep(0.05)
@@ -535,6 +597,8 @@ class InstalledTrial:
             INSTANCE / "nginx.conf",
             INSTANCE / "verifier/nginx.conf",
             CURRENT / "source/config/check_verifier.py",
+            CURRENT / "source/config/check_config.py",
+            CURRENT / "source/config/check_stopped.py",
             *(UNIT_DIRECTORY / name for name in UNITS),
         )
 
@@ -674,18 +738,18 @@ class InstalledTrial:
             verifier_listeners=verifier_listeners,
         )
 
-    def check_running_binary(self, pid: int, release: Path) -> list[str]:
+    def check_running_binary(self, pid: int, release: Path, *, cold: bool = False) -> list[str]:
         process = Path(f"/proc/{pid}")
         arguments = (process / "cmdline").read_bytes().rstrip(b"\x00").decode().split("\x00")
         arguments_expected = [
             str(CURRENT / "bin/kuna"),
-            str(STORE),
+            str(COLD_STORE if cold else STORE),
             "--unix-socket",
             str(RUNTIME / "data.sock"),
             "--operator-socket",
             str(RUNTIME / "operator.sock"),
             "--entries-max",
-            str(ENTRIES_MAX),
+            str(256 if cold else ENTRIES_MAX),
             "--disk-bytes-max",
             str(DISK_BYTES_MAX),
             "--core-pool-bytes-max",
@@ -745,10 +809,108 @@ class InstalledTrial:
         self.ready()
         self.check_value()
 
+    def _preflight_command(self) -> list[str]:
+        return [
+            "runuser",
+            "-u",
+            "kunaproxy",
+            "--",
+            "/usr/bin/python3",
+            "-ISB",
+            str(self.release / "source/config/check_config.py"),
+        ]
+
+    def check_preflight(self) -> None:
+        states = [retired(name) for name in UNITS]
+        before = _path_snapshot(STORE)
+        settings = CAPACITY.read_bytes()
+        try:
+            for contents, expected, message in (
+                (settings, True, b"Manual trial files match"),
+                (
+                    settings.replace(
+                        b"KUNA_CORE_POOL_BYTES_MAX=8388608", b"KUNA_CORE_POOL_BYTES_MAX=1"
+                    ),
+                    False,
+                    b"Core pools require",
+                ),
+            ):
+                CAPACITY.write_bytes(contents)
+                result = subprocess.run(self._preflight_command(), capture_output=True, timeout=15)
+                access.require(
+                    (result.returncode == 0) == expected
+                    and message in result.stdout + result.stderr,
+                    "unexpected configuration verdict",
+                )
+                access.require(
+                    states == [retired(name) for name in UNITS] and before == _path_snapshot(STORE),
+                    "preflight changed services or paths",
+                )
+        finally:
+            for name in UNITS:
+                retired(name)
+            CAPACITY.write_bytes(settings)
+        self.observations["preflight_preserved_state"] = True
+
+    def check_stop(self, store: Path) -> int:
+        """Clear endpoints only after refusal and retry on this invocation. Return the observed fd."""
+        checker = self.release / "source/config/check_stopped.py"
+        pid = str(self.ready())
+        access.require(pid == unit_state(BACKEND)["MainPID"], "inspection and service PID differ")
+        args = [
+            "/usr/bin/python3",
+            "-ISB",
+            str(checker),
+            "--store",
+            str(store),
+            "--backend-pid",
+            pid,
+        ]
+        with subprocess.Popen(
+            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        ) as child:
+            try:
+                live = _stop_prompt(child, "live capture")
+                access.require(b"Live owners matched" in live, "capture failed")
+                stop()
+                before = _path_snapshot(store)
+                # This observer is outside all three groups. Prove the directory is unlocked,
+                # then retain only the descriptor through the first check.
+                holder = os.open(store, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(holder, fcntl.LOCK_UN)
+                    if child.stdin is None:
+                        raise RuntimeError("no checker input")
+                    child.stdin.write(b"check\n")
+                    child.stdin.flush()
+                    refusal = _stop_prompt(child, "holder check")
+                    access.require(
+                        f"BLOCKED: PID {os.getpid()} ".encode() in refusal
+                        and f" fd/{holder} holds store".encode() in refusal,
+                        f"independent holder missed: {_stop_diagnostic(refusal)}",
+                    )
+                    access.require(before == _path_snapshot(store), "refusal changed paths")
+                finally:
+                    os.close(holder)
+                output, _ = child.communicate(b"check\n", timeout=30)
+                access.require(
+                    child.returncode == 0 and b"No remaining owners observed" in output,
+                    f"clean stop not observed: {_stop_diagnostic(output)}",
+                )
+                access.require(before == _path_snapshot(store), "clean check changed paths")
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+        clear_endpoints()
+        return holder
+
     def check_lifecycle(self) -> None:
-        stop_and_clear()
+        holder = self.check_stop(STORE)
         self.start()
         self.check_value()
+        self.observations["manual_restart"] = {"held_fd": holder, "first_reader_get_matched": True}
         stop_and_clear()
 
         inventory_before = inventory()
@@ -840,6 +1002,58 @@ class InstalledTrial:
             access.require(not (RUNTIME / "data.sock").exists(), f"{label} exposed socket")
         self.observations[label] = state
 
+    def check_cold_settings(self) -> None:
+        # Same binary, different store and capacity. No version compatibility claim.
+        for name in UNITS:
+            retired(name)
+        before = inventory()
+        original = CAPACITY.read_bytes()
+        backend = UNIT_DIRECTORY / BACKEND
+        unit = backend.read_bytes()
+        access.require(
+            unit == (self.release / "source/config/kuna.service").read_bytes(),
+            "unexpected backend template",
+        )
+        account = pwd.getpwnam("kuna")
+        COLD_STORE.mkdir(mode=0o700)
+        os.chown(COLD_STORE, account.pw_uid, account.pw_gid)
+        settings = CAPACITY.with_name("next.env")
+        with settings.open("xb") as output:
+            output.write(original.replace(b"KUNA_ENTRIES_MAX=32", b"KUNA_ENTRIES_MAX=256"))
+        settings.chmod(0o644)
+        backend.write_bytes(
+            unit.replace(b"/var/lib/kuna", b"/var/lib/kuna-next").replace(
+                b"capacity.env", b"next.env"
+            )
+        )
+        command(
+            [*self._preflight_command(), "--store", str(COLD_STORE), "--capacity", str(settings)]
+        )
+        command(["systemctl", "daemon-reload"])
+        self.start()
+        self.check_running_binary(int(unit_state(BACKEND)["MainPID"]), self.release, cold=True)
+        access.require(self.request("GET", TARGET, role="reader")[0] == 404, "cold store hit")
+        body = b"cold trial value"
+        access.require(
+            self.request("PUT", TARGET, role="writer", body=body)[0] == 201, "cold write failed"
+        )
+        self.check_value(store=COLD_STORE, payload=body)
+        cold_files = inventory(COLD_STORE)
+        cold_holder = self.check_stop(COLD_STORE)
+        access.require(
+            inventory() == before and CAPACITY.read_bytes() == original,
+            "cold start changed original inputs",
+        )
+        backend.write_bytes(unit)
+        command(["systemctl", "daemon-reload"])
+        self.start()
+        self.check_running_binary(int(unit_state(BACKEND)["MainPID"]), self.release)
+        self.check_value()
+        stop_and_clear()
+        access.require(inventory(COLD_STORE) == cold_files, "rollback changed cold storage")
+        self.observations["cold_stop_held_fd"] = cold_holder
+        self.observations["cold_settings_rollback"] = True
+
     def replace_and_remove(self, final_retirement: dict[str, object]) -> None:
         replacement = self.release.with_name(self.archive_sha256 + "-replacement-trial")
         shutil.copytree(self.release, replacement)
@@ -924,12 +1138,14 @@ class InstalledTrial:
         failure: BaseException | None = None
         try:
             self.provision()
+            self.check_preflight()
             self.check_empty_restart()
             self.check_verifier_restart()
             self.check_access()
             self.check_saturation()
             self.rotate_operator()
             self.check_lifecycle()
+            self.check_cold_settings()
             self.replace_and_remove(final_retirement)
         except BaseException as error:
             failure = error

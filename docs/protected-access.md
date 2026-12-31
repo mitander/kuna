@@ -268,8 +268,8 @@ installing, check that you have:
   [gateway](gateway.md) is the only TCP listener in this installation.
 - Exclusive control of service identities and paths from provisioning through teardown. Keep track
   of every launch. The [retirement checks](#stop-and-restart) need cgroup v2 and a host-wide view of
-  processes, sockets, open files and locks. Check that `ps`, `ss`, `lsfd` (Debian's
-  `util-linux-extra`), GNU `stat` and `/proc/locks` are available before starting.
+  processes, sockets, open files and locks. Check that `ps`, `/usr/bin/ss` with `-B` (iproute2),
+  `lsfd` (Debian's `util-linux-extra`), GNU `stat` and `/proc/locks` are available before starting.
 
 ### Verify and unpack
 
@@ -436,13 +436,36 @@ sudo systemd-analyze verify /etc/systemd/system/kuna.service \
 Keep service enablement at boot off for this trial. The runtime directory is provisioned manually.
 None of the manual units requires the optional boot files.
 
+#### Check the configuration before starting
+
+From outside the store, run the verified release's [file check](../config/check_config.py) as the
+proxy identity. It can read both rendered profiles but doesn't need access to the store:
+
+```sh
+sudo -u kunaproxy /usr/bin/python3 -ISB /opt/kuna/current/source/config/check_config.py
+```
+
+Expect the three limits, required Core pool bytes and `Manual trial files match`. The checker reads
+`/etc/kuna/capacity.env` as one unquoted `NAME=digits` per line with optional empty lines and `#`
+comments. It uses the archive's `bin/kuna --check-config` to validate the backend arguments. It
+compares the three unit files and both rendered nginx files byte for byte with the trial templates,
+including whitespace. For a staged tree, `--root /path/to/stage` reads the corresponding `etc/`
+files below that directory. It still uses the checker release's executable and templates.
+
+On failure **don't start**. Correct the nominated setting or compare with the original template.
+Don't paste account files or keys into diagnostics. Custom units or profiles need separate review.
+This doesn't invoke systemd or nginx, load credentials, recover storage or bind sockets. Check the
+actual `current` target, effective units including drop-ins, permissions, free space and socket
+names separately. Only live requests can establish TLS, roles and readiness.
+
 <a id="start-inspect-and-stop"></a>
 
 ### Start and verify the service
 
 First
-[prepare the layout, capacity, TLS credentials and units](#prepare-directories-accounts-and-systemd-units).
-Check that `/etc/kuna/proxy/verifier/check.sock` is absent, even as a dangling symlink. The
+[prepare the layout, capacity, TLS credentials and units](#prepare-directories-accounts-and-systemd-units)
+and [check the configuration](#check-the-configuration-before-starting). Check that
+`/etc/kuna/proxy/verifier/check.sock` is absent, even as a dangling symlink. The
 [verifier preflight](gateway.md#why-the-verifier-starts-before-the-gateway) refuses an occupied
 name, but the backend can already be recovering the store.
 
@@ -475,8 +498,27 @@ Require a complete response with `readiness: "ready"` and `data_admission_open: 
 
 #### Record the live owners
 
-After **each** start, while you have exclusive control of the directories, record which invocation
-owns each socket. Run these observations on the host, not inside a container:
+After **each** start record the live owners. For a planned stop, use two terminals. Quiesce clients
+and finish the readiness request. In terminal 1, substitute the `process_id` from that response:
+
+```sh
+sudo /usr/bin/python3 -ISB /opt/kuna/current/source/config/check_stopped.py \
+  --store /var/lib/kuna --backend-pid PROCESS_ID
+```
+
+Wait for `Live owners matched`. Save the reported invocations and identities. Leave this process
+open through [the stop](#stop-and-restart). It holds read-only Linux `O_PATH` references to the
+store directory and three socket names, not a store lock or client connections. It asks Linux
+`SOCK_DIAG` for each listener's bound filesystem device and inode. A pathname in `/proc/net/unix`
+alone could still name an unlinked listener. Even if nginx removes a name, a new socket can't reuse
+its pinned inode. A transcript alone cannot do this. If you close the checker while the services are
+still up, capture again before stopping. Never reuse a session across launches or boots.
+
+Use the host directly, not a container, a restricted `/proc` view or an installation with other
+launchers, hidden namespaces, mount aliases or descriptor transfers. Keep exclusive control from
+capture through cleanup. The checker can't establish that history or prevent another launch.
+
+For an independent record or to investigate a refusal, use these host observations:
 
 ```sh
 sudo systemctl show --all --property=Id,LoadState,ActiveState,MainPID,InvocationID,ControlGroup \
@@ -573,14 +615,28 @@ very value you're checking for retention. These steps check stored bytes, not ap
 > restart. Until you prove retirement, don't clear sockets, switch `current`, change configuration
 > or touch storage.
 
-Stop the gateway before the verifier and Kuna. Check all three even if a stop fails or the verifier
-has already stopped with the gateway:
+With [the checker waiting](#record-the-live-owners), stop the gateway before the verifier and Kuna
+in terminal 2. Check all three even if a stop fails or the verifier has already stopped:
 
 ```sh
 sudo systemctl stop kuna-proxy.service
 sudo systemctl stop kuna-verifier.service
 sudo systemctl stop kuna.service
 ```
+
+In terminal 1 type `check`. The [shutdown checker](../config/check_stopped.py) only observes. It
+never signals a process, clears a name or restarts a unit.
+
+- **BLOCKED** identifies an observed owner. For example, `PID 352 TID 352 fd/8 holds store` means
+  that process still has a descriptor even if systemd and the lock look clear. Leave all paths
+  alone. Identify the owner and wait for it to finish. Retry `check` in the same session.
+- **INCOMPLETE**, a lost session or any unexpected failure means leave everything untouched.
+  Investigate with the observations below. Retry only if the checker prompts again and you've
+  retained continuous exclusive control of the same stop. A changed invocation or socket ends the
+  session.
+- **No remaining owners observed** and exit zero means the checks below found no blocker in that
+  snapshot. Confirm the launch history, then [match the remaining names](#match-the-remaining-names)
+  before removing anything. There is no automatic cleanup.
 
 Signals interrupt the backend rather than draining it. A blocked syscall can leave a stop pending
 indefinitely. There's no forced escalation or automatic restart. The next start verifies the store,
@@ -728,6 +784,51 @@ start a different version against an existing store without an explicit compatib
 compatibility is unknown, keep the old store untouched and use a newly provisioned empty directory
 under a separately selected configuration. Shrinking capacity can lose recognized entries or refuse
 recovery. Clients must tolerate cache loss, and power-loss durability is not promised.
+
+#### Try a separate cold store and roll back
+
+Switching `current` changes the executable, **not** the store. For this manual example return to
+manual operation first. Use a reviewed replacement with the same gateway, verifier, identities and
+paths. Leave both nginx configurations and credentials unchanged. This separates backend settings
+and storage, not security identities. If the profiles differ, stop and prepare a separate reviewed
+installation instead. Don't mix templates.
+
+1. Stage the replacement as above. Save the original `current` target, unit files and hashes. Verify
+   the installed backend is the unchanged old `source/config/kuna.service`. Keep that release,
+   `/etc/kuna/capacity.env` and `/var/lib/kuna` intact. Save the reader URL and expected bytes A.
+   [Stop and check](#stop-and-restart), then clear only proven retired endpoints.
+2. Require `/var/lib/kuna-next` and `/etc/kuna/next.env` to be absent, even as symlinks. Provision a
+   new empty `kuna:kuna` directory mode 0700 and a new root-owned file mode 0644 there respectively.
+   Use the [trial limits](#set-capacity) in the new file. Make a separate copy of the replacement's
+   `kuna.service`. Change **all three** `/var/lib/kuna` occurrences to `/var/lib/kuna-next` in
+   `RequiresMountsFor`, `ExecStart` and `ReadWritePaths`. Change `EnvironmentFile` to
+   `/etc/kuna/next.env`. Compare the diff before installing that copy as the backend unit.
+3. Set `next` to the verified absolute replacement directory. Before switching, run:
+
+   ```sh
+   sudo -u kunaproxy /usr/bin/python3 -ISB "$next/source/config/check_config.py" \
+     --store /var/lib/kuna-next --capacity /etc/kuna/next.env
+   ```
+
+   If this fails before any launch, keep the old symlink, restore the verified original unit and
+   reload systemd. Don't change either store. On success switch `current` as above, reload systemd
+   and verify all three units. Check `systemctl cat kuna.service` for overrides. Require the new
+   environment file and all three new paths. Repeat the preflight above instead of the default
+   command. Start the gateway and check protected readiness. Verify the running executable and
+   `/proc/<MainPID>/cmdline` against the new store and limits. Use `--store /var/lib/kuna-next` for
+   the live owner and stop check.
+4. With other clients still excluded, expect **404** on the first reader GET of A's key. Only then
+   write different bytes B to that key and read them back. Keep A separately. To roll back, stop and
+   prove retirement of the replacement, then clear only its proven retired endpoints. Restore the
+   original backend unit **and** symlink target. Reload, verify, check the original settings and
+   restart against `/var/lib/kuna`. The first reader GET must match A **without a PUT**. Keep the
+   new store and its settings too. This is a cold rehearsal, not a migration or compatibility test.
+
+If a launch was attempted but no reliable live record exists, don't apply the pre-launch rollback
+steps. Keep both layouts and investigate all three units, owners and names. A failed start can
+already have changed the selected store.
+
+#### Remove the installation
 
 **Removal keeps `/var/lib/kuna` and its owner by default.** Deleting retained data requires a
 separate explicit request naming that directory.

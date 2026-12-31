@@ -109,14 +109,7 @@ pub(super) fn execute(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
         .map(operator::Operator::bind)
         .transpose()?;
     let mut connections = std::array::from_fn(|_| Connection::new());
-    eprintln!(
-        "listening {} entries_max={} disk_bytes_max={} core_pool_bytes={} core_pool_bytes_max={}",
-        listener.label()?,
-        config.core.entries_max,
-        config.core.disk_bytes_max,
-        config.core_pool_bytes,
-        config.core_pool_bytes_max,
-    );
+    eprintln!("listening {} {config}", listener.label()?);
     Ok(server.serve(&listener, &mut connections)?)
 }
 

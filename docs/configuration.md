@@ -13,6 +13,22 @@ kuna STORAGE_DIRECTORY (PORT | --unix-socket DATA_PATH) [DISK_BYTES_MAX | --disk
      [--entries-max N] [--core-pool-bytes-max N] [--operator-socket OPERATOR_PATH]
 ```
 
+To validate arguments without allocating pools, opening the store, recovering files or binding a
+listener, put `--check-config` before the storage directory:
+
+```sh
+kuna --check-config /var/lib/kuna --unix-socket /run/kuna/data.sock \
+  --operator-socket /run/kuna/operator.sock --entries-max 256 \
+  --disk-bytes-max 1073741824 --core-pool-bytes-max 67108864
+```
+
+Expect `valid arguments:` with the effective limits and required Core pool bytes. This uses the
+startup parser, including its defaults. It doesn't check filesystem access, memory availability or
+readiness. For the installed trial,
+[check the actual files](protected-access.md#check-the-configuration-before-starting) instead. That
+also requires all three explicit limits and checks the rendered profiles. Use the binary and
+instructions from the same archive. The published 0.2.0 binary lacks `--check-config`.
+
 In this checkout, `kuna --help` lists the serving and replay modes and `kuna --version` prints the
 package version. Neither opens a store or listener. The [0.1.0 binary](releases/0.1.0.md) predates
 both options.

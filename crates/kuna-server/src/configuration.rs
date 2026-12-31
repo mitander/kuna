@@ -40,6 +40,19 @@ pub(super) struct ServerConfig {
     pub(super) core_pool_bytes_max: usize,
 }
 
+impl fmt::Display for ServerConfig {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            output,
+            "entries_max={} disk_bytes_max={} core_pool_bytes={} core_pool_bytes_max={}",
+            self.core.entries_max,
+            self.core.disk_bytes_max,
+            self.core_pool_bytes,
+            self.core_pool_bytes_max,
+        )
+    }
+}
+
 /// Argument errors reported as static messages or the required and allowed pool sizes.
 /// Diagnostics never include storage paths or unvalidated argument text.
 #[derive(Debug, Eq, PartialEq)]
