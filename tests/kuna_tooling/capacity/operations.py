@@ -209,6 +209,14 @@ class Window:
         self.observations = observations
 
     def operation(self, item: Work, *, scheduled_at_seconds: float | None = None) -> Operation:
+        row = self._request(item, scheduled_at_seconds=scheduled_at_seconds)
+        # The steady scheduler retains its own offers. Direct fault requests have no batch
+        # or scheduler to record them, including repeated attempts at the same key.
+        if scheduled_at_seconds is None:
+            self.observations.append(row)
+        return row
+
+    def _request(self, item: Work, *, scheduled_at_seconds: float | None = None) -> Operation:
         worker_started_at_seconds = time.monotonic()
         if worker_started_at_seconds >= self.campaign_deadline_at_seconds:
             raise RuntimeError("capacity trial exhausted its execution budget")
@@ -276,7 +284,7 @@ class Window:
         rows: list[Operation | None] = [None] * len(items)
 
         def observe(index: int, item: Work) -> None:
-            rows[index] = self.operation(item)
+            rows[index] = self._request(item)
 
         issued: list[concurrent.futures.Future[None]] = []
         try:

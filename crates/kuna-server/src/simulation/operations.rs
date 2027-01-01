@@ -8,8 +8,8 @@ use std::io::{self, Write as _};
 use kuna_core::Failure;
 use kuna_core::{Digest, EntryId, EntryState, Key, UploadId};
 use kuna_engine::{
-    AppliedSetup, AppliedWrite, CleanupCompletion, Engine, Job, Limits, PrivateFile,
-    PublicationCompletion, SetupCompletion, SetupResult, Submission, WriteJob,
+    AppliedSetup, AppliedWrite, CleanupCompletion, CleanupJob, Engine, Job, Limits, PrivateFile,
+    PublicationCompletion, SetupCompletion, SetupJob, SetupResult, Submission, WriteJob,
     inspection::EngineSnapshot,
 };
 #[cfg(test)]
@@ -312,14 +312,30 @@ fn apply_cleanup(state: &mut Engine, completion: CleanupCompletion) -> Result<bo
 
 /// Creates and applies the modeled setup for a reserved upload, returning its empty private file.
 pub(super) fn setup(state: &mut Engine, upload: UploadId) -> Result<PrivateFile<ModelFile>, Error> {
+    let entry = state
+        .upload(upload)
+        .ok_or(Error::Check("setup reservation missing"))?
+        .entry();
     let job = state.prepare_setup(upload)?;
     let job = submit_job(state, job)?;
     state.executing(job.id())?;
-    let completion =
-        job.setup(|_| SetupResult::Created(PrivateFile::new(ModelFile::new(Vec::new()))));
+    let completion = execute_setup(job, entry)?;
     apply_setup(state, completion)?
         .private
         .ok_or(Error::Check("setup file missing"))
+}
+
+fn execute_setup(
+    job: SetupJob<ModelFile>,
+    expected: EntryId,
+) -> Result<SetupCompletion<ModelFile>, Error> {
+    let mut created = None;
+    let completion = job.setup(|entry| {
+        created = Some(entry);
+        SetupResult::Created(PrivateFile::new(ModelFile::new(Vec::new())))
+    });
+    require(created == Some(expected), "setup physical entry")?;
+    Ok(completion)
 }
 
 /// Drives cleanup through application with an observed successful modeled unlink.
@@ -337,11 +353,25 @@ pub(super) fn cleanup_outcome(
     let job = state.prepare_cleanup(entry)?;
     let job = submit_job(state, job)?;
     state.executing(job.id())?;
-    let completion = job.cleanup(|_| succeeds);
+    let completion = execute_cleanup(job, entry, succeeds)?;
     require(
         apply_cleanup(state, completion)? == succeeds,
         "cleanup outcome",
     )
+}
+
+fn execute_cleanup(
+    job: CleanupJob,
+    expected: EntryId,
+    succeeds: bool,
+) -> Result<CleanupCompletion, Error> {
+    let mut attempted = None;
+    let completion = job.cleanup(|entry| {
+        attempted = Some(entry);
+        succeeds
+    });
+    require(attempted == Some(expected), "cleanup physical entry")?;
+    Ok(completion)
 }
 
 /// Publishes a sealed upload with a known successful modeled rename and consumes its file.
@@ -824,7 +854,7 @@ mod tests {
 
                 let job = state.prepare_cleanup(garbage).unwrap();
                 let job = start_job(&mut state, job);
-                let completion = job.cleanup(|_| true);
+                let completion = execute_cleanup(job, garbage, true).unwrap();
 
                 assert!(state.finished(completion.receipt()).unwrap());
                 assert_eq!(state.inspect(0).stored_bytes, 103);
@@ -920,6 +950,39 @@ mod tests {
     }
 
     #[test]
+    fn sim_private_jobs_reject_a_different_generation_with_the_same_charge() {
+        for unlink in [None, Some(false), Some(true)] {
+            let mut state = Engine::new(MODEL_CONFIG, MODEL_ENGINE_LIMITS).unwrap();
+            let first = state.begin_upload(key_for(0), 4).unwrap();
+            let old = state.cancel_upload(first).unwrap();
+            cleanup(&mut state, old).unwrap();
+            let next = state.begin_upload(key_for(0), 4).unwrap();
+            let entry = state.upload(next).unwrap().entry();
+            assert_eq!(old.slot(), entry.slot());
+            assert_ne!(old.generation(), entry.generation());
+
+            if let Some(succeeds) = unlink {
+                state.cancel_upload(next).unwrap();
+                let job = state.prepare_cleanup(entry).unwrap();
+                let job = start_job(&mut state, job);
+                assert!(matches!(
+                    execute_cleanup(job, old, succeeds),
+                    Err(Error::Check("cleanup physical entry"))
+                ));
+                assert_eq!(charges(&state), (0, 52));
+            } else {
+                let job = state.prepare_setup(next).unwrap();
+                let job = start_job(&mut state, job);
+                assert!(matches!(
+                    execute_setup(job, old),
+                    Err(Error::Check("setup physical entry"))
+                ));
+                assert_eq!(charges(&state), (52, 0));
+            }
+        }
+    }
+
+    #[test]
     fn sim_setup_results_retain_created_files_and_settle_only_at_application() {
         for (result, expected_bytes, succeeds) in [
             (
@@ -989,8 +1052,11 @@ mod tests {
         let replacement = state.begin_upload(key_for(1), 4).unwrap();
         assert_eq!(upload.slot(), replacement.slot());
         assert_cleanup_blocked(&mut state, entry);
-        let completion = job.setup(|_| SetupResult::Failed {
-            private: Some(PrivateFile::new(ModelFile::new(vec![7; 7]))),
+        let completion = job.setup(|created| {
+            assert_eq!(created, entry);
+            SetupResult::Failed {
+                private: Some(PrivateFile::new(ModelFile::new(vec![7; 7]))),
+            }
         });
         let receipt = completion.receipt();
         assert!(state.finished(receipt).unwrap());

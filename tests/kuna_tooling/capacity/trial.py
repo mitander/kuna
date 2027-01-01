@@ -9,18 +9,20 @@ import signal
 import socket
 import subprocess
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import FrameType
 
 from kuna_tooling.capacity.evidence import (
     check_body_digests,
+    check_campaign,
+    check_fault_operations,
     check_occupancy,
     check_operations,
     check_plan,
     check_resources,
     check_steady_cpu,
-    check_windows,
+    check_trial,
 )
 from kuna_tooling.capacity.operations import (
     ProtectedRoute,
@@ -242,6 +244,37 @@ def sample(
 class LoopbackObserver:
     daemon: Daemon
     proxy: ProtectedNginx
+    completed: list[str] = field(default_factory=list[str])
+    fault_operations: list[Operation] = field(default_factory=list[Operation])
+
+    def settle(self, outcome: str, deadline_at_seconds: float | None = None) -> None:
+        quiet(self.daemon, deadline_at_seconds)
+        self.completed.append(outcome)
+
+    def partial_get(self, value: Value) -> None:
+        headers = {"Authorization": self.proxy.authorization("reader")}
+        with bounded_connection(self.proxy.connection(), 5) as conn:
+            conn.request("GET", object_path(value.key), headers=headers)
+            with conn.getresponse() as response:
+                require(
+                    response.status == 200 and response.read(65536) == value.payload()[:65536],
+                    "wrong partial GET",
+                )
+                self.completed.append(f"partial GET {value.key}")
+
+    def crash_and_restart(self) -> float:
+        previous = self.daemon.process
+        if previous is None:
+            raise RuntimeError("no daemon to crash")
+        self.daemon.stop(crash=True, remove_socket=True)
+        require(previous.returncode == -signal.SIGKILL, "missing process crash")
+        elapsed_seconds = restart_seconds(self.daemon, self.proxy)
+        require(
+            self.daemon.process is not None and self.daemon.process is not previous,
+            "missing restarted process",
+        )
+        self.completed.append("restart ready")
+        return elapsed_seconds
 
     def resources(self) -> dict[str, object]:
         return resources(self.daemon, self.proxy)
@@ -258,7 +291,7 @@ class LoopbackObserver:
         )
 
     def quiet(self, deadline_at_seconds: float) -> None:
-        quiet(self.daemon, deadline_at_seconds)
+        self.settle("steady", deadline_at_seconds)
 
 
 def populate(window: Window, values: list[Value]) -> None:
@@ -275,9 +308,8 @@ def send_prefix(
     conn.endheaders(prefix)
 
 
-def partial_put(
-    daemon: Daemon, proxy: ProtectedRoute, value: Value, *, obstruct: bool
-) -> dict[str, object]:
+def partial_put(observer: LoopbackObserver, value: Value, *, obstruct: bool) -> dict[str, object]:
+    daemon, proxy = observer.daemon, observer.proxy
     quiet(daemon)
     prefix = value.payload()[:7]
     charge_bytes = value.size_bytes + 48
@@ -351,7 +383,9 @@ def partial_put(
             "private prefix did not retire without traffic",
         )
         time.sleep(0.01)
-    quiet(daemon, settlement_started_at_seconds + 5)
+    observer.settle(
+        "failed unlink" if obstruct else "partial PUT", settlement_started_at_seconds + 5
+    )
     result["settlement_seconds"] = time.monotonic() - settlement_started_at_seconds
     return result
 
@@ -410,9 +444,12 @@ def _pinned_replacement(
 
 
 def faults(
-    daemon: Daemon, window: Window, expected: dict[str, Value], record: dict[str, object]
+    observer: LoopbackObserver,
+    window: Window,
+    expected: dict[str, Value],
+    record: dict[str, object],
 ) -> None:
-    proxy = window.proxy
+    daemon = observer.daemon
     if daemon.process is None:
         raise RuntimeError("missing fault target")
     process = daemon.process
@@ -425,18 +462,12 @@ def faults(
     new = _pinned_replacement(daemon, window, process.pid, record)
     expected[new.key] = new
     healthy("GET", new)
-    headers = {"Authorization": proxy.authorization("reader")}
-    with bounded_connection(proxy.connection(), 5) as conn:
-        conn.request("GET", object_path(new.key), headers=headers)
-        with conn.getresponse() as response:
-            require(
-                response.status == 200 and response.read(65536) == new.payload()[:65536],
-                "wrong partial GET",
-            )
-    quiet(daemon)
+    observer.completed.append("pinned replacement")
+    observer.partial_get(new)
+    observer.settle("partial GET settled")
     for i, obstruct in enumerate((False, True)):
         record["failed_cleanup" if obstruct else "partial_put"] = partial_put(
-            daemon, proxy, Value(9010 + i, 8 * MIB), obstruct=obstruct
+            observer, Value(9010 + i, 8 * MIB), obstruct=obstruct
         )
 
     try:
@@ -452,7 +483,7 @@ def faults(
         )
     finally:
         process.send_signal(signal.SIGCONT)
-    quiet(daemon)
+    observer.settle("paused GET settled")
     corrupt = Value(9002, 4096)
     healthy("PUT", corrupt)
     with (daemon.root / corrupt.key).open("r+b") as f:
@@ -467,10 +498,11 @@ def faults(
     repaired = replace(corrupt, version=1)
     healthy("PUT", repaired)
     healthy("GET", repaired)
+    observer.completed.append("repair")
     fresh = Value(9005, 65536)
     healthy("PUT", fresh)
     healthy("GET", fresh)
-    quiet(daemon)
+    observer.settle("fresh work")
 
 
 def _check_reservation(daemon: Daemon, expected: dict[str, Value], body_bytes: int) -> None:
@@ -494,11 +526,12 @@ def _check_reservation(daemon: Daemon, expected: dict[str, Value], body_bytes: i
 
 
 def multi_victim(
-    daemon: Daemon,
-    proxy: ProtectedNginx,
+    observer: LoopbackObserver,
     campaign_deadline_at_seconds: float,
     record: dict[str, object],
 ) -> None:
+    daemon, proxy = observer.daemon, observer.proxy
+
     # A 4-MiB charge per seed fills both limits. An 8-MiB body needs three victims, not two.
     seed = [Value(20000 + i, 4 * MIB - 48) for i in range(256)]
     expected = {v.key: v for v in seed}
@@ -523,6 +556,9 @@ def multi_victim(
             check_split_put(response, value.key, record)
 
     window.batch([("GET", value)], 1)
+    required: list[Work] = [("PUT", v) for v in seed]
+    required.append(("GET", value))
+    check_operations(required, operations)
     quiet(daemon)
     expected[value.key] = value
     after = require_store(daemon.root, expected)
@@ -534,11 +570,12 @@ def multi_victim(
     final = resources(daemon, proxy)
     record["final"] = final
     check_resources(final, previous=object_record(record["before_population"]))
+    observer.completed.append("multi-victim")
 
 
 def exercise_recovered_store(
     window: Window, stored: dict[str, object], expected: dict[str, Value], fresh: Value
-) -> None:
+) -> str:
     keys = sorted(stored)
     first = len(window.observations)
     for start in range(0, len(keys), 4):
@@ -563,23 +600,24 @@ def exercise_recovered_store(
     fresh_rows = window.observations[first_fresh:]
     check_operations(required, fresh_rows)
     check_body_digests(required, fresh_rows)
+    return fresh_rows[-1]["key"]
 
 
 def trial(
-    daemon: Daemon,
-    proxy: ProtectedNginx,
+    observer: LoopbackObserver,
     pressure: Pressure,
     campaign_deadline_at_seconds: float,
     record: dict[str, object],
     planned: Workload,
 ) -> None:
+    daemon, proxy = observer.daemon, observer.proxy
     seed, plan, retained = planned
     expected = {v.key: v for v in seed}
     auxiliary_operations: list[Operation] = []
     record["auxiliary"] = auxiliary_operations
     window = Window(proxy, "populate", campaign_deadline_at_seconds, auxiliary_operations)
     populate(window, seed)
-    quiet(daemon)
+    observer.settle("population")
     population = [("PUT", value) for value in seed]
     check_operations(population, auxiliary_operations)
     check_body_digests(population, auxiliary_operations)
@@ -590,7 +628,7 @@ def trial(
 
     completed_operations = steady(
         Window(proxy, "steady", campaign_deadline_at_seconds, auxiliary_operations),
-        LoopbackObserver(daemon, proxy),
+        observer,
         pressure,
         plan,
         record,
@@ -612,10 +650,12 @@ def trial(
         == (physical["metadata_records"], physical["charged_bytes"]),
         "logical inventory differs from settled files",
     )
+    observer.completed.append("retention")
     if pressure == "byte":
+        record["fault_operations"] = observer.fault_operations
         faults(
-            daemon,
-            Window(proxy, "faults", campaign_deadline_at_seconds, auxiliary_operations),
+            observer,
+            Window(proxy, "faults", campaign_deadline_at_seconds, observer.fault_operations),
             expected,
             record,
         )
@@ -628,8 +668,7 @@ def trial(
         resources(daemon, proxy)
         require(count(before["metadata_records"]) > 0, "no settled inventory to recover")
 
-        daemon.stop(crash=True, remove_socket=True)
-        restart_durations_seconds.append(restart_seconds(daemon, proxy))
+        restart_durations_seconds.append(observer.crash_and_restart())
         require(require_store(daemon.root, expected) == before, "restart lost inventory")
 
         recovery = Window(proxy, "recovered", campaign_deadline_at_seconds, auxiliary_operations)
@@ -643,10 +682,10 @@ def trial(
 
         # Read every settled key before the first new write can legitimately evict one.
         fresh = Value(22000 + i, 65536)
-        exercise_recovered_store(recovery, recovered, expected, fresh)
+        fresh_key = exercise_recovered_store(recovery, recovered, expected, fresh)
+        observer.settle(f"recovered {fresh_key}")
         expected[fresh.key] = fresh
 
-    quiet(daemon)
     resources(daemon, proxy)
 
 
@@ -715,7 +754,7 @@ def capacity(evidence: Path) -> None:
     previous = signal.signal(signal.SIGALRM, expired)
     signal.alarm(campaign_duration_seconds)
     try:
-        retired_windows: list[tuple[int, Pressure]] = []
+        retired: list[str] = []
         trials: list[tuple[int | None, Pressure]] = [(None, "byte")]
         trials.extend((rep, p) for rep in range(3) for p in pressures)
         for repetition, pressure in trials:
@@ -734,27 +773,30 @@ def capacity(evidence: Path) -> None:
                         settings is not None and 0 < int(settings[1]) <= 64 * MIB,
                         "wrong effective pool budget",
                     )
+                    observer = LoopbackObserver(daemon, proxy)
+                    record["completed"] = observer.completed
                     if name == "multi-victim":
-                        multi_victim(daemon, proxy, campaign_deadline_at_seconds, record)
+                        multi_victim(observer, campaign_deadline_at_seconds, record)
                     else:
                         trial(
-                            daemon,
-                            proxy,
+                            observer,
                             pressure,
                             campaign_deadline_at_seconds,
                             record,
                             workloads[pressure],
                         )
+                        if pressure == "byte":
+                            check_fault_operations(observer.fault_operations)
                 record["retired"] = True
-                if repetition is not None:
-                    retired_windows.append((repetition, pressure))
+                check_trial(name, observer.completed)
+                retired.append(name)
             except BaseException as error:
                 record["failure"] = type(error).__name__
                 raise
             finally:
                 write_json(evidence / f"capacity-{name}.json", record)
 
-        check_windows(retired_windows)
+        check_campaign(retired)
         require(
             time.monotonic() <= campaign_deadline_at_seconds,
             "capacity exceeded its 90-minute budget",

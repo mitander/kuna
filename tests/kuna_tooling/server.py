@@ -3,6 +3,7 @@
 import http.client
 import json
 import os
+import signal
 import socket
 import subprocess
 import tempfile
@@ -109,6 +110,7 @@ class Daemon:
 
         self.port = unused_port()
         self.process: subprocess.Popen[bytes] | None = None
+        self._stop_signal: signal.Signals | None = None
         self.log: BinaryIO | None = None
 
     def start(self) -> None:
@@ -159,14 +161,26 @@ class Daemon:
         remove_socket retires only this fixture's successfully bound endpoint, after process reaping.
         Production does not do this automatically. A replacement path is never removed.
         """
+        failure = None
         if self.process is not None:
-            if crash:
-                self.process.kill()
-            else:
-                self.process.terminate()
+            # Popen polls again before signaling. An already observed exit, even by the
+            # requested signal, isn't our stop. Keep the original intent across a failed wait.
+            if self.process.poll() is None:
+                requested = signal.SIGKILL if crash else self._stop_signal or signal.SIGTERM
+                if requested == signal.SIGKILL:
+                    self.process.kill()
+                else:
+                    self.process.terminate()
+                if self.process.returncode is None:
+                    self._stop_signal = requested
 
-            self.process.wait(timeout=10)
+            status = self.process.wait(timeout=10)
+            if self._stop_signal is None:
+                failure = f"Kuna exited before fixture stop: {status}"
+            elif status != -self._stop_signal:
+                failure = f"Kuna exited with {status}, expected {self._stop_signal.name}"
             self.process = None
+            self._stop_signal = None
 
         if self.log is not None:
             self.log.close()
@@ -179,6 +193,9 @@ class Daemon:
                     raise RuntimeError("fixture Unix endpoint was replaced")
                 endpoint.unlink()
                 del self._socket_identities[endpoint]
+
+        if failure is not None:
+            raise RuntimeError(failure)
 
     def request(
         self,

@@ -6,12 +6,71 @@ from kuna_tooling.capacity.records import Operation, Pressure, Value, Work, Work
 from kuna_tooling.evidence_json import count, number, object_record, require
 
 
-def check_windows(retired_windows: list[tuple[int, Pressure]]) -> None:
+def check_campaign(retired: list[str]) -> None:
+    windows = [f"{rep}-{pressure}" for rep in range(3) for pressure in ("byte", "entry")]
     require(
-        sorted(retired_windows)
-        == [(repetition, pressure) for repetition in range(3) for pressure in ("byte", "entry")],
-        "missing or duplicate retired capacity window",
+        sorted(retired) == [*windows, "multi-victim"],
+        "missing or duplicate retired capacity trial",
     )
+
+
+def check_trial(name: str, completed: list[str]) -> None:
+    """Match live outcomes, including the fresh key read back after each crash."""
+    if name == "multi-victim":
+        required = ["multi-victim"]
+    else:
+        required = ["population", "steady", "retention"]
+        if name.endswith("-byte"):
+            replaced = Value(9000, 8388608, 1).key
+            required.extend(
+                [
+                    "pinned replacement",
+                    f"partial GET {replaced}",
+                    "partial GET settled",
+                    "partial PUT",
+                    "failed unlink",
+                    "paused GET settled",
+                    "repair",
+                    "fresh work",
+                ]
+            )
+        recovery_keys = (22000, 22001) if name.endswith("-byte") else (22000,)
+        for index in recovery_keys:
+            key = hashlib.sha256(f"standalone-v1/{index}".encode()).hexdigest()
+            required.extend(["restart ready", f"recovered {key}"])
+    require(
+        completed == required, f"missing, duplicate or wrong capacity work: {name}: {completed}"
+    )
+
+
+def check_fault_operations(results: list[Operation]) -> None:
+    """The paused and corrupt GETs must each occur once, outside healthy service."""
+    old = Value(9000, 8388608)
+    new = Value(9000, 8388608, 1)
+    corrupt = Value(9002, 4096)
+    repaired = Value(9002, 4096, 1)
+    fresh = Value(9005, 65536)
+    required: list[Work] = [
+        ("PUT", old),
+        ("PUT", new),
+        ("GET", new),
+        ("PUT", corrupt),
+        ("PUT", repaired),
+        ("GET", repaired),
+        ("PUT", fresh),
+        ("GET", fresh),
+    ]
+    require(len(results) == 10, "missing or duplicate fault request")
+    for row, value, status in ((results[3], new, 504), (results[5], corrupt, 500)):
+        require(
+            (row["method"], row["key"], row["version"], row["status"], row["outcome"])
+            == ("GET", value.key, value.version, status, "error")
+            and 0 <= row["elapsed_ms"] <= 5000,
+            "wrong fault response",
+        )
+    healthy = results[:3] + results[4:5] + results[6:]
+    check_operations(required, healthy)
+    check_body_digests(required, healthy)
 
 
 def check_resources(

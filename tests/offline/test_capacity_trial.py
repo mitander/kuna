@@ -15,12 +15,13 @@ from unittest.mock import MagicMock, Mock, call, patch
 import pytest
 from kuna_tooling.capacity import operations, steady, trial
 from kuna_tooling.capacity.evidence import (
+    check_campaign,
     check_plan,
     check_resources,
     check_round,
     check_service,
     check_steady_cpu,
-    check_windows,
+    check_trial,
 )
 from kuna_tooling.capacity.records import Operation, Pressure, Value, Work, Workload
 from kuna_tooling.evidence_json import object_record, records
@@ -99,23 +100,153 @@ def test_saved_workload_preserves_window_schedule_and_versions(tmp_path: Path) -
     assert (tiny["body_bytes"], tiny["version"]) == (4, 2)
 
 
-def test_trial_requires_all_six_retired_windows() -> None:
-    windows: list[tuple[int, Pressure]] = [
-        (0, "byte"),
-        (0, "entry"),
-        (1, "byte"),
-        (1, "entry"),
-        (2, "byte"),
-        (2, "entry"),
-    ]
-    check_windows(windows)
-    for missing in windows:
+def test_campaign_requires_multi_victim_and_six_distinct_retired_windows() -> None:
+    trials = ["multi-victim", "0-byte", "0-entry", "1-byte", "1-entry", "2-byte", "2-entry"]
+    check_campaign(trials)
+    for missing in trials:
         with pytest.raises(ValueError, match="missing or duplicate"):
-            check_windows([w for w in windows if w != missing])
-
-    # Six windows, three of each pressure, but the last entry trial repeats the first.
+            check_campaign([name for name in trials if name != missing])
     with pytest.raises(ValueError, match="missing or duplicate"):
-        check_windows([*windows[:-1], (0, "entry")])
+        check_campaign([*trials[:-1], "0-entry"])
+
+
+_WINDOW = ["population", "steady", "retention"]
+_FAULTS = [
+    "pinned replacement",
+    f"partial GET {Value(9000, 8388608, 1).key}",
+    "partial GET settled",
+    "partial PUT",
+    "failed unlink",
+    "paused GET settled",
+    "repair",
+    "fresh work",
+]
+_FIRST = ["restart ready", f"recovered {Value(22000, 65536).key}"]
+_SECOND = ["restart ready", f"recovered {Value(22001, 65536).key}"]
+
+
+def test_trial_rejects_missing_or_repeated_outcomes() -> None:
+    for name, outcomes in (
+        ("multi-victim", ["multi-victim"]),
+        ("0-byte", [*_WINDOW, *_FAULTS, *_FIRST, *_SECOND]),
+        ("0-entry", [*_WINDOW, *_FIRST]),
+    ):
+        check_trial(name, outcomes)
+        for index, outcome in enumerate(outcomes):
+            with pytest.raises(ValueError, match="capacity work"):
+                check_trial(name, outcomes[:index] + outcomes[index + 1 :])
+            with pytest.raises(ValueError, match="capacity work"):
+                check_trial(name, [*outcomes, outcome])
+    with pytest.raises(ValueError, match="capacity work"):
+        check_trial("0-byte", [*_WINDOW, *_FAULTS, *_FIRST, *_FIRST])
+
+
+def test_readiness_without_a_new_process_does_not_count_as_recovery() -> None:
+    daemon = Mock()
+    observer = trial.LoopbackObserver(daemon, Mock(), [])
+    with patch.object(trial, "restart_seconds", return_value=1.5) as restart:
+        daemon.process.returncode = None
+        with pytest.raises(ValueError, match="missing process crash"):
+            observer.crash_and_restart()
+        restart.assert_not_called()
+        daemon.process.returncode = -signal.SIGKILL
+        with pytest.raises(ValueError, match="missing restarted process"):
+            observer.crash_and_restart()
+        assert not observer.completed
+
+        def start(*_args: object) -> float:
+            daemon.process = Mock()
+            return 1.5
+
+        restart.side_effect = start
+        assert observer.crash_and_restart() == 1.5
+        assert observer.completed == ["restart ready"]
+
+
+@pytest.fixture(scope="module")
+def fault_requests() -> list[Operation]:
+    window = operations.Window(Mock(), "faults", float("inf"), [])
+    with patch.object(operations, "request_with_deadline") as wire:
+        for value, statuses in (
+            (Value(9000, 8388608), [201]),
+            (Value(9000, 8388608, 1), [201, 200, 504]),
+            (Value(9002, 4096), [201, 500]),
+            (Value(9002, 4096, 1), [201, 200]),
+            (Value(9005, 65536), [201, 200]),
+        ):
+            for status in statuses:
+                body = value.payload() if status == 200 else b""
+                wire.return_value = ResponseObservation(
+                    status, len(body), hashlib.sha256(body).digest()
+                )
+                if status >= 500:
+                    window.operation(("GET", value))
+                else:
+                    window.batch([("PUT" if status == 201 else "GET", value)], 1)
+    return window.observations
+
+
+@pytest.mark.parametrize("failure", [None, "restart", "retirement", "partial", "paused", "corrupt"])
+def test_capacity_requires_recovery_and_retirement_before_completion(
+    tmp_path: Path, failure: str | None, fault_requests: list[Operation]
+) -> None:
+    executable = tmp_path / "nginx"
+    executable.write_bytes(b"nginx")
+    settings = b"entries_max=256 disk_bytes_max=1073741824 core_pool_bytes=1024 core_pool_bytes_max=67108864"
+    windows: list[Pressure] = []
+    profiles = [MagicMock() for _ in range(7)]
+    for profile in profiles:
+        profile.__enter__.return_value = (Mock(), Mock())
+    if failure == "retirement":
+        profiles[-1].__exit__.side_effect = RuntimeError("could not reap")
+
+    def multi(observer: trial.LoopbackObserver, *_args: object) -> None:
+        observer.completed.append("multi-victim")
+
+    def window(observer: trial.LoopbackObserver, pressure: Pressure, *_args: object) -> None:
+        windows.append(pressure)
+        observer.completed.extend(_WINDOW)
+        if pressure == "byte":
+            observer.completed.extend([*_FAULTS, *_FIRST, *_SECOND])
+            observer.fault_operations.extend(fault_requests)
+            if failure == "partial":
+                observer.completed.remove(_FAULTS[1])  # Leave settlement intact.
+            if failure in ("paused", "corrupt"):
+                repeated = 3 if failure == "paused" else 5
+                observer.fault_operations.insert(repeated, fault_requests[repeated])
+        if pressure == "entry" and not (failure == "restart" and len(windows) == 6):
+            observer.completed.extend(_FIRST)
+
+    marker = tmp_path / "capacity-completed.json"
+    with (
+        patch.dict(trial.os.environ, NGINX_BINARY=str(executable)),
+        patch.object(trial, "_guest_profile", return_value={}),
+        patch.object(trial, "measurement_identity", return_value={}),
+        patch.object(trial, "profile", side_effect=profiles),
+        patch.object(trial.os, "pread", return_value=settings),
+        patch.object(trial, "resources", return_value={}),
+        patch.object(trial, "multi_victim", multi),
+        patch.object(trial, "trial", window),
+    ):
+        if failure == "restart":
+            with pytest.raises(ValueError, match="capacity work: 2-entry"):
+                trial.capacity(tmp_path)
+        elif failure in ("partial", "paused", "corrupt"):
+            reason = "capacity work: 0-byte" if failure == "partial" else "duplicate fault request"
+            with pytest.raises(ValueError, match=reason):
+                trial.capacity(tmp_path)
+        elif failure == "retirement":
+            with pytest.raises(RuntimeError, match="could not reap"):
+                trial.capacity(tmp_path)
+        else:
+            trial.capacity(tmp_path)
+    if failure in ("partial", "paused", "corrupt"):
+        assert windows == ["byte"]
+    else:
+        assert windows == ["byte", "entry"] * 3
+    assert marker.exists() == (failure is None)
+    for profile in profiles[: len(windows) + 1]:
+        profile.__exit__.assert_called_once()
 
 
 def round_sample(*, kuna: int = 14, verifier: int = 14) -> dict[str, object]:

@@ -868,6 +868,32 @@ fn native_inspection_action_requires_complete_valid_inspection_headers() {
 }
 
 #[test]
+#[ignore = "real server and workers: cargo xtask native"]
+fn native_inspection_counts_a_known_allocation() {
+    let fixture = Fixture::new(4096);
+    let sample = || {
+        let mut output = [0; CAPTURE_BYTES_MAX];
+        let bytes = fixture
+            .server
+            .encode_inspection(&mut output, 0, &[None; CONNECTION_COUNT], None)
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        (
+            report["application_allocations"].as_u64().unwrap(),
+            report["application_allocated_bytes"].as_u64().unwrap(),
+        )
+    };
+
+    // A flat meter would pass the executable's upper bounds. Other tests and JSON parsing
+    // share this allocator, so only a lower bound is meaningful here.
+    let (calls, bytes) = sample();
+    let probe = std::hint::black_box(vec![0_u8; 65536]);
+    let (calls_after, bytes_after) = sample();
+    assert!(calls_after > calls);
+    assert!(bytes_after >= bytes + probe.len() as u64);
+}
+
+#[test]
 #[ignore = "real sockets and applied-state capture: cargo xtask native"]
 fn native_on_demand_inspection_captures_all_current_slots_before_responding() {
     let mut fixture = Fixture::new(4096);

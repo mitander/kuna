@@ -38,7 +38,9 @@ repeatability, not correctness.
 Register cleanup before starting a process. A failed startup can leave a daemon behind. Stop and
 reap only processes the fixture owns, and try independent cleanup even if another stop failed. A
 closed listener doesn't prove its request handlers are gone. Commands, daemons, serving threads and
-handlers must retire before removing their working directories.
+handlers must retire before removing their working directories. The Kuna fixture expects SIGTERM for
+an ordinary stop and SIGKILL for a deliberate crash. An exit already observed before the stop fails
+the run, even if the status matches. A failed wait retains the child and log for retry.
 
 If ownership or retirement is uncertain, fail the run and retain the directories. Run cleanup after
 failed scenarios too. Retained roots may contain fixture passwords and keys. Don't copy them into

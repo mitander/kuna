@@ -103,7 +103,9 @@ descriptors, worker delivery, lock retention and recovery still need native test
 After each event, calculate what should be visible from the test history. Don't copy Core's
 accounting or eviction policy into the oracle. A balanced total can hide a pin on the wrong
 generation. Hold the job or completion and check _who owns what_ as well as the sums. Snapshots
-describe those semantics, not private struct layout.
+describe those semantics, not private struct layout. For setup, compare the entry passed to the
+worker callback with the reservation before job preparation. For unlink, use the cancelled entry,
+even when unlink fails. A matching slot with a different generation targets another file.
 
 Check refusals too. Before a direct upload attempt the
 [model](../../crates/kuna-server/src/simulation/seeded/oracle.rs) counts live files, distinct

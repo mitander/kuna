@@ -4,7 +4,11 @@ FixtureReadinessTests in test_server exercises failed startup and reaping on rea
 """
 
 import json
+import os
+import signal
 import subprocess
+import sys
+import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -42,9 +46,96 @@ def test_readiness_rejects_invalid_or_foreign_pid_without_retry(
     ):
         spawn.return_value.pid = 24680
         spawn.return_value.poll.return_value = None
+        spawn.return_value.returncode = None
+        spawn.return_value.wait.return_value = -signal.SIGTERM
         with pytest.raises(RuntimeError, match="owned Kuna process"):
             daemon.start()
     daemon.request.assert_called_once_with("GET", "/_inspect")
+
+
+@pytest.mark.parametrize("crash", [False, True], ids=["stop", "crash"])
+def test_stop_requires_its_own_signal_even_after_a_wait_timeout(
+    daemon: Daemon, crash: bool
+) -> None:
+    expected = signal.SIGKILL if crash else signal.SIGTERM
+    child = daemon.process = subprocess.Popen(
+        [sys.executable, "-IS", "-c", "import time; time.sleep(30)"]
+    )
+    log = daemon.log = tempfile.TemporaryFile()
+    with (
+        patch.object(child, "wait", side_effect=subprocess.TimeoutExpired("child", 10)),
+        pytest.raises(subprocess.TimeoutExpired),
+    ):
+        daemon.stop(crash=crash)
+    assert daemon.process is child and not log.closed
+    assert child.wait(timeout=5) == -expected
+    daemon.stop()
+    assert daemon.process is None and log.closed
+
+    # The same signal from outside the fixture must not pass as deliberate retirement.
+    child = daemon.process = subprocess.Popen(
+        [sys.executable, "-IS", "-c", "import time; time.sleep(30)"]
+    )
+    child.send_signal(expected)
+    assert child.wait(timeout=5) == -expected
+    with pytest.raises(RuntimeError, match="exited before fixture stop"):
+        daemon.stop(crash=crash)
+    assert daemon.process is None
+
+
+def test_stop_can_escalate_after_a_timeout_while_the_child_is_stopped(daemon: Daemon) -> None:
+    # Darwin can deliver pending SIGTERM before SIGKILL. Ignore it before announcing the stop.
+    child = daemon.process = subprocess.Popen(
+        [
+            sys.executable,
+            "-IS",
+            "-c",
+            "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.raise_signal(signal.SIGSTOP); signal.pause()",
+        ]
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while (stopped := os.waitid(os.P_PID, child.pid, os.WSTOPPED | os.WNOHANG)) is None:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert stopped.si_status == signal.SIGSTOP
+        with (
+            patch.object(child, "wait", side_effect=subprocess.TimeoutExpired("child", 10)),
+            pytest.raises(subprocess.TimeoutExpired),
+        ):
+            daemon.stop()
+        assert child.poll() is None
+        daemon.stop(crash=True)
+        assert child.returncode == -signal.SIGKILL and daemon.process is None
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+
+
+@pytest.mark.parametrize("status", [0, 42])
+def test_stop_reaps_and_rejects_an_earlier_exit(daemon: Daemon, status: int) -> None:
+    log = daemon.log = tempfile.TemporaryFile()
+    child = daemon.process = subprocess.Popen(
+        [sys.executable, "-IS", "-c", f"raise SystemExit({status})"]
+    )
+    assert child.wait(timeout=5) == status
+    with pytest.raises(RuntimeError, match=f"exited before fixture stop: {status}"):
+        daemon.stop()
+    assert daemon.process is None and log.closed
+    daemon.stop()
+
+
+def test_stop_rejects_wrong_signal_after_request(daemon: Daemon) -> None:
+    child = daemon.process = subprocess.Popen(
+        [sys.executable, "-IS", "-c", "import time; time.sleep(30)"]
+    )
+    with (
+        patch.object(child, "terminate", child.kill),
+        pytest.raises(RuntimeError, match="expected SIGTERM"),
+    ):
+        daemon.stop()
+    assert child.returncode == -signal.SIGKILL and daemon.process is None
 
 
 def _inspection_response(

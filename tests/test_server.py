@@ -773,6 +773,7 @@ class InspectionTests(_ServerCase):
         for field, limit in (("application_allocations", 4), ("application_allocated_bytes", 256)):
             before = count(inspection_before[field])
             after = count(inspection_after[field])
+            self.assertGreater(before, 0, f"startup allocations missing: {field}")
             self.assertGreaterEqual(after, before, field)
             self.assertLessEqual(after - before, limit, field)
         for secret in (

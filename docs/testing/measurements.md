@@ -46,8 +46,12 @@ too. In a failed window, `submitted: null` means the scheduler didn't receive a 
 worker can still run a queued PUT if starting another worker fails. Check the offer's `result`. A
 missing result doesn't prove that the server received nothing.
 
-The trial writes `capacity-completed.json` only after all six windows pass and their fixtures
-retire. A file alone doesn't establish [completion](evidence.md#read-completed-results).
+The trial checks the multi-victim case and six distinct windows after their fixtures retire. Each
+byte window must complete the fault histories and two crash restarts. Each entry window needs one
+restart. `restart_seconds` measures time to protected readiness. A restart counts toward `completed`
+only after the recovered index and files agree, every settled value reads back, a fresh PUT and GET
+succeed and temporary owners settle. Only then can the campaign write `capacity-completed.json`. A
+file alone doesn't establish [completion](evidence.md#read-completed-results).
 
 Count Kuna, the gateway and the password verifier separately. Check distinct live PIDs, working
 directories for the two nginx roles and stable PID/start-time pairs through each steady window. Sum

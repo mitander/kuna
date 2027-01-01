@@ -281,8 +281,13 @@ turn. This doesn't test a completion arriving during the wait or measure service
 [JSON encoding](../../crates/kuna-server/src/diagnostic.rs) check bounded, nonmutating pages,
 literal fields, redaction and readiness.
 `test_inspection_redacts_secrets_and_reports_bounded_allocations` in
-[the executable suite](../../tests/test_server.py) checks allocation deltas and sensitive markers. A
-page describes applied state. In the [driver](../../crates/kuna-server/src/server/jobs.rs),
+[the executable suite](../../tests/test_server.py) checks nonzero startup counters, allocation
+deltas and sensitive markers. A constant positive reading could also pass those limits.
+[`native_inspection_counts_a_known_allocation`](../../crates/kuna-server/src/server/native_tests.rs)
+checks that both reported counters advance across a known allocation. Concurrent tests share the
+allocator, so that check establishes a lower bound, not an exact count.
+
+A page describes applied state. In the [driver](../../crates/kuna-server/src/server/jobs.rs),
 `unit_pending_request_mapping_retains_cancellation_and_progress` checks that four applied bytes and
 three in flight report four, not seven. That mapping can't detect delivery to a reused slot.
 
