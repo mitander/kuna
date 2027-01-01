@@ -8,9 +8,8 @@ artifact matches the current inputs. Kuna handles storage, eviction and integrit
 
 - **Bounded storage.** Artifacts live on local disk. You set the
   [entry and byte limits](#configuration). No separate database or cleanup job is needed.
-- **Atomic replacement.** Existing readers finish downloading the old version while new requests see
-  [the replacement](#how-replacement-works). Both versions count against capacity while the old file
-  is in use.
+- **Atomic publication.** Readers never see a partial upload. Readers that already have the old file
+  open can finish downloading it [even after replacement](#how-replacement-works).
 - **Integrity checks.** Kuna [verifies the entire artifact](docs/DESIGN.md#get-verification) before
   sending HTTP 200, then streams it in a second pass.
 
@@ -165,8 +164,15 @@ The server can send 201 as soon as it updates the index. GET 2 doesn't wait for 
 receive it. If the reply is lost, [retrying the PUT](docs/client.md#publish-the-result) could
 overwrite someone else's newer result.
 
-Even a smaller replacement can return 507 near capacity. The server reserves space for the entire
-new value before retiring the old one. If readers still hold the old file,
+Kuna publishes only whole values, but it can evict the old value to make room for the new one. With
+just one entry slot and no reader holding the old file, the server must evict it to reserve that
+slot for the replacement. If the upload then stops short of its declared length, the next GET
+returns 404. With room for both versions, the same interruption leaves the old value available. If
+you [disconnect after sending the full body](docs/DESIGN.md#cancellation-and-cleanup), Kuna can
+still publish the replacement.
+
+An open reader prevents eviction of the old file. The server still needs space for the entire new
+value, so even a smaller replacement can return 507. If the replacement succeeds,
 [both versions count](docs/DESIGN.md#replacement-with-an-active-reader) until the coordinator
 processes the last reader's close.
 

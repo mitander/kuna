@@ -822,6 +822,30 @@ class UploadCancellationTests(_ServerCase):
         wait_for(settled, "interrupted replacement still charged or present")
         self.assertEqual(self.daemon.request("GET", self.path), (200, b"old"))
 
+    def test_interrupted_replacement_leaves_a_miss_with_one_entry_slot(self) -> None:
+        self.daemon.stop()
+        self.daemon.entries_max = 1
+        self.daemon.start()
+        self.assertEqual(self.daemon.request("PUT", self.path, b"old"), (201, b""))
+        self.assertEqual(self.daemon.request("GET", self.path), (200, b"old"))
+
+        # Receiving the GET response doesn't mean the reader has released its pin.
+        self.daemon.settled_inspection()
+        with self._partial_put(1000, b"partial"):
+            core = self.daemon.snapshot()
+            self.assertEqual((core["reserved_bytes"], core["stored_bytes"]), (1048, 0))
+            self.assertEqual(self.daemon.request("GET", self.path), (404, b""))
+
+        def settled() -> bool:
+            core = self.daemon.snapshot()
+            return (core["reserved_bytes"], core["stored_bytes"]) == (0, 0)
+
+        wait_for(settled, "interrupted replacement still charged")
+        self.assertEqual({path.name for path in self.root.iterdir()}, {".kuna"})
+        self.assertEqual(self.daemon.request("GET", self.path), (404, b""))
+        self.assertEqual(self.daemon.request("PUT", self.path, b"retry"), (201, b""))
+        self.assertEqual(self.daemon.request("GET", self.path), (200, b"retry"))
+
 
 class ProtocolTests(_ServerCase):
     def test_webdav_supports_probe_round_trips_and_read_only_discovery(self) -> None:
