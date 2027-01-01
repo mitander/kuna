@@ -254,6 +254,53 @@ fn native_delayed_corruption_result_cannot_unlink_replacement() {
 }
 
 #[test]
+#[ignore = "real files and idle polls: cargo xtask native"]
+fn native_idle_cleanup_waits_for_credit_then_skips_a_pinned_corrupt_entry() {
+    let mut fixture = Fixture::with_one_buffer(4096, 1);
+    fixture.server.fixed_now_ms = Some(0);
+    let old = fixture.put(b"old");
+    fs::write(fixture.visible_path(), b"broken").unwrap();
+    let read = fixture.open_read();
+    assert_eq!(
+        fixture.server.engine.entry(old).unwrap().state(),
+        EntryState::Corrupt
+    );
+
+    let (upload, file) = fixture.written_upload_for(Key::Probe, b"next");
+    drop(file);
+    let garbage = fixture.server.engine.cancel_upload(upload).unwrap();
+    assert!(old.slot() < garbage.slot());
+    let path = fixture.private_path(garbage);
+
+    // Hold the only credit across a poll. No worker can wake the driver for this unissued job.
+    let pending = fixture.server.engine.begin_upload(Key::Probe, 1).unwrap();
+    let setup = fixture
+        .server
+        .engine
+        .prepare_setup::<fs::File>(pending)
+        .unwrap();
+    let idle = poll_once(&mut fixture);
+    assert!(idle.timeout.tv_nsec > 0, "{idle:?}");
+    assert_eq!(idle.ready, 0, "{idle:?}");
+    assert!(path.is_file());
+    fixture.assert_charges(49, 51 + 52);
+
+    fixture.server.engine.rollback_setup(setup).unwrap();
+    poll_once(&mut fixture);
+    assert!(!path.try_exists().unwrap());
+    assert_eq!(fs::read(fixture.visible_path()).unwrap(), b"broken");
+    fixture.assert_charges(49, 51);
+    assert_eq!(fixture.server.engine.entry(old).unwrap().reader_count(), 1);
+
+    fixture.finish_read(read);
+    fixture.server.engine.cancel_upload(pending).unwrap();
+    fixture.server.fixed_now_ms = Some(100);
+    poll_once(&mut fixture);
+    poll_once(&mut fixture);
+    fixture.assert_charges(0, 0);
+}
+
+#[test]
 #[ignore = "real filesystem and descriptors: cargo xtask native"]
 fn native_corrupt_name_stays_charged_until_cleanup_succeeds() {
     let mut fixture = Fixture::new(4096);

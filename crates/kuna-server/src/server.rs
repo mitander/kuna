@@ -201,7 +201,7 @@ impl Server {
         }
         let has_operation_credit = self.engine.has_operation_credit();
         let now_ms = self.now_ms();
-        let mut has_ready_work = !self.cleanup_sweep_complete();
+        let mut has_ready_work = has_operation_credit && !self.cleanup_sweep_complete();
         for (index, connection) in connections.iter().enumerate() {
             if let Some(request) = &connection.request {
                 let interest = match &request.phase {
@@ -390,36 +390,34 @@ impl Server {
     }
 
     fn cleanup_step(&mut self) -> Result<(), Error> {
+        if self.has_close_debt() {
+            return Ok(());
+        }
+
         let entries_max = self.engine.config().entries_max;
         for slot in (self.cleanup_cursor..entries_max).take(CLEANUP_SCAN_MAX) {
-            self.cleanup_cursor = slot + 1;
             let entry = self.engine.entry_at(slot).ok_or(Error::State)?;
-            if !matches!(entry.state(), EntryState::Garbage | EntryState::Corrupt)
-                || self.has_close_debt()
-            {
-                continue;
-            }
             if entry.state() == EntryState::Corrupt {
                 match self.engine.prepare_corrupt_eviction(entry.id()) {
                     Ok(Some(job)) => {
                         self.enqueue(DiskJob::Evict(job), Continuation::Cleanup);
                     }
-                    Ok(None)
-                    | Err(OperationError::OperationsFull | OperationError::Core(Failure::Busy)) => {
-                    }
+                    Ok(None) | Err(OperationError::Core(Failure::Busy)) => {}
+                    Err(OperationError::OperationsFull) => break,
                     Err(error) => return Err(operation_error(error)),
                 }
-                continue;
+            } else if entry.state() == EntryState::Garbage && self.engine.can_cleanup(entry.id()) {
+                let job = match self.engine.prepare_cleanup(entry.id()) {
+                    Ok(job) => job,
+                    Err(OperationError::OperationsFull) => break,
+                    Err(error) => return Err(operation_error(error)),
+                };
+                self.enqueue(DiskJob::Cleanup(job), Continuation::Cleanup);
             }
-            if !self.engine.can_cleanup(entry.id()) {
-                continue;
-            }
-            let job = match self.engine.prepare_cleanup(entry.id()) {
-                Ok(job) => job,
-                Err(OperationError::OperationsFull) => continue,
-                Err(error) => return Err(operation_error(error)),
-            };
-            self.enqueue(DiskJob::Cleanup(job), Continuation::Cleanup);
+
+            // Advance past issued or ineligible entries. After credit pressure, recheck the
+            // same slot: its incarnation, pins or fence may have changed while we waited.
+            self.cleanup_cursor = slot + 1;
         }
         Ok(())
     }

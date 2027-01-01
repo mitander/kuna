@@ -137,14 +137,20 @@ before the descriptor did. At most 32 returned or disconnected descriptor owners
 driver doesn't allocate a retirement record per request.
 
 The last client might have left a private file behind. Cleanup can't depend on the next client
-arriving. Maintenance scans at most 16 entries per opportunity, twice per poll turn. A full sweep
-takes `ceil(entries_max / 16)` opportunities and doesn't sleep between chunks. After a sweep,
-maintenance waits 100 ms before it can start another. That pause keeps repeated failed unlinks from
-spinning. It's a retry delay, not a deadline. The [poll loop](../crates/kuna-server/src/server.rs)
-can start another idle wait just before the delay expires.
+arriving. Maintenance scans at most 16 entries per opportunity, twice per poll turn. If an unlink
+needs a credit and none is free, the [poll loop](../crates/kuna-server/src/server.rs) can wait for
+worker results. Maintenance resumes at that slot and checks the current entry again. It skips pinned
+or fenced corrupt entries rather than waiting for them.
 
-Credit pressure can defer cleanup to a later sweep. Removal still requires returning I/O and a
-successful unlink or confirmed absence.
+With one credit and two abandoned files, a failed unlink of the first file returns the credit for
+the second. The first file stays charged for the next sweep. With fair turns, returning I/O and
+credits available to maintenance, each eligible entry gets an attempt. Only successful unlink or
+confirmed absence releases the charge.
+
+While a sweep has credit to continue, the driver polls without waiting between chunks. After a
+sweep, maintenance waits 100 ms before it can start another. That pause keeps repeated failed
+unlinks from spinning. It's a retry delay, not a deadline. The poll loop can start another idle wait
+just before the delay expires.
 
 ## Native executor protocol
 

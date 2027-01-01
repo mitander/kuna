@@ -152,7 +152,10 @@ charge.
 `test_upload_cancellation_cleans_up_without_request_traffic` observes private-file removal without
 new traffic. It checks charges only after requesting inspection. For settlement without that
 request, see `native_worker_held_setup_allows_other_http_then_disconnect_settles_without_traffic` in
-the worker tests.
+the worker tests. With one credit and the first unlink blocked by a directory,
+`native_idle_cleanup_reaches_the_next_file_despite_repeated_unlink_failure` in the
+[driver tests](../../crates/kuna-server/src/server/native_tests.rs) checks that the second file and
+its charge disappear while the first stays charged.
 
 **Limit:** the [driver](../../crates/kuna-server/src/server.rs) checks close debt before cleanup.
 The seeded history drops its modeled file before attempting cleanup in `reap_garbage`. That isn't

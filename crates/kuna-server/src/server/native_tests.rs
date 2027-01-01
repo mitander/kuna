@@ -1375,6 +1375,52 @@ fn native_idle_cleanup_visits_the_seventeenth_slot_before_starting_the_retry_del
 }
 
 #[test]
+#[ignore = "real private files and idle polls: cargo xtask native"]
+fn native_idle_cleanup_reaches_the_next_file_despite_repeated_unlink_failure() {
+    let mut fixture = Fixture::with_limits(
+        4096,
+        TestDirectory::new(),
+        Limits { operations_max: 1, buffers_max: 1 },
+    );
+    for body_bytes in [10, 20] {
+        let (mut connection, _peer) = connected_pair();
+        fixture
+            .begin_upload(&mut connection, body_bytes, b"part")
+            .unwrap();
+        fixture.close_connection(&mut connection).unwrap();
+    }
+    fixture.assert_charges(0, 58 + 68);
+    let first = fixture.directory.0.join(".upload-0-1");
+    let second = fixture.directory.0.join(".upload-1-1");
+    assert!(second.is_file());
+
+    // Only the first private name refuses unlink. Leave it obstructed across retries.
+    let saved = first.with_extension("saved");
+    fs::rename(&first, &saved).unwrap();
+    fs::create_dir(&first).unwrap();
+    fixture.server.fixed_now_ms = Some(0);
+    let first_poll = poll_once(&mut fixture);
+    assert_eq!(fixture.server.io_failure_count, 1);
+    fixture.assert_charges(0, 58 + 68);
+
+    fixture.server.fixed_now_ms = Some(100);
+    poll_once(&mut fixture);
+    assert_eq!(fixture.server.io_failure_count, 2);
+    assert!(first.is_dir());
+    assert!(!second.try_exists().unwrap());
+    fixture.assert_charges(0, 58);
+    assert_eq!(first_poll.timeout.tv_nsec, 0);
+
+    fs::remove_dir(&first).unwrap();
+    fs::rename(&saved, &first).unwrap();
+    fixture.server.fixed_now_ms = Some(200);
+    poll_once(&mut fixture);
+    assert!(!first.try_exists().unwrap());
+    fixture.assert_charges(0, 0);
+    fixture.assert_credits(1, 1);
+}
+
+#[test]
 #[ignore = "real filesystem and sockets: cargo xtask native"]
 fn native_failed_private_unlink_retains_charge_and_blocks_admission_until_retry() {
     let mut fixture = Fixture::new(148);
