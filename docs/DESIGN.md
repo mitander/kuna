@@ -599,6 +599,10 @@ payloads are excluded. Failure tags are static, not formatted OS errors.
 [encodes the result](../crates/kuna-server/src/diagnostic.rs) into bounded buffers. Capture takes
 immutable access and doesn't change metadata. Running out of buffer space fails the capture.
 
+Use the [operator guide](protected-access.md#diagnose-storage-and-resource-pressure) to inspect a
+running cache. The [kuna-observe proposal](observability.md) shows how a separate client could
+explain a held resource and what even repeated probes can't tell you about a timed-out PUT.
+
 ### Inspection schema
 
 The aggregate and Engine schemas are version 4. Core is version 1. Incompatible changes need a new
