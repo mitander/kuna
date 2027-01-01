@@ -6,6 +6,7 @@ import signal
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -110,27 +111,29 @@ def test_campaign_requires_multi_victim_and_six_distinct_retired_windows() -> No
         check_campaign([*trials[:-1], "0-entry"])
 
 
+_MULTI = ["multi-victim"]
 _WINDOW = ["population", "steady", "retention"]
-_FAULTS = [
+_FIRST = ["restart ready", f"recovered {Value(22000, 65536).key}"]
+_PARTIAL_GET = f"partial GET {Value(9000, 8388608, 1).key}"
+_ENTRY = [*_WINDOW, *_FIRST]
+_BYTE = [
+    *_WINDOW,
     "pinned replacement",
-    f"partial GET {Value(9000, 8388608, 1).key}",
+    _PARTIAL_GET,
     "partial GET settled",
     "partial PUT",
     "failed unlink",
     "paused GET settled",
     "repair",
     "fresh work",
+    *_FIRST,
+    "restart ready",
+    f"recovered {Value(22001, 65536).key}",
 ]
-_FIRST = ["restart ready", f"recovered {Value(22000, 65536).key}"]
-_SECOND = ["restart ready", f"recovered {Value(22001, 65536).key}"]
 
 
 def test_trial_rejects_missing_or_repeated_outcomes() -> None:
-    for name, outcomes in (
-        ("multi-victim", ["multi-victim"]),
-        ("0-byte", [*_WINDOW, *_FAULTS, *_FIRST, *_SECOND]),
-        ("0-entry", [*_WINDOW, *_FIRST]),
-    ):
+    for name, outcomes in (("multi-victim", _MULTI), ("0-byte", _BYTE), ("0-entry", _ENTRY)):
         check_trial(name, outcomes)
         for index, outcome in enumerate(outcomes):
             with pytest.raises(ValueError, match="capacity work"):
@@ -138,12 +141,12 @@ def test_trial_rejects_missing_or_repeated_outcomes() -> None:
             with pytest.raises(ValueError, match="capacity work"):
                 check_trial(name, [*outcomes, outcome])
     with pytest.raises(ValueError, match="capacity work"):
-        check_trial("0-byte", [*_WINDOW, *_FAULTS, *_FIRST, *_FIRST])
+        check_trial("0-byte", [*_BYTE[:-2], *_FIRST])
 
 
 def test_readiness_without_a_new_process_does_not_count_as_recovery() -> None:
     daemon = Mock()
-    observer = trial.LoopbackObserver(daemon, Mock(), [])
+    observer = trial.LoopbackObserver(daemon, Mock())
     with patch.object(trial, "restart_seconds", return_value=1.5) as restart:
         daemon.process.returncode = None
         with pytest.raises(ValueError, match="missing process crash"):
@@ -186,67 +189,74 @@ def fault_requests() -> list[Operation]:
     return window.observations
 
 
-@pytest.mark.parametrize("failure", [None, "restart", "retirement", "partial", "paused", "corrupt"])
+@pytest.mark.parametrize(
+    "case", ["complete", "restart", "retirement", "partial", "extra-504", "extra-500", "same-count"]
+)
 def test_capacity_requires_recovery_and_retirement_before_completion(
-    tmp_path: Path, failure: str | None, fault_requests: list[Operation]
+    tmp_path: Path, case: str, fault_requests: list[Operation]
 ) -> None:
     executable = tmp_path / "nginx"
     executable.write_bytes(b"nginx")
     settings = b"entries_max=256 disk_bytes_max=1073741824 core_pool_bytes=1024 core_pool_bytes_max=67108864"
-    windows: list[Pressure] = []
     profiles = [MagicMock() for _ in range(7)]
     for profile in profiles:
         profile.__enter__.return_value = (Mock(), Mock())
-    if failure == "retirement":
+
+    byte = _BYTE.copy()
+    last_entry = _ENTRY
+    requests = fault_requests.copy()
+    if case == "restart":
+        last_entry = _WINDOW
+        expected = pytest.raises(ValueError, match="capacity work: 2-entry")
+    elif case == "retirement":
         profiles[-1].__exit__.side_effect = RuntimeError("could not reap")
+        expected = pytest.raises(RuntimeError, match="could not reap")
+    elif case == "partial":
+        byte.remove(_PARTIAL_GET)  # Leave settlement intact.
+        expected = pytest.raises(ValueError, match="capacity work: 0-byte")
+    elif case in ("extra-504", "extra-500"):
+        index = 3 if case == "extra-504" else 5
+        requests.insert(index, requests[index])
+        expected = pytest.raises(ValueError, match="duplicate fault request")
+    elif case == "same-count":
+        requests[5] = requests[3]  # Repeat the paused GET instead of observing corruption.
+        expected = pytest.raises(ValueError, match="wrong fault response")
+    else:
+        expected = nullcontext()
+
+    windows: list[Pressure] = []
 
     def multi(observer: trial.LoopbackObserver, *_args: object) -> None:
-        observer.completed.append("multi-victim")
+        observer.completed.extend(_MULTI)
 
     def window(observer: trial.LoopbackObserver, pressure: Pressure, *_args: object) -> None:
         windows.append(pressure)
-        observer.completed.extend(_WINDOW)
         if pressure == "byte":
-            observer.completed.extend([*_FAULTS, *_FIRST, *_SECOND])
-            observer.fault_operations.extend(fault_requests)
-            if failure == "partial":
-                observer.completed.remove(_FAULTS[1])  # Leave settlement intact.
-            if failure in ("paused", "corrupt"):
-                repeated = 3 if failure == "paused" else 5
-                observer.fault_operations.insert(repeated, fault_requests[repeated])
-        if pressure == "entry" and not (failure == "restart" and len(windows) == 6):
-            observer.completed.extend(_FIRST)
+            observer.completed.extend(byte)
+            observer.fault_operations.extend(requests)
+        else:
+            observer.completed.extend(last_entry if len(windows) == 6 else _ENTRY)
 
-    marker = tmp_path / "capacity-completed.json"
     with (
         patch.dict(trial.os.environ, NGINX_BINARY=str(executable)),
         patch.object(trial, "_guest_profile", return_value={}),
         patch.object(trial, "measurement_identity", return_value={}),
-        patch.object(trial, "profile", side_effect=profiles),
+        patch.object(trial, "profile", side_effect=profiles) as acquire,
         patch.object(trial.os, "pread", return_value=settings),
         patch.object(trial, "resources", return_value={}),
         patch.object(trial, "multi_victim", multi),
         patch.object(trial, "trial", window),
+        expected,
     ):
-        if failure == "restart":
-            with pytest.raises(ValueError, match="capacity work: 2-entry"):
-                trial.capacity(tmp_path)
-        elif failure in ("partial", "paused", "corrupt"):
-            reason = "capacity work: 0-byte" if failure == "partial" else "duplicate fault request"
-            with pytest.raises(ValueError, match=reason):
-                trial.capacity(tmp_path)
-        elif failure == "retirement":
-            with pytest.raises(RuntimeError, match="could not reap"):
-                trial.capacity(tmp_path)
-        else:
-            trial.capacity(tmp_path)
-    if failure in ("partial", "paused", "corrupt"):
-        assert windows == ["byte"]
-    else:
-        assert windows == ["byte", "entry"] * 3
-    assert marker.exists() == (failure is None)
-    for profile in profiles[: len(windows) + 1]:
+        trial.capacity(tmp_path)
+
+    assert windows == (
+        ["byte", "entry"] * 3 if case in ("complete", "restart", "retirement") else ["byte"]
+    )
+    assert acquire.call_count == len(windows) + 1
+    for profile in profiles[: acquire.call_count]:
         profile.__exit__.assert_called_once()
+    assert (tmp_path / "capacity-completed.json").exists() == (case == "complete")
 
 
 def round_sample(*, kuna: int = 14, verifier: int = 14) -> dict[str, object]:
