@@ -383,10 +383,7 @@ impl Server {
                 }
             }
             (Continuation::Admission(admission), DiskCompletion::Eviction(completion)) => {
-                let succeeded = self
-                    .engine
-                    .apply_eviction(completion)
-                    .map_err(|_| Error::State)?;
+                let succeeded = checked(self.engine.apply_eviction(completion));
                 if !succeeded {
                     self.record_io_failure(Error::Io);
                 }
@@ -587,6 +584,28 @@ fn checked<T, E>(result: Result<T, E>) -> T {
         Ok(value) => value,
         Err(_retained) => fatal_invariant(),
     }
+}
+
+/// Fatal-child scenario: omit `finished` so the real eviction result is rejected at application.
+#[cfg(test)]
+pub(super) fn apply_unrecorded_eviction(server: &mut Server, marker: &std::path::Path) -> ! {
+    let Some(Event::Started(id)) = server.executor.try_next().unwrap() else {
+        panic!("expected eviction start");
+    };
+    server.engine.executing(id).unwrap();
+    let Some(Event::Completed(returned)) = server.executor.try_next().unwrap() else {
+        panic!("expected eviction result");
+    };
+    let pressure = server.engine.operations().pressure_admission.unwrap();
+    assert_eq!(pressure.pending, Some(id));
+    let pending = server.pending.iter_mut().find_map(Option::take).unwrap();
+    assert_eq!(pending.id, id);
+    assert_eq!(returned.id(), id);
+    assert!(matches!(pending.continuation, Continuation::Admission(_)));
+
+    std::fs::write(marker, b"filesystem owner reached").unwrap();
+    let _result = server.apply_return(pending.continuation, returned, None);
+    std::process::exit(19);
 }
 
 #[test]

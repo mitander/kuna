@@ -955,7 +955,7 @@ fn native_worker_fatal_policy_ends_process_before_owner_unwind() {
     }
 
     let directory = TestDirectory::new();
-    for mode in ["owner", "worker", "teardown", "stopped"] {
+    for mode in ["owner", "worker", "teardown", "stopped", "eviction"] {
         let marker = directory.0.join(mode);
         let store = directory.0.join(format!("{mode}-store"));
         let child = Command::new(std::env::current_exe().unwrap())
@@ -1000,7 +1000,26 @@ fn run_fatal_child(mode: &str) {
     let target = OperationTarget::default();
     let store = PathBuf::from(std::env::var_os("KUNA_NATIVE_FATAL_STORE").unwrap());
     fs::create_dir(&store).unwrap();
-    let fixture = Fixture::in_directory(4096, TestDirectory::parent_owned(store));
+    let directory = TestDirectory::parent_owned(store);
+    if mode == "eviction" {
+        // Fill the store, then drive a second PUT through selection and physical unlink.
+        // Keep the normal panic hook so only an explicit abort passes this case.
+        let mut fixture = Fixture::in_directory(51, directory);
+        fixture.put(b"old");
+        let (mut connection, _peer) = connected_pair();
+        fixture
+            .queue_upload(&mut connection, Key::Probe, 3, b"new")
+            .unwrap();
+        fixture
+            .server
+            .step_connection(&mut connection, PollFlags::empty())
+            .unwrap();
+        fixture.server.executor.execute_next();
+        assert!(!fixture.visible_path().try_exists().unwrap());
+        jobs::apply_unrecorded_eviction(&mut fixture.server, &marker);
+    }
+
+    let fixture = Fixture::in_directory(4096, directory);
     let controls = if mode == "teardown" {
         Controls::default()
     } else {
